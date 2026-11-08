@@ -1,0 +1,2721 @@
+"""`translate` 阶段：调模型批量回填 `translation`（规格 6.3 / 7.3 / 7.4 / 7.5）。
+
+本模块有两层职责，M3 的校验层原样保留：
+
+1. **校验层**（M3，不变）：
+   * `check_group_response()`：组数 / 每组条数 / 每组 `uid` 集合三重校验；
+   * `mark_group_failure()`：整组 `translate_failed` + `why = translate:shape`，
+     `translation` 一个字都不写，产出按组汇总的 `rejects.json` 行。
+2. **编排层**（M4）：前置检查 → 待翻集合 → 切批 → 组级缓存 → 请求 / 重试 →
+   响应解析（Q4 两分支）→ 占位符还原校验 → 宽度自检与重出 → 回填 → 落盘。
+
+不可越界的红线：
+
+* **只走标准库**：`urllib.request` 拼 JSON，不用 OpenAI SDK，不装依赖；
+* **密钥只在 `Authorization` 头里**：请求体、`stats` / `entries` / 日志一律不出现；
+* `_sleep()` 是模块级函数，用例替换成空实现后**一次都不会真睡**；
+* 只有 `translate` 写 `Entry.status = translated` / `translate_failed` 与
+  `manifest.stage = translated`；`gate` / 三个 hash / `empty_input` 一律不碰；
+* `translate:api` / `translate:circuit` / `translate:placeholder` **不写
+  `rejects.json`**（D22），只落 `status` + `why` + `stats` + `report.md` 的「未完成组」。
+
+自测：`python scripts/translate.py`，全过打印 `PASS translate (n cases)` 并以 0 退出。
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import pathlib
+import re
+import sqlite3
+import sys
+import urllib.error
+import urllib.request
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+import check
+import cmdkit
+import config
+import entries
+import glossary
+import layout
+import report
+import scan
+import stats as stats_mod
+
+# --------------------------------------------------------------------------
+# 常量（4.4 / 4.7 / 7.4 的封闭枚举）
+# --------------------------------------------------------------------------
+
+#: 7.3 整组失败的 `rule` 码（4.7 `rejects.json` 的封闭枚举内）。
+RULE_RESP_SHAPE = "RESP_SHAPE"
+#: 7.4 响应触顶 `max_tokens` 的 `rule` 码。
+RULE_RESP_TRUNCATED = "RESP_TRUNCATED"
+
+#: `rejects.json` 行里的阶段名（D29：各阶段只替换自己阶段的旧行）。
+_REJECT_STAGE = "translate"
+
+#: `why` 码（4.4 `WHY_CODES` 内；均不写 `rejects.json` 行，D22）。
+WHY_SHAPE = "translate:shape"
+WHY_TRUNCATED = "translate:truncated"
+WHY_API = "translate:api"
+#: **兜底码，本实现不主动使用**（P1#2）：熔断只置标记 + 记批次 + `break`，不改判任何组，
+#: 所以零成功批里的组各自保留 shape / truncated / api / placeholder 那条具体原因。
+#: 保留常量是为了「某批零成功、而批内的组连一条具体原因都没有」这种兜底场景：
+#: 真的发生时应当用它落 `why`，不要当死代码删掉。
+WHY_CIRCUIT = "translate:circuit"
+WHY_PLACEHOLDER = "translate:placeholder"
+
+#: 状态（4.4）。
+STATUS_TODO = "todo"
+STATUS_TRANSLATED = "translated"
+STATUS_FAILED = "translate_failed"
+
+#: 4.6 `manifest.stage` 的翻译完成值。
+STAGE_TRANSLATED = "translated"
+
+#: 7.5 占位符模板（`__MC_KEEP_n__`，n 从 0 起按出现顺序）。
+KEEP_TOKEN = "__MC_KEEP_{}__"
+KEEP_PATTERN = re.compile(r"__MC_KEEP_(\d+)__")
+
+#: 组级缓存的 sqlite 文件名（4.7，旁路文件）。
+CACHE_FILE = "cache.sqlite"
+
+#: 7.4 熔断阈值：连续两批「成功组数为 0」即停。
+CIRCUIT_LIMIT = 2
+
+#: 提示词版本；只用于组成缓存键（`entries.cache_key` 会把它算进去）。
+#: **不与 `config.prompt_version` 强校验**（D-5）：改配置后旧缓存自然不命中即自动失效。
+#: `v2` = 占位符顺序硬规则 + `face` 非空槽之间不得互换译文（D26，真机 v1 暴露的两处缺陷；
+#: 规格 7.1「prompt_version 升到 v2 的原因」）。升版后 v1 的组缓存在缓存键上自动全 miss。
+PROMPT_VERSION = "v2"
+
+SYSTEM_PROMPT = """你是 Minecraft 地图本地化译者。把英文原文逐条译成简体中文，只输出一个 JSON 对象。
+
+输出格式必须严格为：
+{"groups":[{"group_id":"<原样回传>","items":[{"uid":"<原样回传>","parts":["<译文>"]}]}]}
+
+规则：
+1. 输入的每个 group、每个 item 都必须在输出里出现一次：uid 原样回传，不得缺少、不得多出、不得重复；顺序不限。
+2. 每个 item 的 parts 必须是只含 1 个字符串的数组。逐行翻译：不合并、不拆分、不返回多段。
+3. 只译 parts[0] 的文字。形如 __MC_KEEP_0__ 的占位符是受保护片段，必须原样保留在译文里，出现次数与相对顺序不得改变；不得翻译、不得增删空格、不得改大小写、不得移动。即使中文语序与占位符的自然位置冲突，也只能改写句式去适配占位符顺序，绝不能移动占位符；不得为了让句子通顺而调换 __MC_KEEP_0__ 与 __MC_KEEP_1__ 的先后。
+4. 不输出任何解释、注释、标题、代码围栏或前后缀，只输出那一个 JSON 对象。
+5. 用简体中文；保留原文语气与标点风格。数字、百分比、玩家名、命令、URL、颜色码（§ 开头）、键名保持原样。
+6. 专名按术语表译；术语表未列的专名保留英文原文。
+7. 译文要适配载体显示宽度：hints 里 limit 是像素上限、lines 是可用行数。中文每字约 9px、ASCII 每字约 6px。宽度不够时用更短的表达，不要靠换行凑（lines 为 1 时换行会被拒收）。
+8. hints.width 为 "none" 的条目没有显示宽度限制，不要自行截断、不要加换行。
+9. 告示牌面（group 带 slots）：slots 是这一面可写的槽数，原文为空的槽也算可写槽。一句长译文可以分布到多个槽，但 items 条数不得变化、每条仍只给一段；填写必须从原文第一个有字的槽开始，不得整体上移或下移。
+10. 原文为空串的槽：可以返回承接上文的译文，也可以返回空串表示不写。
+11. 成书：整本一次性交付，每页一个 item，条数不变；跨页断句由你决定。每页译文按 hints.limit 折行后不得超过 hints.lines 行；原文页没写满时不要刻意铺满。
+12. 每个原本有字的槽是独立的一行：只译它自己的那段文字，并放回同一个槽；不得把一个非空槽的译文整体搬到另一个非空槽。只有当本槽译文放不下、且本面存在原文为空的槽时，才允许把多余的字顺延到紧邻其后的空槽；不是承接关系的空槽返回空串。"""
+
+
+class TranslateError(Exception):
+    """前置条件不满足（缺产物 / 闸门未过 / 术语表哈希变了 / 配置非法）。"""
+
+
+class HttpStatusError(Exception):
+    """HTTP 层失败：`status` 为响应码；只有 429 / 5xx 可重试（7.4）。"""
+
+    def __init__(self, status: int, detail: str = "") -> None:
+        self.status = int(status)
+        message = f"HTTP {self.status}" + (f"：{detail}" if detail else "")
+        super().__init__(message)
+
+
+class ResponseShapeError(Exception):
+    """模型响应与请求组不匹配（7.3 三重校验任一不过）。`rule = RESP_SHAPE`。"""
+
+    def __init__(self, detail: str) -> None:
+        self.detail = detail
+        super().__init__(detail)
+
+
+# --------------------------------------------------------------------------
+# 7.5 占位符协议
+# --------------------------------------------------------------------------
+
+#: 保护范围 1：格式符（含 `%.2f` / `%,d` / `%1$s` 等扩展形式，7.5）。
+_FORMAT = re.compile(r"%(?:\d+\$)?[-+ 0#,]*\d*(?:\.\d+)?[sdif]")
+#: 保护范围 2：`§` 颜色码。
+_COLOR = re.compile(r"§[0-9a-fk-orx]")
+#: 保护范围 3：反斜杠转义（`\n` / `\r` / `\t`）。
+_ESCAPE = re.compile(r"\\[nrt]")
+#: 保护范围 4：命令选择器（含可选参数表）。
+_SELECTOR = re.compile(r"@[aeprs](?:\[[^\]]*\])?")
+
+_OPENERS = {"{": "}", "[": "]"}
+
+
+def _json_spans(text: str) -> List[Tuple[int, int]]:
+    """括号配对取出「成对且内部无换行」的 `{...}` / `[...]` 整块（7.5 第 5 项）。
+
+    **不用正则硬吃**：JSON 碎片里带引号、逗号、裸 `@a`，正则会把它们切碎。
+    配对扫描同时跳过字符串内部，避免 `"{"` 这种字面花括号打乱栈。
+    只保留**最外层**片段（内层已被外层整体覆盖）。
+    """
+    spans: List[Tuple[int, int]] = []
+    stack: List[Tuple[int, str]] = []
+    quote: Optional[str] = None
+    escaped = False
+    for index, ch in enumerate(text):
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in "\"'":
+            quote = ch
+            continue
+        if ch in _OPENERS:
+            stack.append((index, ch))
+            continue
+        if ch in "}]":
+            if not stack:
+                continue
+            start, opener = stack.pop()
+            if _OPENERS[opener] != ch:
+                continue
+            fragment = text[start : index + 1]
+            if "\n" in fragment:
+                continue
+            spans.append((start, index + 1))
+    spans.sort()
+    outermost: List[Tuple[int, int]] = []
+    for start, end in spans:
+        if outermost and start < outermost[-1][1] and end <= outermost[-1][1]:
+            continue  # 被更外层的片段整块覆盖
+        outermost.append((start, end))
+    return outermost
+
+
+def excavate(text: str) -> Tuple[str, List[str]]:
+    """把不可译片段挖成 `__MC_KEEP_n__`，返回 `(挖空串, 按序片段清单)`（7.5）。
+
+    扫描顺序按 7.5：格式符 → 颜色码 → 反斜杠转义 → 选择器 → JSON 碎片。
+    JSON 碎片先配对成整块，**块内的 1–4 类匹配不再单独保护**（整块保护已覆盖它们）；
+    这是「长优先」，避免把 `{"text":"%s"}` 切成三段。
+    """
+    source = str(text or "")
+    json_spans = _json_spans(source)
+    spans: List[Tuple[int, int]] = []
+    for pattern in (_FORMAT, _COLOR, _ESCAPE, _SELECTOR):
+        for match in pattern.finditer(source):
+            span = (match.start(), match.end())
+            if any(start <= span[0] and span[1] <= end for start, end in json_spans):
+                continue
+            spans.append(span)
+    spans.extend(json_spans)
+    spans.sort()
+
+    kept: List[Tuple[int, int]] = []
+    for start, end in spans:
+        if kept and start < kept[-1][1]:
+            continue  # 与前一个片段重叠：保留靠左者，避免互相切开
+        kept.append((start, end))
+
+    pieces: List[str] = []
+    fragments: List[str] = []
+    cursor = 0
+    for order, (start, end) in enumerate(kept):
+        pieces.append(source[cursor:start])
+        pieces.append(KEEP_TOKEN.format(order))
+        fragments.append(source[start:end])
+        cursor = end
+    pieces.append(source[cursor:])
+    return "".join(pieces), fragments
+
+
+def restore(masked: str, fragments: Sequence[str]) -> str:
+    """把 `masked` 里的 `__MC_KEEP_n__` 按序换回片段（7.5）。
+
+    入参既可以是 `excavate()` 的挖空串（还原出原文），也可以是**模型输出**
+    （还原出译文）——两者用的是同一份片段清单，所以只此一份实现。
+    越界 token 原样保留，交给 `restore_ok()` 判失败。
+    """
+
+    def swap(match: "re.Match[str]") -> str:
+        index = int(match.group(1))
+        if 0 <= index < len(fragments):
+            return fragments[index]
+        return match.group(0)
+
+    return KEEP_PATTERN.sub(swap, str(masked))
+
+
+def restore_ok(masked: str, fragments: Sequence[str], out: str) -> bool:
+    """7.5 三条同时成立才算过：
+
+    (a) 结果不含 `__MC_KEEP_` 残留；
+    (b) 各片段在结果里按序出现、位置严格单调递增（同一片段重复出现时按出现次序定位，
+        因此 `§a…§a` 这类重复片段不会被误判）；
+    (c) 待还原的 token 数等于片段清单长度（模型漏吃 / 多吐 token 都算失败）。
+    """
+    text = str(masked or "")
+    result = str(out or "")
+    if "__MC_KEEP_" in result:
+        return False
+    if len(KEEP_PATTERN.findall(text)) != len(fragments):
+        return False
+    cursor = -1
+    for fragment in fragments:
+        if not fragment:
+            return False
+        position = result.find(fragment, cursor + 1)
+        if position < 0:
+            return False
+        cursor = position
+    return True
+
+
+# --------------------------------------------------------------------------
+# 7.3 请求体
+# --------------------------------------------------------------------------
+
+
+def glossary_block(rows: Sequence[Tuple[str, str]]) -> str:
+    """术语表段：空表 ⇒ `""`（**不加空段、不加换行**，7.3）；否则逐行 `en → zh`。
+
+    同一 `glossary_hash` 必须产出逐字节一致的 system content，因此调用方按
+    `sorted(rows)` 传入（见 `run()`）；本函数不再排序，保持「一份实现」。
+    """
+    if not rows:
+        return ""
+    body = "".join(f"{source} → {target}\n" for source, target in rows)
+    return "\n\n术语表（必须遵守，左列英文 → 右列中文）：\n" + body
+
+
+def _is_face_group(group: Mapping[str, object]) -> bool:
+    """组类型判据复用 `entries.is_face_entry`（4.3 单一实现，不另写一份）。"""
+    return any(entries.is_face_entry(entry) for entry in group["entries"])  # type: ignore[index]
+
+
+def _hints_of(entry: Mapping[str, object]) -> dict:
+    """`hints` = `width` + `context`，再按 `layout.LIMITS` 补 `limit` / `lines` / `enforce`。
+
+    数字只从 `layout.LIMITS` 取（I8）：`width == "none"` 时只发 `width` + `context`。
+    """
+    hints = entry.get("hints") or {}
+    width_key = str(hints.get("width") or "none")
+    payload = {"width": width_key, "context": str(hints.get("context") or "")}
+    if width_key in layout.LIMITS:
+        # P1-C：`hints.width_px` 是**逐实例**的像素行宽（`text_display` 的 `line_width`），
+        # 有它就以它为准；没有就用档位默认值。数字来源仍只有 `layout` 一份（I8）。
+        width_px = hints.get("width_px")
+        limit, lines, enforce = layout.limit_of(
+            width_key, width_px if isinstance(width_px, int) else None
+        )
+        payload["limit"] = int(limit)
+        payload["lines"] = int(lines)
+        payload["enforce"] = str(enforce)
+    return payload
+
+
+def _masked_of(entry: Mapping[str, object]) -> Tuple[str, List[str]]:
+    """该条的 `(挖空串, 片段清单)`；请求与还原共用同一份推导。"""
+    return excavate(str(entry.get("original") or ""))
+
+
+def build_body(
+    batch: Mapping[str, object],
+    cfg: Mapping[str, object],
+    glossary_rows: Sequence[Tuple[str, str]],
+) -> dict:
+    """7.3 请求体：`model` / `messages` / `enable_thinking` / `temperature` / `max_tokens` / `response_format`。
+
+    * `enable_thinking` 是**顶层字段、与 `model` 同级**，不塞 `messages`、不发两遍；
+    * `max_tokens`：常规批取 `max_tokens_batch`；`oversize` 批取 `max_tokens_oversize`，
+      该值为 `None` 时**整个字段不发**（由端点默认上限决定，7.4）；
+    * `response_format`：配置里非空才带（Q4 分支 ①），为空即不发（分支 ②）；
+    * 术语表为空 ⇒ system content 就是 `SYSTEM_PROMPT` 本身。
+    """
+    groups: List[dict] = []
+    for group in batch["groups"]:  # type: ignore[index]
+        items: List[dict] = []
+        for entry in group["entries"]:
+            masked, _fragments = _masked_of(entry)
+            items.append(
+                {"uid": str(entry.get("uid")), "parts": [masked], "hints": _hints_of(entry)}
+            )
+        payload: dict = {"group_id": str(group["group_id"]), "items": items}
+        if _is_face_group(group):
+            payload["slots"] = len(items)
+        groups.append(payload)
+
+    body: dict = {
+        "model": str(cfg["model"]),
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT + glossary_block(glossary_rows)},
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {"groups": groups}, ensure_ascii=False, separators=(",", ":")
+                ),
+            },
+        ],
+        "enable_thinking": bool(cfg["enable_thinking"]),
+        "temperature": cfg["temperature"],
+    }
+    max_tokens = cfg["max_tokens_oversize"] if batch.get("oversize") else cfg["max_tokens_batch"]
+    if max_tokens is not None:
+        body["max_tokens"] = int(max_tokens)  # type: ignore[arg-type]
+    response_format = cfg.get("response_format")
+    if response_format:
+        body["response_format"] = response_format
+    return body
+
+
+# --------------------------------------------------------------------------
+# 7.4 切批（确定性，整组不拆）
+# --------------------------------------------------------------------------
+
+
+def plan_batches(
+    groups: Sequence[Mapping[str, object]], batch_size: int, max_chars: int
+) -> List[dict]:
+    """按 7.4 的双约束切批，返回 `[{"groups": [...], "oversize": bool}, ...]`。
+
+    逐组预判（`chars` 按**占位符保护前**的 `original` 计）：
+
+    * 组自身条数 `>= batch_size` 或字符数 `>= max_chars` ⇒ **单独成批、`oversize=True`**，
+      先 flush 当前批再放入，绝不与任何组同批；
+    * 否则当前批非空且（条数或字符数将超限）⇒ flush，以本组开新批；
+    * 整组永不拆分（4.3 等长数组与整组拒收都依赖它）。
+    """
+    planned: List[dict] = []
+    current: List[Mapping[str, object]] = []
+    current_count = 0
+    current_chars = 0
+
+    for group in groups:
+        rows = list(group["entries"])  # type: ignore[index]
+        count = len(rows)
+        chars = sum(len(str(row.get("original") or "")) for row in rows)
+        if count >= batch_size or chars >= max_chars:
+            if current:
+                planned.append({"groups": current, "oversize": False})
+                current, current_count, current_chars = [], 0, 0
+            planned.append({"groups": [group], "oversize": True})
+            continue
+        if current and (current_count + count > batch_size or current_chars + chars > max_chars):
+            planned.append({"groups": current, "oversize": False})
+            current, current_count, current_chars = [], 0, 0
+        current.append(group)
+        current_count += count
+        current_chars += chars
+    if current:
+        planned.append({"groups": current, "oversize": False})
+    return planned
+
+
+# --------------------------------------------------------------------------
+# 7.3 响应解析（Q4 两分支）
+# --------------------------------------------------------------------------
+
+_FENCE = "```"
+
+
+def _strip_fences(text: str) -> str:
+    """剥掉整行围栏（` ``` ` 或 ` ```json `），返回剩余正文（7.3 分支 ②）。"""
+    lines = text.splitlines()
+    if lines and lines[0].strip().startswith(_FENCE):
+        lines = lines[1:]
+    if lines and lines[-1].strip() == _FENCE:
+        lines = lines[:-1]
+    return "\n".join(lines).strip()
+
+
+def _first_object(text: str) -> str:
+    """从第一个 `{` 起做括号配对，取第一个完整对象（跳过字符串与转义）。
+
+    这里**只把 `"` 当字符串定界符**：模型回复是 JSON，单引号出现在前缀散文里
+    （`Here's the JSON: {…}`）时若当成开引号，会把后面的 `{` 全吞掉，括号永远配不平。
+    """
+    start = text.find("{")
+    if start < 0:
+        raise ResponseShapeError("解析：响应里没有 JSON 对象")
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(text)):
+        ch = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : index + 1]
+    raise ResponseShapeError("解析：括号不配对的 JSON 片段")
+
+
+def parse_content(content: str, use_response_format: bool) -> dict:
+    """7.3 Q4 两分支：① 直接 `json.loads`；② 剥围栏后取首个完整 `{…}`。
+
+    两分支结果都必须是 `{"groups": [...]}` 形状；失败即 `ResponseShapeError`
+    （调用方落 `translate:shape` + `RESP_SHAPE`）。
+    """
+    text = "" if content is None else str(content)
+    if use_response_format:
+        candidate = text.strip()
+    else:
+        candidate = _first_object(_strip_fences(text))
+    if not candidate:
+        raise ResponseShapeError("解析：响应 content 为空")
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError as exc:
+        raise ResponseShapeError(f"解析：content 不是合法 JSON（{exc}）") from exc
+    if not isinstance(parsed, Mapping):
+        raise ResponseShapeError("解析：content 顶层必须是 JSON 对象")
+    if not isinstance(parsed.get("groups"), list):
+        raise ResponseShapeError("解析：顶层缺失 groups 数组")
+    return dict(parsed)
+
+
+# --------------------------------------------------------------------------
+# 7.4 HTTP、超时、代理与重试
+# --------------------------------------------------------------------------
+
+
+def _sleep(seconds: float) -> None:
+    """退避等待。**用例把它替换成空实现**，测试绝不真睡（7.4）。"""
+    import time  # noqa: PLC0415 - 只有真实发送才需要
+
+    time.sleep(max(0.0, float(seconds)))
+
+
+def _backoff(attempt: int) -> float:
+    """`min(0.5 * 2**attempt, 8.0)`（7.4 退避公式）。"""
+    return min(0.5 * (2**attempt), 8.0)
+
+
+#: 读超时兜底（配置缺失或形态不合规时用；`config.SCHEMA` 已保证正常配置不会走到）。
+TIMEOUT_DEFAULT = 45.0
+#: 超限批读超时兜底（D27：与 `config.default.json` 的 300 一致；配合
+#: `max_tokens_oversize = 8192` 把最坏输出钉死，8192 / 58 tok/s ≈ 141 s，300 s 留 2.1 倍余量）。
+OVERSIZE_TIMEOUT_DEFAULT = 300.0
+
+
+def _read_timeout(cfg: Mapping[str, object], oversize: bool = False) -> float:
+    """`timeout` 是 `[连接, 读]` 两元素数组；`urllib` 只有单一超时 ⇒ 取**读超时**。
+
+    取舍：连接超时更短（6s）本是防「握手挂死」，但 `urlopen` 的 timeout 同时约束
+    连接与读，取小值会让慢批必然超时、取大值只是更耐心。批请求的瓶颈是生成而非
+    握手，故取 `timeout[1]`（45s）；连接层失败由操作系统与 DNS 超时兜底。
+
+    **D26**：端点**不流式返回**，首字节在整段生成完成后才到，`opener.open(timeout=)`
+    因此实际等价于「整批生成时长上限」。常规批用 `timeout[1]`（45 s），单组超限批
+    用 `timeout_oversize`（D27 起 300 s）：8904 字符的成书命令按实测 58 tok/s 需要
+    ≈141 s，45 s 装不下。两者都只约束**单次请求**，不随批内条数线性放大。
+
+    **D27**：超时值与 `max_tokens_oversize` **配对**才有意义 —— 不钉 `max_tokens`
+    上限时输出长度不可控，超时再大也只是在等一个可能无限长的生成（二轮 180 s 连
+    `finish_reason` 都没拿到）。8192 把最坏输出钉死，300 s 是它的 2.1 倍余量。
+    """
+    if oversize:
+        value = cfg.get("timeout_oversize")
+        if _is_number(value) and float(value) > 0:  # type: ignore[arg-type]
+            return float(value)  # type: ignore[arg-type]
+        return OVERSIZE_TIMEOUT_DEFAULT
+    value = cfg.get("timeout")
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        return float(value[1])  # type: ignore[arg-type]
+    return TIMEOUT_DEFAULT
+
+
+def _is_number(value: object) -> bool:
+    """`int` / `float` 且不是 `bool`（与 `config._is_number` 同口径，此处独立一份不入循环依赖）。"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _build_opener(proxy: object) -> "urllib.request.OpenerDirector":
+    """`proxy is None` ⇒ `ProxyHandler({})` 显式空构造 = **直连**（7.1 / 7.2 #5）。
+
+    关键点：`urllib` 默认会读 `HTTP_PROXY` / `HTTPS_PROXY` 等环境变量。只有显式传
+    一个**空映射**的 `ProxyHandler` 才会把这条继承链掐断；不传 handler 或传
+    `ProxyHandler()` 仍然会继承环境代理，那不是「直连」。
+    """
+    if proxy is None:
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    address = str(proxy)
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": address, "https": address})
+    )
+
+
+def http_transport(cfg: Mapping[str, object]) -> Callable[[dict, float], dict]:
+    """构造真实 transport：`(body, timeout) -> 响应 JSON`（用例注入假 transport）。"""
+    api_key = str(cfg.get(config.API_KEY_FIELD) or "")
+    if not api_key:
+        raise TranslateError(f"缺少 {config.ENV_API_KEY}")  # 双保险，不回显值
+    url = f"{str(cfg['base_url']).rstrip('/')}/chat/completions"
+    opener = _build_opener(cfg.get(config.PROXY_FIELD))
+
+    def send(body: dict, timeout: float) -> dict:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(
+            url,
+            data=data,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with opener.open(request, timeout=float(timeout)) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as exc:
+            raise HttpStatusError(int(exc.code), str(exc.reason or "")) from exc
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ResponseShapeError(f"解析：响应不是合法 JSON（{exc}）") from exc
+
+    return send
+
+
+def _retryable(exc: Exception) -> bool:
+    """只对 HTTP 429 与 5xx 重试；其它 4xx / 网络异常立即失败（7.4）。"""
+    if isinstance(exc, HttpStatusError):
+        return exc.status == 429 or 500 <= exc.status < 600
+    return False
+
+
+def _send(
+    transport: Callable[[dict, float], dict],
+    body: Mapping[str, object],
+    timeout: float,
+    retries: int,
+) -> dict:
+    """发一次请求，按 7.4 对 429 / 5xx 退避重试，最多 `retries` 次额外尝试。"""
+    attempt = 0
+    while True:
+        try:
+            return transport(dict(body), timeout)
+        except Exception as exc:  # noqa: BLE001 - 分类后决定重试或抛出
+            if not _retryable(exc) or attempt >= max(0, int(retries)):
+                raise
+            _sleep(_backoff(attempt))
+            attempt += 1
+
+
+# --------------------------------------------------------------------------
+# 4.7 组级缓存（sqlite，只存整组译文）
+# --------------------------------------------------------------------------
+
+_CACHE_DDL = """CREATE TABLE IF NOT EXISTS grp (
+  key TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  model TEXT,
+  prompt_version TEXT,
+  glossary_hash TEXT,
+  created_at TEXT
+)"""
+
+
+def _open_cache(path: pathlib.Path) -> "sqlite3.Connection":
+    """打开 / 建表；`cache.sqlite` 是旁路文件（删掉不影响重放）。"""
+    connection = sqlite3.connect(str(path))
+    connection.execute(_CACHE_DDL)
+    connection.commit()
+    return connection
+
+
+def _cache_key_of(
+    group_entries: Sequence[Mapping[str, object]],
+    prompt_version: str,
+    model: str,
+    glossary_hash: str,
+) -> str:
+    """组级缓存键：**只调** `entries.group_cache_key`，本模块不另写一份（D10 / I8）。"""
+    return entries.group_cache_key(group_entries, prompt_version, model, glossary_hash)
+
+
+def _cache_lookup(
+    connection: "sqlite3.Connection",
+    key: str,
+    group_entries: Sequence[Mapping[str, object]],
+) -> Optional[Dict[str, Optional[str]]]:
+    """整组命中 ⇒ 返回 `uid → 译文`；uid 集合不符视为未命中（7.4）。"""
+    row = connection.execute("SELECT payload FROM grp WHERE key = ?", (key,)).fetchone()
+    if not row:
+        return None
+    try:
+        decoded = json.loads(row[0])
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(decoded, list):
+        return None
+    restored: Dict[str, Optional[str]] = {}
+    for item in decoded:
+        if not isinstance(item, list) or len(item) != 2:
+            return None
+        uid, value = item
+        if not isinstance(uid, str):
+            return None
+        if isinstance(value, list):
+            if len(value) != 1:
+                return None
+            value = value[0]
+        if value is not None and not isinstance(value, str):
+            return None
+        restored[uid] = value
+    if set(restored) != {str(entry.get("uid")) for entry in group_entries}:
+        return None  # 与本组 uid 集合不一致 ⇒ 视为未命中并重请求
+    return restored
+
+
+def _cache_store(
+    connection: "sqlite3.Connection",
+    key: str,
+    group_id: str,
+    landed: Mapping[str, Optional[str]],
+    cfg: Mapping[str, object],
+    glossary_hash: str,
+) -> None:
+    """整组回填成功后写缓存：`[[uid, [text|null]], ...]`（只存整组，不存单条）。"""
+    payload = [[uid, [text]] for uid, text in landed.items()]
+    connection.execute(
+        "INSERT OR REPLACE INTO grp "
+        "(key, group_id, payload, model, prompt_version, glossary_hash, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            key,
+            group_id,
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+            str(cfg["model"]),
+            str(cfg["prompt_version"]),
+            glossary_hash,
+            datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        ),
+    )
+    connection.commit()
+
+
+# --------------------------------------------------------------------------
+# 待翻集合与组聚合
+# --------------------------------------------------------------------------
+
+
+def _is_all_null(translation: object) -> bool:
+    """`translation is None` 或**全 null**（`[null]` 视为未翻，4.2 / 4.3）。"""
+    if translation is None:
+        return True
+    if isinstance(translation, list) and translation:
+        return all(item is None for item in translation)
+    return False
+
+
+def _group_rows(rows: Iterable[Mapping[str, object]]) -> List[dict]:
+    """按 `group_id` 聚合（组顺序 = 首条在 `entries.json` 的出现顺序；组内按 `slot` 升序）。"""
+    grouped: Dict[str, List[Mapping[str, object]]] = {}
+    for row in rows:
+        grouped.setdefault(str(row.get("group_id")), []).append(row)
+    groups: List[dict] = []
+    for group_id, members in grouped.items():
+        ordered = sorted(members, key=lambda item: int(item.get("slot") or 0))
+        groups.append({"group_id": group_id, "entries": list(ordered)})
+    return groups
+
+
+#: D34：`--only` 命中的组整组无可译文本时的明确回报前缀（不静默空跑）。
+NO_TRANSLATABLE_TEXT = "无可译文本"
+
+
+def _group_has_translatable_text(group: Mapping[str, object]) -> bool:
+    """D34 整组判据：组内**至少一条** `original` 非空 ⇒ 该组有可译文本。
+
+    过滤粒度恒为**整组**（4.3 D11 #1 / A.7）：混合 `face` 组里「有原文槽 +
+    空槽」的空槽随整组一起保留，绝不在此判据里逐条剔除，长译文才能按 D11
+    分布到空槽。整组判据只有这一份实现（I8），`_select_groups` 与 `--only`
+    回报共用，避免两处口径漂移。
+    """
+    rows: Iterable[Mapping[str, object]] = group["entries"]  # type: ignore[assignment,index]
+    return any(bool(str(row.get("original") or "")) for row in rows)
+
+
+def _candidate_groups(
+    payload: Mapping[str, object], only: Optional[Sequence[str]]
+) -> List[dict]:
+    """D34 前置：聚出「`status == todo` + `translation` 全 null」的候选组（过滤前）。
+
+    B1-2：`conf == "low"` 的条目**不进候选集合**（不派发、不花钱、不写回），
+    口径由 `entries.conf_of()` 统一给出。`_select_groups` 与 `_no_text_hint` 都经本
+    函数取候选，故两处自动一致，不另写第二份判定。
+
+    `only` 非空 ⇒ 先按 `uid` 找命中条目、**扩展到同 `group_id` 的全部条目**
+    （3.6 / 4.3 重放组扩展），再在扩展后的组里筛 `todo` + 全 null。本函数只
+    产出候选集合，整组过滤由 `_select_groups` 完成；`--only` 的「无可译文本」
+    回报也复用它，以区分「命中但全空」与「根本没命中」。
+    """
+    rows = list(payload["entries"])  # type: ignore[index]
+    allowed: Optional[set] = None
+    if only:
+        wanted = {str(uid) for uid in only}
+        allowed = {str(row.get("group_id")) for row in rows if str(row.get("uid")) in wanted}
+    selected = [
+        row
+        for row in rows
+        if row.get("status") == STATUS_TODO
+        and entries.conf_of(row) != "low"
+        and _is_all_null(row.get("translation"))
+        and (allowed is None or str(row.get("group_id")) in allowed)
+    ]
+    return _group_rows(selected)
+
+
+def _select_groups(payload: Mapping[str, object], only: Optional[Sequence[str]]) -> List[dict]:
+    """4 节待翻集合（D34）：候选组里**过滤掉「组内无任何一条 `original` 非空」的整组**。
+
+    4 槽全空的 `face` 组（`why = face:empty-slot`）整组不进结果、不切批、不发请求；
+    空槽状态保持 `todo` / `why = face:empty-slot` / `translation = null`，由全新
+    `scan` 天然归一，**不改状态机**。`report.still_english` 只计 `status == todo`
+    且 `original` 非空（6.6），故保持 `todo` 的空槽不计入「该翻未翻」，全量达标
+    口径本就干净。混合 `face` 组整组保留，空槽随组参与整组请求与回填
+    （4.3 D11 #1 / A.7 / D11 长译文分布）。`only` 的组扩展语义不变（3.6 / 4.3）。
+    """
+    candidates = _candidate_groups(payload, only)
+    return [group for group in candidates if _group_has_translatable_text(group)]
+
+
+def _no_text_hint(
+    payload: Mapping[str, object], only: Optional[Sequence[str]]
+) -> Optional[str]:
+    """D34：`--only` 命中候选组、但这些组整组全空 ⇒ 返回明确回报文案。
+
+    `only` 为空、或命中的候选组里至少一组有原文 ⇒ 返回 `None`（正常派发，
+    或由 `run` 走「`--only` 未命中任何 todo 条目」分支），不误报「无可译文本」。
+    """
+    if not only:
+        return None
+    candidates = _candidate_groups(payload, only)
+    if candidates and not any(_group_has_translatable_text(group) for group in candidates):
+        return (
+            f"{NO_TRANSLATABLE_TEXT}：--only 命中的组原文全为空槽"
+            "（D34 整组过滤），不发请求"
+        )
+    return None
+
+
+# --------------------------------------------------------------------------
+# 7.3 响应三重校验 + 整组失败落点（M3 层，语义冻结）
+# --------------------------------------------------------------------------
+#
+# 这三个符号自 M3 起就是对外契约（4.7 的 `RESP_SHAPE` 行、4.4 的状态迁移都挂在
+# 它们身上），M4 只在其上叠编排，**不得改语义**：
+#
+# * `check_group_response()`：条数 / `uid` 集合 / 数组形状三重校验；
+# * `mark_group_failure()`：整组 `translate_failed` + `why = translate:shape`，
+#   `translation` **一个字都不写**（不得留半截译文），并交出按组汇总的 reject 行；
+# * `_uids_of()`：组内 `uid` 顺序（响应比对与汇总行都用它）。
+#
+# 落盘由调用方负责，本层纯判定 + 就地改状态。
+
+
+def _uids_of(entries_of_group: Sequence[Mapping[str, object]]) -> List[str]:
+    return [str(entry.get("uid")) for entry in entries_of_group]
+
+
+def check_group_response(
+    entries_of_group: Sequence[Mapping[str, object]], items: object
+) -> None:
+    """7.3 三重校验：条数 / `uid` 集合 / 数组形状。不符 ⇒ `ResponseShapeError`。
+
+    * **条数**：`len(items)` 必须等于组内 `Entry` 条数（不多不少）；
+    * **`uid` 集合**：请求里的 `uid` 与响应里的 `uid` 必须**完全相同**，
+      缺 `uid` / 多 `uid` / 重复 `uid` 三种都算不过；
+    * **数组形状**：每条 `translation` 必须是 `list` 且长度 1（D4 逐行建模），
+      元素只能是 `str` 或 `None`（`None` 仅 `face` 组由 4.3 #2 允许，
+      该判定留给 `validate` 的 V1，本函数只判形状）。
+
+    `items` 形如 `[{"uid": "...", "translation": [...]}, ...]`。
+    """
+    expected = _uids_of(entries_of_group)
+    if not isinstance(items, list):
+        raise ResponseShapeError(
+            f"数组形状：组的 items 必须是数组，收到 {type(items).__name__}"
+        )
+    if len(items) != len(expected):
+        raise ResponseShapeError(
+            f"条数：组内 {len(expected)} 条，响应 {len(items)} 条（7.3 要求逐条对齐）"
+        )
+    got: List[str] = []
+    for index, item in enumerate(items):
+        if not isinstance(item, Mapping):
+            raise ResponseShapeError(f"数组形状：items[{index}] 必须是对象")
+        uid = item.get("uid")
+        if not isinstance(uid, str) or not uid:
+            raise ResponseShapeError(f"数组形状：items[{index}].uid 必须是非空字符串")
+        got.append(uid)
+        translation = item.get("translation")
+        if not isinstance(translation, list):
+            raise ResponseShapeError(
+                f"数组形状：items[{index}].translation 必须是数组，"
+                f"收到 {type(translation).__name__}"
+            )
+        if len(translation) != 1:
+            raise ResponseShapeError(
+                f"数组形状：items[{index}].translation 长度必须为 1（D4），"
+                f"实际 {len(translation)}"
+            )
+        element = translation[0]
+        if element is not None and not isinstance(element, str):
+            raise ResponseShapeError(
+                f"数组形状：items[{index}].translation[0] 必须是 str 或 null，"
+                f"收到 {type(element).__name__}"
+            )
+
+    missing = [uid for uid in expected if uid not in got]
+    extra = [uid for uid in got if uid not in expected]
+    duplicated = sorted({uid for uid in got if got.count(uid) > 1})
+    if missing or extra or duplicated:
+        parts: List[str] = []
+        if missing:
+            parts.append(f"缺 uid {missing}")
+        if extra:
+            parts.append(f"多 uid {extra}")
+        if duplicated:
+            parts.append(f"重复 uid {duplicated}")
+        raise ResponseShapeError("uid 集合：" + "；".join(parts))
+
+
+def mark_group_failure(
+    entries_of_group: Sequence[Mapping[str, object]], rule: str = RULE_RESP_SHAPE
+) -> dict:
+    """整组失败落点：全部 `translate_failed` / `why=translate:shape`，返回 reject 行。
+
+    `translation` **保持原样不碰**（7.3「不得采用少一段补空串的实现」）：本函数只改
+    `status` 与 `why`，绝不写半截译文；正常情形下这些条目的 `translation` 仍是 `None`。
+    `rejects.json` 按组写**一条**汇总，`uid` 为 `list[str]`（4.7）。
+    """
+    group_id = ""
+    for entry in entries_of_group:
+        group_id = str(entry.get("group_id") or group_id)
+        mutable = entry if isinstance(entry, dict) else None
+        if mutable is not None:
+            mutable["status"] = STATUS_FAILED
+            mutable["why"] = WHY_SHAPE
+    return {
+        "uid": _uids_of(entries_of_group),
+        "group_id": group_id,
+        "original": "",
+        "translation": None,
+        "rule": rule,
+        "reason": f"组内 {len(entries_of_group)} 条的响应未通过 7.3 三重校验，整组不写",
+        "stage": "translate",
+    }
+
+
+# --------------------------------------------------------------------------
+# 落点辅助
+# --------------------------------------------------------------------------
+
+
+def _reject_row(group_entries: Sequence[Mapping[str, object]], rule: str, reason: str) -> dict:
+    """按组写一条汇总记录（`uid` 为 `list[str]`，4.7）。"""
+    group_id = str(group_entries[0].get("group_id")) if group_entries else ""
+    return {
+        "uid": [str(entry.get("uid")) for entry in group_entries],
+        "group_id": group_id,
+        "original": "",
+        "translation": None,
+        "rule": rule,
+        "reason": reason,
+        "stage": "translate",
+    }
+
+
+def _fail_entries(entries_of_group: Sequence[Mapping[str, object]], why: str) -> None:
+    """失败落点：只改 `status` / `why`，**绝不碰 `translation`**（7.4 末句）。"""
+    for entry in entries_of_group:
+        if isinstance(entry, dict):
+            entry["status"] = STATUS_FAILED
+            entry["why"] = why
+
+
+def _land_entry(entry: dict, text: Optional[str]) -> None:
+    """回填一条：`translation = [text]`、`status = translated`、`why = null`（4.4 迁移表）。
+
+    `text is None` 是 `face` 组的**刻意清空**（4.3 #2），必须原样保留成 `[null]`，
+    绝不折成 `""`。
+    """
+    entry["translation"] = [text]
+    entry["status"] = STATUS_TRANSLATED
+    entry["why"] = None
+
+
+def _width_px_of(entry: Mapping[str, object]) -> int | None:
+    """P1-C：取该条的逐实例像素行宽（`hints.width_px`）；没有 / 非法返回 `None`。"""
+    hints = entry.get("hints")
+    value = hints.get("width_px") if isinstance(hints, Mapping) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def _width_issue(
+    text: str,
+    width_key: str,
+    skips: Optional[Dict[str, int]] = None,
+    limit_px: int | None = None,
+) -> Optional[dict]:
+    """按 `hints.width` 做显示自检（**占位符还原后**的字符串，7.4）。
+
+    `limit_px`（P1-C）：逐实例的像素行宽（`hints.width_px`）。只有单行像素路径用它，
+    折行路径（`book`）仍按档位固定的折行宽度算 —— 书页的折行宽度是客户端常量。
+
+    D35 第二步三分为：
+    - `layout.checks_single_line(kind)` ⇒ 单行像素路径（`layout.check`，`unit="px"`）；
+    - `layout.checks_wrapped_lines(kind)` ⇒ 按 `layout.wrap_lines()` 折行行数判定
+      （`book`，`unit="行"`，`measured=行数`、`limit=lines`、`enforce="hard"`）；
+    - 其余 ⇒ `return None`（`none` / 表外档位不查）。
+    判据只此一份、全部委托 `layout`（I8），`translate` 不自写 book 分支。
+
+    D35 补漏：折行分支前先过 `cmdkit.is_component_literal()`（组件字面量页的宽度要解析
+    组件才算得出，按 JSON 源码折行是假溢出）⇒ 命中则 `return None` 且**不静默**：
+    `skips["component_pages"] += 1`，由 `run()` 汇总成一行提示。
+    """
+    if layout.checks_single_line(width_key):
+        ok, measured, limit, lines, enforce = layout.check(text, width_key, limit_px)
+        if ok:
+            return None
+        return {
+            "width": width_key,
+            "measured": measured,
+            "limit": limit,
+            "lines": lines,
+            "enforce": enforce,
+            "unit": "px",
+        }
+    if layout.checks_wrapped_lines(width_key):
+        if cmdkit.is_component_literal(text):
+            if skips is not None:
+                skips["component_pages"] = skips.get("component_pages", 0) + 1
+            return None
+        _limit, lines, enforce = layout.LIMITS[width_key]
+        wrapped = layout.wrap_lines(text, width_key)
+        if wrapped <= lines:
+            return None
+        return {
+            "width": width_key,
+            "measured": wrapped,
+            "limit": lines,
+            "lines": lines,
+            "enforce": "hard",
+            "unit": "行",
+        }
+    return None
+
+
+def _content_of(response: object) -> Tuple[Optional[str], str]:
+    """取 `choices[0]` 的 `(content, finish_reason)`。"""
+    if not isinstance(response, Mapping):
+        return None, ""
+    choices = response.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None, ""
+    first = choices[0] if isinstance(choices[0], Mapping) else {}
+    message = first.get("message")
+    content = message.get("content") if isinstance(message, Mapping) else None
+    return (content if isinstance(content, str) else None), str(first.get("finish_reason") or "")
+
+
+def _items_of_group(items: object) -> List[dict]:
+    """把线格式 `{uid, parts}` 映射成 `check_group_response` 认的 `{uid, translation}`。
+
+    **不改那个函数**（M3 语义原样保留）：只做格式适配。
+    """
+    mapped: List[dict] = []
+    for item in items if isinstance(items, list) else []:  # type: ignore[union-attr]
+        if not isinstance(item, Mapping):
+            mapped.append({"uid": None, "translation": None})
+            continue
+        mapped.append({"uid": item.get("uid"), "translation": item.get("parts")})
+    return mapped
+
+
+#: D36 / B7：**单次补发调用**总共最多发几个请求（一个请求已按 `batch_size` /
+#: `max_chars_per_batch` 合并多组，所以「组数」不再等于「请求数」）。
+REPAIR_CAP = 8
+
+#: B7：合并补发之后仍然缺的组，最多再走几轮（每轮重新 `plan_batches` 切批再发）。
+#: `REPAIR_CAP` 是**跨轮累计**的请求预算（不是每轮各 8 个）⇒ 总请求数恒 ≤ 8，
+#: 轮数只在预算没花完时才有意义；缺口批数超过预算的组直接判「按原判失败」，
+#: 并**不再进入后续轮**（否则轮数会把上限放大成假象）。
+REPAIR_ROUNDS = 3
+
+
+def _present_uids(parsed: Mapping[str, object]) -> set:
+    """响应里已经出现过的 uid 集合（含所有组，不分 gid）。"""
+    found: set = set()
+    for item in parsed.get("groups") or []:  # type: ignore[union-attr]
+        if not isinstance(item, Mapping):
+            continue
+        for member in item.get("items") or []:  # type: ignore[union-attr]
+            if isinstance(member, Mapping) and member.get("uid") is not None:
+                found.add(str(member["uid"]))
+    return found
+
+
+def _merge_group_items(parsed: dict, group_id: str, items: Sequence[object]) -> None:
+    """把补发回来的 `items` 并入 `parsed`：同 gid 只补条目，**不追加重复组**。
+
+    下游（`_run_batch` / `_check_smoke` / `_reemit`）都用 `by_id.setdefault()` 取**首个**
+    同 gid 的容器，所以「再加一个同 gid 的 group」会被忽略；这里改成按 uid 去重后并入
+    既有容器，既有条目顺序与内容不动（三重校验照旧看合并后的全量条目）。
+    """
+    container: Optional[Mapping[str, object]] = None
+    for entry in parsed.get("groups") or []:  # type: ignore[union-attr]
+        if isinstance(entry, Mapping) and str(entry.get("group_id")) == group_id:
+            container = entry
+            break
+    if container is None:
+        parsed.setdefault("groups", []).append({"group_id": group_id, "items": list(items)})
+        return
+    existing = container.get("items")
+    if not isinstance(existing, list):
+        return
+    seen = {str(member.get("uid")) for member in existing if isinstance(member, Mapping)}
+    for item in items:
+        uid = str(item.get("uid")) if isinstance(item, Mapping) else None
+        if uid is not None and uid in seen:
+            continue  # 同 gid 已有条目不要重复追加
+        existing.append(item)
+        if uid is not None:
+            seen.add(uid)
+
+
+def _missing_groups(
+    groups: Sequence[Mapping[str, object]], parsed: Mapping[str, object]
+) -> List[Mapping[str, object]]:
+    """`groups` 里「有任一 uid 尚未出现在 `parsed`」的组（顺序按入参原序）。"""
+    present = _present_uids(parsed)
+    missing: List[Mapping[str, object]] = []
+    for group in groups:
+        entries_of_group = group.get("entries") or []
+        uids = [
+            str(entry.get("uid"))
+            for entry in entries_of_group  # type: ignore[union-attr]
+            if isinstance(entry, Mapping)
+        ]
+        if any(uid not in present for uid in uids):
+            missing.append(group)
+    return missing
+
+
+def _repair_batch_limits(cfg: Mapping[str, object]) -> Tuple[int, int]:
+    """补发切批用的 `(batch_size, max_chars)`，与主链取同一份配置、同一套缺省兜底。
+
+    `cfg` 是 `config.load()` 的映射，键名是 `batch_size` / `max_chars_per_batch`（不是
+    `max_chars`）。任何一项取不到或非法 ⇒ 退化成「一组一批、无字符上限」，只会多发请求，
+    不会把组拆坏（`plan_batches` 本来就整组不拆）。
+    """
+    try:
+        batch_size = int(cfg.get("batch_size") or 0)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        batch_size = 0
+    try:
+        max_chars = int(cfg.get("max_chars_per_batch") or 0)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        max_chars = 0
+    return (batch_size if batch_size > 0 else 1, max_chars if max_chars > 0 else 10**9)
+
+
+def _repair_missing(
+    sender: Callable[[dict, float], dict],
+    groups: Sequence[Mapping[str, object]],
+    parsed: dict,
+    cfg: Mapping[str, object],
+    rows: Sequence[Tuple[str, str]],
+    timeout: float,
+    retries: int,
+    use_response_format: bool,
+    messages: List[str],
+    cap: int = REPAIR_CAP,
+) -> Mapping[str, object]:
+    """D36 / B7：批内缺组**合并补发**（**在三重校验之前**，不放宽任何判据、不补空串）。
+
+    现场证据（真图重放，`MEASURED`）：2 组 1083 字符的请求 `finish_reason=stop`、只回 1
+    组；单组 695 字符必成。⇒ 缺组是**模型合规问题**，工具必须兜，不能整批判死。
+
+    B7 现场数据：上一轮整图 19 分 31 秒里，**22 批退化**（模型只回 1 组），老实现
+    「一组一请求」把 22 批放大成约 160 次串行 HTTP（4.3 s/次）。合并后同样的缺口只需
+    1~3 次请求。
+
+    规则：
+    * 整条响应**一个 uid 都没有** ⇒ 一次补发都不发（全程空响应属端点/提示词问题，见 D-6）；
+    * 只补「有任一 uid 缺失」的组，但**合并成批**：直接复用 `plan_batches(missing, ...)`
+      切批，每批一次 `_send`（`build_body` 全新构造 ⇒ 不带重出追加段），
+      回包按 `group_id` 逐组 `_merge_group_items()` 合并（合并规则一个字没改）；
+    * 合并轮之后**仍然缺**的组最多再走 `REPAIR_ROUNDS - 1` 轮（每轮重新切批）；
+    * 整个调用最多发 `cap` 个请求（**跨轮累计**）；超出的组按原判失败并留痕，
+      **不再进入后续轮**；
+    * 补发失败只记一句、**不抛出**；
+    * 发生过补发就追加一行汇总：
+      `补发缺组 K 个（首轮响应只回 M 组），合并 R 个请求，补发成功 J 个`。
+    """
+    returned = len(parsed.get("groups") or [])  # type: ignore[arg-type]
+    if not _present_uids(parsed):
+        return parsed  # 空响应：补发只会白花钱
+
+    missing_total = _missing_groups(groups, parsed)
+    if not missing_total:
+        return parsed
+
+    limit = max(0, int(cap))
+    rounds = max(1, int(REPAIR_ROUNDS))
+    batch_size, max_chars = _repair_batch_limits(cfg)
+    dropped: set = set()
+    requests = 0
+    repaired = 0
+    cap_reported = False
+    still: List[Mapping[str, object]] = list(missing_total)
+
+    for _round in range(rounds):
+        still = [
+            group
+            for group in _missing_groups(still, parsed)
+            if str(group["group_id"]) not in dropped
+        ]
+        budget = limit - requests
+        if not still or budget <= 0:
+            break
+        planned = plan_batches(still, batch_size, max_chars)
+        if len(planned) > budget:
+            for batch in planned[budget:]:
+                dropped.update(str(group["group_id"]) for group in batch["groups"])
+            planned = planned[:budget]
+            if not cap_reported:
+                messages.append(
+                    f"缺组 {len(still)} 个超过补发上限 {limit} 个请求，"
+                    f"剩余 {len(dropped)} 个按原判失败"
+                )
+                cap_reported = True
+        for batch in planned:
+            batch_groups = list(batch["groups"])
+            requests += 1
+            try:
+                payload = build_body(
+                    {"groups": batch_groups, "oversize": bool(batch.get("oversize"))},
+                    cfg,
+                    rows,
+                )
+                content, _finish = _content_of(_send(sender, payload, timeout, retries))
+                if content is None or not str(content).strip():
+                    messages.append(
+                        f"补发请求 {requests}（{len(batch_groups)} 组）失败（响应 content 为空）"
+                    )
+                    continue
+                reply = parse_content(content, use_response_format)
+            except Exception as exc:  # noqa: BLE001 - 单次补发失败不牵连其它批
+                messages.append(f"补发请求 {requests}（{len(batch_groups)} 组）失败（{exc}）")
+                continue
+            for group in batch_groups:
+                group_id = str(group["group_id"])
+                items: object = None
+                for item in reply.get("groups") or []:  # type: ignore[union-attr]
+                    if isinstance(item, Mapping) and str(item.get("group_id")) == group_id:
+                        items = item.get("items")
+                        break
+                if not isinstance(items, list):
+                    continue  # 该组仍缺：留给下一轮（轮数用完就按原判失败）
+                _merge_group_items(parsed, group_id, items)
+                repaired += 1
+
+    messages.append(
+        f"补发缺组 {len(missing_total)} 个（首轮响应只回 {returned} 组），"
+        f"合并 {requests} 个请求，补发成功 {repaired} 个"
+    )
+    return parsed
+
+
+def _chars_of(groups: Sequence[Mapping[str, object]]) -> int:
+    """该组集合的字符数（**占位符保护前**的 `original` 长度和，7.4）。"""
+    return sum(
+        len(str(row.get("original") or "")) for group in groups for row in group["entries"]
+    )
+
+
+# --------------------------------------------------------------------------
+# 阶段入口
+# --------------------------------------------------------------------------
+
+
+def _read_manifest(out_dir: pathlib.Path) -> dict:
+    path = out_dir / "manifest.json"
+    if not path.is_file():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _write_json(path: pathlib.Path, payload: object) -> None:
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _load_json(path: pathlib.Path) -> object:
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _write_stage_rejects(path: pathlib.Path, rows: Sequence[dict]) -> None:
+    """按阶段替换写 `rejects.json`（D29）：丢 `stage=="translate"` 的旧行，再追加本次行。
+
+    以前这里是「纯追加」，有两个毛病：同一个组每重试失败一次就多一行；失败后重试
+    **成功**也不清旧行（旧行会一直留在补表清单里）。现在的口径与 `validate` / `write`
+    统一 —— 都走 `entries.write_stage_rejects()`，各自只动自己阶段的行。
+    """
+    entries.write_stage_rejects(path, rows, _REJECT_STAGE)
+
+
+def _gate_error(result: Mapping[str, object]) -> str:
+    """闸门未过的报错正文：`gate=blocked` + 缺口道数 + 前 5 条缺口 + 修复命令。"""
+    gaps = list(result.get("gaps") or [])  # type: ignore[arg-type]
+    preview: List[str] = []
+    for bucket in gaps:
+        for item in bucket["items"]:  # type: ignore[index]
+            if len(preview) >= 5:
+                break
+            preview.append(f"第{bucket['no']}道·{item}")  # type: ignore[index]
+        if len(preview) >= 5:
+            break
+    detail = "；".join(preview) if preview else "（缺口清单见 report.md）"
+    return (
+        f"gate=blocked：{len(gaps)} 道闸门不通过；前 {len(preview)} 条缺口：{detail}。"
+        f"请修掉缺口后重跑 check（闸门只验识别覆盖与重建链路，不验译文）"
+    )
+
+
+def _smoke_sample(batch: Mapping[str, object]) -> Optional[dict]:
+    """冒烟样本：取该批前 2 条（同组则一个 group 2 条，跨组则两个 group 各 1 条）。"""
+    picked: List[dict] = []
+    taken = 0
+    for group in batch["groups"]:  # type: ignore[index]
+        if taken >= 2:
+            break
+        rows = list(group["entries"])[: 2 - taken]
+        if not rows:
+            continue
+        picked.append({"group_id": group["group_id"], "entries": rows})
+        taken += len(rows)
+    if not picked:
+        return None
+    return {"groups": picked, "oversize": bool(batch.get("oversize"))}
+
+
+def _check_smoke(parsed: Mapping[str, object], sample: Mapping[str, object]) -> None:
+    """冒烟校验：每个请求到的 uid 都回来了、每条 `parts` 是长度 1 的数组。"""
+    by_id: Dict[str, object] = {}
+    for item in parsed.get("groups") or []:  # type: ignore[union-attr]
+        if isinstance(item, Mapping) and item.get("group_id") is not None:
+            by_id.setdefault(str(item["group_id"]), item.get("items"))
+    for group in sample["groups"]:  # type: ignore[index]
+        group_id = str(group["group_id"])
+        if group_id not in by_id:
+            raise ResponseShapeError(f"冒烟试译：组 {group_id} 未出现在响应里")
+        items = by_id[group_id]
+        if not isinstance(items, list):
+            raise ResponseShapeError(f"冒烟试译：组 {group_id} 的 items 不是数组")
+        seen = {str(item.get("uid")) for item in items if isinstance(item, Mapping)}
+        for entry in group["entries"]:
+            if str(entry["uid"]) not in seen:
+                raise ResponseShapeError(f"冒烟试译：uid {entry['uid']} 没有回来")
+        for item in items:
+            if not isinstance(item, Mapping):
+                raise ResponseShapeError("冒烟试译：items 元素必须是对象")
+            parts = item.get("parts")
+            if not isinstance(parts, list) or len(parts) != 1:
+                raise ResponseShapeError(
+                    f"冒烟试译：uid {item.get('uid')} 的 parts 不是长度 1 的数组"
+                )
+
+
+def _reemit_block(problems: Sequence[Mapping[str, object]]) -> str:
+    """重出用的追加段（**追加在 system content 末尾**，不破坏已稳定的缓存前缀）。"""
+    lines = ["\n\n上一次输出中以下条目超出显示限制，请用更短的译法重出（条数、uid、段数不变）：\n"]
+    for problem in problems:
+        entry = problem["entry"]  # type: ignore[index]
+        unit = problem.get("unit") or "px"
+        lines.append(
+            f"- uid={entry['uid']} 载体={problem['width']} 上限={problem['limit']}{unit} "
+            f"行数={problem['lines']} 当前译文={problem['text']}\n"
+        )
+    return "".join(lines)
+
+
+def _restore_group(
+    group: Mapping[str, object], items: Sequence[Mapping[str, object]]
+) -> Tuple[Optional[Dict[str, Optional[str]]], str, str]:
+    """按 `uid` 取译文 → 还原占位符 → 形状自检；返回 `(texts, why, 问题描述)`。
+
+    `why` 为空串表示通过；否则是 7.5 的 `translate:placeholder`（§5：整批不写）
+    或 `translate:shape`（`len(translation) == len(parts) == 1` 不成立，只废该组）。
+    `texts` 里的 `None` 是 `face` 组刻意清空，**原样保留**，绝不折成 `""`（4.3 #2）。
+    """
+    texts = {str(item["uid"]): item["translation"][0] for item in items}
+    restored: Dict[str, Optional[str]] = {}
+    for entry in group["entries"]:  # type: ignore[index]
+        uid = str(entry["uid"])
+        raw = texts.get(uid)
+        if len(entry.get("parts") or []) != 1:  # type: ignore[union-attr]
+            return None, WHY_SHAPE, f"uid={uid} 的 parts 不是 1 段（E2）"
+        if raw is None:
+            restored[uid] = None  # 刻意清空，原样保留（4.3 #2）
+            continue
+        _masked, fragments = _masked_of(entry)
+        out = restore(raw, fragments)
+        if not restore_ok(raw, fragments, out):
+            return None, WHY_PLACEHOLDER, (
+                f"uid={uid} 占位符还原失败（片段 {len(fragments)} 个 / "
+                f"模型返回 {len(KEEP_PATTERN.findall(raw))} 个 token）"
+            )
+        restored[uid] = out
+    return restored, "", ""
+
+
+def _reemit(
+    sender: Callable[[dict, float], dict],
+    body: dict,
+    timeout: float,
+    retries: int,
+    use_response_format: bool,
+    placed: List[dict],
+    messages: List[str],
+    cfg: Optional[Mapping[str, object]] = None,
+    rows: Sequence[Tuple[str, str]] = (),
+) -> List[str]:
+    """重出一次：成功则把 `placed` 里的译文换成重出结果，返回被替换的组 id。
+
+    重出失败（请求 / 解析 / 三重校验 / 还原）⇒ **保留首次译文**并记告警：
+    规则是「最多一次」，不是「重出失败就整组失败」（7.4）。
+
+    D36：重出回包同样可能缺组，`parse_content` 之后先过一次 `_repair_missing()`
+    （`cfg` / `rows` 缺省为 `None` / 空 ⇒ 只做「不补发」的退路，不改变既有语义）。
+    """
+    try:
+        content, _finish = _content_of(_send(sender, body, timeout, retries))
+        if content is None:
+            messages.append("重出响应缺少 content，保留首次译文")
+            return []
+        parsed = parse_content(content, use_response_format)
+    except Exception as exc:  # noqa: BLE001 - 重出失败只告警
+        messages.append(f"重出失败（{exc}），保留首次译文")
+        return []
+
+    if cfg is not None:
+        try:
+            parsed = dict(
+                _repair_missing(
+                    sender,
+                    [record["group"] for record in placed],
+                    parsed,
+                    cfg,
+                    rows,
+                    timeout,
+                    retries,
+                    use_response_format,
+                    messages,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - 补发失败不得让重出整段失败
+            messages.append(f"重出缺组补发失败（{exc}），按原响应继续")
+
+    by_id: Dict[str, object] = {}
+    for item in parsed["groups"]:
+        if isinstance(item, Mapping) and item.get("group_id") is not None:
+            by_id.setdefault(str(item["group_id"]), item.get("items"))
+
+    replaced: List[str] = []
+    for record in placed:
+        group = record["group"]
+        group_id = str(group["group_id"])
+        if group_id not in by_id:
+            continue
+        items = _items_of_group(by_id[group_id])
+        try:
+            check_group_response(group["entries"], items)
+        except ResponseShapeError as exc:
+            messages.append(f"重出组 {group_id} 三重校验不过（{exc}），保留首次译文")
+            continue
+        candidate, why, problem = _restore_group(group, items)
+        if candidate is None:
+            messages.append(f"重出组 {group_id} 还原失败（{problem}），保留首次译文")
+            continue
+        record["texts"] = candidate
+        replaced.append(group_id)
+    return replaced
+
+
+def _write_stats(out_dir: pathlib.Path, counts: Mapping[str, int]) -> None:
+    """`stats.json` 的 `translate` 段：只记本次增量（4.7 / 3.6）。
+
+    `stats` 的计数键取自 4.7 的封闭集合，其中与 `translate` 相关的只有
+    `translate_failed`；`translated` / `cache_hit_groups` 等属**批次统计**
+    （`counts` 返回值），不写进 `stats.json`（`Stats` 会拒收表外键）。
+    """
+    stats_payload = _load_json(out_dir / "stats.json")
+    previous = stats_payload if isinstance(stats_payload, dict) else {}
+    if not previous:
+        previous = stats_mod.Stats().to_dict()  # 六阶段分组顺序保持稳定
+    counter = stats_mod.Stats()
+    counter.set("translate", "translate_failed", int(counts["translate_failed"]))
+    previous["translate"] = counter.to_dict()["translate"]
+    _write_json(out_dir / "stats.json", previous)
+
+
+#: 组的全部条目都在这三个状态里 ⇒ 该组进「已完成组（重发可跳过）」（D28）。
+REPORT_COMPLETE_STATUSES: Tuple[str, ...] = ("translated", "accepted", "written")
+#: 组的条目里只要有一个在这两个状态里 ⇒ 该组进「未完成组（供 --only）」（D28）。
+REPORT_INCOMPLETE_STATUSES: Tuple[str, ...] = (STATUS_TODO, STATUS_FAILED)
+
+
+def _report_sections(payload: Mapping[str, object]) -> Tuple[List[str], List[str]]:
+    """从 `entries.json` 的**全量状态**推导 `report.md` 两段清单（D28 / 7.4 / 4.7）。
+
+    这两段的用途是「**供后续 `--only` 使用的操作清单**」，因此必须反映**整体状态**，
+    而不是「本次调用处理了谁」。用 `done` / `failed` 累加器会把上一轮已完成的组写成
+    「（无）」—— 用户下次想抄 `--only` 就抄不到东西了（D28 修的就是这个）。
+
+    推导规则：
+      * **已完成组** = 组内全部条目 `status ∈ {translated, accepted, written}`
+      * **未完成组** = 组内存在 `status ∈ {todo, translate_failed}`；`uid` 列该组的
+        未完成条目，`原因` 取该组**第一条**非完成条目的 `why`（`todo` 且无 `why` 时
+        写 `todo`，与 `why` 字段自身口径一致）
+      * 全组 `skipped` / `kept` 这类人工决定 ⇒ 两段都不入
+
+    因为结果是状态的纯函数，`merge_section` 的「整段替换」语义反而安全了：重跑几次
+    段内容都一样，不会重复也不会丢。
+    """
+    order: List[str] = []
+    grouped: Dict[str, List[Mapping[str, object]]] = {}
+    for entry in payload["entries"]:  # type: ignore[index]
+        group_id = str(entry.get("group_id"))
+        if group_id not in grouped:
+            grouped[group_id] = []
+            order.append(group_id)
+        grouped[group_id].append(entry)  # type: ignore[arg-type]
+
+    done_rows: List[str] = []
+    failed_rows: List[str] = []
+    for group_id in order:
+        members = grouped[group_id]
+        statuses = [str(member.get("status")) for member in members]
+        if all(status in REPORT_COMPLETE_STATUSES for status in statuses):
+            done_rows.append(f"- `{group_id}` · {len(members)} 条")
+            continue
+        pending = [
+            member
+            for member, status in zip(members, statuses)
+            if status in REPORT_INCOMPLETE_STATUSES
+        ]
+        if not pending:
+            continue  # 全组都是人工决定（skipped / kept）⇒ 两段都不入
+        uids = [str(member.get("uid")) for member in pending]
+        why = str(pending[0].get("why") or STATUS_TODO)
+        failed_rows.append(f"- `{group_id}` · uid: {', '.join(uids)} · 原因: {why}")
+    return done_rows, failed_rows
+
+
+def _write_report(
+    out_dir: pathlib.Path,
+    payload: Mapping[str, object],
+    circuit_line: Optional[str] = None,
+) -> None:
+    """`report.md` 两段清单（`--only` 的输入）；不重写别人的段（`merge_section`）。
+
+    两段内容由 `_report_sections()` 从 `entries.json` **全量状态**推导（D28），
+    不使用本次调用的 `done` / `failed` 累加器。
+
+    `circuit_line` 非空时追加到「未完成组」段末：熔断是整轮事件，`messages` 里那句
+    只有终端看得到，报告文件里也必须留结构化落点（P1#3）。
+    """
+    report_path = out_dir / "report.md"
+    if not report_path.is_file():
+        report_path.write_text("# mc-l10n 验收报告\n", encoding="utf-8")
+    done_rows, failed_rows = _report_sections(payload)
+    done_body = done_rows or ["（无）"]
+    failed_body = failed_rows or ["（无）"]
+    if circuit_line:
+        failed_body.append(f"- {circuit_line}")
+    report.merge_section(report_path, "已完成组（重发可跳过）", done_body)
+    report.merge_section(report_path, "未完成组（供 --only）", failed_body)
+
+
+def _run_batch(
+    *,
+    sender: Callable[[dict, float], dict],
+    body: Mapping[str, object],
+    timeout: float,
+    retries: int,
+    use_response_format: bool,
+    oversize: bool = False,
+    timeout_oversize: float = OVERSIZE_TIMEOUT_DEFAULT,
+    cfg: Mapping[str, object],
+    glossary_hash: str,
+    rows: Sequence[Tuple[str, str]],
+    connection: "sqlite3.Connection",
+    pending: Sequence[Mapping[str, object]],
+    messages: List[str],
+    counts: Dict[str, int],
+    reject_rows: List[dict],
+    failed_uids: set,
+    index: int,
+    skips: Optional[Dict[str, int]] = None,
+) -> Tuple[List[dict], int]:
+    """处理一批：请求 → 解析 → 逐组校验 → 还原 → 宽度重出 → 回填。
+
+    返回 `(本批 rejects 汇总行, 成功回填的组数)`；失败只落状态，不抛出。
+
+    **D26**：本批的**所有**发请求动作（主请求、以及宽度硬超宽的 `_reemit` 重出）
+    一律用 `effective` —— 端点不流式返回，超时即「整批生成时长上限」，超限批
+    45 s 装不下就必须整体换成 `timeout_oversize`，只换主请求而漏掉重出那一路
+    会让重出必超时。
+    """
+    effective = timeout_oversize if oversize else timeout
+
+    def fail_group(group: Mapping[str, object], why: str, row: Optional[dict] = None) -> None:
+        """整组失败：只改 `status` / `why`，**不碰 `translation`**（7.4 末句）。
+
+        D28：不再向 `report.md` 的累加器投递（那两段改成从 `entries.json` 全量状态
+        推导了），这里只维护 `failed_uids`（`counts["translate_failed"]` 要它）与
+        `reject_rows`（`rejects.json` 要它）。
+        """
+        _fail_entries(group["entries"], why)  # type: ignore[arg-type]
+        uids = [str(member.get("uid")) for member in group["entries"]]  # type: ignore[index]
+        failed_uids.update(uids)
+        if row is not None:
+            reject_rows.append(row)
+
+    batch_rows: List[dict] = []
+
+    try:
+        response = _send(sender, body, effective, retries)
+    except Exception as exc:  # noqa: BLE001 - API 失败只落状态，不中止整个 run
+        messages.append(f"第 {index} 批请求失败：{exc}")
+        for group in pending:
+            if oversize:
+                # D27（7.4 原文）：超限批按定义只含一个组，「组请求失败」本身就是
+                # 「单组确实超出模型单次可承载范围」的那种失败 —— 归 `translate:truncated`
+                # + `RESP_TRUNCATED`（可行动）而不是笼统的 `translate:api`。
+                # `fail_group` 只改 `status` / `why`，**不碰 `translation`** ⇒ 满足
+                # 7.6 判据 (b) 的「`Source` 一字不动」。
+                row = _reject_row(
+                    group["entries"],  # type: ignore[arg-type]
+                    RULE_RESP_TRUNCATED,
+                    f"超限批请求失败（{exc}），整组不写",
+                )
+                fail_group(group, WHY_TRUNCATED, row)
+                batch_rows.append(row)
+            else:
+                fail_group(group, WHY_API)
+        return batch_rows, 0
+
+    content, finish = _content_of(response)
+    if finish == "length":
+        messages.append(f"第 {index} 批响应触顶 max_tokens（finish_reason=length）")
+        for group in pending:
+            row = _reject_row(
+                group["entries"],  # type: ignore[arg-type]
+                RULE_RESP_TRUNCATED,
+                "响应 finish_reason=length（触顶 max_tokens），整组不写",
+            )
+            fail_group(group, WHY_TRUNCATED, row)
+            batch_rows.append(row)
+        return batch_rows, 0
+
+    if content is None or not str(content).strip():
+        # §11：`content` 缺失**或为空**都按 `translate:api` 处理（不是 shape）。
+        # D-6：消息里必须明写「响应 content 为空」并指向后端 —— 空白 content 最常见的
+        # 成因是 Q3 没生效（思考模式把输出整段放进 reasoning 字段），比指向 JSON 格式更可行动。
+        messages.append(
+            f"第 {index} 批响应 content 为空（finish_reason={finish or '缺失'}），"
+            f"按 translate:api 处理：请查端点是否真的关掉了思考模式 / 是否支持 "
+            f"response_format（Q3 未生效时输出会整段落在 reasoning 字段里）"
+        )
+        for group in pending:
+            fail_group(group, WHY_API)
+        return batch_rows, 0
+
+    try:
+        parsed = parse_content(content, use_response_format)
+    except ResponseShapeError as exc:
+        messages.append(f"第 {index} 批响应不可解析（{exc}）：整批按 translate:shape 处理")
+        for group in pending:
+            row = mark_group_failure(group["entries"])  # type: ignore[arg-type]
+            fail_group(group, WHY_SHAPE, row)
+            batch_rows.append(row)
+        return batch_rows, 0
+
+    # D36：缺组补发（三重校验之前）。`effective` 与主请求同一读超时（D26）。
+    parsed = _repair_missing(
+        sender,
+        pending,
+        parsed,
+        cfg,
+        rows,
+        effective,
+        retries,
+        use_response_format,
+        messages,
+    )
+
+    requested = {str(group["group_id"]) for group in pending}
+    by_id: Dict[str, object] = {}
+    for item in parsed["groups"]:
+        if isinstance(item, Mapping) and item.get("group_id") is not None:
+            group_id = str(item["group_id"])
+            by_id.setdefault(group_id, item.get("items"))
+            if group_id not in requested:
+                messages.append(f"响应里多出未请求的组 {group_id}，已忽略")
+
+    # 逐组匹配：一组坏掉不牵连整批（7.4）
+    passing: List[Tuple[Mapping[str, object], List[dict]]] = []
+    for group in pending:
+        group_id = str(group["group_id"])
+        if group_id not in by_id:
+            messages.append(f"组 {group_id} 未出现在响应里：整组 RESP_SHAPE")
+            row = mark_group_failure(group["entries"])  # type: ignore[arg-type]
+            fail_group(group, WHY_SHAPE, row)
+            batch_rows.append(row)
+            continue
+        items = _items_of_group(by_id[group_id])
+        try:
+            check_group_response(group["entries"], items)  # type: ignore[arg-type]
+        except ResponseShapeError as exc:
+            messages.append(f"组 {group_id} 三重校验不过（{exc}）：整组不写")
+            row = mark_group_failure(group["entries"])  # type: ignore[arg-type]
+            fail_group(group, WHY_SHAPE, row)
+            batch_rows.append(row)
+            continue
+        passing.append((group, items))
+
+    if not passing:
+        return batch_rows, 0
+
+    # 还原 + 形状自检（7.5 / E2）
+    placed: List[dict] = []
+    for group, items in passing:
+        restored, why, problem = _restore_group(group, items)
+        if why == WHY_PLACEHOLDER:
+            # §7.5：任一占位符还原不过 ⇒ **该批全部条目**不写，也不写 rejects 行（D22）
+            messages.append(f"第 {index} 批占位符自检失败（{problem}）：本批全部条目不写")
+            for pending_group in pending:
+                fail_group(pending_group, WHY_PLACEHOLDER)
+            return batch_rows, 0
+        if why == WHY_SHAPE:
+            # `len(translation) == len(parts) == 1` 不成立：只废该组，不牵连整批
+            messages.append(f"组 {group['group_id']} 形状自检失败（{problem}）：整组不写")
+            row = mark_group_failure(group["entries"])  # type: ignore[arg-type]
+            fail_group(group, WHY_SHAPE, row)
+            batch_rows.append(row)
+            continue
+        placed.append({"group": group, "texts": restored})
+
+    if not placed:
+        return batch_rows, 0
+
+    # 宽度自检 + 硬超宽重出（同批次内最多一次）
+    need_re_emit: List[dict] = []
+    for record in placed:
+        for entry in record["group"]["entries"]:
+            text = record["texts"].get(str(entry["uid"]))
+            if text is None:
+                continue
+            issue = _width_issue(
+                text,
+                str((entry.get("hints") or {}).get("width") or "none"),
+                skips,
+                _width_px_of(entry),
+            )
+            if issue is None:
+                continue
+            if issue["enforce"] == "hard":
+                need_re_emit.append(
+                    {"group": record["group"], "entry": entry, "text": text, **issue}
+                )
+            else:
+                messages.append(
+                    f"超宽告警（soft，不重出）：uid={entry['uid']} "
+                    f"{issue['measured']}{issue['unit']} > {issue['limit']}{issue['unit']}"
+                )
+
+    hard_uids = {str(problem["entry"]["uid"]) for problem in need_re_emit}
+
+    if need_re_emit:
+        counts["re_emit"] += 1
+        reemit_groups: List[dict] = []
+        seen: set = set()
+        for problem in need_re_emit:
+            group_id = str(problem["group"]["group_id"])
+            if group_id in seen:
+                continue
+            seen.add(group_id)
+            reemit_groups.append(
+                {"group_id": group_id, "entries": list(problem["group"]["entries"])}
+            )
+        reemit_body = build_body({"groups": reemit_groups, "oversize": False}, cfg, rows)
+        reemit_body["messages"][0]["content"] = (
+            reemit_body["messages"][0]["content"] + _reemit_block(need_re_emit)
+        )
+        replaced = _reemit(
+            sender,
+            reemit_body,
+            effective,
+            retries,
+            use_response_format,
+            placed,
+            messages,
+            cfg=cfg,
+            rows=rows,
+        )
+        if replaced:
+            messages.append(f"重出 {len(replaced)} 组并采用重出译文（每组最多重出一次）")
+
+    # 回填 + 整组写缓存
+    for record in placed:
+        group = record["group"]
+        texts = record["texts"]
+        for entry in group["entries"]:
+            text = texts.get(str(entry["uid"]))
+            _land_entry(entry, text)
+            counts["translated"] += 1
+            if text is None:
+                continue
+            # 回填后复检**不**传 `skips`：同一批条目的跳过已在主自检里计过，重复计数会
+            # 把「N 条」写成 2N（本条只为报「重出后仍超宽」）。
+            issue = _width_issue(
+                text,
+                str((entry.get("hints") or {}).get("width") or "none"),
+            )
+            if issue is not None and str(entry["uid"]) in hard_uids:
+                messages.append(
+                    f"重出后仍超宽，照常回填、交由 validate 终判：uid={entry['uid']} "
+                    f"{issue['measured']}{issue['unit']} > {issue['limit']}{issue['unit']}"
+                )
+        key = str(group.get("cache_key") or "")
+        if key:
+            _cache_store(connection, key, str(group["group_id"]), texts, cfg, glossary_hash)
+    return batch_rows, len(placed)
+
+
+def run(
+    root: str,
+    work: str = scan.DEFAULT_WORK,
+    only: Optional[Sequence[str]] = None,
+    *,
+    transport: Optional[Callable[[dict, float], dict]] = None,
+    gate_checked: bool = False,
+) -> dict:
+    """执行 `translate`；返回 `{"ok", "out_dir", "counts", "messages"}`。
+
+    前置检查顺序固定（任一不过直接抛，不捕获）：产物目录 → `check.gate` →
+    `glossary_hash` 比对 → `config.load(require_key=True)`。
+
+    `gate_checked`（3.6 `--only` 重放分支）：调用方（`run` 编排）已按 3.6 复验过
+    `gate == pass` 与三哈希未变，**跳过第 2 步重跑闸门**。必须跳过而不能「重跑后容忍」：
+    第 4 道闸门拿 `ref` 与**当前源**比对，写回后源里已是译文，重跑必然报「源已被改写」——
+    重放路径上这个报错是假阳性（`check.gate` 的 docstring 已写明该前提）。
+    第 3 步（`glossary_hash` 比对）仍照跑，它是防「术语表在重放中途被改」的独立护栏。
+
+    落盘节奏（7.4）：**每批结束后保存一次** `entries.json` —— 进程被外部终止时
+    「可中断与恢复」依赖已回填条目，不能留到最后一次写。
+    """
+    messages: List[str] = []
+
+    # ---- 1. 产物目录（与 apply.run / check.run 同口径：out_dir_for + entries.json）
+    out_dir = scan.out_dir_for(root, work)
+    entries_path = out_dir / "entries.json"
+    if not entries_path.is_file():
+        raise TranslateError(f"缺少 {entries_path.name}，请先跑 scan")
+    try:
+        payload = entries.load(entries_path)
+    except entries.EntriesError as exc:
+        raise TranslateError(f"entries.json 不可用: {exc}") from exc
+
+    # ---- 2. 闸门（纯只读，不改任何文件）；重放路径已由调用方复验
+    if not gate_checked:
+        try:
+            gated = check.gate(root, work=work)
+        except check.CheckError as exc:
+            raise TranslateError(str(exc)) from exc
+        if gated["gate"] != check.GATE_PASS:
+            raise TranslateError(_gate_error(gated))
+    else:
+        messages.append("重放：闸门与三哈希已由 run 复验，本阶段不重跑 check（3.6）")
+
+    # ---- 3. 术语表哈希（冻结后改动即终止，7.2 #4）
+    glossary_path = out_dir / "glossary.tsv"
+    if not glossary_path.is_file():
+        raise TranslateError(f"缺少 {glossary_path.name}，请重跑 check")
+    digest = glossary.frozen_hash(glossary_path)
+    if str(_read_manifest(out_dir).get("glossary_hash") or "") != digest:
+        raise TranslateError("glossary.tsv 已变更，请重跑 check")
+
+    # ---- 4. 配置（缺密钥由 config 自己抛，不包装、不回显、不回退其它后端）
+    #
+    # 这里**不校验** `cfg["prompt_version"] == PROMPT_VERSION`（D-5 裁决）：
+    # `entries.cache_key()` 已经把 `prompt_version` 算进缓存键，配置改成别的版本后
+    # 旧缓存自然不命中 —— 这正是 7.2 #4 要的「自动失效」。硬报错反而挡住了一次
+    # 合法配置变更，且保护不了任何东西（不同 `prompt_version` 各占一段缓存，不互相污染）。
+    cfg = config.load(require_key=True)
+
+    # ---- 待翻集合
+    groups = _select_groups(payload, only)
+    counts: Dict[str, int] = {
+        "groups": len(groups),
+        "requested_groups": 0,
+        "cache_hit_groups": 0,
+        "translated": 0,
+        "translate_failed": 0,
+        "batches": 0,
+        "re_emit": 0,
+        "chars_sent": 0,
+    }
+    if not groups:
+        messages.append("无待翻条目")
+        if only:
+            # D34 MUST 3：`--only` 命中的组整组全空时明确回报「无可译文本」，
+            # 与「根本没命中任何 todo 条目」区分开，不静默空跑。
+            hint = _no_text_hint(payload, only)
+            if hint:
+                messages.append(hint)
+            else:
+                messages.append(f"--only 未命中任何 todo 条目（传入 {len(list(only))} 个 uid）")
+        return {"ok": True, "out_dir": str(out_dir), "counts": counts, "messages": messages}
+
+    # ---- 切批 / 参数 / 缓存
+    batches = plan_batches(groups, int(cfg["batch_size"]), int(cfg["max_chars_per_batch"]))
+    counts["batches"] = len(batches)
+    frozen = glossary.load_frozen(glossary_path)
+    rows = sorted(frozen.items())  # 固定顺序 ⇒ 同 glossary_hash 的 system content 逐字节一致
+    model = str(cfg["model"])
+    prompt_version = str(cfg["prompt_version"])
+    timeout = _read_timeout(cfg)
+    # D26：超限批的读超时与常规批不同，整轮只需算一次（与批内容无关）。
+    oversize_timeout = _read_timeout(cfg, oversize=True)
+    retries = int(cfg["retries"])
+    use_response_format = bool(cfg.get("response_format"))
+    sender = transport if transport is not None else http_transport(cfg)
+
+    connection = _open_cache(out_dir / CACHE_FILE)
+    rejects: List[dict] = []
+    # D28：`report.md` 两段不再用 `done` / `failed` 累加器，改从 `entries.json` 全量
+    # 状态推导（`_report_sections`）；这里只留 `rejects.json` 与计数要用的两个集合。
+    failed_uids: set = set()
+
+    #: D35 补漏：组件字面量页跳过行数判据的计数（**不进 `counts`**，`stats.json` 的键冻结）。
+    #: `run()` 末尾汇总成一行提示，避免「跳过了但没人知道」。
+    skips: Dict[str, int] = {"component_pages": 0}
+
+    cached: Dict[str, Dict[str, Optional[str]]] = {}
+    for group in groups:
+        key = _cache_key_of(group["entries"], prompt_version, model, digest)
+        group["cache_key"] = key
+        hit = _cache_lookup(connection, key, group["entries"])
+        if hit is not None:
+            cached[str(group["group_id"])] = hit
+
+    def _save() -> None:
+        entries.save(entries_path, payload)
+
+    def _land_cached(group: Mapping[str, object]) -> None:
+        """组级缓存命中：整组按 `uid` 回填，仍要过宽度自检（4.7）。"""
+        texts = cached[str(group["group_id"])]
+        for member in group["entries"]:  # type: ignore[index]
+            text = texts.get(str(member.get("uid")))
+            _land_entry(member, text)  # type: ignore[arg-type]
+            counts["translated"] += 1
+            if text is None:
+                continue
+            issue = _width_issue(
+                text,
+                str((member.get("hints") or {}).get("width") or "none"),
+                skips,
+            )
+            if issue is not None:
+                messages.append(
+                    f"缓存命中但超出显示限制（{issue['enforce']}）：uid={member.get('uid')} "
+                    f"{issue['measured']}{issue['unit']} > {issue['limit']}{issue['unit']}，交由 validate 终判"
+                )
+
+    # ---- 7.4 冒烟试译：常规批前置、独立请求、不回填 / 不改状态 / 不计入 translated
+    pending_any = any(
+        str(group["group_id"]) not in cached for batch in batches for group in batch["groups"]
+    )
+    if pending_any:
+        # 只拿**未命中缓存**的常规批做冒烟（命中缓存的组没有请求可冒烟）
+        smoke_batch = next(
+            (
+                batch
+                for batch in batches
+                if not batch["oversize"]
+                and any(str(group["group_id"]) not in cached for group in batch["groups"])
+            ),
+            None,
+        )
+        sample = None
+        if smoke_batch is not None:
+            sample = _smoke_sample(
+                {
+                    "groups": [
+                        group
+                        for group in smoke_batch["groups"]
+                        if str(group["group_id"]) not in cached
+                    ],
+                    "oversize": False,
+                }
+            )
+        if sample is not None:
+            try:
+                content, _finish = _content_of(
+                    _send(sender, build_body(sample, cfg, rows), timeout, retries)
+                )
+                if content is None:
+                    raise ResponseShapeError("冒烟试译：响应 content 为空")
+                smoke_parsed = parse_content(content, use_response_format)
+                # D36：冒烟样本缺组同样先补发，补上则该批照常发（真图重放就卡在这一步）。
+                smoke_parsed = _repair_missing(
+                    sender,
+                    sample["groups"],
+                    smoke_parsed,
+                    cfg,
+                    rows,
+                    timeout,
+                    retries,
+                    use_response_format,
+                    messages,
+                )
+                _check_smoke(smoke_parsed, sample)
+            except Exception as exc:  # noqa: BLE001 - 任何失败都不发整批
+                messages.append(f"冒烟试译失败，整批不发、entries.json 未改动：{exc}")
+                counts["translate_failed"] = sum(
+                    len(group["entries"]) for batch in batches for group in batch["groups"]
+                )
+                connection.close()
+                return {
+                    "ok": False,
+                    "out_dir": str(out_dir),
+                    "counts": counts,
+                    "messages": messages,
+                }
+            messages.append(
+                f"冒烟试译通过（{len(sample['groups'])} 组 / 共 "
+                f"{sum(len(group['entries']) for group in sample['groups'])} 条）"
+            )
+
+    circuit = False
+    circuit_at = 0
+    zero_streak = 0
+    for index, batch in enumerate(batches, start=1):
+        success = 0
+
+        # ① 缓存命中先整组回填
+        pending: List[Mapping[str, object]] = []
+        for group in batch["groups"]:
+            if str(group["group_id"]) in cached:
+                _land_cached(group)
+                counts["cache_hit_groups"] += 1
+                success += 1
+            else:
+                pending.append(group)
+
+        if pending:
+            counts["requested_groups"] += len(pending)
+            counts["chars_sent"] += _chars_of(pending)
+            # 本批的 rejects 汇总行由 `_run_batch` 直接追加进 `rejects`（P1：熔断也不回删）。
+            _batch_rows, landed = _run_batch(
+                sender=sender,
+                body=build_body(
+                    {"groups": pending, "oversize": bool(batch["oversize"])}, cfg, rows
+                ),
+                timeout=timeout,
+                retries=retries,
+                use_response_format=use_response_format,
+                oversize=bool(batch["oversize"]),
+                timeout_oversize=oversize_timeout,
+                cfg=cfg,
+                glossary_hash=digest,
+                rows=rows,
+                connection=connection,
+                pending=pending,
+                messages=messages,
+                counts=counts,
+                reject_rows=rejects,
+                failed_uids=failed_uids,
+                index=index,
+                skips=skips,
+            )
+            success += landed
+
+        _save()
+        if success:
+            zero_streak = 0
+            continue
+        zero_streak += 1
+        if zero_streak >= CIRCUIT_LIMIT:
+            # P1：熔断只做三件事 —— 置标记、记批次、跳出。
+            # **不改判任何组、不删任何已写的 rejects 汇总行**：零成功批里的组各自保留
+            # 它自己那条具体 `why`（shape / truncated / api / placeholder），比笼统的
+            # `translate:circuit` 更可行动；已落盘的 RESP_TRUNCATED / RESP_SHAPE 行一条不少。
+            circuit = True
+            circuit_at = index
+            break
+
+    circuit_line: Optional[str] = None
+    if circuit:
+        # I-05：低置信条目本就不派发（不在候选集合内），不计入「未处理组」——
+        # 否则熔断了也会把它们算成「被熔断耽误的组」，误导人工判断。
+        untouched = {
+            str(member.get("group_id"))
+            for member in payload["entries"]  # type: ignore[index]
+            if member.get("status") == STATUS_TODO
+            and entries.conf_of(member) != "low"
+        }
+        circuit_line = (
+            f"熔断于第 {circuit_at} 批（连续 {CIRCUIT_LIMIT} 批零译文），"
+            f"未处理组数 {len(untouched)}"
+        )
+        messages.append(circuit_line)
+
+    connection.close()
+    counts["translate_failed"] = len(failed_uids)
+
+    _save()
+    _write_stats(out_dir, counts)
+    # D29：**无条件**调用 —— 本次没失败就传空 rows，等于清掉上一轮遗留的 translate 行
+    #（「失败后重试成功也不清旧行」正是 D29 要修的缺陷之一）。
+    _write_stage_rejects(out_dir / "rejects.json", rejects)
+    _write_report(out_dir, entries.load(entries_path), circuit_line)
+    manifest = _read_manifest(out_dir)
+    if manifest:
+        manifest["stage"] = STAGE_TRANSLATED
+        _write_json(out_dir / "manifest.json", manifest)
+
+    # D35 补漏：跳过必须可见（不许静默）。
+    if skips.get("component_pages"):
+        messages.append(
+            f"成书组件页跳过行数判据 {skips['component_pages']} 条"
+            "（渲染文本需解析组件，见 P1③）"
+        )
+
+    messages.append(
+        f"translate：组 {counts['groups']} / 请求 {counts['requested_groups']} / "
+        f"缓存命中 {counts['cache_hit_groups']} / 译文 {counts['translated']} / "
+        f"失败 {counts['translate_failed']}"
+    )
+    return {
+        "ok": counts["translate_failed"] == 0 and not circuit,
+        "out_dir": str(out_dir),
+        "counts": counts,
+        "messages": messages,
+    }
+
+
+# --------------------------------------------------------------------------
+# 自测（纯函数层；端到端见 tests/test_translate.py）
+# --------------------------------------------------------------------------
+
+_CASES: List = []
+
+
+def _case(fn):
+    _CASES.append(fn)
+    return fn
+
+
+def _face_group(size: int = 4) -> List[dict]:
+    """`face` 组夹具：同一 `group_id`、4 个槽、`translation` 均为 `None`。"""
+    group: List[dict] = []
+    for slot in range(size):
+        group.append(
+            {
+                "uid": f"uid{slot:013d}",
+                "group_id": "g" * 16,
+                "slot": slot,
+                "source_file": "region/r.0.0.mca",
+                "field_path": f"front_text.messages[{slot}]",
+                "loc": {"type": "nbt_path", "carrier": "sign"},
+                "original": f"line{slot}",
+                "parts": [f"line{slot}"],
+                "translation": None,
+                "status": "translated",
+                "why": None,
+            }
+        )
+    return group
+
+
+def _items(group: Sequence[Mapping[str, object]], texts: Sequence[Optional[str]]) -> List[dict]:
+    return [{"uid": entry["uid"], "translation": [text]} for entry, text in zip(group, texts)]
+
+
+def _row(uid: str, group_id: str, slot: int, text: str, width: str = "none") -> dict:
+    return {
+        "uid": uid,
+        "group_id": group_id,
+        "slot": slot,
+        "source_file": "data/x/function/a.mcfunction",
+        "field_path": f"line[{slot}]",
+        "loc": {"type": "line_key", "carrier": "mcfunction"},
+        "original": text,
+        "parts": [text],
+        "translation": None,
+        "hints": {"segments": 1, "width": width, "terms": [], "context": ""},
+        "status": "todo",
+        "why": None,
+    }
+
+
+def _cfg(**overrides: object) -> dict:
+    base = {
+        "model": "qwen3.8-flash",
+        "enable_thinking": False,
+        "temperature": 0.2,
+        "max_tokens_batch": 8192,
+        "max_tokens_oversize": None,
+        "batch_size": 10,
+        "max_chars_per_batch": 3500,
+        "timeout": [6, 45],
+        "retries": 2,
+        "response_format": {"type": "json_object"},
+        "prompt_version": PROMPT_VERSION,
+    }
+    base.update(overrides)
+    return base
+
+
+@_case
+def case_response_shape_three_items_for_four() -> None:
+    """㉑ `face` 组 4 条、响应只回 3 ⇒ `ResponseShapeError`；整组失败落点四件套。"""
+    group = _face_group(4)
+    bad = _items(group, ["甲", "乙", "丙"])
+    try:
+        check_group_response(group, bad)
+    except ResponseShapeError as exc:
+        assert "条数" in str(exc), f"报错须点明「条数」: {exc}"
+    else:
+        raise AssertionError("4 条组只回 3 条必须抛 ResponseShapeError")
+
+    row = mark_group_failure(group)
+    for entry in group:
+        assert entry["status"] == STATUS_FAILED, f"必须置 translate_failed: {entry['status']}"
+        assert entry["why"] == WHY_SHAPE, f"why 必须是 translate:shape: {entry['why']}"
+        assert entry["translation"] is None, "整组失败不得写半截译文"
+    assert row["rule"] == RULE_RESP_SHAPE, f"rule 不符: {row['rule']}"
+    assert row["stage"] == "translate", f"stage 不符: {row['stage']}"
+    assert isinstance(row["uid"], list) and len(row["uid"]) == 4, (
+        f"按组汇总的 uid 必须是长度 4 的 list: {row['uid']}"
+    )
+    assert row["translation"] is None, "汇总行不得携带译文"
+    assert row["group_id"] == group[0]["group_id"], "group_id 必须原样带出"
+    assert set(row["uid"]) == {entry["uid"] for entry in group}, "汇总 uid 集合不符"
+
+    good = _items(group, ["甲", "乙", "丙", None])
+    check_group_response(group, good)
+
+
+@_case
+def case_response_shape_uid_mismatch() -> None:
+    """㉒ `uid` 集合不一致：多一个 / 少一个 / 重复，各一例；另判数组形状。"""
+    group = _face_group(4)
+    correct = _items(group, ["甲", "乙", "丙", "丁"])
+
+    swapped = [dict(item) for item in correct]
+    swapped[0]["uid"] = correct[1]["uid"]
+    swapped[1]["uid"] = correct[0]["uid"]
+    swapped[3]["uid"] = "f" * 16
+    try:
+        check_group_response(group, swapped)
+    except ResponseShapeError as exc:
+        assert "uid 集合" in str(exc), f"报错须点明「uid 集合」: {exc}"
+        assert "多 uid" in str(exc) or "缺 uid" in str(exc), f"须说明多/缺哪一侧: {exc}"
+    else:
+        raise AssertionError("uid 集合不一致必须抛 ResponseShapeError")
+
+    duplicated = [dict(item) for item in correct]
+    duplicated[1]["uid"] = duplicated[0]["uid"]
+    try:
+        check_group_response(group, duplicated)
+    except ResponseShapeError as exc:
+        assert "重复" in str(exc), f"重复 uid 必须被点名: {exc}"
+    else:
+        raise AssertionError("重复 uid 必须抛 ResponseShapeError")
+
+    short = [dict(item) for item in correct]
+    short[2]["uid"] = "e" * 16
+    try:
+        check_group_response(group, short)
+    except ResponseShapeError as exc:
+        assert "缺 uid" in str(exc) and "多 uid" in str(exc), f"应同时报缺与多: {exc}"
+    else:
+        raise AssertionError("uid 既缺又多必须抛 ResponseShapeError")
+
+    shapes = [
+        [],
+        [{"uid": item["uid"], "translation": ["甲", "乙"]} for item in correct],
+        [{"uid": item["uid"], "translation": [1]} for item in correct],
+        [{"uid": item["uid"], "translation": None} for item in correct],
+        "not-a-list",
+    ]
+    for broken in shapes:
+        try:
+            check_group_response(group, broken)
+        except ResponseShapeError:
+            continue
+        raise AssertionError(f"坏响应必须被拒: {str(broken)[:40]}")
+
+
+@_case
+def case_placeholder_roundtrip() -> None:
+    """`%s` / `%.2f` / `§a` / `\\n` / `@e[name=x]` 混合串：挖 → 还原逐字相等。"""
+    original = "§aYou took %s damage (%.2f%%) from @e[name=x]\\n"
+    masked, fragments = excavate(original)
+    assert masked.count("__MC_KEEP_") == len(fragments), f"token 数不符: {masked}"
+    assert fragments == ["§a", "%s", "%.2f", "@e[name=x]", "\\n"], f"片段清单不符: {fragments}"
+    restored = restore(masked, fragments)
+    assert restored == original, f"还原后必须逐字相等: {restored!r} != {original!r}"
+    assert restore_ok(masked, fragments, restored) is True, "原文往返必须判过"
+
+    eaten = "你受到了伤害"
+    assert restore_ok(eaten, fragments, restore(eaten, fragments)) is False, (
+        "模型漏掉占位符必须判失败"
+    )
+    extra = masked + "__MC_KEEP_0__"
+    assert restore_ok(extra, fragments, restore(extra, fragments)) is False, (
+        "token 数与片段数不等必须判失败"
+    )
+
+    duplicated = "§aA§a"
+    dup_masked, dup_fragments = excavate(duplicated)
+    assert dup_fragments == ["§a", "§a"], f"重复颜色码应各自成片段: {dup_fragments}"
+    assert restore_ok(dup_masked, dup_fragments, duplicated) is True, "重复片段不得误判"
+
+    keep = "use <thing> now"
+    assert excavate(keep) == (keep, []), "`<...>` 不属保护范围（禁止通用标签正则）"
+
+
+@_case
+def case_placeholder_json_fragment_pairing() -> None:
+    """JSON 碎片按**括号配对**整块保护，块内的 `%s` / `@a` 不再单独切。"""
+    original = 'Saw {"text":"Hi %s","color":"red"} then @a'
+    masked, fragments = excavate(original)
+    assert fragments[0] == '{"text":"Hi %s","color":"red"}', f"碎片必须整块: {fragments}"
+    assert "%s" not in fragments, "块内格式符不该单独成片段（长优先）"
+    assert "@a" in fragments, "块外选择器仍须保护"
+    assert restore(masked, fragments) == original, "整块保护的往返必须逐字相等"
+
+    nested = '[{"a":{"b":1}}, {"c":2}]'
+    assert excavate(nested)[1] == [nested], f"嵌套结构应整体成一块: {excavate(nested)[1]}"
+
+    newline = '{"text":"a\nb"}'
+    assert excavate(newline)[1] == [], "含换行的花括号不算 JSON 碎片（不跨行吃）"
+
+
+@_case
+def case_batching_group_boundary() -> None:
+    """`batch_size=3` 时 4 条告示牌整组单独成 `oversize` 批，绝不拆；边界另验。"""
+    face = {
+        "group_id": "face",
+        "entries": [_row(f"f{i}", "face", i, f"line{i}") for i in range(4)],
+    }
+    singles = [
+        {"group_id": f"s{i}", "entries": [_row(f"s{i}", f"s{i}", 0, "hello world")]}
+        for i in range(3)
+    ]
+    batches = plan_batches([face, *singles], 3, 3500)
+    holders = [batch for batch in batches if any(g["group_id"] == "face" for g in batch["groups"])]
+    assert len(holders) == 1, f"告示牌 4 条只能出现在一个批次里（共 {len(batches)} 批）"
+    assert len(holders[0]["groups"]) == 1, "4 条 >= batch_size 3 ⇒ 单独成批"
+    assert holders[0]["oversize"] is True, "超限组必须标记 oversize"
+    assert [len(g["entries"]) for g in holders[0]["groups"]] == [4], "整组不拆，仍是 4 条"
+
+    one = {"group_id": "s0", "entries": [_row("s0", "s0", 0, "x")]}
+    face5 = {"group_id": "face", "entries": [_row(f"f{i}", "face", i, "x") for i in range(4)]}
+    tail = {"group_id": "s1", "entries": [_row("s1", "s1", 0, "x")]}
+    planned = plan_batches([one, face5, tail], 5, 3500)
+    assert [len(batch["groups"]) for batch in planned] == [2, 1], (
+        f"1+4=5 恰好不超应同批: {[len(b['groups']) for b in planned]}"
+    )
+
+    long_row = {"group_id": "L", "entries": [_row("l0", "L", 0, "x" * 40)]}
+    planned_chars = plan_batches([one, long_row], 10, 35)
+    assert [len(batch["groups"]) for batch in planned_chars] == [1, 1], (
+        "40 字符 >= max_chars 35 ⇒ 单独成批"
+    )
+    assert planned_chars[1]["oversize"] is True
+
+
+@_case
+def case_oversize_max_tokens_field() -> None:
+    """`oversize` 批取 `max_tokens_oversize`；该值为 `None` 时整字段不发。"""
+    rows = [_row(f"b{i}", "book", i, "page", width="book") for i in range(12)]
+    group = {"group_id": "book", "entries": rows}
+    batches = plan_batches([group], 10, 3500)
+    assert len(batches) == 1 and batches[0]["oversize"] is True, "12 条 >= 10 ⇒ 单独 oversize 批"
+
+    body_none = build_body(batches[0], _cfg(max_tokens_oversize=None), [])
+    assert "max_tokens" not in body_none, f"max_tokens_oversize=None ⇒ 不发该字段: {sorted(body_none)}"
+
+    body_sized = build_body(batches[0], _cfg(max_tokens_oversize=16384), [])
+    assert body_sized["max_tokens"] == 16384, f"oversize 批必须用 max_tokens_oversize: {body_sized}"
+
+    regular = {"groups": [{"group_id": "g", "entries": [_row("u0", "g", 0, "hi")]}], "oversize": False}
+    assert build_body(regular, _cfg(), [])["max_tokens"] == 8192, "常规批必须用 max_tokens_batch"
+
+
+@_case
+def case_build_body_shape() -> None:
+    """请求体：顶层 `enable_thinking`、`slots`、`hints` 数字取自 `layout.LIMITS`、无密钥。"""
+    sign_rows = [_row(f"g{i}", "sign", i, f"line{i}", width="sign_line") for i in range(4)]
+    for row in sign_rows:
+        row["loc"] = {"type": "nbt_path", "carrier": "sign"}
+        row["field_path"] = f"front_text.messages[{row['slot']}]"
+    body = build_body(
+        {"groups": [{"group_id": "sign", "entries": sign_rows}], "oversize": False},
+        _cfg(),
+        [("Gate", "大门")],
+    )
+
+    assert body["enable_thinking"] is False, "enable_thinking 必须是布尔 false"
+    assert body["model"] == "qwen3.8-flash", "model 必须是配置值"
+    assert "enable_thinking" not in json.dumps(body["messages"]), "不得塞进 messages"
+    assert body["response_format"] == {"type": "json_object"}, "Q4 分支 ① 才带 response_format"
+    assert body["temperature"] == 0.2
+
+    user = json.loads(body["messages"][1]["content"])
+    items = user["groups"][0]["items"]
+    assert len(items) == 4, "face 组 4 条必须全发（含空槽）"
+    assert user["groups"][0]["slots"] == 4, "face 组必须带 slots"
+    hint = items[0]["hints"]
+    limit, lines, enforce = layout.LIMITS["sign_line"]
+    assert hint == {
+        "width": "sign_line",
+        "context": "",
+        "limit": limit,
+        "lines": lines,
+        "enforce": enforce,
+    }, f"hints 必须取自 layout.LIMITS: {hint}"
+
+    none_rows = [_row("n0", "n", 0, "chat text", width="none")]
+    none_body = build_body(
+        {"groups": [{"group_id": "n", "entries": none_rows}], "oversize": False},
+        _cfg(response_format=None),
+        [],
+    )
+    none_group = json.loads(none_body["messages"][1]["content"])["groups"][0]
+    assert none_group["items"][0]["hints"] == {"width": "none", "context": ""}, (
+        f'width=none 只发 width + context: {none_group["items"][0]["hints"]}'
+    )
+    assert "slots" not in none_group, "非 face 组不得带 slots"
+    assert "response_format" not in none_body, "Q4 分支 ② 不得发 response_format"
+
+    text = json.dumps(body, ensure_ascii=False)
+    assert "sk-" not in text, "请求体不得出现任何密钥"
+    assert "Bearer" not in text, "请求体不得出现 Authorization"
+
+
+@_case
+def case_system_prompt_byte_stable() -> None:
+    """同一 `glossary_hash` 两次 `build_body` 的 system content 逐字节相等；空表等于本身。"""
+    batch = {"groups": [{"group_id": "g", "entries": [_row("u0", "g", 0, "hello")]}], "oversize": False}
+    rows = [("Gate", "大门"), ("Altar", "祭坛")]
+
+    first = build_body(batch, _cfg(), rows)["messages"][0]["content"]
+    second = build_body(batch, _cfg(), list(rows))["messages"][0]["content"]
+    assert first == second, "同参数两次构造必须逐字节相等"
+    assert first.startswith(SYSTEM_PROMPT), "system content 必须以 SYSTEM_PROMPT 开头"
+    assert first[len(SYSTEM_PROMPT) :].startswith("\n\n术语表"), "术语段必须追加在末尾"
+    assert "Gate → 大门\n" in first and "Altar → 祭坛\n" in first
+
+    empty = build_body(batch, _cfg(), [])["messages"][0]["content"]
+    assert empty == SYSTEM_PROMPT, "术语表为空 ⇒ 就是 SYSTEM_PROMPT 本身（不加空段）"
+    assert glossary_block([]) == "", "空表不得产出任何字符"
+
+
+@_case
+def case_response_fence_branch() -> None:
+    """Q4 分支 ② 的围栏剥离与「首个完整 `{…}`」；坏输入 ⇒ `ResponseShapeError`。"""
+    payload = '{"groups":[{"group_id":"g","items":[{"uid":"u","parts":["你好"]}]}]}'
+    assert parse_content(payload, True)["groups"][0]["group_id"] == "g"
+
+    assert parse_content("```json\n" + payload + "\n```", False)["groups"], "必须剥掉整行围栏"
+    assert parse_content("```\n" + payload + "\n```", False)["groups"], "无语言标注的围栏也要剥"
+
+    chatty = "好的，结果如下：\n" + payload + "\n请查收。"
+    assert parse_content(chatty, False)["groups"], "必须取首个完整 {…}，忽略前后文"
+
+    nested = 'prefix {"groups":[{"group_id":"g","items":[{"uid":"u","parts":["{x}"]}]}]} suffix'
+    assert parse_content(nested, False)["groups"][0]["group_id"] == "g", (
+        "字符串内花括号不得打断配对"
+    )
+
+    for broken in ("", "no json", '{"groups": 1}', '{"groups": []', "[]"):
+        try:
+            parse_content(broken, False)
+        except ResponseShapeError:
+            continue
+        raise AssertionError(f"坏输入必须抛 ResponseShapeError: {broken!r}")
+
+
+@_case
+def case_retry_only_429_5xx() -> None:
+    """假 transport 抛 429 → 500 → 成功 ⇒ 3 次调用；400 / 网络异常 ⇒ 1 次不重试。"""
+    original = globals()["_sleep"]
+    globals()["_sleep"] = lambda seconds: None  # noqa: E731 - 用例替换，绝不真睡
+    try:
+        calls: List[int] = []
+        script = [HttpStatusError(429), HttpStatusError(500)]
+
+        def flaky(body: dict, timeout: float) -> dict:
+            calls.append(1)
+            if script:
+                raise script.pop(0)
+            return {"choices": [{"finish_reason": "stop", "message": {"content": "{}"}}]}
+
+        response = _send(flaky, {"a": 1}, 45.0, 2)
+        assert len(calls) == 3, f"429→500→成功应共 3 次调用，实际 {len(calls)}"
+        assert response["choices"][0]["finish_reason"] == "stop"
+
+        fatal_calls: List[int] = []
+
+        def fatal(body: dict, timeout: float) -> dict:
+            fatal_calls.append(1)
+            raise HttpStatusError(400)
+
+        try:
+            _send(fatal, {"a": 1}, 45.0, 2)
+        except HttpStatusError as exc:
+            assert exc.status == 400
+        else:
+            raise AssertionError("400 必须直接失败")
+        assert len(fatal_calls) == 1, f"4xx 不重试，实际调用 {len(fatal_calls)} 次"
+
+        network_calls: List[int] = []
+
+        def broken(body: dict, timeout: float) -> dict:
+            network_calls.append(1)
+            raise OSError("connection reset")
+
+        try:
+            _send(broken, {"a": 1}, 45.0, 2)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("网络异常必须直接失败")
+        assert len(network_calls) == 1, "网络异常不重试"
+    finally:
+        globals()["_sleep"] = original
+
+
+@_case
+def case_cache_key_uses_entries_module() -> None:
+    """缓存键**只调** `entries.group_cache_key`；`hints.width` 不同即不同键（D10）。"""
+    import tempfile  # noqa: PLC0415 - 只有本用例需要
+
+    rows = [_row(f"u{i}", "g", i, f"text{i}", width="sign_line") for i in range(3)]
+    direct = entries.group_cache_key(rows, PROMPT_VERSION, "m", "h")
+    assert _cache_key_of(rows, PROMPT_VERSION, "m", "h") == direct, "必须与 entries 的实现一致"
+
+    other_width = [dict(row, hints=dict(row["hints"], width="book")) for row in rows]
+    assert _cache_key_of(other_width, PROMPT_VERSION, "m", "h") != direct, (
+        "width 不同不得共命中（4.7）"
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        connection = _open_cache(pathlib.Path(tmpdir) / CACHE_FILE)
+        try:
+            landed = {str(row["uid"]): f"译文{i}" for i, row in enumerate(rows)}
+            _cache_store(connection, direct, "g", landed, _cfg(), "h")
+            assert _cache_lookup(connection, direct, rows) == landed, "整组命中必须按 uid 还原"
+            assert _cache_lookup(connection, direct, rows[:2]) is None, "uid 集合不符视为未命中"
+            assert _cache_lookup(connection, "nope", rows) is None, "未知键必须未命中"
+        finally:
+            connection.close()
+
+
+def _d34_face(texts: Sequence[str], group_id: str) -> List[dict]:
+    """D34 夹具：一个 4 槽 `face` 组，`status=todo` / `translation=None` / 空槽标 `face:empty-slot`。"""
+    group: List[dict] = []
+    for slot, text in enumerate(texts):
+        group.append(
+            {
+                "uid": f"{group_id}{slot:02d}",
+                "group_id": group_id,
+                "slot": slot,
+                "source_file": "region/r.0.0.mca",
+                "field_path": f"back_text.messages[{slot}]",
+                "loc": {"type": "nbt_path", "carrier": "sign"},
+                "original": text,
+                "parts": [text],
+                "translation": None,
+                "status": "todo",
+                "why": "face:empty-slot" if not text else None,
+            }
+        )
+    return group
+
+
+@_case
+def case_d34_all_empty_face_group_excluded() -> None:
+    """D34 #1：整组 4 槽全空的 `face` 组不进 `_select_groups()`，过滤粒度是整组。"""
+    empty = _d34_face(["", "", "", ""], "e" * 16)
+    with_text = _d34_face(["Welcome to", "the gate", "", ""], "f" * 16)
+    payload = {"entries": empty + with_text}
+    groups = _select_groups(payload, None)
+    ids = {str(group["group_id"]) for group in groups}
+    assert "e" * 16 not in ids, f"整组全空的 face 组必须被整组剔除: {ids}"
+    assert "f" * 16 in ids, "组内至少一条有原文 ⇒ 该组必须保留"
+    assert len(groups) == 1, f"只应剩 1 个有效组: {len(groups)}"
+
+
+@_case
+def case_d34_mixed_face_group_kept_whole() -> None:
+    """D34 #2：混合 face 组（1 有字 + 3 空）整组进结果、4 条全在、空槽不剔、组不拆批。"""
+    mixed = _d34_face(["Only one line", "", "", ""], "a" * 16)
+    payload = {"entries": list(mixed)}
+    groups = _select_groups(payload, None)
+    assert len(groups) == 1, f"混合组必须整组保留为 1 组: {len(groups)}"
+    group = groups[0]
+    assert len(group["entries"]) == 4, f"4 条必须全在（含 3 个空槽）: {len(group['entries'])}"
+    assert [int(entry["slot"]) for entry in group["entries"]] == [0, 1, 2, 3], (
+        "组内按 slot 升序、不拆、不剔除空槽"
+    )
+    blanks = [entry for entry in group["entries"] if not str(entry.get("original") or "")]
+    assert len(blanks) == 3, f"3 个空槽必须随整组保留（长译文分布，4.3 D11）: {len(blanks)}"
+    planned = plan_batches(groups, 10, 3500)
+    assert len(planned) == 1 and len(planned[0]["groups"]) == 1, "整组不得拆批"
+
+
+@_case
+def case_d34_only_hits_empty_group_reports_no_text() -> None:
+    """D34 #3：`--only` 命中整组全空的组时明确回报「无可译文本」，不静默空跑。"""
+    empty = _d34_face(["", "", "", ""], "b" * 16)
+    payload = {"entries": list(empty)}
+    only = [str(empty[0]["uid"])]
+    # 组扩展：命中 1 个 uid ⇒ 候选是整组 4 条；整组全空 ⇒ 过滤后为空、不发请求。
+    assert _select_groups(payload, only) == [], "全空组过滤后必须为空（不发请求）"
+    hint = _no_text_hint(payload, only)
+    assert hint and NO_TRANSLATABLE_TEXT in hint, f"必须明确回报无可译文本: {hint}"
+    # 对照：没命中任何 todo 条目 ⇒ 不报「无可译文本」（走 --only 未命中分支）。
+    assert _no_text_hint(payload, ["nonexistent-uid"]) is None, "未命中时不该报无可译文本"
+    # 对照：命中的组有原文 ⇒ 正常派发、不报「无可译文本」。
+    with_text = _d34_face(["Welcome to", "", "", ""], "c" * 16)
+    assert _no_text_hint({"entries": with_text}, [str(with_text[0]["uid"])]) is None
+
+
+@_case
+def case_d34_prebatch_is_13_after_filter() -> None:
+    """D34：修复后真图预切批 = 13 批（`MEASURED`，合成夹具复现，不必读真图产物）。
+
+    与 `translate.plan_batches` 实算同形：67 个单条有原文组 + 20 个混合组
+    （1 有字 + 1 空槽，空槽随组保留）+ 8 个两非空组 = 95 有效组 / 123 条
+    （103 有原文 + 20 混合空槽），另 518 个整组全空 face 组。过滤后按
+    `batch_size=10` / `max_chars=3500` 切出 13 批、0 oversize。
+    """
+    rows: List[dict] = []
+    for i in range(67):
+        rows.append(_row(f"s{i:03d}", f"S{i:013d}", 0, f"line {i}"))
+    for i in range(20):
+        gid = f"M{i:015d}"
+        rows.append(_row(f"m{i:03d}a", gid, 0, f"pair {i}"))
+        rows.append(_row(f"m{i:03d}b", gid, 1, ""))
+    for i in range(8):
+        gid = f"P{i:015d}"
+        rows.append(_row(f"p{i:03d}a", gid, 0, f"left {i}"))
+        rows.append(_row(f"p{i:03d}b", gid, 1, f"right {i}"))
+    for i in range(518):
+        rows.extend(_d34_face(["", "", "", ""], f"E{i:015d}"))
+
+    groups = _select_groups({"entries": rows}, None)
+    assert len(groups) == 95, f"过滤后应剩 95 组: {len(groups)}"
+    total = sum(len(group["entries"]) for group in groups)
+    assert total == 123, f"过滤后应有 123 条: {total}"
+    nonempty = sum(
+        1 for group in groups for entry in group["entries"] if str(entry.get("original") or "")
+    )
+    assert nonempty == 103, f"有原文条目应为 103: {nonempty}"
+    assert total - nonempty == 20, f"混合组空槽应为 20: {total - nonempty}"
+    planned = plan_batches(groups, 10, 3500)
+    assert len(planned) == 13, f"预切批应为 13 批: {len(planned)}"
+    assert not any(batch["oversize"] for batch in planned), "不应有 oversize 批"
+
+
+@_case
+def case_b1_low_conf_not_dispatched() -> None:
+    """B1-2：`conf == "low"` 不得进候选组（不派发、不花钱、不写回）。
+
+    `_candidate_groups()` 是 `_select_groups()` 与 `_no_text_hint()` 的唯一候选来源，
+    在此处排掉即三处口径同源（I8）。缺 `conf` 的条目一律当 `high` 照常派发。
+    """
+    low = _row("l" * 16, "g" * 16, 0, "Some English line")
+    low["conf"] = "low"
+    high = _row("h" * 16, "k" * 16, 0, "Another English line")
+    groups = _select_groups({"entries": [low, high]}, None)
+    ids = {str(group["group_id"]) for group in groups}
+    assert "g" * 16 not in ids, f"低置信条目不得进候选组: {ids}"
+    assert "k" * 16 in ids, "未标 conf 的条目必须照常派发（缺省 high）"
+
+    # 同组混合：组粒度派发，但低置信那条不进请求体（保持 todo，留给人工）
+    mixed_high = _row("a" * 16, "m" * 16, 0, "left line")
+    mixed_low = _row("b" * 16, "m" * 16, 1, "right line")
+    mixed_low["conf"] = "low"
+    mixed = _select_groups({"entries": [mixed_high, mixed_low]}, None)
+    assert len(mixed) == 1, f"同组仍有高置信条目 ⇒ 该组必须派发: {mixed}"
+    uids = {str(entry["uid"]) for entry in mixed[0]["entries"]}
+    assert uids == {"a" * 16}, f"低置信那条不得进请求体: {uids}"
+
+    # `--only` 命中一条低置信条目 ⇒ 既不派发也不报「无可译文本」（它不属于候选）
+    only = [str(low["uid"])]
+    assert _select_groups({"entries": [low, high]}, only) == [], "低置信条目 --only 也不得派发"
+
+    # 显式 high 与缺省等价
+    explicit = _row("c" * 16, "n" * 16, 0, "explicit high line")
+    explicit["conf"] = "high"
+    assert len(_select_groups({"entries": [explicit]}, None)) == 1, "显式 high 必须派发"
+
+
+def selftest() -> None:
+    for case in _CASES:
+        try:
+            case()
+        except AssertionError as exc:
+            raise AssertionError(f"{case.__name__}: {exc}") from exc
+        except Exception as exc:  # noqa: BLE001 - 自测需把任何异常转成失败原因
+            raise AssertionError(f"{case.__name__}: {exc!r}") from exc
+
+
+def _main() -> int:
+    try:
+        selftest()
+    except AssertionError as exc:
+        print(f"FAIL {exc}")
+        return 1
+    print(f"PASS translate ({len(_CASES)} cases)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_main())

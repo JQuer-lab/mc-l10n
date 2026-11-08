@@ -1,0 +1,668 @@
+"""命令行入口：七个命令（六个阶段 + `run` 编排），规格 3.6 / 4.9。
+
+**命令面就是这七个，不得新增**：`scan` / `check` / `translate` / `validate` /
+`write` / `verify` / `run`。`check` / `translate` / `validate` / `write` /
+`verify` 允许一个**可选位置参数** `<图名_hash>`（4.9 多图显式指定），
+该位置参数不是开关、不扩命令面。
+
+本批（M6）已接入全部七个命令：六个阶段各自真实执行并打印一行摘要，`run` 按 3.1 / 3.6
+串六阶段（常规路径与 `--only` 重放路径两套判据）。
+
+`write` / `verify` 不传输入路径：输入路径记录在 `manifest.root`（4.6），产物目录
+由 `--work` 或可选位置参数 `<图名_hash>` 按 4.9 自识别。
+
+退出码（`--help` 与 `SKILL.md` 同口径）：
+`0` 成功、`1` 阶段判据不通过、`2` 用法 / 配置错误、`3` 阶段未实现。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import sys
+from typing import List, Sequence
+
+import apply
+import check as check_mod
+import config as config_mod
+import entries as entries_mod
+import glossary
+import registry
+import report
+import scan
+import translate as translate_mod
+import validate as validate_mod
+
+EXIT_OK = 0
+EXIT_GATE_FAILED = 1
+EXIT_USAGE = 2
+EXIT_NOT_IMPLEMENTED = 3
+
+#: 六个阶段名（0.3：实现状态一律登记为阶段名）。
+STAGES = ("scan", "check", "translate", "validate", "write", "verify")
+#: `run` 为六阶段编排，命令面合计七个（3.6）。
+COMMANDS = STAGES + ("run",)
+
+DEFAULT_WORK = "./.mc-l10n"
+
+_STAGE_HELP = {
+    "scan": "只读盘点：建 entries.json / manifest.json / census 与专名候选表",
+    "check": "翻译前覆盖闸门：unsupported 清单、census、registry 自检、按组重建器往返",
+    "translate": "调 API 批量回填 translation（gate != pass 直接拒绝）",
+    "validate": "逐条执行 validate.check，产出 rejects.json",
+    "write": "事务写回（单文件原子）；--dry-run 执行到 apply_one 为止、不落盘",
+    "verify": "验收 + 清单导出，产出 report.md",
+    "run": "串六阶段，任一阶段不过即停止并给出固定修复命令",
+}
+
+_EPILOG = """\
+退出码：
+  0  成功
+  1  阶段判据不通过
+  2  用法 / 配置错误
+  3  阶段未实现（本里程碑占位）
+
+产物根：--work（默认 ./.mc-l10n），可指向产物根或单图目录两种形态（4.9）。
+多图显式指定：check/translate/validate/write/verify 均接受一个可选位置参数
+<图名_hash>，或把 --work 直接指向单图目录；存在多个图目录时不传会报错并列候选。
+"""
+
+
+def _common_parent() -> argparse.ArgumentParser:
+    """通用开关：`--work` / `--mcver` / `--export-unsupported`（3.6 辅助开关）。"""
+    parent = argparse.ArgumentParser(add_help=False)
+    parent.add_argument(
+        "--work",
+        default=DEFAULT_WORK,
+        metavar="DIR",
+        help=f"产物根目录，默认 {DEFAULT_WORK}",
+    )
+    parent.add_argument(
+        "--mcver",
+        default=None,
+        metavar="VER",
+        help="版本串无法判定时人工指定（如 1.21.11 / 26.3），不得写默认格式",
+    )
+    parent.add_argument(
+        "--export-unsupported",
+        action="store_true",
+        help="导出 unsupported 清单，作为补 registry 的输入",
+    )
+    return parent
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """构造七个命令的解析器。"""
+    parser = argparse.ArgumentParser(
+        prog="mc-l10n",
+        description="把 Minecraft 存档 / 数据包 / 资源包 / 光影包中的玩家可见英文就地换成中文。",
+        epilog=_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    common = _common_parent()
+    subparsers = parser.add_subparsers(
+        dest="command",
+        title="命令",
+        metavar="<命令>",
+        required=True,
+    )
+
+    scan = subparsers.add_parser("scan", parents=[common], help=_STAGE_HELP["scan"])
+    scan.add_argument("path", help="待扫描路径（world / datapack / resourcepack / shaderpack）")
+
+    run = subparsers.add_parser("run", parents=[common], help=_STAGE_HELP["run"])
+    run.add_argument("path", help="待处理路径")
+    run.add_argument(
+        "--only",
+        action="append",
+        default=None,
+        metavar="UID",
+        help="重放指定条目（可重复）；仅 run 接受，自动扩展到同 group_id 全部条目",
+    )
+
+    for name in ("check", "translate", "validate", "write", "verify"):
+        stage = subparsers.add_parser(name, parents=[common], help=_STAGE_HELP[name])
+        stage.add_argument(
+            "map_dir",
+            nargs="?",
+            default=None,
+            metavar="图名_hash",
+            help="可选位置参数：多图时显式指定单图目录（4.9）；单图可省略",
+        )
+        if name == "write":
+            stage.add_argument(
+                "--dry-run",
+                action="store_true",
+                help="执行到 apply_one 为止，一个字节不落盘",
+            )
+
+    return parser
+
+
+class CliError(Exception):
+    """产物根 / 图目录解析失败（4.9）⇒ 退出码 2。"""
+
+
+def _is_map_dir(path: pathlib.Path) -> bool:
+    """单图目录判据（4.9 自识别）：同时含 `entries.json` 与 `manifest.json`。"""
+    return (path / "entries.json").is_file() and (path / "manifest.json").is_file()
+
+
+def _resolve_map_dir(work: str, explicit: str | None) -> pathlib.Path:
+    """按 4.9 解析出唯一单图目录：显式位置参数 > `--work` 自身 > 产物根下唯一子目录。"""
+    base = pathlib.Path(work)
+    if explicit is not None:
+        named = pathlib.Path(explicit)
+        for candidate in (named, base / explicit):
+            if _is_map_dir(candidate):
+                return candidate
+        raise CliError(f"找不到单图目录: {explicit}（需含 entries.json 与 manifest.json）")
+    if _is_map_dir(base):
+        return base  # `--work` 直接指向单图目录
+    subs = sorted(
+        item for item in (base.iterdir() if base.is_dir() else []) if item.is_dir() and _is_map_dir(item)
+    )
+    if not subs:
+        raise CliError(f"产物根 {work} 下没有 <图名_hash> 目录，请先跑 scan")
+    if len(subs) > 1:
+        names = " / ".join(item.name for item in subs)
+        raise CliError(f"存在多个图目录，请显式指定其一：{names}")
+    return subs[0]
+
+
+def _root_of(map_dir: pathlib.Path) -> str:
+    """从 `manifest.root` 取回输入路径（4.6：`manifest.root` 只记录调用方传入值）。"""
+    manifest = map_dir / "manifest.json"
+    try:
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CliError(f"manifest.json 无法读取: {exc}") from exc
+    root = payload.get("root")
+    if not isinstance(root, str) or not root:
+        raise CliError("manifest.root 缺失：请重跑 scan")
+    return root
+
+
+def _stage_work(args: argparse.Namespace) -> tuple:
+    """`(输入路径, 产物根)`：`--work` 指向单图目录时取其父目录。"""
+    map_dir = _resolve_map_dir(args.work, getattr(args, "map_dir", None))
+    parent = map_dir.parent
+    return _root_of(map_dir), str(parent if str(parent) else ".")
+
+
+def _run_scan(args: argparse.Namespace) -> int:
+    """`scan` 的真实实现：调 `scan.run`，打印一行摘要。"""
+    try:
+        result = scan.run(args.path, work=args.work, mcver=args.mcver)
+    except scan.ScanError as exc:
+        print(f"scan 失败: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    counts = result["counts"]
+    for message in result["messages"]:
+        print(f"提示: {message}")
+    print(
+        f"scan 完成：条目 {counts['entries']} / todo {counts['todo']}"
+        f" / unsupported {counts['unsupported']} / scan_failed {counts['scan_failed']}"
+        f" → {result['out_dir']}"
+    )
+    if not result["ok"]:
+        return EXIT_GATE_FAILED
+    return EXIT_OK
+
+
+def _run_write(args: argparse.Namespace) -> int:
+    """`write` 的真实实现（含 `--dry-run`）。"""
+    try:
+        root, work = _stage_work(args)
+        result = apply.run(root, work=work, dry_run=bool(args.dry_run))
+    except (CliError, apply.ApplyError) as exc:
+        print(f"write 失败: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    for message in result["messages"]:
+        print(f"提示: {message}")
+    counts = result["counts"]
+    prefix = "[dry-run] " if args.dry_run else ""
+    print(
+        f"{prefix}write 完成：写入 {counts['written']} / ref_mismatch {counts['ref_mismatch']}"
+        f" / capacity_rejected {counts['capacity_rejected']}"
+        f" / file_failed {counts['file_failed']} / 替换 {counts['files_replaced']} 个文件"
+        f" → {result['out_dir']}"
+    )
+    return EXIT_OK if result["ok"] else EXIT_GATE_FAILED
+
+
+def _run_verify(args: argparse.Namespace) -> int:
+    """`verify` 的真实实现（M2 最小版）。"""
+    try:
+        root, work = _stage_work(args)
+        result = report.run(root, work=work)
+    except (CliError, apply.ApplyError) as exc:
+        print(f"verify 失败: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    for message in result["messages"]:
+        print(f"提示: {message}")
+    counts = result["counts"]
+    print(
+        f"verify 完成：已翻 {counts['translated']} / 该翻未翻 {counts['missing']}"
+        f" / 仍英文 {counts['still_english']} / 失败态 {counts['failed']}"
+        f" → {result['out_dir']}"
+    )
+    return EXIT_OK if result["ok"] else EXIT_GATE_FAILED
+
+
+def _run_check(args: argparse.Namespace) -> int:
+    """`check` 的真实实现：七道闸门 + 缺口清单。"""
+    try:
+        root, work = _stage_work(args)
+        result = check_mod.run(root, work=work)
+    except (CliError, check_mod.CheckError, apply.ApplyError) as exc:
+        print(f"check 失败: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    for message in result["messages"]:
+        print(f"提示: {message}")
+    counts = result["counts"]
+    print(
+        f"check 完成：gate={'pass' if result['ok'] else 'blocked'}"
+        f" / 条目 {counts['entries']} / todo {counts['todo']}"
+        f" / 缺口 {len(result['gaps'])} 道 → {result['out_dir']}"
+    )
+    return EXIT_OK if result["ok"] else EXIT_GATE_FAILED
+
+
+def _run_validate(args: argparse.Namespace) -> int:
+    """`validate` 的真实实现：V1–V4 + 整组 / 跨条目扫描。"""
+    try:
+        root, work = _stage_work(args)
+        result = validate_mod.run(root, work=work)
+    except (CliError, validate_mod.ValidateError, apply.ApplyError) as exc:
+        print(f"validate 失败: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    for message in result["messages"]:
+        print(f"提示: {message}")
+    counts = result["counts"]
+    print(
+        f"validate 完成：{counts['entries']} 条 → accepted {counts['accepted']}"
+        f" / rejected {counts['rejected']} / 告警 {counts['warnings']} → {result['out_dir']}"
+    )
+    return EXIT_OK if result["ok"] else EXIT_GATE_FAILED
+
+
+def _run_translate(args: argparse.Namespace) -> int:
+    """`translate` 的真实实现：前置检查 → 切批 → 请求 / 回填 / 落盘。
+
+    `only` 与 `transport` **不挂 CLI**（3.6 / D14：`--only` 只挂 `run`；`transport`
+    仅供测试注入）。缺密钥由 `config.load` 抛 `ConfigError`，按退出码 2 处理。
+    """
+    try:
+        root, work = _stage_work(args)
+        result = translate_mod.run(root, work=work)
+    except (CliError, apply.ApplyError) as exc:
+        print(f"translate 失败: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except translate_mod.TranslateError as exc:
+        print(f"translate 失败: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except config_mod.ConfigError as exc:
+        print(f"translate 失败: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    for message in result["messages"]:
+        print(f"提示: {message}")
+    counts = result["counts"]
+    print(
+        f"translate 完成：组 {counts['groups']} / 请求 {counts['requested_groups']}"
+        f" / 缓存命中 {counts['cache_hit_groups']} / 译文 {counts['translated']}"
+        f" / 失败 {counts['translate_failed']} / 批 {counts['batches']}"
+        f" / 重出 {counts['re_emit']} → {result['out_dir']}"
+    )
+    return EXIT_OK if result["ok"] else EXIT_GATE_FAILED
+
+
+# --------------------------------------------------------------------------
+# `run` 编排（3.1 / 3.6）
+# --------------------------------------------------------------------------
+
+#: 3.6：`--only` 重放**跳过 `scan`**（不重扫、不重建 `entries.json`）。
+REPLAY_SKIP_STAGE = "scan"
+
+
+class _Stop(Exception):
+    """`run` 里某阶段判据不过 ⇒ 停止并给出固定修复命令（不向上抛给 `main`）。"""
+
+    def __init__(self, stage: str, exit_code: int, detail: str) -> None:
+        self.stage = stage
+        self.exit_code = exit_code
+        self.detail = detail
+        super().__init__(detail)
+
+
+def _fmt_counts(counts: dict) -> str:
+    """一行计数摘要；只列本篇报出的键，顺序固定便于比对。"""
+    order = (
+        "entries",
+        "todo",
+        "translated",
+        "accepted",
+        "rejected",
+        "written",
+        "translate_failed",
+        "missing",
+        "still_english",
+        "failed",
+        "unsupported",
+    )
+    parts = [f"{name} {counts[name]}" for name in order if name in counts]
+    return " / ".join(parts) if parts else "（无计数）"
+
+
+def _emit(result: dict) -> None:
+    """把某阶段的 `messages` 全部打印（`run` 串行时每阶段都要可见）。"""
+    for message in result.get("messages") or []:
+        _say(f"  提示: {message}")
+
+
+def _replay_gate(root: str, work: str) -> dict:
+    """3.6 重放分支的 `check` 复验：**只比对，不重跑闸门、不重新冻结**。
+
+    三件事：`manifest.gate == "pass"`、`glossary_hash` / `overrides_hash` /
+    `registry_hash` 逐项与当前值一致。任一不符 ⇒ 终止并提示先跑常规 `check`
+    （不自动重跑：重跑会重新冻结术语表，违背「冻结后改动即终止」）。
+    """
+    out_dir = scan.out_dir_for(root, work)
+    manifest_path = out_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise _Stop(
+            "check",
+            EXIT_USAGE,
+            f"缺少 {manifest_path.name}；重放不跳过 scan 的产物校验，请先跑 scan 与 check",
+        )
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise _Stop("check", EXIT_USAGE, f"manifest.json 无法读取: {exc}") from exc
+
+    if str(manifest.get("gate") or "") != "pass":
+        raise _Stop(
+            "check",
+            EXIT_GATE_FAILED,
+            f"重放复验：manifest.gate={manifest.get('gate')!r}，须先跑常规 check 至 pass",
+        )
+
+    current = {
+        "glossary_hash": glossary.frozen_hash(out_dir / "glossary.tsv"),
+        "overrides_hash": check_mod.overrides_hash(out_dir),
+        "registry_hash": registry.registry_hash(),
+    }
+    drifted = {
+        name: (str(manifest.get(name) or ""), value)
+        for name, value in current.items()
+        if str(manifest.get(name) or "") != value
+    }
+    if drifted:
+        detail = "；".join(
+            f"{name} 记录 {was[:12]}… → 当前 {now[:12]}…"
+            for name, (was, now) in sorted(drifted.items())
+        )
+        raise _Stop(
+            "check",
+            EXIT_GATE_FAILED,
+            f"重放复验：三哈希已变（{detail}）；请先跑常规 check 重新冻结，再重放",
+        )
+    return {"gate": "pass", "hashes": current, "empty_input": bool(manifest.get("empty_input"))}
+
+
+def _stage_scan(root: str, work: str, mcver: str | None) -> dict:
+    result = scan.run(root, work=work, mcver=mcver)
+    _say(
+        f"scan 完成：条目 {result['counts']['entries']} / todo {result['counts']['todo']}"
+        f" / unsupported {result['counts']['unsupported']}"
+        f" / scan_failed {result['counts']['scan_failed']} → {result['out_dir']}"
+    )
+    _emit(result)
+    return result
+
+
+def _stage_check(root: str, work: str) -> dict:
+    result = check_mod.run(root, work=work)
+    _say(
+        f"check 完成：gate={'pass' if result['ok'] else 'blocked'}"
+        f" / 条目 {result['counts']['entries']} / todo {result['counts']['todo']}"
+        f" / 缺口 {len(result['gaps'])} 道 → {result['out_dir']}"
+    )
+    _emit(result)
+    if not result["ok"]:
+        detail = "；".join(
+            f"第 {bucket['no']} 道·{bucket['title']}"
+            for bucket in result["gaps"]
+        )
+        raise _Stop("check", EXIT_GATE_FAILED, f"闸门未过（{detail or '见 report.md'}）")
+    return result
+
+
+def _stage_translate(root: str, work: str, only: Sequence[str] | None, gate_checked: bool) -> dict:
+    result = translate_mod.run(
+        root, work=work, only=only, gate_checked=gate_checked
+    )
+    counts = result["counts"]
+    _say(
+        f"translate 完成：组 {counts['groups']} / 待发组 {counts['requested_groups']}"
+        f" / 批 {counts['batches']}（另加冒烟 1 次）"
+        f" / 缓存命中 {counts['cache_hit_groups']} / 译文 {counts['translated']}"
+        f" / 失败 {counts['translate_failed']} / 重出 {counts['re_emit']}"
+    )
+    _emit(result)
+    # 7.4：批次失败只落状态、不中止整轮 —— `run` 也照此，把失败留给 `verify` 判。
+    return result
+
+
+def _stage_validate(root: str, work: str) -> dict:
+    result = validate_mod.run(root, work=work)
+    counts = result["counts"]
+    _say(
+        f"validate 完成：{counts['entries']} 条 → accepted {counts['accepted']}"
+        f" / rejected {counts['rejected']} / 告警 {counts['warnings']}"
+    )
+    _emit(result)
+    return result
+
+
+def _stage_write(root: str, work: str) -> dict:
+    result = apply.run(root, work=work)
+    counts = result["counts"]
+    _say(
+        f"write 完成：写入 {counts['written']} / ref_mismatch {counts['ref_mismatch']}"
+        f" / capacity_rejected {counts['capacity_rejected']}"
+        f" / file_failed {counts['file_failed']} / 替换 {counts['files_replaced']} 个文件"
+    )
+    _emit(result)
+    return result
+
+
+def _stage_verify(
+    root: str,
+    work: str,
+    replay: dict | None,
+    export_unsupported: bool,
+) -> dict:
+    result = report.run(
+        root, work=work, replay=replay, export_unsupported=export_unsupported
+    )
+    counts = result["counts"]
+    _say(
+        f"verify 完成：已翻 {counts['translated']} / 该翻未翻 {counts['missing']}"
+        f" / 仍英文 {counts['still_english']} / 失败态 {counts['failed']}"
+        f" → {result['out_dir']}"
+    )
+    _emit(result)
+    return result
+
+
+def _err(text: str) -> None:
+    """错误/停止信息统一走 stderr，并**先 flush**。
+
+    不 flush 会出现「停止原因」排在「run 开始」之前 —— stdout 带缓冲、stderr 不带，
+    重定向到同一文件时顺序会颠倒，读日志的人会以为流程没开始就停了。
+    """
+    print(text, file=sys.stderr, flush=True)
+
+
+def _say(text: str) -> None:
+    """`run` 编排的进度行：同样 flush，与 `_err` 保证同文件重定向时顺序正确。"""
+    print(text, flush=True)
+
+
+def _run_pipeline(args: argparse.Namespace) -> int:
+    """`run <路径>`：串六阶段，任一不过即停并给出固定修复命令（3.1 / 3.6）。"""
+    root = args.path
+    work = args.work
+    only = list(args.only) if getattr(args, "only", None) else None
+
+    replay: dict | None = None
+    _say(f"run 开始：{root}（产物根 {work}）")
+
+    if only:
+        # 3.6 重放：跳过 scan、check 只复验、按起始阶段截取流水线后缀。
+        out_dir = scan.out_dir_for(root, work)
+        entries_path = out_dir / "entries.json"
+        if not entries_path.is_file():
+            _err(
+                f"run 失败：--only 重放不跳过 scan 的产物校验，缺少 {entries_path}"
+                f"；请先跑 scan 与 check",
+            )
+            return EXIT_USAGE
+        try:
+            payload = entries_mod.load(entries_path)
+            replay = entries_mod.prepare_replay(payload, only)
+            entries_mod.save(entries_path, payload)
+            dropped = entries_mod.drop_rejects(out_dir / "rejects.json", replay["expanded"])
+        except entries_mod.EntriesError as exc:
+            _err(f"run 失败：{exc}")
+            return EXIT_USAGE
+        _say(
+            f"run 重放：uid {len(replay['uids'])} 个 → 扩展到 {len(replay['expanded'])} 条"
+            f" / 组 {replay['groups']} 个 / 起始阶段 {replay['start']}"
+            + (f" / 移除 rejects 旧记录 {dropped} 行" if dropped else "")
+        )
+        try:
+            _replay_gate(root, work)
+        except _Stop as stop:
+            _err(f"run 在 {stop.stage} 停止：{stop.detail}")
+            return stop.exit_code
+        _say("check 复验：gate=pass，三哈希未变（不重跑闸门、不重新冻结术语表）")
+        stages = (
+            ("translate", "validate", "write", "verify")
+            if replay["start"] == "translate"
+            else ("write", "verify")
+        )
+        if replay["start"] == "write":
+            _say("起始阶段为 write（syntax_bad）：跳过 translate，不重调 API（3.6）")
+    else:
+        stages = STAGES
+        try:
+            _stage_scan(root, work, args.mcver)
+        except (scan.ScanError, config_mod.ConfigError) as exc:
+            _err(f"run 在 scan 停止：{exc}")
+            return EXIT_USAGE
+
+    results: dict = {}
+    for name in stages:
+        if name == "scan":
+            continue  # 常规路径已在上面跑过
+        try:
+            if name == "check":
+                results[name] = _stage_check(root, work)
+            elif name == "translate":
+                results[name] = _stage_translate(root, work, only, gate_checked=bool(only))
+            elif name == "validate":
+                results[name] = _stage_validate(root, work)
+            elif name == "write":
+                results[name] = _stage_write(root, work)
+            elif name == "verify":
+                results[name] = _stage_verify(
+                    root, work, replay, bool(args.export_unsupported)
+                )
+        except _Stop as stop:
+            _err(f"run 在 {stop.stage} 停止：{stop.detail}")
+            _print_fix(stop.stage, root, work, replay)
+            return stop.exit_code
+        except config_mod.ConfigError as exc:
+            _err(f"run 在 {name} 停止：{exc}")
+            return EXIT_USAGE
+        except (
+            check_mod.CheckError,
+            translate_mod.TranslateError,
+            validate_mod.ValidateError,
+            apply.ApplyError,
+            scan.ScanError,
+            entries_mod.EntriesError,
+        ) as exc:
+            _err(f"run 在 {name} 停止：{exc}")
+            return EXIT_USAGE
+
+    # `verify` 是唯一验收口径（6.6 首句）：成否由它的 `ok` 给出，`run` 不自行改判、
+    # 也不看 `stats.json` 计数（那只是它的输入之一）。
+    ok = bool((results.get("verify") or {}).get("ok"))
+    if ok:
+        _say(f"run 完成：{'重放集合' if replay else '全量'}达标（verify 判据通过）")
+        return EXIT_OK
+    _err(
+        f"run 未达标：{'重放集合' if replay else '全量'}存在失败态或该翻未翻，"
+        "判据见 report.md 的达标状态段",
+    )
+    _print_fix("verify", root, work, replay)
+    return EXIT_GATE_FAILED
+
+
+def _print_fix(stage: str, root: str, work: str, replay: dict | None) -> None:
+    """每个停止点给一条**可直接粘贴**的固定命令（3.4 末句 / 6.6）。"""
+    base = f"python cli.py run {root} --work {work}"
+    if stage == "verify":
+        fix = (
+            f"按 report.md「未完成组（供 --only）」抄 uid 后重放：{base} --only <uid>"
+            if not replay
+            else f"{base} --only {' '.join(str(u) for u in replay.get('uids') or [])}"
+        )
+    elif stage == "check":
+        fix = f"{base}（闸门缺口修完后重跑；缺口清单见 report.md「闸门缺口清单」）"
+    elif stage in ("translate", "validate", "write"):
+        fix = f"按 report.md「未完成组（供 --only）」抄 uid 后重放：{base} --only <uid>"
+    else:
+        fix = base
+    _err(f"修复命令：{fix}")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """解析参数并分发。"""
+    raw: List[str] = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser()
+    if not raw:
+        parser.print_usage(sys.stderr)
+        print(
+            "缺少子命令；合法命令: " + " / ".join(COMMANDS),
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    args = parser.parse_args(raw)
+    if args.command not in COMMANDS:
+        parser.print_usage(sys.stderr)
+        return EXIT_USAGE
+    if args.command == "scan":
+        return _run_scan(args)
+    if args.command == "check":
+        return _run_check(args)
+    if args.command == "translate":
+        return _run_translate(args)
+    if args.command == "validate":
+        return _run_validate(args)
+    if args.command == "write":
+        return _run_write(args)
+    if args.command == "verify":
+        return _run_verify(args)
+    if args.command == "run":
+        return _run_pipeline(args)
+    print(f"阶段 {args.command} 在后续里程碑实现")
+    return EXIT_NOT_IMPLEMENTED
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,987 @@
+"""`scan` 阶段：只读盘点，产出 `entries.json` / `manifest.json` / `stats.json` / 候选表。
+
+规格落点：6.1（扫描流程与扫描期落盘）、4.1 / 4.6 / 4.9（产物与产物根）、2.1（版本
+判定链）、5.4 ②（census）、A.8（词库档位）、8.6（重扫搬运与 `.mcl10n.tmp` 检测）。
+
+职责边界：
+
+* 本阶段**一个字节都不改 `root` 下的文件**（2.2）：`pack.mcmeta` / `level.dat` /
+  `.mca` / `.mcfunction` 全部只读。
+* `detect` 负责「找文本 + 定身份」，`classify` 负责「该不该翻」，本模块只做**编排 +
+  产物落盘**，不另写任何一条判定（I8）。
+* 重扫搬运用 `entries.carry()`（D17/D19）：旧侧稳定键只取自旧 `stable_keys`，不重算。
+* 空输入（5.5）：`todo == 0` 时仍写全部产物，不提前退出、不报错。
+
+`pack` 三类（datapack / resourcepack / shaderpack）**没有游戏版本串**：`pack.mcmeta`
+给的是包格式号，经 `snapshot.parse_pack_format()` 只产 `mc_band`，**不得据以反推
+游戏版本串或跳档取词库**（A.8）。因此这三类的 `snapshot_tier` 恒为 `null`，除非调用方
+用 `--mcver` 显式给出档位；档位为空时 D30 的原版闸门（`scope:vanilla`）不生效，
+消息里如实上报，不猜档。
+
+自测：`python scripts/scan.py`，全过打印 `PASS scan` 并以 0 退出。
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import os
+import pathlib
+import sys
+from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
+
+import classify
+import config
+import detect
+import entries
+import glossary
+import nbt
+import registry
+import snapshot
+import sources
+import stats as stats_mod
+
+#: 产物根默认值（3.5 / 4.9）。
+DEFAULT_WORK = "./.mc-l10n"
+
+#: 4.6 `manifest.json` 的固定取值。
+MANIFEST_SCHEMA = 1
+STAGE_SCANNED = "scanned"
+GATE_UNSET = "unset"
+
+#: 8.6 #5：残留临时文件后缀（与 `sources.TMP_SUFFIX` 同一来源，I8）。
+TMP_SUFFIX = sources.TMP_SUFFIX
+
+#: 4.6 `version_source` 的可选值（判定链的出处标记）。
+SRC_LEVEL_DAT = "level.dat:Data.Version.Name"
+SRC_MCVER = "--mcver"
+SRC_MIN_FORMAT = "pack.mcmeta:min_format"
+SRC_MAX_FORMAT = "pack.mcmeta:max_format"
+SRC_PACK_FORMAT = "pack.mcmeta:pack_format"
+SRC_SUPPORTED = "pack.mcmeta:supported_formats"
+
+#: 不参与 `detect` 的文件种类：语言键与 JSON 载体属 packs 批次（本批不实现）。
+_NON_TEXT_KINDS = ("json", "lang", "mcmeta", "other")
+
+#: `why` → 4.6 `manifest.protect` 的规则名（只列保护类，筛除类不计）。
+_WHY_TO_RULE = {
+    "protect:border": "border",
+    "protect:ident": "ident",
+    "shape": "keep_shape",
+    "scope:level-dat": "scope_exempt:level.dat",
+}
+
+#: 有重建器的载体（5.1 `rebuilder` 非空）—— `registry` 是唯一来源（I8）。
+_REBUILDABLE_CARRIERS: frozenset = frozenset(
+    name for name, carrier in registry.CARRIERS.items() if carrier["rebuilder"]
+)
+
+#: 载体表之外的 `loc.type`，各自有独立重建器（8.1）：语言文件 → `packs.py`，
+#: 数据包 JSON 字符串 → `apply.plan_json`。`CARRIERS` 是 A.1 的六类存放形态，
+#: 不含这两档，故在此单列 —— 但重建器仍各只有一份实现，不属第二份判据（I8）。
+_PACK_LOC_TYPES: frozenset = frozenset({"lang_key", "json_string"})
+
+
+class ScanError(Exception):
+    """前置条件不满足（路径 / 类型 / 版本判不出）⇒ CLI 退出码 2。"""
+
+
+# --------------------------------------------------------------------------
+# 产物目录（3.5 / 4.9）
+# --------------------------------------------------------------------------
+
+
+def out_dir_for(root: str, work: str = DEFAULT_WORK) -> pathlib.Path:
+    """`<work>/<图名>_<hash8>`；`hash8` 用**传入的 root 串**（I12，不用绝对路径）。"""
+    name = pathlib.Path(root).resolve().name or pathlib.Path(root).name or "map"
+    digest = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:8]
+    return pathlib.Path(work) / f"{name}_{digest}"
+
+
+# --------------------------------------------------------------------------
+# 版本判定（2.1 三级链）
+# --------------------------------------------------------------------------
+
+
+def _canonical_version(text: str) -> str:
+    """归一化版本串：`26.3.0` ⇒ `26.3`，`1.21.11` 保持。"""
+    major, minor, patch = snapshot.parse_version(text)
+    return f"{major}.{minor}" if patch == 0 else f"{major}.{minor}.{patch}"
+
+
+def _as_pair(value: object) -> Tuple[int, int] | None:
+    """把包格式号取成 `(major, minor)`；`97.1` / `121` / `[121, 0]` 均支持。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return (int(value), 0)
+    if isinstance(value, float):
+        text = repr(float(value))
+        major_text, _, minor_text = text.partition(".")
+        try:
+            return (int(major_text), int(minor_text or 0))
+        except ValueError:
+            return None
+    if isinstance(value, (list, tuple)):
+        items = list(value)
+        if len(items) == 2 and all(
+            isinstance(item, int) and not isinstance(item, bool) for item in items
+        ):
+            return (int(items[0]), int(items[1]))
+        if items:
+            return _as_pair(items[0])
+        return None
+    if isinstance(value, Mapping):
+        for key in ("min_inclusive", "min_format", "min"):
+            if key in value:
+                return _as_pair(value[key])
+        return None
+    return None
+
+
+def _lower_bound(value: object) -> Tuple[int, int] | None:
+    """`supported_formats` 的**下界**（2.1：不得取上界）。"""
+    if isinstance(value, (list, tuple)):
+        items = list(value)
+        return _as_pair(items[0]) if items else None
+    if isinstance(value, Mapping):
+        for key in ("min_inclusive", "min_format", "min"):
+            if key in value:
+                return _as_pair(value[key])
+        return None
+    return _as_pair(value)
+
+
+def _pack_format_of(document: object) -> Tuple[Tuple[int, int], str] | None:
+    """按 2.1 的优先级从 `pack.mcmeta` 取 `((major, minor), version_source)`。"""
+    if not isinstance(document, Mapping):
+        return None
+    pack = document.get("pack")
+    if not isinstance(pack, Mapping):
+        return None
+    for key, source_name, reader in (
+        ("min_format", SRC_MIN_FORMAT, _as_pair),
+        ("max_format", SRC_MAX_FORMAT, _as_pair),
+        ("pack_format", SRC_PACK_FORMAT, _as_pair),
+        ("supported_formats", SRC_SUPPORTED, _lower_bound),
+    ):
+        if key not in pack:
+            continue
+        pair = reader(pack[key])
+        if pair is not None:
+            return pair, source_name
+    return None
+
+
+def _read_level_dat(source_list: Sequence[sources.Source]) -> nbt.Node | None:
+    """取该输入里的 `level.dat` 树；没有或解析失败返回 `None`。"""
+    for source in source_list:
+        if source.file_kind != "level_dat":
+            continue
+        try:
+            raw = source.read_bytes()
+            data = gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
+            return nbt.parse(data)
+        except (OSError, EOFError, sources.SourcesError, nbt.NbtError):
+            return None
+    return None
+
+
+def _world_version(node: nbt.Node | None) -> Tuple[str, int | None] | None:
+    """`(Data.Version.Name 归一化串, Data.DataVersion 或 None)`；取不到返回 `None`。"""
+    if node is None:
+        return None
+    try:
+        name_tag = nbt.get_path(node, "Data.Version.Name")
+    except nbt.NbtError:
+        return None
+    if name_tag.type_id != nbt.TAG_STRING:
+        return None
+    try:
+        version = _canonical_version(str(name_tag.value))
+    except snapshot.VersionError:
+        return None
+    data_version: int | None = None
+    try:
+        sentinel = nbt.get_path(node, "Data.DataVersion")
+        if sentinel.type_id == nbt.TAG_INT:
+            data_version = int(sentinel.value)
+    except nbt.NbtError:
+        data_version = None
+    return version, data_version
+
+
+def _pack_mcmeta(source_list: Sequence[sources.Source]) -> sources.Source | None:
+    """最外层的 `pack.mcmeta`（zip 内条目按条目内路径深度排序取最浅的一条）。"""
+    candidates = [source for source in source_list if source.file_kind == "mcmeta"]
+    if not candidates:
+        return None
+    candidates.sort(
+        key=lambda source: (
+            len(source.rel.split("::")[-1].split("/")),
+            source.rel,
+        )
+    )
+    return candidates[0]
+
+
+def _resolve_version(
+    kind: str, root: str, source_list: Sequence[sources.Source], mcver: str | None
+) -> dict:
+    """2.1 判定链；判不出且未给 `--mcver` ⇒ `ScanError`（不得静默套默认值）。"""
+    normalized_mcver: str | None = None
+    if mcver is not None:
+        try:
+            normalized_mcver = _canonical_version(mcver)
+        except snapshot.VersionError as exc:
+            raise ScanError(f"--mcver 无法解析: {exc}") from exc
+
+    if normalized_mcver is not None:
+        # `--mcver` 为人工强制覆盖，优先于文件内证据（3.6 辅助开关的本意）
+        return {
+            "mc_version": normalized_mcver,
+            "mc_band": snapshot.band_for(normalized_mcver),
+            "version_source": SRC_MCVER,
+            "data_version": None,
+        }
+
+    if kind == "world":
+        node = _read_level_dat(source_list)
+        found = _world_version(node)
+        if found is None:
+            raise ScanError(
+                f"无法从 {pathlib.Path(root).name}/level.dat 的 Data.Version.Name 判定版本；"
+                "请显式传 --mcver <游戏版本串>（如 26.3）"
+            )
+        version, data_version = found
+        return {
+            "mc_version": version,
+            "mc_band": snapshot.band_for(version),
+            "version_source": SRC_LEVEL_DAT,
+            "data_version": data_version,
+        }
+
+    meta = _pack_mcmeta(source_list)
+    if meta is not None:
+        try:
+            document = json.loads(meta.read_bytes().decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError, sources.SourcesError):
+            document = None
+        parsed = _pack_format_of(document)
+        if parsed is not None:
+            (major, minor), source_name = parsed
+            return {
+                "mc_version": None,
+                "mc_band": snapshot.parse_pack_format(major, minor, kind),
+                "version_source": source_name,
+                "data_version": None,
+            }
+    raise ScanError(
+        f"无法从 {pathlib.Path(root).name} 的 pack.mcmeta 判定包格式号；"
+        "请显式传 --mcver <游戏版本串>（如 26.3）"
+    )
+
+
+def _tier_for(mc_version: str | None) -> str | None:
+    """A.8 词库档位：精确档优先，否则不高于目标的最近档；判不出返回 `None`。"""
+    if not mc_version:
+        return None
+    try:
+        probe = snapshot.load()  # 只为定位 data/snap（A.8 的唯一数据来源）
+    except (snapshot.SnapshotError, OSError):
+        return None
+    if probe.path is None:
+        return None
+    try:
+        index = json.loads((probe.path.parent / "index.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    versions = index.get("versions") if isinstance(index, Mapping) else None
+    if not isinstance(versions, Mapping) or not versions:
+        return None
+    try:
+        return snapshot.pick_tier(mc_version, versions)
+    except (snapshot.TierError, snapshot.VersionError):
+        return None
+
+
+# --------------------------------------------------------------------------
+# 探测 + 分类
+# --------------------------------------------------------------------------
+
+
+def _snapshot_for(tier: str | None) -> object | None:
+    """按词库档位取官方快照；档位未知或数据缺失 ⇒ `None`（D30 闸门不生效，不猜档）。
+
+    A.8：包类（数据包 / 资源包 / 光影包）**没有游戏版本串**，包格式号只产 `mc_band`，
+    不得据以反推版本串或跳档取词库 ⇒ 这三类的 `snapshot_tier` 为 `null`，除非调用方
+    用 `--mcver` 显式给出档位。档位为空时原版闸门**不生效**，且必须如实上报。
+    """
+    if not tier:
+        return None
+    try:
+        return snapshot.load(str(tier))
+    except (snapshot.SnapshotError, OSError):
+        return None
+
+
+def _scan_sources(
+    source_list: Iterable[sources.Source], mc_band: str
+) -> Tuple[dict, Dict[str, int], List[dict], List[dict], List[str]]:
+    """逐文件 `detect`；返回 `(payload, census, scan_failures, version_exempt, coupled)`。
+
+    `coupled`（P1-D）是全图「被选择器按名引用的实体名」并集，供 `classify` 判
+    `kept / coupled`。跨文件的并集是必须的：引用可能在 `.mcfunction` 里，而被引用的
+    `CustomName` 在同图某个 `.mca` 的实体 NBT 里。
+    """
+    payload = entries.new_payload()
+    census: Dict[str, int] = {}
+    scan_failures: List[dict] = []
+    version_exempt: List[dict] = []
+    coupled: set = set()
+
+    for source in source_list:
+        if source.file_kind in _NON_TEXT_KINDS and not (
+            detect.is_lang_source(source) or detect.is_data_json_source(source)
+        ):
+            continue  # mcmeta / 非语言非数据包 json / other 不产出条目（语言文件与
+            # 数据包 JSON 除外，M5 的两个新载体：`lang_key` / `json_string`）
+        try:
+            result = detect.detect_file(source, mc_band)
+        except (sources.SourcesError, nbt.NbtError, OSError, detect.DetectError) as exc:
+            # 兜底：`detect` 内部已按 6.1 记账，走到这里说明有意料外的读取失败
+            scan_failures.append(
+                {
+                    "source_file": source.rel,
+                    "chunk_index": None,
+                    "reason": f"{detect.SCAN_PARSE}: {exc}",
+                }
+            )
+            continue
+        for entry in result["entries"]:
+            payload["entries"].append(entry)
+        payload["stable_keys"].update(result["stable_keys"])
+        for word, count in result["census"].items():
+            census[word] = census.get(word, 0) + int(count)
+        scan_failures.extend(result["scan_failures"])
+        for chunk in result["skipped_compression"]:
+            version_exempt.append({**chunk, "reason": "region:compression"})
+        coupled.update(result.get("coupled_names") or [])
+    return payload, census, scan_failures, version_exempt, sorted(coupled)
+
+
+def _classify_all(
+    payload: dict,
+    overrides: Mapping[str, dict],
+    vanilla: object | None = None,
+    coupled_names: Sequence[str] = (),
+) -> None:
+    """对 `status == "todo"` 的条目调 `classify`；终态条目一律不改写（6.1）。
+
+    `vanilla` 是官方词库（`snapshot.Snapshot`）；给定则对资源包语言键执行 D30 原版闸门。
+    `coupled_names`（P1-D）是全图被选择器按名引用的实体名集合，交给 `classify` 判
+    `kept / coupled`。
+    """
+    stable_keys = payload["stable_keys"]
+    names = set(coupled_names)
+    for entry in payload["entries"]:
+        if entry.get("status") != "todo":
+            continue
+        key_str = str(stable_keys.get(str(entry["uid"])) or "")
+        context = {
+            "overrides": overrides,
+            "stable_key": key_str or None,
+            "vanilla": vanilla,
+            "coupled_names": names,
+        }
+        if entry.get("why") == "face:empty-slot":
+            status, why = classify.classify_face_empty_slot(entry, context)
+        else:
+            status, why = classify.classify(entry, context)
+        entry["status"] = status
+        entry["why"] = why
+
+
+def _apply_group_collisions(payload: dict, scan_failures: List[dict]) -> int:
+    """D20：撞组条目置 `unsupported`，每条冲突记一条 `scan_failures`。"""
+    collisions = entries.check_group_collision(payload["entries"])
+    if not collisions:
+        return 0
+    by_group: Dict[str, List[dict]] = {}
+    for entry in payload["entries"]:
+        by_group.setdefault(str(entry["group_id"]), []).append(entry)
+    for collision in collisions:
+        group_id = str(collision["group_id"])
+        members = by_group.get(group_id, [])
+        for entry in members:
+            entry["status"] = "unsupported"
+            entry["why"] = None
+            entry["translation"] = None  # 该组不可写，不留与 unsupported 矛盾的已翻态
+        scan_failures.append(
+            {
+                "source_file": str(members[0]["source_file"]) if members else "",
+                "chunk_index": None,
+                "reason": f"{detect.SCAN_PARSE}: group collision {group_id}",
+            }
+        )
+    return len(collisions)
+
+
+def _counts_of(payload: Mapping[str, object]) -> Dict[str, int]:
+    """按状态统计（4.6 `counts` 与 CLI 摘要共用）。"""
+    tally: Dict[str, int] = {
+        "entries": 0,
+        "todo": 0,
+        "unsupported": 0,
+        "kept": 0,
+        "skipped": 0,
+        "translated": 0,
+    }
+    for entry in payload["entries"]:  # type: ignore[index]
+        tally["entries"] += 1
+        status = str(entry.get("status") or "")
+        tally[status] = tally.get(status, 0) + 1
+    return tally
+
+
+def _protect_rules(payload: Mapping[str, object]) -> List[str]:
+    """4.6 `manifest.protect`：本次实际生效的保护规则名（字典序、去重）。"""
+    used = set()
+    for entry in payload["entries"]:  # type: ignore[index]
+        code = entry.get("why")
+        if not isinstance(code, str):
+            continue
+        if code.startswith("exempt:"):
+            used.add(code.split(":", 1)[1])
+        elif code in _WHY_TO_RULE:
+            used.add(_WHY_TO_RULE[code])
+    return sorted(used)
+
+
+def _registry_coverage(payload: Mapping[str, object]) -> dict:
+    """4.6 `registry_coverage`：被 `registry` 认领（载体有重建器）的条目数 + 缺口清单。"""
+    covered = 0
+    missing = set()
+    for entry in payload["entries"]:  # type: ignore[index]
+        loc = entry.get("loc")
+        if isinstance(loc, Mapping) and (
+            str(loc.get("carrier") or "") in _REBUILDABLE_CARRIERS
+            or str(loc.get("type") or "") in _PACK_LOC_TYPES  # 语言文件走 packs.py、
+            # 数据包 JSON 走 apply.plan_json —— 两者的重建器都不在 CARRIERS 里
+        ):
+            covered += 1
+            continue
+        text = str(entry.get("original") or "").strip().lstrip("/")
+        missing.add(text.split()[0].lower() if text else "<unknown>")
+    return {"registered": covered, "missing": sorted(missing)}
+
+
+def _find_tmp_files(root: str) -> List[str]:
+    """8.6 #5：列出 `root` 下残留的 `*.mcl10n.tmp`（只上报，不删除）。"""
+    base = pathlib.Path(root)
+    if not base.is_dir():
+        return []
+    found: List[str] = []
+    for path in sorted(base.rglob(f"*{TMP_SUFFIX}")):
+        if path.is_file():
+            found.append(path.relative_to(base).as_posix())
+    return found
+
+
+# --------------------------------------------------------------------------
+# 落盘
+# --------------------------------------------------------------------------
+
+
+def _write_json(path: pathlib.Path, payload: object) -> None:
+    """UTF-8 无 BOM、`ensure_ascii=False`、缩进 2、末尾换行（8.1 同口径）。"""
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _carry_previous(out_dir: pathlib.Path, payload: dict, messages: List[str]) -> dict:
+    """8.6 重扫搬运：旧 `entries.json` 存在则按 D17/D19 搬运译文与人工决定。"""
+    path = out_dir / "entries.json"
+    if not path.is_file():
+        return {"carried_translation": 0, "carried_manual": 0, "missed": 0}
+    try:
+        previous = entries.load(path)
+    except (entries.EntriesError, entries.SchemaError) as exc:
+        messages.append(f"旧 entries.json 无法读取，本次不搬运（{exc}）")
+        return {"carried_translation": 0, "carried_manual": 0, "missed": 0}
+    carried = entries.carry(previous, payload)
+    if carried["carried_translation"] or carried["carried_manual"]:
+        messages.append(
+            f"重扫搬运：译文 {carried['carried_translation']} 条、"
+            f"人工决定 {carried['carried_manual']} 条"
+        )
+    return carried
+
+
+def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
+    """执行 `scan`；返回 `{"ok", "out_dir", "counts", "messages"}`。"""
+    messages: List[str] = []
+    # 不调模型的阶段：缺 `DASHSCOPE_API_KEY` 不得阻塞（本批变更 0）
+    try:
+        config.load(require_key=False)
+    except config.ConfigError as exc:
+        raise ScanError(f"默认配置不可用: {exc}") from exc
+
+    try:
+        detail = sources.detect_kind_detail(root)
+        kind = str(detail["kind"])
+        source_list = list(sources.iter_sources(root))
+    except sources.SourcesError as exc:
+        raise ScanError(str(exc)) from exc
+
+    version = _resolve_version(kind, root, source_list, mcver)
+    mc_band = str(version["mc_band"])
+    tier = _tier_for(version["mc_version"])
+    vanilla = _snapshot_for(tier)
+    if kind != "world" and version["mc_version"] is None:
+        messages.append(
+            f"{kind} 无游戏版本串：mc_band 由包格式号判定，snapshot_tier=null、"
+            "D30 原版闸门不生效（A.8 不得反推版本串；需要它请用 --mcver 指定档位）"
+        )
+    elif tier is None:
+        messages.append("词库档位判不出：check 将 blocked，可用 --mcver 或补 data/snap")
+    elif version["mc_version"] and tier != version["mc_version"]:
+        messages.append(f"词库档位取不到精确档，退到 {tier}（A.8，report 须标注）")
+    if tier is not None and vanilla is None:
+        messages.append(f"词库档位 {tier} 取不到快照：D30 原版闸门不生效（检查 data/snap）")
+
+    payload, census, scan_failures, version_exempt, coupled = _scan_sources(
+        source_list, mc_band
+    )
+
+    out_dir = out_dir_for(root, work)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    overrides = classify.load_overrides(out_dir / "overrides.tsv")
+    _classify_all(payload, overrides, vanilla, coupled)
+    carried = _carry_previous(out_dir, payload, messages)
+    collisions = _apply_group_collisions(payload, scan_failures)
+
+    for name in _find_tmp_files(root):
+        messages.append(f"发现残留临时文件 {name}：不作为输入、本次不清理（8.6 #5）")
+    for item in version_exempt:
+        messages.append(
+            f"chunk 压缩类型不支持，原样保留：{item['source_file']} #{item['chunk_index']}"
+        )
+
+    entries.save(out_dir / "entries.json", payload)
+    glossary.write_candidates(
+        out_dir / "glossary.candidates.tsv", glossary.candidates(payload["entries"])
+    )
+
+    counts = _counts_of(payload)
+    protect = _protect_rules(payload)
+    coverage = _registry_coverage(payload)
+
+    manifest = {
+        "schema": MANIFEST_SCHEMA,
+        "root": root,
+        "kind": kind,
+        "mc_version": version["mc_version"],
+        "mc_band": mc_band,
+        "version_source": version["version_source"],
+        "data_version": version["data_version"],
+        "stage": STAGE_SCANNED,
+        "counts": {name: counts.get(name, 0) for name in ("entries", "todo", "unsupported")},
+        "census": dict(sorted(census.items())),
+        "protect": protect,
+        "registry_coverage": coverage,
+        "scan_failures": scan_failures,
+        "gate": GATE_UNSET,
+        "snapshot_tier": tier,
+        # 8.2 / 5.4 的「本次未改写清单」：4.6 的 scanned 形态没有这个键，
+        # 但 report.md 必须能列出它，故在此落一份（见报告 ⑦ 的偏差说明）
+        "version_exempt": version_exempt,
+    }
+    _write_json(out_dir / "manifest.json", manifest)
+
+    counter = stats_mod.Stats()
+    counter.set("scan", "entries", counts["entries"])
+    counter.set("scan", "todo", counts["todo"])
+    counter.set("scan", "unsupported", counts["unsupported"])
+    counter.set("scan", "protected_skipped", counts["skipped"])
+    counter.set("scan", "version_exempt", len(version_exempt))
+    counter.set("scan", "scan_failed", len(scan_failures))
+    stats_payload = counter.to_dict()
+    # D19 搬运记账：4.7 的 14 个口径键没有这三项，按「阶段内附加计数」追加
+    for key, value in carried.items():
+        if value:
+            stats_payload["scan"][key] = value
+    _write_json(out_dir / "stats.json", stats_payload)
+
+    if collisions:
+        messages.append(f"组键撞车 {collisions} 组：该组条目已置 unsupported（D20）")
+    if counts["entries"] == 0:
+        messages.append("空输入：本次无可译文本，产物照常写出（5.5）")
+
+    return {
+        "ok": True,
+        "out_dir": str(out_dir),
+        "counts": {
+            **counts,
+            "scan_failed": len(scan_failures),
+            "version_exempt": len(version_exempt),
+            "carried_translation": int(carried["carried_translation"]),
+        },
+        "messages": messages,
+    }
+
+
+# --------------------------------------------------------------------------
+# 自测
+# --------------------------------------------------------------------------
+
+_CASES: List = []
+
+
+def _fixtures():
+    """惰性导入 `fixtures.py`（自测专用，**生产路径永不调用**）。
+
+    测试不在 skill 里（项目约定：skill 只放本体、测试放工作区），所以路径不能靠
+    `<skill>/tests` 推断 —— skill 也不该去猜开发者的测试放在哪。只认一个环境变量：
+
+        MC_L10N_TESTS=<工作区>/mc-l10n-tests
+
+    没设就抛一句明确的话。这条分支只在跑自测时才走得到，不影响任何生产行为。
+    """
+    global _FIXTURES
+    if _FIXTURES is None:
+        raw = os.environ.get("MC_L10N_TESTS")
+        if not raw:
+            raise RuntimeError(
+                "跑自测需要先设 MC_L10N_TESTS=<测试目录>（里面要有 fixtures.py）。"
+                "生产路径不需要它；这只是开发期跑自测用的。"
+            )
+        tests_dir = pathlib.Path(raw).expanduser()
+        if not (tests_dir / "fixtures.py").is_file():
+            raise RuntimeError(f"MC_L10N_TESTS={tests_dir} 下没有 fixtures.py")
+        if str(tests_dir) not in sys.path:
+            sys.path.insert(0, str(tests_dir))
+        import fixtures as module  # noqa: PLC0415 - 故意延迟到自测
+
+        _FIXTURES = module
+    return _FIXTURES
+
+
+_FIXTURES: object | None = None
+
+
+def _case(fn):
+    _CASES.append(fn)
+    return fn
+
+
+def _tree_digest(root: pathlib.Path) -> Dict[str, str]:
+    """整棵树的 `相对路径 -> sha256`，用于断言 `scan` 一个字节都不改源文件。"""
+    digest: Dict[str, str] = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_file():
+            digest[path.relative_to(root).as_posix()] = hashlib.sha256(
+                path.read_bytes()
+            ).hexdigest()
+    return digest
+
+
+@_case
+def case_world_scan_writes_full_artifacts() -> None:
+    """① `make_world`：产物齐全、schema 通过、`stage/gate/mc_version/mc_band` 正确。"""
+    fx = _fixtures()
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world = fx.make_world(pathlib.Path(tmpdir) / "src")
+        result = run(str(world), work=str(pathlib.Path(tmpdir) / "work"))
+        assert result["ok"] is True, "world 扫描应成功"
+        out_dir = pathlib.Path(result["out_dir"])
+        for name in ("entries.json", "manifest.json", "stats.json", "glossary.candidates.tsv"):
+            assert (out_dir / name).is_file(), f"缺少产物 {name}"
+        payload = entries.load(out_dir / "entries.json")
+        entries.validate_schema(payload)
+        manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["stage"] == STAGE_SCANNED, f"stage 不符: {manifest['stage']}"
+        assert manifest["gate"] == GATE_UNSET, f"gate 不符: {manifest['gate']}"
+        assert manifest["mc_version"] == "26.3", f"mc_version 不符: {manifest['mc_version']}"
+        assert manifest["mc_band"] == "post-1.21.5", f"mc_band 不符: {manifest['mc_band']}"
+        assert manifest["version_source"] == SRC_LEVEL_DAT, "version_source 不符"
+        assert manifest["data_version"] == 5023, f"data_version 不符: {manifest['data_version']}"
+        assert manifest["kind"] == "world", "kind 不符"
+        assert manifest["root"] == str(world), "root 必须原样保存传入串（I12）"
+        assert manifest["snapshot_tier"] == "26.3", f"档位不符: {manifest['snapshot_tier']}"
+        assert out_dir.name.startswith(f"{world.name}_"), (
+            f"目录名应为 <图名>_<hash>: {out_dir.name}"
+        )
+        assert len(out_dir.name.rsplit("_", 1)[1]) == 8, "hash 段必须 8 位"
+        expected_hash = hashlib.sha256(str(world).encode("utf-8")).hexdigest()[:8]
+        assert out_dir.name == f"{world.name}_{expected_hash}", (
+            f"hash8 必须由传入串算出: {out_dir.name} != {world.name}_{expected_hash}"
+        )
+        print(f"  world 条目 {result['counts']['entries']} 条（todo {result['counts']['todo']}）")
+
+
+@_case
+def case_datapack_band_from_mcmeta() -> None:
+    """② `make_datapack`：`mc_band` 由 `min_format` 判定、`mc_version` 为 null。"""
+    fx = _fixtures()
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        pack = fx.make_datapack(pathlib.Path(tmpdir) / "src")
+        result = run(str(pack), work=str(pathlib.Path(tmpdir) / "work"))
+        manifest = json.loads((pathlib.Path(result["out_dir"]) / "manifest.json").read_text("utf-8"))
+        assert manifest["kind"] == "datapack", "kind 不符"
+        assert manifest["mc_band"] == "post-1.21.5", f"mc_band 不符: {manifest['mc_band']}"
+        assert manifest["version_source"].startswith("pack.mcmeta:"), (
+            f"version_source 应指向 pack.mcmeta: {manifest['version_source']}"
+        )
+        assert manifest["data_version"] is None, "非 world 的 data_version 必须是 null"
+        assert manifest["mc_version"] is None, "pack 无游戏版本串，mc_version 必须是 null"
+        assert manifest["snapshot_tier"] is None, "pack 的 snapshot_tier 必须是 null"
+        assert any("D30 原版闸门不生效" in item for item in result["messages"]), (
+            f"pack 无版本串时必须如实上报原版闸门未生效（A.8 不猜档）: {result['messages']}"
+        )
+        assert result["counts"]["entries"] >= 2, "a.mcfunction 应产出条目"
+
+
+@_case
+def case_resourcepack_and_shaderpack() -> None:
+    """③ zip 资源包（97.1）判 post；光影包无 `pack.mcmeta` ⇒ 要求 `--mcver`。"""
+    fx = _fixtures()
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        base = pathlib.Path(tmpdir) / "src"
+        rp = fx.make_resourcepack(base)
+        result = run(str(rp), work=str(pathlib.Path(tmpdir) / "work_rp"))
+        manifest = json.loads((pathlib.Path(result["out_dir"]) / "manifest.json").read_text("utf-8"))
+        assert manifest["kind"] == "resourcepack", f"kind 不符: {manifest['kind']}"
+        assert manifest["mc_band"] == "post-1.21.5", f"97.1 应判 post: {manifest['mc_band']}"
+        assert manifest["version_source"] == SRC_MIN_FORMAT, (
+            f"应取 min_format: {manifest['version_source']}"
+        )
+
+        shader = fx.make_shaderpack(pathlib.Path(tmpdir) / "src2")
+        try:
+            run(str(shader), work=str(pathlib.Path(tmpdir) / "work_sp"))
+        except ScanError as exc:
+            assert "--mcver" in str(exc), f"报错必须要求 --mcver: {exc}"
+        else:
+            raise AssertionError("无 pack.mcmeta 的光影包必须报错要求 --mcver")
+        forced = run(
+            str(shader), work=str(pathlib.Path(tmpdir) / "work_sp2"), mcver="26.3"
+        )
+        shader_manifest = json.loads(
+            (pathlib.Path(forced["out_dir"]) / "manifest.json").read_text("utf-8")
+        )
+        assert shader_manifest["version_source"] == SRC_MCVER, "给了 --mcver 应记为 --mcver"
+        assert shader_manifest["mc_version"] == "26.3", "mc_version 应取 --mcver"
+
+
+@_case
+def case_rescan_carries_translation() -> None:
+    """④ 手工写入译文后重扫 ⇒ `translated` 且译文保留，stats 记搬运数（D19）。"""
+    fx = _fixtures()
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world = fx.make_world(pathlib.Path(tmpdir) / "src")
+        work = str(pathlib.Path(tmpdir) / "work")
+        first = run(str(world), work=work)
+        out_dir = pathlib.Path(first["out_dir"])
+        payload = entries.load(out_dir / "entries.json")
+        victim = next(
+            entry
+            for entry in payload["entries"]
+            if entry["status"] == "todo" and entry["original"] == "Welcome to"
+        )
+        victim["translation"] = ["欢迎来到"]
+        victim["status"] = "written"
+        entries.save(out_dir / "entries.json", payload)
+
+        second = run(str(world), work=work)
+        assert second["counts"]["carried_translation"] >= 1, (
+            f"应搬运到至少 1 条译文: {second['counts']}"
+        )
+        after = entries.load(out_dir / "entries.json")
+        match = next(
+            entry for entry in after["entries"] if entry["uid"] == victim["uid"]
+        )
+        print(
+            f"  搬运前 status=written translation=['欢迎来到'] ⇒ "
+            f"搬运后 status={match['status']} translation={match['translation']}"
+        )
+        assert match["status"] == "translated", f"D19 应归一为 translated: {match['status']}"
+        assert match["why"] is None, f"translated 的 why 必须为 null: {match['why']}"
+        assert match["translation"] == ["欢迎来到"], "译文必须原样保留"
+        stats_payload = json.loads((out_dir / "stats.json").read_text("utf-8"))
+        assert stats_payload["scan"]["carried_translation"] >= 1, (
+            f"stats 应记搬运数: {stats_payload['scan']}"
+        )
+
+
+@_case
+def case_rescan_is_idempotent() -> None:
+    """⑤ 连跑两次：`uid` / `group_id` / `stable_keys` 完全一致。"""
+    fx = _fixtures()
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world = fx.make_world(pathlib.Path(tmpdir) / "src")
+        work = str(pathlib.Path(tmpdir) / "work")
+        first = run(str(world), work=work)
+        out_dir = pathlib.Path(first["out_dir"])
+        before = entries.load(out_dir / "entries.json")
+        run(str(world), work=work)
+        after = entries.load(out_dir / "entries.json")
+        assert before["stable_keys"] == after["stable_keys"], "两次扫描的 stable_keys 必须一致"
+        assert [e["uid"] for e in before["entries"]] == [
+            e["uid"] for e in after["entries"]
+        ], "两次扫描的 uid 序列必须一致"
+        assert [e["group_id"] for e in before["entries"]] == [
+            e["group_id"] for e in after["entries"]
+        ], "两次扫描的 group_id 序列必须一致"
+
+
+@_case
+def case_empty_input_still_writes_artifacts() -> None:
+    """⑥ 空输入：`todo == 0` 也写全部产物、`ok=True`（5.5）。"""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        base = pathlib.Path(tmpdir) / "EmptyPack"
+        (base / "assets" / "minecraft" / "textures").mkdir(parents=True)
+        (base / "assets" / "minecraft" / "textures" / "x.png").write_bytes(b"\x89PNG")
+        (base / "pack.mcmeta").write_text(
+            json.dumps({"pack": {"min_format": 97, "max_format": 97, "description": "空包"}}),
+            encoding="utf-8",
+        )
+        result = run(str(base), work=str(pathlib.Path(tmpdir) / "work"))
+        assert result["ok"] is True, "空输入也必须 ok"
+        assert result["counts"]["entries"] == 0, f"应为空输入: {result['counts']}"
+        assert result["counts"]["todo"] == 0, "todo 必须为 0"
+        out_dir = pathlib.Path(result["out_dir"])
+        payload = entries.load(out_dir / "entries.json")
+        assert payload["entries"] == [] and payload["stable_keys"] == {}, "空 entries 必须是合法最小实例"
+        manifest = json.loads((out_dir / "manifest.json").read_text("utf-8"))
+        assert manifest["scan_failures"] == [], "空输入的 scan_failures 必须是空数组"
+        assert manifest["census"] == {}, "空输入的 census 必须是空对象"
+        assert (out_dir / "glossary.candidates.tsv").is_file(), "候选表照常产出"
+        assert (out_dir / "glossary.candidates.tsv").read_bytes() == b"", "无候选时应为零字节"
+        print("  空输入产物齐全：" + ", ".join(sorted(item.name for item in out_dir.iterdir())))
+
+
+@_case
+def case_mcver_overrides_pack() -> None:
+    """⑦ 给 pack 传 `--mcver` ⇒ `version_source == "--mcver"`。"""
+    fx = _fixtures()
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        pack = fx.make_datapack(pathlib.Path(tmpdir) / "src")
+        result = run(str(pack), work=str(pathlib.Path(tmpdir) / "work"), mcver="26.3")
+        manifest = json.loads((pathlib.Path(result["out_dir"]) / "manifest.json").read_text("utf-8"))
+        assert manifest["version_source"] == SRC_MCVER, (
+            f"--mcver 应强制覆盖: {manifest['version_source']}"
+        )
+        assert manifest["mc_version"] == "26.3", f"mc_version 不符: {manifest['mc_version']}"
+        assert manifest["snapshot_tier"] == "26.3", "给了游戏版本串后应能取到档位"
+
+
+@_case
+def case_scan_never_touches_source() -> None:
+    """② 硬约束：`scan` 一个字节都不许改 `root` 下的文件（2.2）。"""
+    fx = _fixtures()
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world = fx.make_world(pathlib.Path(tmpdir) / "src")
+        before = _tree_digest(world)
+        run(str(world), work=str(pathlib.Path(tmpdir) / "work"))
+        after = _tree_digest(world)
+        assert before == after, "scan 不得修改源文件"
+
+
+@_case
+def case_tmp_file_reported_not_deleted() -> None:
+    """8.6 #5：残留 `*.mcl10n.tmp` 被上报、不被当输入、不被删除。"""
+    fx = _fixtures()
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world = fx.make_world(pathlib.Path(tmpdir) / "src")
+        stray = world / "region" / "r.0.0.mca.mcl10n.tmp"
+        stray.write_bytes(b"leftover")
+        result = run(str(world), work=str(pathlib.Path(tmpdir) / "work"))
+        assert stray.is_file(), "残留临时文件不得被删除"
+        assert any("mcl10n.tmp" in item for item in result["messages"]), (
+            f"应上报残留临时文件: {result['messages']}"
+        )
+        payload = entries.load(pathlib.Path(result["out_dir"]) / "entries.json")
+        assert not any("mcl10n.tmp" in str(entry["source_file"]) for entry in payload["entries"]), (
+            "残留临时文件不得作为输入"
+        )
+
+
+@_case
+def case_manifest_key_set() -> None:
+    """4.6：`scanned` 形态的键集合与取值类型。"""
+    fx = _fixtures()
+    import tempfile
+
+    expected = {
+        "schema",
+        "root",
+        "kind",
+        "mc_version",
+        "mc_band",
+        "version_source",
+        "data_version",
+        "stage",
+        "counts",
+        "census",
+        "protect",
+        "registry_coverage",
+        "scan_failures",
+        "gate",
+        "snapshot_tier",
+        "version_exempt",
+    }
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world = fx.make_world(pathlib.Path(tmpdir) / "src")
+        result = run(str(world), work=str(pathlib.Path(tmpdir) / "work"))
+        manifest = json.loads((pathlib.Path(result["out_dir"]) / "manifest.json").read_text("utf-8"))
+    assert set(manifest) == expected, (
+        f"manifest 键集合不符：多 {sorted(set(manifest) - expected)}，"
+        f"少 {sorted(expected - set(manifest))}"
+    )
+    assert set(manifest["counts"]) == {"entries", "todo", "unsupported"}, "counts 只允许三键"
+    assert set(manifest["registry_coverage"]) == {"registered", "missing"}, "覆盖键不符"
+    assert isinstance(manifest["protect"], list) and isinstance(manifest["census"], dict)
+
+
+def selftest() -> None:
+    for case in _CASES:
+        try:
+            case()
+        except AssertionError as exc:
+            raise AssertionError(f"{case.__name__}: {exc}") from exc
+        except Exception as exc:  # noqa: BLE001 - 自测需把任何异常转成失败原因
+            raise AssertionError(f"{case.__name__}: {exc!r}") from exc
+
+
+def _main() -> int:
+    try:
+        selftest()
+    except AssertionError as exc:
+        print(f"FAIL {exc}")
+        return 1
+    print(f"PASS scan ({len(_CASES)} cases)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_main())

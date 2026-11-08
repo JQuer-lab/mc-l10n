@@ -1,0 +1,29 @@
+{
+  "default": "1.21.11",
+  "versions": {
+    "1.21.11": {
+      "en_keys": 7767,
+      "en_only": 2,
+      "en_sha256": "32342169118ffaef743a3cbd2a3b956f8f35abdaa7bc7653af038f35a9e0655c",
+      "generated": "2026-11-03T18:02:31+0800",
+      "pairs": 7765,
+      "source": "github:InventivetalentDev/minecraft-assets",
+      "version": "1.21.11",
+      "zh_keys": 8562,
+      "zh_only": 797,
+      "zh_sha256": "f3d1ae6e1a16655739f8e2ae28ba77c31b2f7138d725abf7979d044b3235ad2f"
+    },
+    "26.3": {
+      "en_keys": 8559,
+      "en_only": 2,
+      "en_sha256": "b0dff75d40225a2e1351e45422ad7d7d62cfbb98314ada51d3d24f90a234696b",
+      "generated": "2026-11-03T18:02:38+0800",
+      "pairs": 8557,
+      "source": "github:InventivetalentDev/minecraft-assets",
+      "version": "26.3",
+      "zh_keys": 8665,
+      "zh_only": 108,
+      "zh_sha256": "7c58c6e3502d5643e92ed754ce7b5bb3bdedfeba1a09534165433c7c36260f2c"
+    }
+  }
+}

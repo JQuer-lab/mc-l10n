@@ -1,0 +1,1679 @@
+"""`verify` 阶段：验收判据 + `report.md`（规格 6.6 的完整版属 M6）。
+
+本模块只做一件事：**重读源文件，确认每条有译文的条目在当前源里真的变成了译文**。
+核心判据是「该翻未翻 = 0」（3.1 / 9.6），其余分段只是把条目按去向摊开给人看。
+
+职责边界：
+
+* 只**读**，不改任何源文件、不改条目状态（`verify` 是验收，不是写回）。
+* 覆盖 8.1 的全部载体：`nbt_path` / `json_string` 读同一份文件；`line_key` / `cmd_*`
+  反解整行后取该槽；`lang_key` 读**同目录的 `zh_cn.*`**（译文不写回 `en_us`，见 8.5）。
+  载体判定直接引用 `apply.SUPPORTED_LOCS`（I8，不另抄一份清单）。
+* `manifest` 只改 `stage`（4.6：`gate` / 三个 hash / `counts` / `census` 一律不碰）。
+
+自测：`python scripts/report.py`，全过打印 `PASS report` 并以 0 退出。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import re
+import sys
+import tempfile
+import zipfile
+from typing import Dict, List, Mapping, Sequence, Tuple
+
+import apply
+import cmdkit
+import detect
+import entries
+import scan
+import sources
+import stats
+
+#: 4.6 `manifest.stage` 的验收完成值。
+STAGE_VERIFIED = "verified"
+
+#: 4.4 的失败态（verify 只统计，不改状态）。
+FAILED_STATUSES = ("ref_mismatch", "capacity_rejected", "syntax_bad", "rejected", "translate_failed")
+
+#: B1-1 残留英文审计的判据常量（`_verify_entries` 的第六组）。
+#: 语义：**有译文、但译文本身看着还是英文** —— 与「仍英文」(`status == todo`) 是两回事：
+#: 前者是「翻了个英文回来」，后者是「压根没翻」。混在一起时「仍英文 0」不可信（真图实测
+#: 就是 0，而玩家看到的仍是英文）。
+_CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+#: 说话人前缀 `[Caretakerio] Hello` —— 方括号内的名字本就该保留，剥掉再判。
+_SPEAKER_PREFIX = re.compile(r"^\s*\[[^\]\n]{1,40}\]\s*")
+_URL_IN_TEXT = re.compile(r"https?://|www\.", re.IGNORECASE)
+_ASCII_WORD = re.compile(r"[A-Za-z][A-Za-z'\-]+")
+
+#: 残留英文的门限：≥3 个 ASCII 单词才算「像没翻」（1–2 词多为专名 / 自造词，单列统计）。
+RESIDUAL_MIN_WORDS = 3
+
+#: B1-1 门禁开关：默认**只告警不拦**（人名 / 专名会大量落进 residual，默认拦会把流水线卡死）。
+#: 置 True 时 `residual > 0` 会让全量段判「不达标」。
+RESIDUAL_BLOCKS = False
+
+
+def _collect_component_text(node: object, out: List[str]) -> None:
+    """B2：递归收集一个 JSON 文本组件的**文本载荷**（只收会显示给人看的字段）。
+
+    收 `text` / `fallback` 的字符串值，并递归 `extra`（list）；`extra` 元素是 str 直接收、
+    是 dict 继续递归。**不收键名** —— 这正是 `{"obfuscated":true,"text":"1234567890"}`
+    被误判的根因：键名 `obfuscated` / `true` / `text` 自己就凑满 3 个 ASCII 词。
+    """
+    if isinstance(node, str):
+        out.append(node)
+        return
+    if isinstance(node, (list, tuple)):
+        for item in node:
+            _collect_component_text(item, out)
+        return
+    if not isinstance(node, Mapping):
+        return
+    for key in ("text", "fallback"):
+        value = node.get(key)
+        if isinstance(value, str):
+            out.append(value)
+    extra = node.get("extra")
+    if isinstance(extra, (list, tuple)):
+        for item in extra:
+            _collect_component_text(item, out)
+
+
+def _payload_text(raw: str) -> str:
+    """B2：判据用的文本 —— 能解析成 JSON 对象就只取它的**文本载荷**，否则原样返回。
+
+    解析失败 / 不是 dict ⇒ 原样（保持 B1 的口径）。这是**结构化**修正，不是
+    「`translation == original` 就跳过」那种特判：同一条规则也管「翻了一半」的组件。
+    """
+    stripped = raw.strip()
+    if not stripped.startswith("{"):
+        return raw
+    try:
+        parsed = json.loads(stripped, strict=False)
+    except (ValueError, TypeError):
+        return raw
+    if not isinstance(parsed, dict):
+        return raw
+    collected: List[str] = []
+    _collect_component_text(parsed, collected)
+    joined = " ".join(part for part in collected if part.strip())
+    return joined if joined else ""
+
+
+def _residual_text(entry: Mapping[str, object]) -> str | None:
+    """B1-1：若该条的译文「看着还是英文」则返回判据用的文本，否则 `None`。
+
+    判据（全部满足）：`translation` 是非空 list 且 `translation[0]` 是 `str`；
+    剥掉方括号说话人前缀后，不含 URL、不含 `"translate"` 组件字面量、不含 CJK、
+    且**文本载荷**的 ASCII 单词数 ≥ `RESIDUAL_MIN_WORDS`。
+
+    B2：词数按 `_payload_text()` 取到的文本载荷统计（JSON 组件的键名不计词）；
+    四条排除仍作用在原始字符串上，口径不变。
+    """
+    translation = entry.get("translation")
+    if not isinstance(translation, list) or not translation:
+        return None
+    head = translation[0]
+    if not isinstance(head, str):
+        return None
+    text = _SPEAKER_PREFIX.sub("", head)
+    if not text.strip():
+        return None
+    if _URL_IN_TEXT.search(text):
+        return None
+    if '"translate"' in text:
+        return None
+    if _CJK.search(text):
+        return None
+    if len(_ASCII_WORD.findall(_payload_text(text))) < RESIDUAL_MIN_WORDS:
+        return None
+    return text
+
+
+def _verify_entries(
+    payload: Mapping[str, object], reader: apply.Reader
+) -> Tuple[List[dict], List[dict], List[dict], List[dict], List[dict], List[dict]]:
+    """返回 `(已翻, 该翻未翻, 仍英文, 失败态, 未校验, 残留英文)` 六组条目。"""
+    done: List[dict] = []
+    missing: List[dict] = []
+    still_english: List[dict] = []
+    failed: List[dict] = []
+    unverified: List[dict] = []
+    residual: List[dict] = []
+    for entry in payload["entries"]:  # type: ignore[index]
+        status = str(entry.get("status") or "")
+        translation = entry.get("translation")
+        if status in FAILED_STATUSES:
+            failed.append(entry)
+        if _residual_text(entry) is not None:
+            residual.append(entry)
+        if isinstance(translation, list) and translation:
+            if _loc_type(entry) not in apply.SUPPORTED_LOCS:
+                unverified.append(entry)
+                continue
+            try:
+                current = reader.value_of(entry)
+            except apply.ApplyError:
+                missing.append(entry)
+                continue
+            if current == _expected(entry) or _lang_satisfied(entry, current):
+                done.append(entry)
+            else:
+                missing.append(entry)
+            continue
+        if (
+            status == "todo"
+            and str(entry.get("original") or "")
+            and entries.conf_of(entry) != "low"
+        ):
+            still_english.append(entry)
+    return done, missing, still_english, failed, unverified, residual
+
+
+def _expected(entry: Mapping[str, object]) -> str:
+    """该条在当前源里应有的值：`translation[0]`；`None`（刻意清空）⇒ 空串。"""
+    translation = entry.get("translation")
+    if isinstance(translation, list) and translation:
+        head = translation[0]
+        return "" if head is None else str(head)
+    return ""
+
+
+def _loc_type(entry: Mapping[str, object]) -> str:
+    loc = entry.get("loc")
+    if isinstance(loc, Mapping) and loc.get("type"):
+        return str(loc["type"])
+    return "null"
+
+
+def _lang_satisfied(entry: Mapping[str, object], current: object) -> bool:
+    """语言文件（8.5）的「已翻」判据：**目标 `zh_cn.*` 里该键有非空值**即算数。
+
+    8.5 MUST「不覆盖已有 `zh_cn`」下，作者自译的值与我们的译文必然不同；若仍按
+    逐字相等判，这些键会被永久列进「该翻未翻」，把真正的缺口埋掉。8.6 的「已写译文」
+    在本载体上就只能理解成「目标文件里这个键不空」。
+    """
+    if _loc_type(entry) != "lang_key":
+        return False
+    return isinstance(current, str) and bool(current.strip())
+
+
+def _cell(text: object, limit: int = 48) -> str:
+    flat = str(text).replace("|", "\\|").replace("\t", " ").replace("\n", " ")
+    return flat[:limit]
+
+
+def _low_conf_rows(payload: Mapping[str, object]) -> List[dict]:
+    """B1-2：低置信条目（`conf == "low"`）。
+
+    它们**不派发、不写回**（`translate` 不进候选、`apply` 不进 `write_set`），所以既
+    不会出现在「已翻」，也不该被算进「该翻未翻」——单独一段给人确认。与 residual 严格
+    分账：residual 是「翻了但看着还是英文」，低置信是「根本没派发」，两条判据语义不同。
+    """
+    return [
+        entry
+        for entry in payload["entries"]  # type: ignore[index]
+        if entries.conf_of(entry) == "low"
+    ]
+
+
+def _no_cjk_word_count(entry: Mapping[str, object]) -> int | None:
+    """B1-1 统计用：译文无 CJK 且含 ≥1 个 ASCII 词 ⇒ 返回词数，否则 `None`。
+
+    与 `_residual_text()` 的区别：这里**不**排 URL / `"translate"` 字面量、**不**设
+    ≥3 词门限 —— 这张表是给用户看「全图整体干净度」的，口径越宽越好对账。
+    B2：词数与残留判据同源（`_payload_text()`，JSON 组件只数文本载荷）。
+    """
+    translation = entry.get("translation")
+    if not isinstance(translation, list) or not translation:
+        return None
+    head = translation[0]
+    if not isinstance(head, str):
+        return None
+    text = _SPEAKER_PREFIX.sub("", head)
+    if not text.strip():
+        return None
+    if _CJK.search(text):
+        return None
+    words = len(_ASCII_WORD.findall(_payload_text(text)))
+    return words if words >= 1 else None
+
+
+def _residual_body(
+    residual: Sequence[Mapping[str, object]], payload: Mapping[str, object]
+) -> List[str]:
+    """B1-1：`report.md` 的「残留英文（需人工确认）」段正文（三个子节）。"""
+    manual = [
+        entry for entry in residual if '"text"' in str(entry.get("original") or "")
+    ]
+    manual_uids = {str(entry.get("uid")) for entry in manual}
+    others = [entry for entry in residual if str(entry.get("uid")) not in manual_uids]
+
+    body: List[str] = [
+        "判据：有译文 && 译文不含中文 && 译文含 ≥3 个 ASCII 单词"
+        "（先剥 `[说话人]` 前缀；排除 URL、`\"translate\"` 组件字面量）。",
+        "",
+        "这不是「该翻未翻」：这些条目**有译文**，只是译文本身看着还是英文"
+        "（多为 `translation == original` 的模型原样返回）。是否算交付缺陷由 "
+        f"`RESIDUAL_BLOCKS` 控制，当前 = `{RESIDUAL_BLOCKS}`（默认只告警不拦）。",
+        "",
+        f"### 需人工确认（JSON 文本组件）（{len(manual)}）",
+        "",
+        "原文是 JSON 文本组件（含 `\"text\"` 键），译文本该是中文组件——这里仍英文，"
+        "属**真缺陷**，需人工看。",
+        "",
+    ]
+    body.extend(_section_body(manual))
+    body.extend(["", f"### 其余（可能是专名/自造词）（{len(others)}）", ""])
+    body.extend(_section_body(others))
+
+    buckets = {"1 词": 0, "2–3 词": 0, "≥4 词": 0}
+    for entry in payload["entries"]:  # type: ignore[index]
+        words = _no_cjk_word_count(entry)
+        if words is None:
+            continue
+        if words == 1:
+            buckets["1 词"] += 1
+        elif words <= 3:
+            buckets["2–3 词"] += 1
+        else:
+            buckets["≥4 词"] += 1
+    total = sum(buckets.values())
+    body.extend(
+        [
+            "",
+            "### 全图无中文统计",
+            "",
+            "全图「有译文 && 译文无任何中文 && 含 ≥1 个 ASCII 词」的条目，"
+            "不受 ≥3 词门限限制（用来看整体干净度）。",
+            "",
+            "| 桶 | 条数 |",
+            "| --- | --- |",
+        ]
+    )
+    for name, value in buckets.items():
+        body.append(f"| {name} | {value} |")
+    body.append(f"| 合计（译文无任何中文） | {total} |")
+    return body
+
+
+
+#: 6.6 / 3.1：全量段要求同时为 0 的五类终态（`version_exempt` 不计，另列清单）。
+FIVE_FAILURES = ("rejected", "translate_failed", "ref_mismatch", "syntax_bad", "capacity_rejected")
+
+#: 6.6 ③「固定条目」：固定槽的原因码（翻译键 / 运行时查询 / 作者已写好的中文）。
+FIXED_WHY = ("exempt:translate", "exempt:runtime_query", "skip:nontext")
+
+#: 6.6 ⑥ 失败态清单的六类终态：五类失败态 + `unsupported`。
+#: `unsupported` **只**出现在这一段与 5.5 #1 的闸门里；它既不是「该翻未翻」（3.1 明说
+#: 交付口径不是 `unsupported = 0`），也不进 6.6 的两段达标判定（`FIVE_FAILURES`）。
+FAILURE_STATUSES = ("unsupported",) + FIVE_FAILURES
+
+#: `--export-unsupported` 的产物名（3.6 辅助开关 / 6.6「必须可导出 unsupported 清单」）。
+UNSUPPORTED_NAME = "unsupported.tsv"
+
+
+def _failure_counts(payload: Mapping[str, object]) -> Dict[str, int]:
+    """五类失败态各自的条数（4.4 的正常终态，`verify` 只统计不改状态）。"""
+    tally = {name: 0 for name in FIVE_FAILURES}
+    for entry in payload["entries"]:  # type: ignore[index]
+        status = str(entry.get("status") or "")
+        if status in tally:
+            tally[status] += 1
+    return tally
+
+
+def _fixed_rows(payload: Mapping[str, object]) -> List[dict]:
+    """6.6 ③ 固定条目：固定槽（翻译键 / 运行时查询 / 作者原有中文）条目。"""
+    return [
+        entry
+        for entry in payload["entries"]  # type: ignore[index]
+        if str(entry.get("why") or "") in FIXED_WHY
+    ]
+
+
+def _by_design_rows(payload: Mapping[str, object]) -> List[dict]:
+    """6.6 ② 「本来不该翻」：`kept` / `skipped` 且原文非空 —— 属**正确结果**。"""
+    return [
+        entry
+        for entry in payload["entries"]  # type: ignore[index]
+        if str(entry.get("status") or "") in ("kept", "skipped")
+        and str(entry.get("original") or "")
+    ]
+
+
+def _mixed_rows(payload: Mapping[str, object]) -> List[dict]:
+    """6.6 ④ 中英混排：译文里**同时**含中文与 2 个以上连续 ASCII 字母（供人工抽检）。
+
+    规格未给形式化定义，这里取最保守的可判定口径：只列出来给人看，**不算失败**、
+    不进闸门、不影响 `ok`。
+    """
+    picked: List[dict] = []
+    for entry in payload["entries"]:  # type: ignore[index]
+        text = _expected(entry)
+        if not text:
+            continue
+        if re.search(r"[\u4e00-\u9fff]", text) and re.search(r"[A-Za-z]{2,}", text):
+            picked.append(entry)
+    return picked
+
+
+def _file_failed_rows(
+    out_dir: pathlib.Path, manifest: Mapping[str, object]
+) -> Dict[str, object]:
+    """6.6 ⑦ / 8.6：失败文件清单 + 已替换文件清单（数据源＝`manifest.write_*`）。
+
+    `write` 与 `verify` 在 `run` 里是两次独立调用，文件级事实必须由 `write` 落到
+    `manifest.write_failures` / `manifest.write_replaced`（与 `manifest.scan_failures`
+    同形状），否则 `report.md` 只能写出条数、列不出文件名 —— 而 4.7 要求两段清单。
+    原因码只取 `FILE_FAILURE_CODES`（`FS_WRITE` / `ZIP_CHECK`），文件缺失时不猜。
+    """
+    rows: List[str] = []
+    for item in manifest.get("write_failures") or ():
+        if not isinstance(item, Mapping):
+            continue
+        rows.append(
+            f"- `{item.get('source_file')}`：{item.get('reason')}（{item.get('detail')}）"
+        )
+    replaced: List[str] = [f"- `{name}`" for name in (manifest.get("write_replaced") or ())]
+    count = len(rows)
+    stats_count = _stats_write_file_failed(out_dir)
+    note = ""
+    if count == 0 and stats_count:
+        # 只可能出现在「`write` 用了旧版产物」或「manifest 被手改」两种情形
+        note = (
+            f"`stats.json` 记 file_failed={stats_count}，但 `manifest.write_failures` 为空："
+            "该产物由旧版 `write` 生成，重跑 `write` 后本段可列出文件名"
+        )
+    return {
+        "count": count or stats_count,
+        "rows": rows,
+        "replaced_rows": replaced or ["无"],
+        "replaced_count": len(replaced),
+        "note": note,
+    }
+
+
+def _stats_write_file_failed(out_dir: pathlib.Path) -> int:
+    """`stats.json` 的 `write.file_failed`（兜底取数；读不到按 0）。"""
+    path = out_dir / "stats.json"
+    if not path.is_file():
+        return 0
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return 0
+    if not isinstance(payload, Mapping):
+        return 0
+    group = payload.get("write")
+    if not isinstance(group, Mapping):
+        return 0
+    try:
+        return int(group.get("file_failed") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _failure_body(payload: Mapping[str, object], failures: Mapping[str, int]) -> List[str]:
+    """6.6 ⑥ 失败态清单：六类终态逐条摊开（只有 `unsupported` 进 5.5 #1 的闸门）。"""
+    body: List[str] = [
+        "五类失败态（`rejected` / `translate_failed` / `ref_mismatch` / `syntax_bad` / "
+        "`capacity_rejected`）计入 6.6 的两段达标判定；`unsupported` 只在此列出。",
+        "",
+    ]
+    rows = list(payload["entries"])  # type: ignore[index]
+    for name in FAILURE_STATUSES:
+        picked = [entry for entry in rows if str(entry.get("status") or "") == name]
+        body.extend([f"### {name}（{len(picked)}）", ""])
+        if not picked:
+            body.append("无")
+        else:
+            for entry in picked:
+                body.append(
+                    f"- `{entry.get('uid')}` {_cell(entry.get('original'))!r}"
+                    f"（{entry.get('source_file')} · {entry.get('field_path')}"
+                    f" · why={entry.get('why')}）"
+                )
+        body.append("")
+    return body
+
+
+def _export_unsupported(out_dir: pathlib.Path, payload: Mapping[str, object]) -> int:
+    """6.6 / 3.6「必须可导出 `unsupported` 清单」：写 `unsupported.tsv`（补表输入）。
+
+    列口径面向「补 `registry` 条目」：`uid` / `source_file` / `field_path` /
+    `pattern`（`loc = null` 时原文首词即未认领的结构入口）/ `stable_key` / `original`。
+    `stable_key` 取 `entries.json` 顶层 `stable_keys[uid]`（4.7 唯一口径，不重算）。
+    制表符与换行在值内一律折成空格，保证 TSV 每行恰好六列。
+    """
+    rows = [
+        entry
+        for entry in payload["entries"]  # type: ignore[index]
+        if str(entry.get("status") or "") == "unsupported"
+    ]
+    stable_keys = payload.get("stable_keys")
+    if not isinstance(stable_keys, Mapping):
+        stable_keys = {}
+    lines = ["uid\tsource_file\tfield_path\tpattern\tstable_key\toriginal"]
+    for entry in rows:
+        original = str(entry.get("original") or "")
+        pattern = original.strip().split(None, 1)[0] if original.strip() else ""
+        key = stable_keys.get(str(entry.get("uid")))
+        lines.append(
+            "\t".join(
+                _tsv_cell(value)
+                for value in (
+                    entry.get("uid"),
+                    entry.get("source_file"),
+                    entry.get("field_path"),
+                    pattern,
+                    json.dumps(key, ensure_ascii=False) if key is not None else "",
+                    original,
+                )
+            )
+        )
+    path = pathlib.Path(out_dir) / UNSUPPORTED_NAME
+    path.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
+    return len(rows)
+
+
+def _tsv_cell(value: object) -> str:
+    """TSV 单元格：制表符 / 换行折成空格（否则列数会被值破坏）。"""
+    if value is None:
+        return ""
+    return str(value).replace("\t", " ").replace("\r", " ").replace("\n", " ")
+
+
+def _write_verify_stats(
+    out_dir: pathlib.Path,
+    payload: Mapping[str, object],
+    counts: Mapping[str, int],
+    failures: Mapping[str, int],
+) -> None:
+    """`stats.json` 的 `verify` 段（4.7）：记**验收时的观测值**（`set`，幂等）。
+
+    `verify` 是只读阶段，不改条目状态 —— 所以本段记的是「此刻 `entries.json` 里各终态
+    有多少条」，同一份 `entries.json` 重跑得到完全相同的值。`file_failed` /
+    `scan_failed` 不在此重记（文件级事实，产出方是 `write` / `scan`）；其余 12 个键
+    在本段都有观测值，4.7 的 14 键无死键（对照表见 `stats.COUNT_PRODUCERS`）。
+
+    `protected_skipped` 取 `status = skipped` 的条数，与 `scan` 的
+    `scan.protected_skipped` **同口径**（`scope:level-dat` / `scope:vanilla` 都是
+    `skipped`）；`kept` 是 A.6 的另一类保护终态（边框 / 形状 / `exempt`），不在本键内 ——
+    两段数字可直接对照，不引入第三套口径。
+    """
+    counter = stats.Stats()
+    counter.set("verify", "entries", int(counts.get("entries", 0)))
+    counter.set("verify", "todo", int(counts.get("still_english", 0)))
+    counter.set("verify", "unsupported", _count_status(payload, "unsupported"))
+    counter.set("verify", "version_exempt", _count_status(payload, "version_exempt"))
+    counter.set("verify", "protected_skipped", _count_status(payload, "skipped"))
+    for name in FIVE_FAILURES:
+        counter.set("verify", name, int(failures.get(name, 0)))
+    counter.set("verify", "written", _count_status(payload, "written"))
+    path = out_dir / "stats.json"
+    payload_stats: object = {}
+    if path.is_file():
+        try:
+            payload_stats = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            payload_stats = {}
+    if not isinstance(payload_stats, dict):
+        payload_stats = {}
+    payload_stats["verify"] = counter.to_dict()["verify"]
+    path.write_text(
+        json.dumps(payload_stats, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def _count_status(payload: Mapping[str, object], status: str) -> int:
+    """`entries.json` 里某终态的条数。"""
+    return sum(
+        1 for entry in payload["entries"] if str(entry.get("status") or "") == status
+    )
+
+
+def _command_health(root: str) -> List[dict]:
+    """6.6「全图命令体检（E11，只读）」：对**全部命令文件与 NBT 命令槽**跑一次 `cmd_issue`。
+
+    与 8.4 的分工：8.4 只验本次重建的行，本项验**全量现状** —— 本次一个字节没碰的文件
+    也要查，那些文件根本没有条目（无可译文本）。只读：不改 `entries.json`、不写回。
+    """
+    problems: List[dict] = []
+    try:
+        source_list = list(sources.iter_sources(root))
+    except sources.SourcesError:
+        return problems
+    for source in source_list:
+        if source.file_kind == "mcfunction":
+            try:
+                lines = source.read_bytes().decode("utf-8", "replace").splitlines()
+            except OSError:
+                continue
+            for line_no, line in enumerate(lines, start=1):
+                if not line.strip() or line.lstrip().startswith("#"):
+                    continue
+                issues = cmdkit.cmd_issue(line)
+                if issues:
+                    problems.append(
+                        {"source_file": source.rel, "line": line_no, "issues": issues}
+                    )
+            continue
+        if source.file_kind not in ("mca", "level_dat", "nbt", "dat"):
+            continue
+        try:
+            result = detect.detect_file(source, "any")
+        except Exception:  # noqa: BLE001 - 只读体检，任何解析失败都不影响验收
+            continue
+        seen = set()
+        for entry in result["entries"]:
+            component = entry.get("original_component")
+            if not component or component in seen:
+                continue
+            seen.add(component)
+            issues = cmdkit.cmd_issue(str(component))
+            if issues:
+                problems.append(
+                    {"source_file": source.rel, "line": None, "issues": issues}
+                )
+    return problems
+
+
+def _e11_body(problems: Sequence[Mapping[str, object]]) -> List[str]:
+    if not problems:
+        return ["无（全量 `cmd_issue` 五类均为空）"]
+    body: List[str] = []
+    for item in problems:
+        where = item.get("source_file")
+        if item.get("line") is not None:
+            where = f"{where} 第 {item['line']} 行"
+        body.append(f"- {where}：{'；'.join(str(issue) for issue in item['issues'])}")
+    return body
+
+
+#: B4：可视化文字素材清单的判据（**只看路径**，不做 OCR、不判是否含英文、不进翻译流水线）。
+VISUAL_PNG_SUFFIX = ".png"
+#: 字体相关的两个目录特征：`assets/<ns>/font/*.json`（provider 引用）与
+#: `assets/<ns>/textures/font/*`（字形图 / 位图字体）。
+VISUAL_FONT_HINTS = ("/font/", "/textures/font/")
+#: 附录里每类最多列多少条路径（真图 PNG 可能上百张，全量列会把 report.md 撑爆）。
+VISUAL_LIST_CAP = 60
+#: 「按目录归组」表格最多列多少行。
+VISUAL_TABLE_CAP = 30
+
+
+def _visual_kind_of(rel: str) -> str | None:
+    """把一条相对路径判成 `"png"` / `"font"` / `None`（B4）。"""
+    lower = rel.lower()
+    if lower.endswith(VISUAL_PNG_SUFFIX):
+        return "png"
+    if any(hint in lower for hint in VISUAL_FONT_HINTS):
+        return "font"
+    return None
+
+
+def _visual_dir_of(rel: str) -> str:
+    """路径的目录部分；zip 内的条目保留 `<zip 名>::` 前缀，便于人直接去翻包。"""
+    head, _sep, _tail = rel.rpartition("/")
+    return head or "."
+
+
+def _visual_text_assets(root: str) -> dict:
+    """B4：扫「可视化文字素材」并归组 —— `{"png": [...], "font": [...], "zips": n}`。
+
+    来源两处（都只读）：
+
+    * 存档 / 资源包目录里落地的 `assets/**`（`os.walk` 只在目录名恰为 `assets` 时下钻，
+      不遍历整个存档，避免拖慢 `verify`）；
+    * `resourcepacks/*.zip` 的 `namelist()`（zip 内的路径加 `包名::` 前缀）。
+
+    刻意**不**做的事：OCR、判断贴图里有没有英文、把 PNG 建条目。贴图上的字（标题图 /
+    期刊插图 / 说明板）机器判不了，这份清单的唯一用途是「翻完不再被问『图里那块英文呢』」。
+    """
+    png: List[str] = []
+    font: List[str] = []
+    zips = 0
+    base = pathlib.Path(root)
+    if not base.is_dir():
+        return {"png": png, "font": font, "zips": zips}
+
+    for dirpath, dirnames, filenames in os.walk(str(base)):
+        if pathlib.Path(dirpath).name != "assets":
+            continue
+        dirnames.sort()
+        for name in sorted(filenames):
+            try:
+                rel = (pathlib.Path(dirpath) / name).relative_to(base).as_posix()
+            except ValueError:  # 理论上不会发生；符号链接指到外面时兜一下
+                continue
+            kind = _visual_kind_of(rel)
+            if kind == "png":
+                png.append(rel)
+            elif kind == "font":
+                font.append(rel)
+
+    for zip_path in sorted((base / "resourcepacks").glob("*.zip")):
+        zips += 1
+        try:
+            with zipfile.ZipFile(zip_path) as archive:
+                names = sorted(archive.namelist())
+        except (OSError, zipfile.BadZipFile):
+            continue
+        prefix = zip_path.relative_to(base).as_posix()
+        for name in names:
+            if name.endswith("/"):
+                continue
+            kind = _visual_kind_of(name)
+            if kind == "png":
+                png.append(f"{prefix}::{name}")
+            elif kind == "font":
+                font.append(f"{prefix}::{name}")
+
+    return {"png": png, "font": font, "zips": zips}
+
+
+def _visual_body(assets: Mapping[str, object]) -> List[str]:
+    """B4：`report.md` 附录正文（数量 + 按目录归组 + 路径清单）。"""
+    png = [str(item) for item in assets.get("png") or []]  # type: ignore[union-attr]
+    font = [str(item) for item in assets.get("font") or []]  # type: ignore[union-attr]
+    zips = int(assets.get("zips") or 0)
+    counts: Dict[str, Dict[str, int]] = {}
+    for rel in png:
+        counts.setdefault(_visual_dir_of(rel), {"png": 0, "font": 0})["png"] += 1
+    for rel in font:
+        counts.setdefault(_visual_dir_of(rel), {"png": 0, "font": 0})["font"] += 1
+
+    body: List[str] = [
+        "B4：**只看路径**的可视化文字素材清单 —— 不做 OCR、不判是否含英文，"
+        "也**不进**翻译流水线（贴图上的字只能人工核对）。",
+        "",
+        f"- PNG：{len(png)} 张，分布在 {len(counts)} 个目录；其余 `resourcepacks/*.zip` {zips} 个",
+        f"- 字体 provider / 字形图：{len(font)} 个",
+    ]
+    if not png and not font:
+        body.append("- 本图未发现 `assets/**` 下的 PNG / 字体素材（或资源包不是 zip 形态）")
+        return body
+
+    body.extend(["", "### 按目录归组", "", "| 目录 | PNG | 字体 |", "| --- | --- | --- |"])
+    rows = sorted(counts.items(), key=lambda item: (-(item[1]["png"] + item[1]["font"]), item[0]))
+    for name, number in rows[:VISUAL_TABLE_CAP]:
+        body.append(f"| `{name}` | {number['png']} | {number['font']} |")
+    if len(rows) > VISUAL_TABLE_CAP:
+        body.append(f"| …其余 {len(rows) - VISUAL_TABLE_CAP} 个目录省略 | | |")
+
+    for title, items in (("PNG 路径", png), ("字体 / 字形路径", font)):
+        body.extend(["", f"### {title}（{len(items)}）", ""])
+        if not items:
+            body.append("无")
+            continue
+        for rel in items[:VISUAL_LIST_CAP]:
+            body.append(f"- `{rel}`")
+        if len(items) > VISUAL_LIST_CAP:
+            body.append(f"- …其余 {len(items) - VISUAL_LIST_CAP} 条省略")
+    return body
+
+
+def _full_status(
+    counts: Mapping[str, int],
+    failures: Mapping[str, int],
+    empty_input: bool,
+) -> Tuple[bool, List[str]]:
+    """6.6 全量段：`该翻未翻 = 0` **且** 五类失败态全为 0 才算达标。"""
+    lines: List[str] = []
+    ok = True
+    if empty_input:
+        lines.append("- 空输入（5.5）：无可译文本，本段按 0 条计")
+    for name in ("missing", "still_english"):
+        value = int(counts.get(name, 0))
+        lines.append(f"- {name} = {value}")
+        ok = ok and value == 0
+    for name in FIVE_FAILURES:
+        value = int(failures.get(name, 0))
+        lines.append(f"- {name} = {value}")
+        ok = ok and value == 0
+    lines.append(f"- 判定：{'达标' if ok else '不达标'}（统计范围＝全量 `entries.json`）")
+    return ok, lines
+
+
+def _replay_status(
+    payload: Mapping[str, object], replay: Mapping[str, object]
+) -> Tuple[bool, List[str]]:
+    """6.6 重放段：**本次重放集合内**五类为 0，且被扩展的同组条目全部 `written`。"""
+    expanded = {str(uid) for uid in replay.get("expanded") or []}
+    inside = [
+        entry
+        for entry in payload["entries"]  # type: ignore[index]
+        if str(entry["uid"]) in expanded
+    ]
+    lines: List[str] = [
+        f"- 重放 uid：{', '.join(str(uid) for uid in replay.get('uids') or [])}",
+        f"- 被扩展的同组 uid（{len(expanded)} 条）：{', '.join(sorted(expanded)) or '（无）'}",
+        f"- 起始阶段：{replay.get('start')}",
+    ]
+    ok = True
+    for name in FIVE_FAILURES:
+        value = sum(1 for entry in inside if str(entry.get("status")) == name)
+        lines.append(f"- 集合内 {name} = {value}")
+        ok = ok and value == 0
+    not_written = [
+        str(entry["uid"]) for entry in inside if str(entry.get("status")) != "written"
+    ]
+    lines.append(f"- 集合内非 `written` 条目：{len(not_written)} 条")
+    ok = ok and not not_written
+    others = sorted(
+        {
+            str(entry.get("group_id"))
+            for entry in payload["entries"]  # type: ignore[index]
+            if str(entry["uid"]) not in expanded
+            and str(entry.get("status")) in FIVE_FAILURES
+        }
+    )
+    lines.append(
+        "- 其它 group 仍待处理："
+        + (f"{len(others)} 组（{' / '.join(others[:5])}）" if others else "无")
+    )
+    lines.append(f"- 判定：{'达标' if ok else '不达标'}（统计范围＝本次重放集合）")
+    return ok, lines
+
+
+def _section_body(rows: Sequence[Mapping[str, object]]) -> List[str]:
+    """某一段的正文（无行时写「无」）。"""
+    if not rows:
+        return ["无"]
+    body: List[str] = []
+    for entry in rows:
+        body.append(
+            f"- `{entry.get('uid')}` [{entry.get('status')}] "
+            f"{_cell(entry.get('original'))!r} → {_cell(_expected(entry))!r}"
+            f"（{entry.get('source_file')} · {entry.get('field_path')}）"
+        )
+    return body
+
+
+def merge_section(
+    path: pathlib.Path, title: str, body: Sequence[str], heading: str | None = None
+) -> None:
+    """把 `## <title>` 段替换为 `body`；文件或段不存在则追加（4.6 `report.md` 合并口径）。
+
+    `check` / `validate` / `verify` 各自只负责自己那几段，**不得重写**别人的段。
+    段头允许带计数后缀（`## 拒收清单（3）`），匹配以 `## <title>` 为前缀，
+    替换时用 `heading` 渲染实际段头 —— 这样同段不会被追加两次。
+    """
+    target = pathlib.Path(path)
+    existing = target.read_text(encoding="utf-8") if target.is_file() else ""
+    lines = existing.splitlines()
+    prefix = f"## {title}"
+    rendered = heading or prefix
+
+    start = None
+    for index, line in enumerate(lines):
+        if line == prefix or line.startswith(prefix + "（") or line.startswith(prefix + "("):
+            start = index
+            break
+
+    block = [rendered, ""]
+    block.extend(body)
+    if start is None:
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if lines:
+            lines.append("")
+        lines.extend(block)
+    else:
+        end = len(lines)
+        for index in range(start + 1, len(lines)):
+            if lines[index].startswith("## "):
+                end = index
+                break
+        lines[start:end] = block + [""]
+    target.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
+
+
+def write_header(path: pathlib.Path, header: Sequence[str]) -> None:
+    """只替换 `## ` 之前的抬头（标题 + 输入 / 版本），已有各段原样保留。"""
+    target = pathlib.Path(path)
+    existing = target.read_text(encoding="utf-8") if target.is_file() else ""
+    lines = existing.splitlines()
+    start = next((index for index, line in enumerate(lines) if line.startswith("## ")), len(lines))
+    tail = lines[start:]
+    body = list(header)
+    if tail:
+        body.append("")
+        body.extend(tail)
+    target.write_text("\n".join(body).rstrip("\n") + "\n", encoding="utf-8")
+
+
+def run(
+    root: str,
+    work: str = scan.DEFAULT_WORK,
+    replay: Mapping[str, object] | None = None,
+    export_unsupported: bool = False,
+) -> dict:
+    """执行 `verify`；返回 `{"ok", "out_dir", "counts", "messages"}`。
+
+    `replay`（3.6 / 6.6）：带 `--only` 的重放 `run` 传 `entries.prepare_replay()` 的返回值，
+    此时 `ok` 按**重放集合段**判，全量段仍照常写出、但不作为本次成败依据。
+    `export_unsupported`：把 `unsupported` 清单导出成补表输入（`unsupported.tsv`）。
+
+    输出分类照 6.6 七类 + `version_exempt` 清单 + D28 的两段组清单（由 `translate` 写）+
+    E11 全图命令体检 + 6.6 的两段达标状态（全量 / 重放）。
+    """
+    messages: List[str] = []
+    out_dir = scan.out_dir_for(root, work)
+    entries_path = out_dir / "entries.json"
+    if not entries_path.is_file():
+        raise apply.ApplyError(f"缺少 {entries_path.name}，请先跑 scan")
+    try:
+        payload = entries.load(entries_path)
+    except entries.EntriesError as exc:
+        raise apply.ApplyError(f"entries.json 不可用: {exc}") from exc
+    try:
+        source_map = {item.rel: item for item in sources.iter_sources(root)}
+    except sources.SourcesError as exc:
+        raise apply.ApplyError(str(exc)) from exc
+
+    manifest_path = out_dir / "manifest.json"
+    manifest: dict = {}
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            manifest = {}
+
+    reader = apply.Reader(source_map)
+    done, missing, still_english, failed, unverified, residual = _verify_entries(
+        payload, reader
+    )
+    low_conf = _low_conf_rows(payload)
+    version_exempt = manifest.get("version_exempt") or []
+    cleared = [
+        entry
+        for entry in payload["entries"]
+        if entries.is_face_entry(entry)
+        and str(entry.get("original") or "")
+        and isinstance(entry.get("translation"), list)
+        and entry["translation"]
+        and entry["translation"][0] is None
+    ]
+
+    counts = {
+        "translated": len(done),
+        "missing": len(missing),
+        "still_english": len(still_english),
+        "failed": len(failed),
+        "version_exempt": len(version_exempt),
+        "cleared_slots": len(cleared),
+        "unverified": len(unverified),
+        "entries": len(payload["entries"]),
+        "residual": len(residual),
+        "low_conf": len(low_conf),
+    }
+    failures = _failure_counts(payload)
+    by_design = _by_design_rows(payload)
+    fixed = _fixed_rows(payload)
+    mixed = _mixed_rows(payload)
+    vanilla_rows = [
+        entry
+        for entry in payload["entries"]
+        if str(entry.get("why") or "") == "scope:vanilla"
+    ]
+    scan_failures = [item for item in (manifest.get("scan_failures") or []) if isinstance(item, dict)]
+    file_failed = _file_failed_rows(out_dir, manifest)
+
+    lines: List[str] = [
+        "# mc-l10n 验收报告",
+        "",
+        f"- 输入：`{manifest.get('root', root)}`（kind={manifest.get('kind')}）",
+        f"- 版本：{manifest.get('mc_version')} / {manifest.get('mc_band')}"
+        f"（{manifest.get('version_source')}；词库档位 {manifest.get('snapshot_tier')}）",
+        f"- 阶段：{STAGE_VERIFIED}",
+    ]
+
+    table: List[str] = [
+        "| 项 | 数量 |",
+        "| --- | --- |",
+    ]
+    for name in (
+        "entries",
+        "translated",
+        "missing",
+        "still_english",
+        "failed",
+        "version_exempt",
+        "cleared_slots",
+        "unverified",
+        "residual",
+        "low_conf",
+    ):
+        table.append(f"| {name} | {counts[name]} |")
+    for name in FIVE_FAILURES:
+        table.append(f"| {name} | {failures[name]} |")
+    # D30：单列一行，不新增 stats 计数键（进 protected_skipped，4.7 不动）
+    table.append(f"| scope:vanilla | {len(vanilla_rows)} |")
+    table.append(f"| scan_failed | {len(scan_failures)} |")
+    table.append(f"| file_failed | {file_failed['count']} |")
+
+    # `report.md` 只合并自己这几段：`check` / `validate` 写的段原样保留（4.6）
+    report_path = out_dir / "report.md"
+    write_header(report_path, lines)
+    merge_section(report_path, "计数", table)
+    for title, rows in (
+        ("已翻", done),
+        ("该翻未翻", missing),
+        ("仍英文", still_english),
+        ("失败态", failed),
+    ):
+        merge_section(
+            report_path, title, _section_body(rows), heading=f"## {title}（{len(rows)}）"
+        )
+
+    still_body: List[str] = [
+        "### 本来不该翻（正确结果）",
+        "",
+        f"共 {len(by_design)} 条：`kept` / `skipped`，按 A.6 的保护规则本就该留英文。",
+        "",
+    ]
+    still_body.extend(_section_body(by_design))
+    still_body.extend(["", "### 该翻未翻（交付缺陷）", "", f"共 {len(still_english)} 条。", ""])
+    still_body.extend(_section_body(still_english))
+    merge_section(
+        report_path, "仍英文分类", still_body, heading=f"## 仍英文分类（{len(by_design) + len(still_english)}）"
+    )
+
+    # B1-1：残留英文单列一段（不并入「仍英文」—— 后者是没翻，前者是翻了但仍是英文）
+    merge_section(
+        report_path,
+        "残留英文（需人工确认）",
+        _residual_body(residual, payload),
+        heading=f"## 残留英文（需人工确认）（{len(residual)}）",
+    )
+    # B1-2：低置信单列一段（不派发 / 不写回，等人工确认；与 residual 分账）
+    merge_section(
+        report_path,
+        "低置信（未派发，待人工确认）",
+        [
+            '判据：`conf == "low"`。这些条目**不进 `translate` 候选集合、不进 `write` '
+            "写回集合**，因此既不花钱也不改存档；确认无误后人工把 `conf` 改回 `high` "
+            "再 `run --only` 重放。",
+            "",
+        ]
+        + _section_body(low_conf),
+        heading=f"## 低置信（未派发，待人工确认）（{len(low_conf)}）",
+    )
+
+    merge_section(
+        report_path,
+        "固定条目",
+        _section_body(fixed),
+        heading=f"## 固定条目（{len(fixed)}）",
+    )
+    merge_section(
+        report_path,
+        "中英混排",
+        _section_body(mixed),
+        heading=f"## 中英混排（{len(mixed)}）",
+    )
+    merge_section(
+        report_path,
+        "命令结构异常",
+        _section_body([entry for entry in payload["entries"] if entry.get("status") == "syntax_bad"])
+        + [""]
+        + ["（全图现状另见「全图命令体检」段）"],
+        heading=f"## 命令结构异常（{failures['syntax_bad']}）",
+    )
+    merge_section(
+        report_path,
+        "失败态清单",
+        _failure_body(payload, failures),
+        heading=f"## 失败态清单（{sum(failures.values())}）",
+    )
+
+    unchanged: List[str] = []
+    if not version_exempt:
+        unchanged.append("无")
+    else:
+        for item in version_exempt:
+            unchanged.append(
+                f"- `{item.get('source_file')}` chunk {item.get('chunk_index')}"
+                f"（{item.get('reason')}）"
+            )
+    merge_section(
+        report_path,
+        "本次未改写",
+        unchanged,
+        heading=f"## 本次未改写（{len(version_exempt)}）",
+    )
+
+    merge_section(
+        report_path,
+        "解析失败清单",
+        [
+            f"- `{item.get('source_file')}` chunk {item.get('chunk_index')}"
+            f"（{item.get('reason')}）"
+            for item in scan_failures
+        ]
+        or ["无"],
+        heading=f"## 解析失败清单（{len(scan_failures)}）",
+    )
+    merge_section(
+        report_path,
+        "失败文件清单",
+        (file_failed["rows"] or ["无"]) + ([file_failed["note"]] if file_failed["note"] else []),
+        heading=f"## 失败文件清单（{file_failed['count']}）",
+    )
+    merge_section(
+        report_path,
+        "已替换文件清单",
+        file_failed["replaced_rows"],
+        heading=f"## 已替换文件清单（{file_failed['replaced_count']}）",
+    )
+    # D30：单列一行说明 protected_skipped 里有多少条属原版闸门（不加计数键）
+    merge_section(
+        report_path,
+        "原版闸门",
+        [
+            f"scope:vanilla {len(vanilla_rows)} 条（不删键、回落官方中文）。",
+            "",
+            "这些语言键的英文值与原版词库同名键逐字节相同、且原版有中文 ⇒ "
+            "`status = skipped`、`why = scope:vanilla`：游戏按键合并回落官方 `zh_cn`，"
+            "玩家看到的是官方中文而非英文，因此**不算「该翻未翻」**。"
+            "原版值被作者改过的键照常翻（D30 边界 ①）；原版无中文的键照常翻（边界 ②）；"
+            "`.properties` 不套本闸门（边界 ③）。",
+        ],
+        heading=f"## 原版闸门（scope:vanilla，{len(vanilla_rows)} 条）",
+    )
+
+    full_ok, full_body = _full_status(counts, failures, not payload["entries"])
+    # B1-1：残留英文默认只告警；`RESIDUAL_BLOCKS = True` 时才计入不达标
+    if residual:
+        if RESIDUAL_BLOCKS:
+            full_ok = False
+            full_body.append(
+                f"- residual = {len(residual)}（RESIDUAL_BLOCKS=True，计入不达标）"
+            )
+        else:
+            full_body.append(
+                f"- residual = {len(residual)}（仅告警：RESIDUAL_BLOCKS=False，不计入不达标）"
+            )
+    if low_conf:
+        full_body.append(
+            f"- 低置信 = {len(low_conf)}（不派发 / 不写回，单列待人工确认，不计入本段）"
+        )
+    merge_section(
+        report_path,
+        "全量达标状态",
+        full_body,
+        heading=f"## 全量达标状态（{'通过' if full_ok else '不通过'}）",
+    )
+    if replay is None:
+        replay_ok: bool | None = None
+        replay_body = ["不适用：本次不是 `--only` 重放 `run`（本段只在重放时判定）"]
+    else:
+        replay_ok, replay_body = _replay_status(payload, replay)
+    merge_section(
+        report_path,
+        "本次重放集合状态",
+        replay_body,
+        heading="## 本次重放集合状态（"
+        + ("不适用" if replay_ok is None else ("通过" if replay_ok else "不通过"))
+        + "）",
+    )
+
+    merge_section(
+        report_path,
+        "全图命令体检",
+        _e11_body(_command_health(root)),
+        heading="## 全图命令体检（E11 只读）",
+    )
+
+    # B4：可视化文字素材清单（附录）—— 只列路径 + 数量，不建条目、不进流水线。
+    visual_assets = _visual_text_assets(str(manifest.get("root") or root))
+    merge_section(
+        report_path,
+        "可视化文字素材清单",
+        _visual_body(visual_assets),
+        heading=(
+            "## 可视化文字素材清单（附录，只看路径；"
+            f"PNG {len(visual_assets['png'])} / 字体 {len(visual_assets['font'])}）"
+        ),
+    )
+
+    cleared_body: List[str] = []
+    if not cleared:
+        cleared_body.append("无")
+    else:
+        for entry in cleared:
+            cleared_body.append(
+                f"- group `{entry.get('group_id')}` 原文 {_cell(entry.get('original'), 24)!r}"
+                f"（{entry.get('source_file')}）"
+            )
+    merge_section(
+        report_path,
+        "原文被清空告警",
+        cleared_body,
+        heading=f"## 原文被清空告警（{len(cleared)}）",
+    )
+
+    if export_unsupported:
+        exported = _export_unsupported(out_dir, payload)
+        messages.append(f"已导出 unsupported 清单 {exported} 条 → {UNSUPPORTED_NAME}")
+    if unverified:
+        messages.append(
+            f"未校验 {len(unverified)} 条（loc.type 不在 8.1 清单内，没有对应写回器）"
+        )
+    _write_verify_stats(out_dir, payload, counts, failures)
+    if manifest_path.is_file():
+        manifest["stage"] = STAGE_VERIFIED
+        manifest_path.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+
+    ok = full_ok if replay is None else bool(replay_ok)
+    messages.append(
+        f"verify：已翻 {counts['translated']} / 该翻未翻 {counts['missing']}"
+        f" / 仍英文 {counts['still_english']} / 失败态 {counts['failed']}"
+        f" / 残留 {counts['residual']}"
+        f" / 全量段 {'达标' if full_ok else '不达标'}"
+        + ("" if replay_ok is None else f" / 重放段 {'达标' if replay_ok else '不达标'}")
+    )
+    return {"ok": ok, "out_dir": str(out_dir), "counts": counts, "messages": messages}
+
+
+# --------------------------------------------------------------------------
+# 自测
+# --------------------------------------------------------------------------
+
+_CASES: List = []
+_FIXTURES: object | None = None
+
+
+def _fixtures():
+    """惰性导入 `fixtures.py`（自测专用，**生产路径永不调用**）。
+
+    测试不在 skill 里（项目约定：skill 只放本体、测试放工作区），所以路径不能靠
+    `<skill>/tests` 推断 —— skill 也不该去猜开发者的测试放在哪。只认一个环境变量：
+
+        MC_L10N_TESTS=<工作区>/mc-l10n-tests
+
+    没设就抛一句明确的话。这条分支只在跑自测时才走得到，不影响任何生产行为。
+    """
+    global _FIXTURES
+    if _FIXTURES is None:
+        raw = os.environ.get("MC_L10N_TESTS")
+        if not raw:
+            raise RuntimeError(
+                "跑自测需要先设 MC_L10N_TESTS=<测试目录>（里面要有 fixtures.py）。"
+                "生产路径不需要它；这只是开发期跑自测用的。"
+            )
+        tests_dir = pathlib.Path(raw).expanduser()
+        if not (tests_dir / "fixtures.py").is_file():
+            raise RuntimeError(f"MC_L10N_TESTS={tests_dir} 下没有 fixtures.py")
+        if str(tests_dir) not in sys.path:
+            sys.path.insert(0, str(tests_dir))
+        import fixtures as module  # noqa: PLC0415 - 故意延迟到自测
+
+        _FIXTURES = module
+    return _FIXTURES
+
+
+def _case(fn):
+    _CASES.append(fn)
+    return fn
+
+
+def _prepare(tmpdir: str) -> Tuple[pathlib.Path, str, pathlib.Path, dict]:
+    """造 world → scan → 给**全部**待译条目填译文 → apply，返回 `(world, work, out_dir, payload)`。
+
+    **必须把 `todo` 全部填掉**（不是只填两条告示牌）：6.6 的全量段把「`todo` 且原文
+    非空」也算「仍英文（该翻未翻）」，只填两条的夹具本身就不达标 —— 那样 `ok is True`
+    根本无从判定，也就测不出 9.6 的「该翻未翻 = 0」。`face` 组另外那 6 个空槽保持
+    `translation = [null]`（6.5 的刻意清空协议），`apply` 会照旧写回空串。
+    """
+    fx = _fixtures()
+    world = fx.make_world(pathlib.Path(tmpdir) / "in")
+    work = str(pathlib.Path(tmpdir) / "work")
+    scan.run(str(world), work=work)
+    out_dir = pathlib.Path(scan.out_dir_for(str(world), work))
+    payload = entries.load(out_dir / "entries.json")
+    picked = [
+        entry
+        for entry in payload["entries"]
+        if entries.is_face_entry(entry) and entry["original"] in ("Welcome to", "the gate")
+    ]
+    assert len(picked) == 2, f"夹具应有两条告示牌文案: {len(picked)}"
+    for entry in payload["entries"]:
+        if str(entry.get("status")) != "todo" or not str(entry.get("original") or ""):
+            continue
+        if entries.conf_of(entry) == "low":
+            # B3 / I-05：低置信条目不派发、不写回，保持 todo（`verify` 单列一段）。
+            # 夹具若照样置 accepted，`write` 拒绝写回后它会永远停在 accepted，
+            # 造出「假缺陷」。
+            continue
+        entry["translation"] = [f"中{entry['original']}"]
+        entry["status"] = "accepted"
+    entries.save(out_dir / "entries.json", payload)
+    written = apply.run(str(world), work=work)
+    assert written["ok"], f"夹具写回必须成功: {written['messages']}"
+    return world, work, out_dir, entries.load(out_dir / "entries.json")
+
+
+@_case
+def case_verify_detects_missing_translation() -> None:
+    """⑩ 把源里的值改回英文 ⇒ `该翻未翻 = 1`、`ok is False`。"""
+    import apply as apply_mod  # noqa: PLC0415 - 自测内复用写回协议
+    import gzip  # noqa: PLC0415 - 仅本用例需要
+    import nbt  # noqa: PLC0415
+    import region  # noqa: PLC0415
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir, payload = _prepare(tmpdir)
+        clean = run(str(world), work=work)
+        assert clean["ok"] is True, f"写完后应通过: {clean['counts']}"
+        assert clean["counts"]["missing"] == 0, f"该翻未翻应为 0: {clean['counts']}"
+        assert clean["counts"]["still_english"] == 0, f"不得留 todo: {clean['counts']}"
+
+        target = next(
+            entry for entry in payload["entries"] if entry["original"] == "Welcome to"
+        )
+        region_path = world / "region" / "r.0.0.mca"
+        plane = region.read(region_path)
+        node = nbt.parse(plane.chunks[0].nbt_bytes)
+        nbt.set_str(node, str(target["field_path"]), "Welcome to")
+        region_path.write_bytes(region.rebuild(plane, {0: nbt.dump(node)}))
+        assert region_path.read_bytes()  # 源已被改回英文
+
+        dirty = run(str(world), work=work)
+        assert dirty["counts"]["missing"] == 1, f"该翻未翻应为 1: {dirty['counts']}"
+        assert dirty["ok"] is False, "该翻未翻 > 0 时 ok 必须为 False"
+        assert "nbt_path" in apply_mod.SUPPORTED_LOCS, "8.1：nbt_path 必须在支持清单内"
+
+
+@_case
+def case_verify_reports_zero_when_clean() -> None:
+    """⑪ 正常写完 ⇒ `ok is True`、`report.md` 六段齐全。"""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir, _payload = _prepare(tmpdir)
+        result = run(str(world), work=work)
+        assert result["ok"] is True, f"应通过: {result['counts']}"
+        # 9 条：4 行命令（`say` / `tellraw` / lore 两行）+ `level.dat` 的 `LevelName`
+        # + 两面告示牌文案 + `tellraw` 的 `cmd_component` + 资源包 `en_us.json` 的 1 键
+        assert result["counts"]["translated"] == 9, f"已翻应为 9: {result['counts']}"
+        assert result["counts"]["still_english"] == 0, f"全量段要求无 todo: {result['counts']}"
+        text = (out_dir / "report.md").read_text(encoding="utf-8")
+        for title in ("已翻", "该翻未翻", "仍英文", "失败态", "本次未改写", "原文被清空告警"):
+            assert f"## {title}" in text, f"report.md 缺少「{title}」段"
+        assert "| missing | 0 |" in text, "计数表应含 missing 0"
+        manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["stage"] == STAGE_VERIFIED, f"stage 不符: {manifest['stage']}"
+        assert manifest["gate"] == "unset", "verify 不得改 gate（4.6）"
+
+
+@_case
+def case_verify_lang_kept_existing_counts_as_done() -> None:
+    """⑫ 已有 `zh_cn` 的作者自译值：**算已翻**，不得永久挂在「该翻未翻」。
+
+    8.5 MUST「不覆盖已有 `zh_cn`」⇒ 该键的值与我们的译文必然不同；若按逐字相等判，
+    它会一直占着「该翻未翻」，把真正的缺口埋掉。
+    """
+    import check as check_mod  # noqa: PLC0415 - `check` 反向依赖本模块，只能就地导入
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        _fixtures().make_localized_resourcepack(pathlib.Path(tmpdir))
+        pack = pathlib.Path(tmpdir) / "LocalizedPack"
+        work = str(pathlib.Path(tmpdir) / "work")
+        scan.run(str(pack), work=work)
+        out_dir = pathlib.Path(scan.out_dir_for(str(pack), work))
+        (out_dir / "glossary.tsv").write_text("", encoding="utf-8")
+        check_mod.run(str(pack), work=work)
+
+        payload = entries.load(out_dir / "entries.json")
+        assert len(payload["entries"]) == 3, f"只该有 en_us 的三条: {len(payload['entries'])}"
+        for entry in payload["entries"]:
+            entry["translation"] = [f"中{entry['original']}"]
+            entry["status"] = "accepted"
+        entries.save(out_dir / "entries.json", payload)
+
+        written = apply.run(str(pack), work=work)
+        assert written["counts"].get("lang_kept_existing") == 1, (
+            f"应保留 1 个已有中文键：{written['counts']}"
+        )
+        result = run(str(pack), work=work)
+        assert result["counts"]["missing"] == 0, (
+            f"作者自译的键不得进「该翻未翻」：{result['counts']}"
+        )
+        assert result["counts"]["translated"] == 3, f"三条都算已翻: {result['counts']}"
+        assert result["ok"] is True, f"保留已有中文属于正常收尾: {result['counts']}"
+
+
+@_case
+def case_report_six_sections_and_two_status() -> None:
+    """⑬ 6.6 七类输出齐全 + 两段达标状态分开统计 + E11 单列 + `stats.verify` 有产出。
+
+    这一段是 M6 的验收核心：`verify` 是唯一验收口径（6.6 首句），所以段名与两段判定
+    都必须真的落在 `report.md` 里，不能只留返回值。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir, _payload = _prepare(tmpdir)
+        result = run(str(world), work=work)
+        text = (out_dir / "report.md").read_text(encoding="utf-8")
+        # 6.6 ①–⑦ + `version_exempt` 清单 + D30 单列 + E11
+        for title in (
+            "已翻",
+            "仍英文分类",
+            "固定条目",
+            "中英混排",
+            "命令结构异常",
+            "失败态清单",
+            "解析失败清单",
+            "失败文件清单",
+            "已替换文件清单",
+            "本次未改写",
+            "原版闸门",
+            "全图命令体检",
+        ):
+            assert f"## {title}" in text, f"report.md 缺少「{title}」段\n{text}"
+        assert "## 全量达标状态（通过）" in text, "全量段应判通过"
+        assert "## 本次重放集合状态（不适用）" in text, "常规 run 的重放段应标不适用"
+        assert "### 本来不该翻（正确结果）" in text, "「仍英文」须分两类"
+        assert "### 该翻未翻（交付缺陷）" in text, "「仍英文」须分两类"
+        assert "无（全量 `cmd_issue` 五类均为空）" in text, f"E11 体检结果不符\n{text}"
+        # D30：夹具里 `block.minecraft.stone` / `item.minecraft.diamond` 同键同值 ⇒ 跳过；
+        # `item.minecraft.stick`（`Modified Stick`）作者改过值 ⇒ 照常翻。
+        assert "scope:vanilla 2 条" in text, f"D30 应单列 2 条原版键\n{text}"
+        # `stats.json` 的 verify 段：4.7 的键在这里必须有观测值。
+        # 注意 `Stats.to_dict()` **只列非零项**（4.7 结构稳定口径），所以零值键不出现 ——
+        # 「14 键不得有死键」由 `stats.COUNT_PRODUCERS` 的静态对照表 + 自测保证。
+        stats_payload = json.loads((out_dir / "stats.json").read_text(encoding="utf-8"))
+        assert list(stats_payload) == list(stats.PHASES), f"六阶段分组必须齐全: {list(stats_payload)}"
+        group = stats_payload["verify"]
+        for key in ("entries", "written", "protected_skipped"):
+            assert key in group, f"stats.verify 缺 {key}: {group}"
+        assert group["written"] == 9, f"verify 观测到的 written 应为 9: {group}"
+        # B3 / I-05：夹具里 `block_entities[1].LastOutput = '{"text":"Hi"}'` 是白名单外
+        # 键上的文本组件 JSON ⇒ 新增 1 条 `conf=low` 条目（`status=todo`，不派发不写回），
+        # 故 entries 19 → 20；`written` 仍是 9（low 不写）。
+        assert group["entries"] == 20, f"verify 观测到的 entries 应为 20: {group}"
+        # 4 条 `skipped`：`level.dat` 的 2 条 `scope:level-dat` + 语言文件的 2 条 `scope:vanilla`
+        assert group["protected_skipped"] == 4, f"verify 观测到的 skipped 应为 4: {group}"
+        assert result["ok"] is True, f"应通过: {result['counts']}"
+
+
+@_case
+def case_b2_component_keys_not_counted() -> None:
+    """B2：JSON 组件的**键名**不得计词，只数文本载荷（`text` / `fallback` / `extra`）。
+
+    真图 3 条 `{"obfuscated":true,"text":"1234567890"}` 曾被误判残留：键名
+    `obfuscated` / `true` / `text` 自己就凑满 3 个 ASCII 词，而实际载荷只有数字。
+    """
+    def entry_of(text: str) -> dict:
+        return {"uid": "u" * 16, "status": "written", "original": "x", "translation": [text]}
+
+    assert _residual_text(entry_of('{"obfuscated":true,"text":"1234567890"}')) is None, (
+        "键名不得计词：载荷只有数字 ⇒ 不算残留"
+    )
+    assert _residual_text(entry_of('{"text":"1234567890","obfuscated":true}')) is None, (
+        "键序无关（同一对象的另一种排布）"
+    )
+    assert (
+        _residual_text(
+            entry_of('{"color":"black","text":"Iskrosolius has been banished","underlined":true}')
+        )
+        is not None
+    ), "真文本组件仍须判残留（4 词载荷）"
+    assert _residual_text(entry_of('{"text": "a b lorem ipsum"')) is not None, (
+        "解析失败 ⇒ 按原样统计（`text` + 4 词 ≥ 3）"
+    )
+    assert _residual_text(
+        entry_of('{"text":"Hi","extra":[{"text":"the gate","color":"red"}]}')
+    ) is not None, "`extra` 是 dict ⇒ 递归收它的 text（Hi + the + gate = 3 词）"
+    assert _residual_text(entry_of('{"text":"Hello","extra":["raw extra words here"]}')) is not None, (
+        "`extra` 元素是 str ⇒ 直接收"
+    )
+    assert _residual_text(entry_of('{"translate":"block.minecraft.stone"}')) is None, (
+        "`translate` 字面量仍按原口径排除"
+    )
+    assert _residual_text(entry_of('{"text":"see https://example.com for details"}')) is None, (
+        "URL 仍按原口径（作用在原始串上）排除"
+    )
+    assert _no_cjk_word_count(entry_of('{"obfuscated":true,"text":"1234567890"}')) is None, (
+        "统计表同源：键名不计词 ⇒ 该条不进「无中文统计」"
+    )
+
+
+@_case
+def case_b1_residual_text_rules() -> None:
+    """B1-1：`_residual_text()` 的六条排除与 ≥3 词门限逐条钉死。"""
+    def entry_of(text: str) -> dict:
+        return {"uid": "u" * 16, "status": "accepted", "original": "x", "translation": [text]}
+
+    assert _residual_text(entry_of("The gate is sealed")) == "The gate is sealed", (
+        "4 词纯英文必须判残留"
+    )
+    assert _residual_text(entry_of("Iskerside is gone")) is not None, "3 词必须判残留（门限含 3）"
+    assert _residual_text(entry_of("Welcome to")) is None, "2 词不足门限（多为专名/自造词）"
+    assert _residual_text(entry_of("门已封上")) is None, "含中文不算残留"
+    assert _residual_text(entry_of("the gate is 门")) is None, "中英混排不算残留（另一类判据）"
+    assert _residual_text(entry_of("see https://example.com for the gate")) is None, (
+        "含 URL 不算残留"
+    )
+    assert _residual_text(entry_of('{"translate":"block.minecraft.stone"}')) is None, (
+        "含 translate 组件字面量不算残留"
+    )
+    assert _residual_text(entry_of("[Caretakerio] Hello")) is None, (
+        "剥掉说话人前缀后不足 3 词 ⇒ 不算残留"
+    )
+    assert _residual_text(entry_of("[Caretakerio] The gate is sealed")) is not None, (
+        "剥前缀只影响判据文本，正文 4 词照样判残留"
+    )
+    assert _residual_text(entry_of("")) is None, "空译文不算残留"
+    assert _residual_text({"uid": "u", "translation": None}) is None, "无译文不算残留"
+    assert _residual_text({"uid": "u", "translation": [None]}) is None, "null 元素不算残留"
+    assert RESIDUAL_BLOCKS is False, "门禁开关默认必须关（只告警不拦）"
+    # 全图统计口径：不排 URL / 不设 ≥3 门限，只要求「有译文 && 无 CJK && ≥1 个 ASCII 词」
+    assert _no_cjk_word_count(entry_of("Welcome to")) == 2, "2 词也必须进统计表"
+    assert _no_cjk_word_count(entry_of("see https://example.com")) is not None, (
+        "统计表不排 URL（只有 residual 排）"
+    )
+    assert _no_cjk_word_count(entry_of("门已封上")) is None, "有中文不进统计表"
+
+
+@_case
+def case_b1_residual_and_low_conf_sections() -> None:
+    """B1-1 / B1-2：`verify` 单列「残留英文」与「低置信」两段，且不计入不达标。
+
+    夹具自己走一遍「scan → 填译文（其中一条刻意填英文）→ apply → verify」，
+    不用 `_prepare()`：它会把每条都填成中文，改不回「译文==英文」的现场。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world = _fixtures().make_world(pathlib.Path(tmpdir) / "in")
+        work = str(pathlib.Path(tmpdir) / "work")
+        scan.run(str(world), work=work)
+        out_dir = pathlib.Path(scan.out_dir_for(str(world), work))
+        payload = entries.load(out_dir / "entries.json")
+        residual_text = "The gate is sealed tight"
+        for entry in payload["entries"]:
+            if str(entry.get("status")) != "todo" or not str(entry.get("original") or ""):
+                continue
+            if entries.conf_of(entry) == "low":
+                continue  # I-05：低置信不派发、不写回
+            entry["translation"] = (
+                [residual_text]
+                if entry["original"] == "Welcome to"
+                else [f"中{entry['original']}"]
+            )
+            entry["status"] = "accepted"
+        entries.save(out_dir / "entries.json", payload)
+        applied = apply.run(str(world), work=work)
+        assert applied["ok"], f"夹具写回必须成功: {applied['messages']}"
+
+        result = run(str(world), work=work)
+        assert result["counts"]["residual"] == 1, f"残留应为 1: {result['counts']}"
+        assert result["counts"]["missing"] == 0, f"残留不算「该翻未翻」: {result['counts']}"
+        assert result["counts"]["still_english"] == 0, f"不得留 todo: {result['counts']}"
+        assert result["ok"] is True, "RESIDUAL_BLOCKS=False 时残留只告警、不拦"
+        summary = " / ".join(result["messages"])
+        assert "残留 1" in summary, f"汇总行必须带残留数: {summary}"
+        text = (out_dir / "report.md").read_text(encoding="utf-8")
+        assert "## 残留英文（需人工确认）（1）" in text, "report.md 缺残留英文段"
+        assert "### 需人工确认（JSON 文本组件）（0）" in text, "缺「需人工确认」子节"
+        assert "### 其余（可能是专名/自造词）（1）" in text, "缺「其余」子节"
+        assert "### 全图无中文统计" in text, "缺全图无中文统计表"
+        assert "| 合计（译文无任何中文） |" in text, "统计表缺合计数"
+        assert "| residual | 1 |" in text, "计数表应含 residual 1"
+
+        # 低置信：把一条 written 退回 todo + conf=low ⇒ 不进「仍英文」、单列一段
+        fresh = entries.load(out_dir / "entries.json")
+        victim = next(
+            entry for entry in fresh["entries"] if str(entry.get("status")) == "written"
+        )
+        victim["status"] = "todo"
+        victim["translation"] = None
+        victim["conf"] = "low"
+        entries.save(out_dir / "entries.json", fresh)
+
+        again = run(str(world), work=work)
+        assert again["counts"]["still_english"] == 0, (
+            f"低置信不得计入「仍英文」: {again['counts']}"
+        )
+        # 2 条：夹具自带的 `LastOutput`（I-05 兜底产出）+ 本用例刻意改低的这一条
+        assert again["counts"]["low_conf"] == 2, f"低置信应为 2: {again['counts']}"
+        text = (out_dir / "report.md").read_text(encoding="utf-8")
+        assert "## 低置信（未派发，待人工确认）（2）" in text, "report.md 缺低置信段"
+        assert f"`{victim['uid']}`" in text, "低置信段必须列出该条 uid"
+
+
+@_case
+def case_export_unsupported_tsv() -> None:
+    """⑭ `--export-unsupported` ⇒ `unsupported.tsv` 六列、行数 = 清单条数。"""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir, payload = _prepare(tmpdir)
+        victim = next(
+            entry for entry in payload["entries"] if str(entry.get("status")) == "written"
+        )
+        # 按 4.5 / E5 造一条未认领结构：`loc = null` + `field_path = null`
+        victim["loc"] = None
+        victim["field_path"] = None
+        victim["translation"] = None
+        victim["status"] = "unsupported"
+        victim["why"] = None
+        entries.save(out_dir / "entries.json", payload)
+
+        result = run(str(world), work=work, export_unsupported=True)
+        exported = out_dir / UNSUPPORTED_NAME
+        assert exported.is_file(), "应生成 unsupported.tsv"
+        lines = exported.read_text(encoding="utf-8").splitlines()
+        assert lines[0] == "uid\tsource_file\tfield_path\tpattern\tstable_key\toriginal", (
+            f"表头不符: {lines[0]}"
+        )
+        assert len(lines) == 2, f"应有 1 条数据行: {lines}"
+        assert lines[1].split("\t")[0] == victim["uid"], f"行内容不符: {lines[1]}"
+        assert len(lines[1].split("\t")) == 6, f"必须恰好六列: {lines[1]}"
+        assert any("已导出 unsupported 清单 1 条" in item for item in result["messages"]), (
+            result["messages"]
+        )
+        # 失败态清单里 `unsupported` 必须单列一节（6.6 ⑥）
+        text = (out_dir / "report.md").read_text(encoding="utf-8")
+        assert "### unsupported（1）" in text, f"失败态清单缺 unsupported 节\n{text}"
+
+
+@_case
+def case_replay_status_drives_ok() -> None:
+    """⑮ 重放段：`ok` 按**重放集合**判，集合内有非 `written` ⇒ 不达标（6.6）。"""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir, payload = _prepare(tmpdir)
+        written_uids = [
+            str(entry["uid"])
+            for entry in payload["entries"]
+            if str(entry.get("status")) == "written"
+        ]
+        assert written_uids, "夹具应有 written 条目"
+        good = {
+            "uids": written_uids[:1],
+            "groups": 1,
+            "start": "write",
+            "expanded": written_uids,
+            "translate_set": [],
+        }
+        passed = run(str(world), work=work, replay=good)
+        assert passed["ok"] is True, f"集合内全 written 应达标: {passed['counts']}"
+        text = (out_dir / "report.md").read_text(encoding="utf-8")
+        assert "## 本次重放集合状态（通过）" in text, f"重放段应判通过\n{text}"
+        assert f"被扩展的同组 uid（{len(written_uids)} 条）" in text, "须列出被扩展的 uid"
+
+        skipped_uid = next(
+            str(entry["uid"])
+            for entry in payload["entries"]
+            if str(entry.get("status")) == "skipped"
+        )
+        bad = dict(good, expanded=written_uids + [skipped_uid])
+        failed = run(str(world), work=work, replay=bad)
+        assert failed["ok"] is False, "集合内含非 written 条目必须不达标"
+        text = (out_dir / "report.md").read_text(encoding="utf-8")
+        assert "## 本次重放集合状态（不通过）" in text, f"重放段应判不通过\n{text}"
+        # 全量段仍是全量口径：重放不达标不得把它也带成不达标（两段分开统计，6.6 MUST）
+        assert "## 全量达标状态（通过）" in text, f"全量段不受重放段影响\n{text}"
+
+
+@_case
+def case_report_lists_visual_text_assets() -> None:
+    """B4：可视化文字素材只进 `report.md` 附录，**一条 `entry` 都不产**。
+
+    夹具：往 `resourcepacks/` 塞一个只含「2 张 PNG + 1 个 font json」的 zip（不动既有
+    `resources.zip`，避免顺手改到 lang 文件影响别的判据），再跑一次 `verify`。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir, _prepared = _prepare(tmpdir)
+        before = len(entries.load(out_dir / "entries.json")["entries"])
+        pack = world / "resourcepacks" / "visual.zip"
+        pack.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(pack, "w") as archive:
+            archive.writestr("assets/demo/textures/block/title.png", b"\x89PNG\r\n\x1a\n")
+            archive.writestr("assets/demo/textures/gui/note.png", b"\x89PNG\r\n\x1a\n")
+            archive.writestr('assets/demo/font/default.json', '{"providers": []}')
+        result = run(str(world), work=work)
+        assert result["ok"] is True, f"加图片素材不得影响验收: {result['counts']}"
+        text = (out_dir / "report.md").read_text(encoding="utf-8")
+        assert "## 可视化文字素材清单" in text, f"附录段缺失\n{text[-2000:]}"
+        assert "PNG 2 / 字体 1" in text, f"数量不对（应 2 张 PNG / 1 个字体）\n{text[-2000:]}"
+        for needle in (
+            "assets/demo/textures/block/title.png",
+            "assets/demo/textures/gui/note.png",
+            "assets/demo/font/default.json",
+        ):
+            assert needle in text, f"附录必须列出 {needle}\n{text[-2000:]}"
+        after = entries.load(out_dir / "entries.json")["entries"]
+        assert len(after) == before, f"可视化素材不得产生条目: {before} → {len(after)}"
+        assert not [
+            entry
+            for entry in after
+            if ".png" in str(entry.get("source_file") or "").lower()
+            or "visual.zip" in str(entry.get("source_file") or "")
+        ], "PNG / visual.zip 不得成为任何条目的来源"
+
+
+def selftest() -> None:
+    for case in _CASES:
+        try:
+            case()
+        except AssertionError as exc:
+            raise AssertionError(f"{case.__name__}: {exc}") from exc
+        except Exception as exc:  # noqa: BLE001 - 自测需把任何异常转成失败原因
+            raise AssertionError(f"{case.__name__}: {exc!r}") from exc
+
+
+def _main() -> int:
+    try:
+        selftest()
+    except AssertionError as exc:
+        print(f"FAIL {exc}")
+        return 1
+    print(f"PASS report ({len(_CASES)} cases)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_main())

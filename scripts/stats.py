@@ -1,0 +1,264 @@
+"""结构化计数（规格 4.7 / 3.3 / 3.6）。
+
+* 计数口径键为 4.7 的固定 14 项，键白名单外的 key 直接报错（防拼写错误）。
+* `to_dict()` 按阶段名分组，结构稳定：六个阶段恒定存在，键按白名单顺序输出，
+  只列非零项；同一状态连续调用两次结果完全相同。
+* `--only` 重放只记本次增量、不重复累加全量（3.6）：`bump()` 同时累加总量与
+  待取的增量；`increments()` 取增量、`reset_increments()` 清增量，
+  `reset()` 清空全部。增量语义由调用方控制，模块不自作判断。
+
+自测：`python scripts/stats.py`，全过打印 `PASS stats` 并以 0 退出。
+"""
+
+from __future__ import annotations
+
+import sys
+from typing import Dict, List
+
+#: 4.7 规定的计数口径键（顺序即输出顺序）。
+COUNT_KEYS = (
+    "entries",
+    "todo",
+    "accepted",
+    "rejected",
+    "unsupported",
+    "translate_failed",
+    "ref_mismatch",
+    "syntax_bad",
+    "capacity_rejected",
+    "version_exempt",
+    "written",
+    "protected_skipped",
+    "file_failed",
+    "scan_failed",
+)
+
+#: 六阶段名（0.3：实现状态一律登记为阶段名）。
+PHASES = ("scan", "check", "translate", "validate", "write", "verify")
+
+#: 4.7 十四个计数键的**产出方**（M6 对账表：每个键至少有一个阶段写它，不得有死键）。
+#: 同一键可被多个阶段写（如 `entries` 四个阶段都记），互不覆盖 —— 它们是各自阶段分组
+#: 里的独立数字。本表是「谁负责写」的登记，不作为运行时校验（运行时校验只会让一次
+#: 无关的改动炸掉整条流水线）。
+COUNT_PRODUCERS: Dict[str, tuple] = {
+    "entries": ("scan", "check", "validate", "verify"),
+    "todo": ("scan", "check", "verify"),
+    "accepted": ("validate",),
+    "rejected": ("validate",),
+    "unsupported": ("scan", "check", "verify"),
+    "translate_failed": ("translate", "verify"),
+    "ref_mismatch": ("write", "verify"),
+    "syntax_bad": ("write", "verify"),
+    "capacity_rejected": ("write", "verify"),
+    "version_exempt": ("scan", "verify"),
+    "written": ("write", "verify"),
+    "protected_skipped": ("scan", "write", "verify"),
+    "file_failed": ("write",),
+    "scan_failed": ("scan", "check"),
+}
+
+
+class StatsError(Exception):
+    """未知阶段名或未知计数键。"""
+
+
+class Stats:
+    """按阶段分组的计数器。"""
+
+    __slots__ = ("_total", "_pending")
+
+    def __init__(self) -> None:
+        self._total: Dict[str, Dict[str, int]] = {phase: {} for phase in PHASES}
+        self._pending: Dict[str, Dict[str, int]] = {phase: {} for phase in PHASES}
+
+    @staticmethod
+    def _check(phase: str, key: str) -> None:
+        if phase not in PHASES:
+            raise StatsError(f"未知阶段名 {phase!r}，合法阶段为 {list(PHASES)}")
+        if key not in COUNT_KEYS:
+            raise StatsError(f"未知计数键 {key!r}，合法键为 {list(COUNT_KEYS)}")
+
+    def bump(self, phase: str, key: str, n: int = 1) -> None:
+        """累加计数；同时记入增量（供 `--only` 只记本次增量）。"""
+        self._check(phase, key)
+        amount = int(n)
+        self._total[phase][key] = self._total[phase].get(key, 0) + amount
+        self._pending[phase][key] = self._pending[phase].get(key, 0) + amount
+
+    def set(self, phase: str, key: str, n: int) -> None:
+        """直接赋值（用于「覆盖率」类终值）；增量记为目标值与旧值之差。"""
+        self._check(phase, key)
+        value = int(n)
+        previous = self._total[phase].get(key, 0)
+        self._total[phase][key] = value
+        self._pending[phase][key] = self._pending[phase].get(key, 0) + (value - previous)
+
+    def get(self, phase: str, key: str) -> int:
+        """取总量；未记过的键返回 0。"""
+        self._check(phase, key)
+        return self._total[phase].get(key, 0)
+
+    @staticmethod
+    def _dump(source: Dict[str, Dict[str, int]]) -> Dict[str, Dict[str, int]]:
+        return {
+            phase: {key: source[phase][key] for key in COUNT_KEYS if source[phase].get(key)}
+            for phase in PHASES
+        }
+
+    def to_dict(self) -> Dict[str, Dict[str, int]]:
+        """按阶段名分组的全量计数（结构稳定，只列非零项）。"""
+        return self._dump(self._total)
+
+    def increments(self) -> Dict[str, Dict[str, int]]:
+        """自上次 `reset_increments()` 起的增量（`--only` 重放只记增量）。"""
+        return self._dump(self._pending)
+
+    def reset(self) -> None:
+        """清空全部计数与增量。"""
+        self._total = {phase: {} for phase in PHASES}
+        self._pending = {phase: {} for phase in PHASES}
+
+    def reset_increments(self) -> None:
+        """只清增量，保留总量。"""
+        self._pending = {phase: {} for phase in PHASES}
+
+    def __repr__(self) -> str:
+        return f"Stats({self.to_dict()!r})"
+
+
+# --------------------------------------------------------------------------
+# 自测
+# --------------------------------------------------------------------------
+
+_CASES: List = []
+
+
+def _case(fn):
+    _CASES.append(fn)
+    return fn
+
+
+@_case
+def case_count_keys_match_spec() -> None:
+    expected = (
+        "entries",
+        "todo",
+        "accepted",
+        "rejected",
+        "unsupported",
+        "translate_failed",
+        "ref_mismatch",
+        "syntax_bad",
+        "capacity_rejected",
+        "version_exempt",
+        "written",
+        "protected_skipped",
+        "file_failed",
+        "scan_failed",
+    )
+    assert COUNT_KEYS == expected, f"计数键与 4.7 不一致: {COUNT_KEYS}"
+    assert PHASES == ("scan", "check", "translate", "validate", "write", "verify"), "阶段名不符"
+
+
+@_case
+def case_unknown_key_or_phase_rejected() -> None:
+    stats = Stats()
+    try:
+        stats.bump("scan", "entires")
+    except StatsError:
+        pass
+    else:
+        raise AssertionError("白名单外的 key 必须抛 StatsError")
+    try:
+        stats.bump("scann", "entries")
+    except StatsError:
+        pass
+    else:
+        raise AssertionError("未知阶段名必须抛 StatsError")
+    try:
+        stats.set("write", "written_count", 1)
+    except StatsError:
+        pass
+    else:
+        raise AssertionError("set 也必须做键校验")
+
+
+@_case
+def case_bump_and_set_accumulate() -> None:
+    stats = Stats()
+    stats.bump("scan", "entries", 3)
+    stats.bump("scan", "entries")
+    assert stats.get("scan", "entries") == 4, "bump 应累加（默认增量 1）"
+    stats.set("write", "written", 10)
+    stats.set("write", "written", 7)
+    assert stats.get("write", "written") == 7, "set 应直接赋值"
+    assert stats.get("validate", "accepted") == 0, "未记过的键应为 0"
+
+
+@_case
+def case_to_dict_structure_stable() -> None:
+    stats = Stats()
+    stats.bump("scan", "entries", 2)
+    stats.bump("scan", "todo", 1)
+    stats.bump("verify", "ref_mismatch", 1)
+    first = stats.to_dict()
+    second = stats.to_dict()
+    assert first == second, "同一状态两次 to_dict 必须一致"
+    assert list(first) == list(PHASES), "阶段分组顺序必须稳定"
+    assert list(first["scan"]) == ["entries", "todo"], f"键顺序必须按白名单: {first['scan']}"
+    assert first["check"] == {}, "无计数的阶段应为空对象"
+    assert first["verify"] == {"ref_mismatch": 1}, f"verify 分组错误: {first['verify']}"
+
+
+@_case
+def case_increment_mode() -> None:
+    stats = Stats()
+    stats.bump("write", "written", 5)
+    assert stats.increments()["write"] == {"written": 5}, "增量应记录本次累计"
+    stats.reset_increments()
+    assert stats.increments()["write"] == {}, "reset_increments 应只清增量"
+    assert stats.get("write", "written") == 5, "reset_increments 不得清总量"
+    stats.bump("write", "written", 2)
+    assert stats.increments()["write"] == {"written": 2}, "重放只记本次增量"
+    assert stats.to_dict()["write"] == {"written": 7}, "总量应继续累加"
+    stats.reset()
+    assert stats.to_dict() == {phase: {} for phase in PHASES}, "reset 应清空全部"
+
+
+@_case
+def case_every_count_key_has_producer() -> None:
+    """M6：4.7 的 14 个键全部有产出方，不得有死键；产出方必须是真实阶段名。"""
+    missing = [key for key in COUNT_KEYS if key not in COUNT_PRODUCERS]
+    assert not missing, f"以下计数键没有产出方（死键）: {missing}"
+    extra = [key for key in COUNT_PRODUCERS if key not in COUNT_KEYS]
+    assert not extra, f"产出方登记表里有 4.7 之外的键: {extra}"
+    for key, phases in COUNT_PRODUCERS.items():
+        assert phases, f"{key} 的产出方为空"
+        unknown = [name for name in phases if name not in PHASES]
+        assert not unknown, f"{key} 的产出方不是阶段名: {unknown}"
+    covered = {name for phases in COUNT_PRODUCERS.values() for name in phases}
+    assert covered == set(PHASES), f"有阶段一个键都不写: {set(PHASES) - covered}"
+
+
+def selftest() -> None:
+    for case in _CASES:
+        try:
+            case()
+        except AssertionError as exc:
+            raise AssertionError(f"{case.__name__}: {exc}") from exc
+        except Exception as exc:  # noqa: BLE001 - 自测需把任何异常转成失败原因
+            raise AssertionError(f"{case.__name__}: {exc!r}") from exc
+
+
+def _main() -> int:
+    try:
+        selftest()
+    except AssertionError as exc:
+        print(f"FAIL {exc}")
+        return 1
+    print("PASS stats")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_main())

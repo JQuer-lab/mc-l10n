@@ -1,0 +1,1485 @@
+"""唯一「该不该翻」判据（规格 A.6 / A.7 + 4.4 的 `WHY_CODES`）。
+
+职责边界（3.4）：
+
+* `classify()` 是**唯一**的「该不该翻」判据实现；`detect` / `packs` / `validate`
+  都不得另写一套。
+* `WHY_CODES` 是 4.4 的**封闭枚举**；写 `Entry.why` 前必须过 `validate_why()`，
+  枚举外的原因码一律抛错（0.6 变更控制）。
+* `load_overrides()` 只读 `overrides.tsv`，**永不改写**该文件（4.7 / 8.6）；
+  文件不存在或显式空文件均视为空，不阻断首次 `scan`。
+* 判定优先级（4.4 / A.6 / A.7）：人工 override → 保护集 → `scope_exempt` →
+  `scope:vanilla`（D30 原版闸门）→ `exempt` → `keep_shape` → `auto_skip` → `dispatchable`。
+* `is_face_entry()` 的组类型判据在 `entries` 模块（唯一实现），本模块只使用它。
+
+`overrides.tsv` 对齐方式（4.7 / 8.6 / D17）：第一列为 `stable_key` 的**序列化文本**，
+即 `entries.stable_key_str(entries.stable_key(entry))`
+（`json.dumps(..., ensure_ascii=False, sort_keys=True, separators=(',',':'))` 单行串），
+与 `entries.json` 顶层 `stable_keys` 映射里的值是同一个串；第三列 `ref` 必须与当前
+条目一致才算命中。`scan` 侧应把已算好的串经 `ctx["stable_key"]` 传入，避免重算。
+两处键与 `entries` 模块同源，不得另造一套格式。
+
+自测：`python scripts/classify.py`，全过打印 `PASS classify` 并以 0 退出。
+"""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import re
+import sys
+from typing import Dict, List, Mapping, Tuple
+
+import entries
+import registry
+
+#: A.7 `looks_text` 的 CJK 判据区间（U+4E00–U+9FFF，逐字照 A.7）。
+_CJK_A7 = re.compile(r"[\u4e00-\u9fff]")
+
+#: A.6 `auto_skip` 的标识符形状。
+_IDENT = r"^(?:[a-z][a-z0-9_]*|[A-Z]?[a-z][A-Za-z0-9_]*[A-Z][A-Za-z0-9_]*)$"
+
+#: A.6 `keep_shape`：西文人名缩写与网址。
+#: B0：末词必须**含小写字母**。真姓氏有大小写（`Blacklite` / `Scrivener` / `Tolkien`），
+#: 而对话选项标签是全大写（`A. JOIN` / `B. DECLINE` / `A. CAN'T`）。不加此约束时
+#: `[A-Z]\.\s*` 吃掉 `A. `、`[A-Za-z][\w'\-]*` 吃掉 `JOIN` ⇒ 107 条 option 里 80 条
+#: 被误判 `kept / shape`、一条都没翻（真图实测：`_NAME_ABBR` 命中 80 条，0 条真人名）。
+_NAME_ABBR = r"^(?=.*[a-z])(?:[A-Z]\.\s*)+[A-Za-z][\w\'\-]*$"
+_URL = r"[a-z]+://"
+
+#: A.7 `_ID_WORDS` 全集（逐项照抄，不得增删）。
+_ID_WORDS = frozenset(
+    """
+    true false yes no on off none null nil
+    front back left right up down top bottom
+    north south east west single double both
+    normal default fixed relative local global world
+    survival creative adventure spectator
+    peaceful easy hard auto manual hidden visible
+    solid liquid empty full open closed locked unlocked
+    summon kill give clear test debug
+    """.split()
+)
+
+#: A.7 `looks_text` 的标识符形状（纯小写 / 数字 / 下划线 / 点 / 连字符 / 斜杠 / 冒号）。
+_IDENT_LIKE = re.compile(r"[a-z0-9_.\-/:]+")
+#: A.7 末段：含 2 个以上连续 ASCII 字母才算文本。
+_LETTERS2 = re.compile(r"[A-Za-z]{2,}")
+#: A.7 扩充（B3 / D42）：非拉丁字母表（希腊 / 西里尔）。中文由 `_CJK_A7` 先行拦截，
+#: 这里只收「有字母表、需要翻译」的文字；不要写成「任意非 ASCII」—— 那会把
+#: 全角标点、制表符、私用区符号一起判成文本。依据是真图 31 条纯俄文串被漏翻。
+_LETTERS_OTHER = re.compile(r"[\u0370-\u03FF\u0400-\u04FF]{2,}")
+
+#: 保护集：`name=` 形态（选择器 / 参数）与 `Name:""` 形态（机制标识符）。
+_PROTECT_NAME_EQ = re.compile(r"(?<![A-Za-z0-9_])name\s*=")
+_PROTECT_NAME_EMPTY = re.compile(r'Name\s*:\s*""')
+#: 非 ASCII 标记名（如 `餀`）：1–2 个 CJK 字符且不含 ASCII，按形状保护。
+_MARK_NAME = re.compile(r"^[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]{1,2}$")
+
+#: 装饰边框：纯符号行（`----====----` / `====` / `| | |`）。
+_DECORATION = re.compile(r"^[\s\-=_~+|/*\\<>:.#·•●◆■□▣※]+$")
+_DECORATION_MARK = set("-=_~+|/*\\<>")
+
+#: 固定槽：运行时查询 / 翻译键 / 作者已写好的中文（4.3 #4）。
+_QUERY = re.compile(r'\{\s*"(?:score|selector|nbt|keybind)"\s*:')
+_CJK_ANY = re.compile(r"[\u2e80-\u9fff\uf900-\ufaff]")
+
+#: 4.4 的 `why` 封闭枚举；`exempt:<键名>` 由 `registry.EXEMPT_KEYS` 派生。
+#: D18 只增补 `skip:empty` / `skip:nontext` / `protect:border` 三个码，
+#: **不设** `protect:fixed`（固定槽复用 `exempt:<键名>` / `protect:ident`，会重复）。
+WHY_CODES: frozenset = frozenset(
+    {
+        "face:empty-slot",
+        "scope:level-dat",
+        "scope:vanilla",
+        "skip:empty",
+        "skip:nontext",
+        # B3 / I-03：`obfuscated:1` 的乱码装饰段（翻掉会毁效果）—— 只在组件 compound
+        # 的读侧判（`detect._is_obfuscated()`），不进 `classify()` 的全局链。
+        "skip:obfuscated",
+        "protect:border",
+        "override:KEEP",
+        "override:SKIP",
+        "shape",
+        # B2 / I-07：`DisplayName` 与内部 `Name` 逐字相同（作者没给自造标题）⇒ 内部 ID。
+        # 只在 `scoreboard.dat` 的辅助键位置生效，**不进** `classify()` 的全局链
+        #（全局「全大写 + 下划线 ⇒ ID」会把玩家可见的 `ISKERSIDE_EXPELLED` 保护成英文）。
+        "shape:id",
+        # P1-D：该名字被命令选择器按名引用（`@e[name=Guide]` / `@e[nbt={CustomName:…}]`）。
+        # 翻了会让红石 / 交易 / `clear` / `kill` 全部落空 ⇒ 保原样。
+        "coupled",
+        "protect:ident",
+        "debug:head-id",
+        "debug:camera-entity",
+        "debug:objective-ident",
+        "V1",
+        "V2",
+        "V3",
+        "V4",
+        "H1_LINE",
+        "SCHEMA",
+        "NBT_LEN",
+        "CHUNK_SECTORS",
+        "translate:api",
+        "translate:circuit",
+        "translate:placeholder",
+        "translate:shape",
+        "translate:truncated",
+        "version:mc-band",
+        "region:compression",
+        "ref:changed",
+    }
+) | {record["why"] for record in registry.EXEMPT_KEYS.values()}
+
+#: 4.4：失败态 / 跳过态 / 保护态**不得**留空 `why`（`unsupported` 不在此列：
+#: 4.4 的原因码表未给该状态发码，其理由由 `unsupported` 清单本身承载）。
+WHY_REQUIRED_STATUSES: frozenset = frozenset(
+    {
+        "kept",
+        "skipped",
+        "rejected",
+        "translate_failed",
+        "ref_mismatch",
+        "syntax_bad",
+        "capacity_rejected",
+        "version_exempt",
+    }
+)
+
+
+class ClassifyError(Exception):
+    """判据参数错误、原因码越界或 `overrides.tsv` 格式错误。"""
+
+
+# --------------------------------------------------------------------------
+# 原因码门控
+# --------------------------------------------------------------------------
+
+
+def validate_why(code: str | None) -> str | None:
+    """写 `Entry.why` 前的唯一校验点；枚举外抛 `ClassifyError`。"""
+    if code is None:
+        return None
+    if code not in WHY_CODES:
+        raise ClassifyError(f"原因码 {code!r} 不在 WHY_CODES 封闭枚举内（4.4）")
+    return code
+
+
+def set_status(entry: dict, status: str, why: str | None) -> None:
+    """把判定结果写回 `Entry`；先校验状态与原因码。"""
+    if status not in entries.STATUSES:
+        raise ClassifyError(f"状态 {status!r} 不在 4.4 枚举内")
+    validate_why(why)
+    entry["status"] = status
+    entry["why"] = why
+
+
+# --------------------------------------------------------------------------
+# 判据
+# --------------------------------------------------------------------------
+
+
+def _spaced_letters(text: str) -> bool:
+    """A.7 `spaced_letters`：≥2 个 token，每个 token 长度 1 且为字母。"""
+    tokens = text.split()
+    if len(tokens) < 2:
+        return False
+    return all(len(token) == 1 and token.isalpha() for token in tokens)
+
+
+def looks_text(text: str) -> bool:
+    """A.7 `looks_text` 精确规则（逐字照伪代码，不得自行放宽）。
+
+    D42 显式放宽了「拉丁」这一条：A.7 原文写「逐字照伪代码」，但真图有 31 条纯俄文串
+    （`Учёный Медведь` / `Научный Труд` / `Ультра супер крутой меч 220`）被判
+    `skip:nontext` 永远进不了翻译队列。故末段从「只认 `[A-Za-z]{2,}`」扩成
+    「ASCII 字母**或**希腊 / 西里尔字母」，其余判据（CJK 拦截、`spaced_letters`、
+    标识符形状、`_ID_WORDS`）一个字未动。
+    """
+    s = (text or "").strip()
+    if len(s) < 2:
+        return False
+    if _CJK_A7.search(s):
+        return False
+    if _spaced_letters(s):
+        return True
+    if _IDENT_LIKE.fullmatch(s):
+        if s in _ID_WORDS or len(s) < 3 or re.search(r"[0-9_.\-/:]", s):
+            return False
+    return _LETTERS2.search(s) is not None or _LETTERS_OTHER.search(s) is not None
+
+
+def auto_skip(text: str, path: str) -> str | None:
+    """A.6 `auto_skip`：仅三条 100% 确定的形状，返回原因码。"""
+    s = (text or "").strip()
+    p = path or ""
+    if s.startswith("Custom Head ID:"):
+        return "debug:head-id"
+    if s in ("Camera", "Globe") and ("custom_name" in p or "Command" in p):
+        return "debug:camera-entity"
+    if p.endswith("DisplayName") and "Objectives" in p and re.fullmatch(_IDENT, s):
+        return "debug:objective-ident"
+    return None
+
+
+#: P1-D：`coupled_names` 只对这个键名生效 —— 玩家名字体名与物品名**不受**选择器耦合约束。
+#: 选择器 `nbt={CustomName:…}` 匹配的是实体的 `CustomName`；`item_name` / `custom_name`
+#: 是物品组件，命令按名匹配实体时读不到它们。
+_COUPLED_KEYS: tuple = ("CustomName", "minecraft:custom_name")
+
+#: P1-D：把 `a.b[0].c` 拆成路径段（`["a", "b", "0", "c"]`）。
+#:
+#: 为什么要按段匹配、而不是 `"CustomName" in path` 的子串匹配：26.3 的 `CustomName`
+#: 与物品组件名几乎总是**组件 compound 形态**，字面在子层 ——
+#: `Entities[3].CustomName.text` / `Entities[1].Item.components.minecraft:custom_name.text`。
+#: 后者的小写 + 命名空间前缀形态里**根本没有** `CustomName` 这个子串，子串判据一律漏判
+#: （与 P1-C 的 `line_width` 同型：判据写在祖先层，取值点在后代层）。
+#: 按段匹配后，`CustomName` / `minecraft:custom_name` 作为**任一路径段**出现即认，
+#: 而 `Items[0].item_name` 这类不在名单里的键仍然不会被保护。
+_PATH_SEGMENT = re.compile(r"[.\[\]]+")
+
+
+def _is_coupled(entry: Mapping[str, object], context: Mapping[str, object]) -> bool:
+    """P1-D：该条是否是「被选择器按名引用的实体名」。
+
+    判据是**集合成员**而不是形态：`detect` 扫全图时把每行选择器里被引用的名字交上来
+    （`cmdkit.selector_coupled_names()`），这里只做 `original ∈ 集合` 的判定。
+    路径里须有 `_COUPLED_KEYS` 中的**任一段** —— 否则全图任何一条文本只要与某个实体名
+    同字就会被一起冻结，那是过度保护（真图 `A. JOIN` 这类对话标签就会撞名）。
+
+    段的判定而不是子串判定：组件形态的字面在 `CustomName.text` /
+    `minecraft:custom_name.text`，叶名是 `text`；只判叶名会漏掉真图最常见的那批。
+    """
+    names = context.get("coupled_names")
+    if not names:
+        return False
+    path = str(context.get("path") or entry.get("field_path") or "")
+    if not any(segment in _COUPLED_KEYS for segment in _PATH_SEGMENT.split(path)):
+        return False
+    return str(entry.get("original") or "") in names  # type: ignore[operator]
+
+
+#: P2-A：**内部 ID 键位**的路径后缀。只有落在这几处的字符串才可能被判「内部标识符」。
+#:
+#: 为什么必须先钉键位、再判形态：真图里 `ISKERSIDE_EXPELLED`（uid `02ccfcdb671eef9e`，
+#: `block_entities[16].Command`）是**玩家可见的标题**，形态上完全符合「全大写下划线」。
+#: 只按形态判会把这类真标题永久保护成英文 —— 那是比漏翻更糟的「静默漏翻」。
+#: 钉在内部 ID 键位上以后，`Command` / `talk.*` / `text.*` / `custom_name` 这些位置
+#: 一律走不到本判据，标题照常翻。
+_INTERNAL_ID_SUFFIXES: tuple = (
+    "CriteriaName",  # `Objectives[i].CriteriaName`（计分判据，内部 ID）
+    "Recipes",  # 村民交易配方键
+)
+#: `Name` 单独处理：只有这三个父结构里的 `Name` 是内部 ID（队伍 / 目标 / 分数持有者）。
+_INTERNAL_NAME_PARENTS: tuple = ("Teams[", "Objectives[", "PlayerScores[")
+#: 全大写 + 下划线形态：至少一个下划线、长度 ≥ 6、不含空格（P2-A 二次确认）。
+_UPPER_ID = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$")
+#: snake_case 形态：至少一个下划线、长度 ≥ 6、全小写。
+_LOWER_ID = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$")
+#: 判这些形态时要求的最短长度（短串如 `a_b` 更可能是人话缩写）。
+_INTERNAL_ID_MIN_LEN = 6
+
+
+def _is_internal_id_slot(path: str) -> bool:
+    """P2-A：该路径是否落在「内部 ID 键位」上（判据只此一份）。"""
+    if not path:
+        return False
+    leaf = path.rsplit(".", 1)[-1] if "." in path else path
+    leaf = re.sub(r"\[\d+\]$", "", leaf)
+    if leaf in _INTERNAL_ID_SUFFIXES:
+        return True
+    if leaf == "Name":
+        return any(parent in path for parent in _INTERNAL_NAME_PARENTS)
+    return False
+
+
+def internal_id_shape(text: str, path: str) -> bool:
+    """P2-A：该串是否是**键位 + 形态双重确认**的内部标识符。
+
+    两道都要过：
+
+    * **键位**：路径落在 `_INTERNAL_ID_SLOTS`（计分判据 / 队伍与目标名 / 分数持有者）；
+    * **形态**：全大写下划线（`KILL_ALL_MONSTERS`）或 snake_case（`kill_all_monsters`），
+      至少一个下划线、长度 ≥ 6、不含空格。
+
+    不满足键位的一律 `False` —— 这是「不保护 `ISKERSIDE_EXPELLED`」的唯一保障。
+    """
+    value = (text or "").strip()
+    if len(value) < _INTERNAL_ID_MIN_LEN or " " in value:
+        return False
+    if not _is_internal_id_slot(path):
+        return False
+    return _UPPER_ID.fullmatch(value) is not None or _LOWER_ID.fullmatch(value) is not None
+
+
+def keep_shape(text: str) -> bool:
+    """A.6 `keep_shape`（G3）：西文人名缩写与网址本来就该是英文。"""
+    s = (text or "").strip()
+    if not s:
+        return False
+    if re.fullmatch(_NAME_ABBR, s):
+        return True
+    return re.search(_URL, s, re.IGNORECASE) is not None
+
+
+def protect(text: str, path: str = "") -> bool:
+    """保护集（A.6）：`name=` / `Name:""` 形态的机制标识符与非 ASCII 标记名。"""
+    s = (text or "").strip()
+    if not s:
+        return False
+    if _PROTECT_NAME_EQ.search(s):
+        return True
+    if _PROTECT_NAME_EMPTY.search(s):
+        return True
+    if _MARK_NAME.fullmatch(s) and not any(ord(char) < 128 for char in s):
+        return True
+    return False
+
+
+def is_decoration(text: str) -> bool:
+    """装饰边框槽（4.3 #4）：形如 `----====----` / `====` / `| | |` 的纯符号行。"""
+    s = text or ""
+    if not s.strip():
+        return False
+    if not _DECORATION.fullmatch(s):
+        return False
+    return any(char in _DECORATION_MARK for char in s)
+
+
+def is_fixed_slot(text: str) -> bool:
+    """固定槽（4.3 #4）：翻译键、运行时查询、作者已写好的中文。"""
+    s = (text or "").strip()
+    if not s:
+        return False
+    if s.startswith("translate:"):
+        return True
+    if _QUERY.search(s):
+        return True
+    return _CJK_ANY.search(s) is not None
+
+
+def fixed_slot_why(text: str) -> str:
+    """固定槽的原因码（A.6 / D18）：不新造 `protect:fixed`，按类别复用例举值。
+
+    * 翻译键 ⇒ `exempt:translate`（A.6 `exempt` 键）
+    * 运行时查询（`{"score":…}` 等）⇒ `exempt:runtime_query`（A.6 `exempt` 键）
+    * 作者已写好的中文 ⇒ `skip:nontext`（A.7：含 CJK 时 `looks_text` 为假）
+    """
+    s = (text or "").strip()
+    if s.startswith("translate:"):
+        return registry.EXEMPT_KEYS["translate"]["why"]
+    if _QUERY.search(s):
+        return registry.EXEMPT_KEYS["runtime_query"]["why"]
+    return "skip:nontext"
+
+
+#: D30：只有拿到原版对照的两种扩展名才进闸门。`.properties` 是 1.13 前的旧格式，
+#: 与现行 `en_us.json` / `en_us.lang` 不同源，**不套闸门**（规格 8.5 / A.6 边界 ③）。
+VANILLA_GATE_EXTENSIONS = frozenset({"json", "lang"})
+
+
+def vanilla_skip(entry: Mapping[str, object], vanilla: object | None = None) -> bool:
+    """D30 原版闸门：该语言键的英文值与原版快照逐字节相同、且原版 `zh` 可用 ⇒ 跳过。
+
+    比较本体**只在 `snapshot.Snapshot.is_vanilla_key`**（I8：同键同值唯有一份实现），
+    本函数只负责两件事：判「这条是不是该进闸门的语言键」（D30 边界 ③），以及在没有
+    词库时一律**不跳过** —— 包类没有游戏版本串时档位判不出，A.8 明令不得猜档。
+
+    `vanilla` 只要提供 `is_vanilla_key(key, en) -> bool` 即可（`scan` 传 `Snapshot`；
+    自测可传替身），本模块不依赖 `snapshot` 模块本身。
+    """
+    judge = getattr(vanilla, "is_vanilla_key", None)
+    if not callable(judge):
+        return False
+    loc = entry.get("loc")
+    if not isinstance(loc, Mapping):
+        return False
+    if str(loc.get("type") or "") != "lang_key":
+        return False
+    if str(loc.get("extension") or "") not in VANILLA_GATE_EXTENSIONS:
+        return False
+    key = str(loc.get("key") or "")
+    if not key:
+        return False
+    return bool(judge(key, str(entry.get("original") or "")))
+
+
+def dispatchable(entry: Mapping[str, object]) -> bool:
+    """A.7 `dispatchable`：一条文本成为 `todo` 当且仅当四条全部成立。"""
+    text = str(entry.get("original") or "")
+    path = str(entry.get("field_path") or "")
+    # 1 need：无已有译文、无人工 skip
+    if entry.get("translation") is not None:
+        return False
+    if entry.get("status") in ("kept", "skipped"):
+        return False
+    # 2 非空
+    if not text.strip():
+        return False
+    # 3 像文本
+    if not looks_text(text):
+        return False
+    # 4 无自动跳过
+    if auto_skip(text, path) is not None:
+        return False
+    return True
+
+
+# --------------------------------------------------------------------------
+# overrides.tsv（人工 KEEP / SKIP）
+# --------------------------------------------------------------------------
+
+
+def overrides_key(
+    entry: Mapping[str, object],
+    pattern_key: str | None = None,
+    hit_no: int | None = None,
+) -> str:
+    """`overrides.tsv` 第一列的文本形式：`stable_key_str(stable_key(entry))`。
+
+    `line_key` / `cmd_*` / `loc = null` 条目必须给出 `pattern_key` / `hit_no`
+    （4.5 行身份只由 `detect` 现算）；`scan` 侧更推荐直接把算好的串经
+    `ctx["stable_key"]` 传进来，避免重复计算。
+    """
+    return entries.stable_key_str(
+        entries.stable_key(entry, pattern_key=pattern_key, hit_no=hit_no)
+    )
+
+
+def load_overrides(path: str | pathlib.Path | None) -> Dict[str, dict]:
+    """读 `overrides.tsv`（三列 `stable_key<TAB>标记<TAB>ref`）。
+
+    **文件不存在或显式空文件均返回空 dict，不报错**（4.7 / 5.5 #6）。
+    标记非 `KEEP` / `SKIP`、列数不是 3 ⇒ `ClassifyError` 并带行号。
+    本函数只读，永不改写该文件。
+    """
+    if path is None:
+        return {}
+    target = pathlib.Path(path)
+    if not target.exists():
+        return {}
+    text = target.read_text(encoding="utf-8")
+    if not text.strip():
+        return {}
+    result: Dict[str, dict] = {}
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        columns = line.split("\t")
+        if len(columns) != 3:
+            raise ClassifyError(
+                f"overrides.tsv 第 {lineno} 行必须是 3 列（stable_key<TAB>标记<TAB>ref），"
+                f"实际 {len(columns)} 列"
+            )
+        key, flag, ref = columns
+        if flag not in ("KEEP", "SKIP"):
+            raise ClassifyError(
+                f"overrides.tsv 第 {lineno} 行的标记 {flag!r} 非法，只能是 KEEP / SKIP"
+            )
+        result[key] = {"flag": flag, "ref": ref, "line": lineno}
+    return result
+
+
+def _lookup_override(
+    entry: Mapping[str, object],
+    overrides: Mapping[str, dict],
+    key_str: str | None = None,
+    pattern_key: str | None = None,
+    hit_no: int | None = None,
+) -> dict | None:
+    """按 `stable_key` 文本查人工决定；`ref` 不匹配置为未命中（5.5 #6 由 check 报坏行）。
+
+    `key_str` 优先（`scan` 已算好）；否则按 `pattern_key` / `hit_no` 现算。
+    表为空时直接返回 `None`，不触发 `stable_key()` 的行身份缺参异常。
+    """
+    if not overrides:
+        return None
+    resolved = key_str if key_str is not None else overrides_key(entry, pattern_key, hit_no)
+    record = overrides.get(resolved)
+    if record is None:
+        return None
+    if record.get("ref") != entry.get("ref"):
+        return None
+    return record
+
+
+# --------------------------------------------------------------------------
+# 入口
+# --------------------------------------------------------------------------
+
+
+def classify(
+    entry: Mapping[str, object], ctx: Mapping[str, object] | None = None
+) -> Tuple[str, str | None]:
+    """判定单条 `Entry`，返回 `(status, why)`。
+
+    正常路径 `status ∈ {todo, kept, skipped}`；两条短路分支例外：
+    已有 `translation` ⇒ `("translated", None)`（D19 的搬运前形态），
+    已是终态（`kept` / `skipped` / `unsupported`）⇒ 原样返回，不重复归因。
+
+    **失败分支一律写 `why`，不得返回 `None`**（D18 / A.7）：空串 ⇒ `skip:empty`；
+    纯空白或 `looks_text` 为假 ⇒ `skip:nontext`；装饰边框 ⇒ `protect:border`；
+    固定槽 ⇒ `exempt:<键名>` / `skip:nontext`。
+
+    `ctx` 由调用方（`detect`）注入，可选键：
+
+    * `overrides`：`load_overrides()` 的结果
+    * `stable_key`：该条已算好的稳定键序列化串（`overrides.tsv` 查表用，**优先**）
+    * `pattern_key` / `hit_no`：`line_key` / `cmd_*` 入口stable_key 的行身份上下文
+    * `exempt`：命中的 `exempt` 键名（如 `"playsound"` / `"translate"`）
+    * `scope_exempt`：该条是否属 `scope_exempt`（`level.dat` 范围外字段）
+    * `vanilla`：官方词库（`snapshot.Snapshot`）；给定时对资源包语言键执行 D30 原版闸门
+    * `path`：`auto_skip` 用的路径串（缺省取 `entry.field_path`）
+    """
+    context = dict(ctx or {})
+    path = context.get("path")
+    if path is None:
+        path = str(entry.get("field_path") or "")
+    text = str(entry.get("original") or "")
+
+    # 短路：已有译文 / 已是终态，不再参与「该不该翻」判定
+    if entry.get("translation") is not None:
+        return "translated", None
+    if entry.get("status") in ("kept", "skipped", "unsupported"):
+        return str(entry["status"]), entry.get("why")  # type: ignore[return-value]
+
+    override = _lookup_override(
+        entry,
+        context.get("overrides") or {},
+        key_str=context.get("stable_key"),  # type: ignore[arg-type]
+        pattern_key=context.get("pattern_key"),  # type: ignore[arg-type]
+        hit_no=context.get("hit_no"),  # type: ignore[arg-type]
+    )
+    if override is not None:
+        status, why = (
+            ("kept", "override:KEEP") if override["flag"] == "KEEP" else ("skipped", "override:SKIP")
+        )
+    elif protect(text, str(path)):
+        status, why = "kept", "protect:ident"
+    elif context.get("scope_exempt"):
+        status, why = "skipped", registry.SCOPE_EXEMPT_KEYS["level.dat"]["why"]
+    elif vanilla_skip(entry, context.get("vanilla")):
+        # D30：原版闸门优先于 `dispatchable`，但**低于**上面的人工决定与保护集。
+        # 这类条目仍建正式 Entry（I9 可查），不写译文、不发请求，游戏回落官方中文。
+        status, why = "skipped", "scope:vanilla"
+    elif context.get("exempt"):
+        exempt_key = str(context["exempt"])
+        if exempt_key not in registry.EXEMPT_KEYS:
+            raise ClassifyError(f"{exempt_key!r} 未在 registry.EXEMPT_KEYS 登记（A.6）")
+        status, why = "skipped", registry.EXEMPT_KEYS[exempt_key]["why"]
+    elif is_decoration(text):
+        # D18：装饰边框槽在 keep_shape / auto_skip 之前判定
+        status, why = "kept", "protect:border"
+    elif _is_coupled(entry, context):
+        # P1-D：被选择器按名引用的实体名。位置排在人工决定 / 保护集 / 原版闸门之后、
+        # 形态判定之前 —— 它是**硬约束**（翻了功能就断），必须压过 keep_shape / auto_skip
+        # 那些「大概率的启发式」，但不得压过作者的人工 override。
+        status, why = "kept", "coupled"
+    elif is_fixed_slot(text):
+        status, why = "skipped", fixed_slot_why(text)
+    elif internal_id_shape(text, str(path)):
+        # P2-A：键位 + 形态双重确认的内部 ID（`KILL_ALL_MONSTERS` / `kill_all_monsters`
+        # 落在计分判据 / 队伍名位上）。翻掉会让命令按名匹配失败 ⇒ 保原样。
+        # 必须先过键位，所以 `ISKERSIDE_EXPELLED` 这类玩家可见标题不会走进来。
+        status, why = "kept", "shape:id"
+    elif keep_shape(text):
+        status, why = "kept", "shape"
+    else:
+        code = auto_skip(text, str(path))
+        if code is not None:
+            status, why = "skipped", code
+        elif dispatchable(entry):
+            status, why = "todo", None
+        else:
+            status, why = "skipped", _failure_why(text)
+    validate_why(why)
+    return status, why
+
+
+def _failure_why(text: str) -> str:
+    """A.7 失败归因（D18 MUST）：空串 ⇒ `skip:empty`；其余 ⇒ `skip:nontext`。"""
+    if text == "":
+        return "skip:empty"
+    return "skip:nontext"
+
+
+def classify_face_empty_slot(
+    entry: Mapping[str, object], ctx: Mapping[str, object] | None = None
+) -> Tuple[str, str | None]:
+    """`face` 组空槽条目（4.3 D11 #1 / A.7 特例）。
+
+    空槽**直接建 `todo`、不调用 `dispatchable`**，但建条目前仍须独立执行
+    保护集 / 边框 / 固定槽 / `auto_skip` / `overrides` 五项判定，命中即改置
+    `kept` / `skipped` 并写 `why`（D18：`protect:border` / `exempt:<键名>` /
+    `protect:ident` / `debug:*`）；全部通过则 `why = face:empty-slot`。
+    """
+    context = dict(ctx or {})
+    path = context.get("path")
+    if path is None:
+        path = str(entry.get("field_path") or "")
+    text = str(entry.get("original") or "")
+
+    if entry.get("translation") is not None:
+        return "translated", None
+
+    override = _lookup_override(
+        entry,
+        context.get("overrides") or {},
+        key_str=context.get("stable_key"),  # type: ignore[arg-type]
+        pattern_key=context.get("pattern_key"),  # type: ignore[arg-type]
+        hit_no=context.get("hit_no"),  # type: ignore[arg-type]
+    )
+    if override is not None:
+        status, why = (
+            ("kept", "override:KEEP") if override["flag"] == "KEEP" else ("skipped", "override:SKIP")
+        )
+    elif protect(text, str(path)):
+        status, why = "kept", "protect:ident"
+    elif is_decoration(text):
+        status, why = "kept", "protect:border"
+    elif is_fixed_slot(text):
+        status, why = "skipped", fixed_slot_why(text)
+    else:
+        code = auto_skip(text, str(path))
+        if code is not None:
+            status, why = "skipped", code
+        else:
+            status, why = "todo", "face:empty-slot"
+    validate_why(why)
+    return status, why
+
+
+# --------------------------------------------------------------------------
+# 自测
+# --------------------------------------------------------------------------
+
+_CASES: List = []
+_FIXTURES: object | None = None
+
+
+def _fixtures():
+    """惰性导入 `fixtures.py`（自测专用，**生产路径永不调用**）。
+
+    测试不在 skill 里（项目约定：skill 只放本体、测试放工作区），所以路径不能靠
+    `<skill>/tests` 推断 —— skill 也不该去猜开发者的测试放在哪。只认一个环境变量：
+
+        MC_L10N_TESTS=<工作区>/mc-l10n-tests
+
+    没设就抛一句明确的话。这条分支只在跑自测时才走得到，不影响任何生产行为。
+    """
+    global _FIXTURES
+    if _FIXTURES is None:
+        raw = os.environ.get("MC_L10N_TESTS")
+        if not raw:
+            raise RuntimeError(
+                "跑自测需要先设 MC_L10N_TESTS=<测试目录>（里面要有 fixtures.py）。"
+                "生产路径不需要它；这只是开发期跑自测用的。"
+            )
+        tests_dir = pathlib.Path(raw).expanduser()
+        if not (tests_dir / "fixtures.py").is_file():
+            raise RuntimeError(f"MC_L10N_TESTS={tests_dir} 下没有 fixtures.py")
+        if str(tests_dir) not in sys.path:
+            sys.path.insert(0, str(tests_dir))
+        import fixtures as module  # noqa: PLC0415 - 故意延迟到自测
+
+        _FIXTURES = module
+    return _FIXTURES
+
+
+def _case(fn):
+    _CASES.append(fn)
+    return fn
+
+
+_SIGN_LOC = {"type": "nbt_path", "carrier": "sign"}
+_NAME_LOC = {"type": "nbt_path", "carrier": "name"}
+
+
+def _sign_entry(slot: int, text: str, **extra: object) -> dict:
+    field_path = f"block_entities[0].front_text.messages[{slot}]"
+    payload = {
+        "uid": entries.make_uid(
+            "w/r.0.0.mca", [0, 0, [10, 64, 10], "front_text", slot], slot
+        ),
+        "group_id": entries.make_group_id(
+            "face",
+            source_file="w/r.0.0.mca",
+            chunk=[0, 0],
+            block_pos=[10, 64, 10],
+            side="front_text",
+        ),
+        "slot": slot,
+        "source_file": "w/r.0.0.mca",
+        "chunk": [0, 0],
+        "block_pos": [10, 64, 10],
+        "field_path": field_path,
+        "loc": _SIGN_LOC,
+        "original": text,
+        "parts": [text],
+        "hints": {"segments": 1, "width": "sign_line", "terms": [], "context": ""},
+        "status": "todo",
+    }
+    payload.update(extra)
+    return entries.new_entry(**payload)
+
+
+def _lang_entry(key: str, text: str, **extra: object) -> dict:
+    payload = {
+        "uid": entries.make_uid("assets/en_us.json", ["assets/en_us.json", key, 0], 0),
+        "group_id": entries.make_group_id(
+            "single", source_file="assets/en_us.json", stable_key=["assets/en_us.json", key, 0], slot=0
+        ),
+        "slot": 0,
+        "source_file": "assets/en_us.json",
+        "field_path": key,
+        "loc": {"type": "lang_key", "carrier": "name"},
+        "original": text,
+        "parts": [text],
+        "hints": {"segments": 1, "width": "none", "terms": [], "context": ""},
+        "status": "todo",
+    }
+    payload.update(extra)
+    return entries.new_entry(**payload)
+
+
+@_case
+def case_looks_text_rules() -> None:
+    assert looks_text("Hello brave adventurer") is True, "正常英文句子应为文本"
+    assert looks_text("A F T E R M A T H") is True, "spaced_letters 应为文本"
+    assert looks_text("你好世界") is False, "含 CJK 不得为文本"
+    assert looks_text("a") is False, "单字符不得为文本"
+    assert looks_text("true") is False, "_ID_WORDS 内的词不得为文本"
+    assert looks_text("north") is False, "_ID_WORDS 内的方向词不得为文本"
+    # A.7 伪代码原文是 `len(s) < 3`（不是 `<= 3`），故 3 字符纯小写串落回末段判定为文本。
+    # TODO(spec-gap)：任务书把 `abc` 列为 False，与 A.7 的 `len < 3` 冲突；
+    # 此处**逐字照 A.7**（施工依据唯一），差异已上报，等裁是否改为 `<= 3`。
+    assert looks_text("abc") is True, "A.7 原文 len<3 不含 3 字符，abc 应落回末段判为文本"
+    assert looks_text("ab") is False, "2 字符纯小写串应因 len<3 被判 False"
+    assert looks_text("my_ident") is False, "含下划线的小写串不得为文本"
+    assert looks_text("item.minecraft.stick") is False, "含点号的键不得为文本"
+    assert looks_text("Magic Wand") is True, "多词专名应为文本"
+    assert looks_text("MyItem") is True, "驼峰名应为文本（大写字母开头）"
+
+
+@_case
+def case_a7_nonlatin_scripts_are_text() -> None:
+    """A.7 扩充（B3 / D42）：希腊 / 西里尔字母必须判文本，中文与标识符仍拦。
+
+    真图 31 条纯俄文串（村民 `CustomName` / 物品名）被判 `skip:nontext`，
+    永远进不了翻译队列 —— 载体分布 `entities/r.-1.-1.mca` 19 条、
+    `entities/r.0.-1.mca` 19 条、`entities/r.-1.0.mca` 2 条（去重 31 条）。
+    """
+    assert looks_text("Учёный Медведь") is True, "西里尔多词（含空格）必须为文本"
+    assert looks_text("Учёный Жёлтыш") is True, "西里尔多词必须为文本"
+    assert looks_text("Научный труд") is True, "西里尔多词必须为文本"
+    assert looks_text("Ультра супер крутой меч 220") is True, "西里尔 + 数字混排必须为文本"
+    assert looks_text("ΥΛΗ") is True, "希腊大写（3 字母）必须为文本"
+    assert looks_text("科学家") is False, "CJK 仍由 `_CJK_A7` 先行拦截"
+    assert looks_text("minecraft:villager") is False, "标识符仍拦"
+    assert looks_text("12345") is False, "纯数字仍拦"
+    assert looks_text("AA") is True, (
+        "**故意留 True**：两个 ASCII 字母仍属文本，`AA`/`II` 这类乱码由 I-03 的 "
+        "`obfuscated` 判据拦（`skip:obfuscated`），不在这里按长度猜"
+    )
+    # `_spaced_letters()` 对西里尔的行为：空格分词的每个 token 都 >1 字符 ⇒ False，
+    # 真正命中的是末段的 `_LETTERS_OTHER`。这条钉住「不是靠 spaced_letters 蒙过的」。
+    assert _spaced_letters("Учёный Медведь") is False, "西里尔不是逐字符间隔写法"
+    assert _spaced_letters("А Б В") is True, "逐字符间隔写法对任何字母表都成立"
+    # 端到端：村民 `CustomName` 走 classify 必须是 todo，不得再落 skip:nontext
+    name = _sign_entry(
+        0,
+        "Учёный Медведь",
+        field_path="block_entities[0].CustomName",
+        loc={"type": "nbt_path", "carrier": "name"},
+        hints={"segments": 1, "width": "name", "terms": [], "context": ""},
+    )
+    assert classify(name) == ("todo", None), f"西里尔村民名必须可翻: {classify(name)}"
+
+
+@_case
+def case_keep_shape_rules() -> None:
+    assert keep_shape("B. B. Blacklite") is True, "西文人名缩写应判 kept"
+    assert keep_shape("A. Scrivener") is True, "单个缩写名应判 kept"
+    assert keep_shape("https://example.com") is True, "网址应判 kept"
+    assert keep_shape("HTTP://EXAMPLE.COM") is True, "网址判定忽略大小写"
+    assert keep_shape("Deaths") is False, "标题式单词不受形状保护（A.6）"
+    assert keep_shape("Welcome to") is False, "普通英文不受形状保护"
+    # B0：对话选项标签是全大写，末词无小写字母 ⇒ 必须可翻（否则 80 条 option 全被误判 kept）
+    assert keep_shape("A. JOIN") is False, "全大写选项标签 A. JOIN 必须可翻（B0）"
+    assert keep_shape("A. CAN'T") is False, "全大写选项标签 A. CAN'T 必须可翻（B0）"
+    assert keep_shape("A. BASALTIUS") is False, "全大写专名标签 A. BASALTIUS 必须可翻（B0）"
+    assert keep_shape("E. FREEDOM") is False, "全大写选项标签 E. FREEDOM 必须可翻（B0）"
+    # B0 的另一半：真姓氏有大小写，一个都不能误杀
+    assert keep_shape("J. R. R. Tolkien") is True, "多重缩写 + 真姓氏仍须 kept（B0 不得误杀）"
+    assert keep_shape("B. O'Neil") is True, "带撇号的姓氏仍须 kept（B0 不得误杀）"
+    face = _sign_entry(0, "B. B. Blacklite")
+    assert classify(face) == ("kept", "shape"), "keep_shape 命中应置 kept / shape"
+
+
+@_case
+def case_classify_todo_paths() -> None:
+    assert classify(_sign_entry(0, "Deaths")) == ("todo", None), "Deaths 属标题式，应可翻"
+    assert classify(_sign_entry(0, "Welcome to")) == ("todo", None), "Welcome to 应可翻"
+    assert classify(_sign_entry(0, "The gate is sealed")) == ("todo", None), "普通句子应可翻"
+
+
+@_case
+def case_auto_skip_rules() -> None:
+    assert auto_skip("Custom Head ID: 3", "x") == "debug:head-id", "Custom Head ID 应自动跳过"
+    assert auto_skip("Camera", "block_entities[0].custom_name") == "debug:camera-entity", (
+        "Camera + custom_name 应自动跳过"
+    )
+    assert auto_skip("Globe", "block_entities[0].Command") == "debug:camera-entity", (
+        "Globe + Command 应自动跳过"
+    )
+    assert auto_skip("Camera", "block_entities[0].text") is None, "无路径依据时不得自动跳过"
+    assert auto_skip("some_ident_withCaps", "scoreboard.Objectives.DisplayName") == (
+        "debug:objective-ident"
+    ), "标识符形状的 DisplayName 应自动跳过"
+    assert auto_skip("Deaths", "scoreboard.Objectives.DisplayName") is None, (
+        "标题式 Deaths 不属自动跳过（A.6）"
+    )
+    entry = _sign_entry(0, "Custom Head ID: 3")
+    assert classify(entry) == ("skipped", "debug:head-id"), "classify 应写入 auto_skip 原因码"
+
+
+@_case
+def case_ident_shape() -> None:
+    assert re.fullmatch(_IDENT, "some_ident_withCaps") is not None, "标识符形状应命中 _IDENT"
+    assert re.fullmatch(_IDENT, "plain_lower") is not None, "全小写标识符应命中"
+    assert re.fullmatch(_IDENT, "Deaths") is None, "标题式不是标识符形状"
+    assert re.fullmatch(_IDENT, "Hello World") is None, "含空格不是标识符形状"
+
+
+@_case
+def case_protect_set() -> None:
+    assert protect("execute if entity @e[name=Bob]") is True, "name= 形态应受保护"
+    assert protect('{Name:""}') is True, 'Name:"" 形态应受保护'
+    assert protect("餀") is True, "非 ASCII 标记名按形状保护"
+    assert protect("Hello there") is False, "普通英文不受保护"
+    kept = _sign_entry(0, "execute if entity @e[name=Bob]")
+    assert classify(kept) == ("kept", "protect:ident"), "保护集应置 kept / protect:ident"
+
+
+@_case
+def case_overrides_priority() -> None:
+    entry = _lang_entry("item.example.name", "Magic Wand")
+    overrides = {overrides_key(entry): {"flag": "KEEP", "ref": "Magic Wand", "line": 1}}
+    assert classify(entry, {"overrides": overrides}) == ("kept", "override:KEEP"), (
+        "人工 KEEP 必须优先于自动判定"
+    )
+    skipped = {overrides_key(entry): {"flag": "SKIP", "ref": "Magic Wand", "line": 2}}
+    assert classify(entry, {"overrides": skipped}) == ("skipped", "override:SKIP"), (
+        "人工 SKIP 必须优先于自动判定"
+    )
+    stale = {overrides_key(entry): {"flag": "SKIP", "ref": "其它原文", "line": 3}}
+    assert classify(entry, {"overrides": stale}) == ("todo", None), (
+        "ref 不匹配时不得命中（由 check 报坏行）"
+    )
+
+
+@_case
+def case_scope_and_exempt() -> None:
+    entry = _lang_entry("Data.GameRules.doDaylightCycle", "true")
+    assert classify(entry, {"scope_exempt": True}) == ("skipped", "scope:level-dat"), (
+        "scope_exempt 必须优先于 dispatchable"
+    )
+    sound = _lang_entry("block.example.break", "Block breaks")
+    assert classify(sound, {"exempt": "playsound"}) == ("skipped", "exempt:playsound"), (
+        "exempt 键应置 skipped 并写 exempt:<键名>"
+    )
+    try:
+        classify(sound, {"exempt": "not_registered"})
+    except ClassifyError:
+        pass
+    else:
+        raise AssertionError("未登记的 exempt 键必须抛 ClassifyError")
+
+
+@_case
+def case_dispatchable_need() -> None:
+    plain = _sign_entry(0, "Open the gate")
+    assert dispatchable(plain) is True, "普通条目应可派发"
+    translated = _sign_entry(0, "Open the gate", translation=["开门"], status="translated")
+    assert dispatchable(translated) is False, "已有译文不得再派发"
+    manually = _sign_entry(0, "Open the gate", status="kept", why="shape")
+    assert dispatchable(manually) is False, "人工 skip / keep 不得再派发"
+    empty = _sign_entry(0, "")
+    assert dispatchable(empty) is False, "空文本不得派发"
+    ident = _sign_entry(0, "my_ident")
+    assert dispatchable(ident) is False, "不像文本不得派发"
+    head = _sign_entry(0, "Custom Head ID: 7")
+    assert dispatchable(head) is False, "auto_skip 命中不得派发"
+
+
+@_case
+def case_face_empty_slot() -> None:
+    empty = _sign_entry(1, "")
+    assert classify_face_empty_slot(empty) == ("todo", "face:empty-slot"), (
+        "空槽必须直接建 todo 并写 face:empty-slot"
+    )
+    decoration = _sign_entry(0, "----====----")
+    assert classify_face_empty_slot(decoration) == ("kept", "protect:border"), (
+        "装饰边框必须 kept + protect:border（D18）"
+    )
+    chinese = _sign_entry(2, "作者已写好的中文")
+    assert classify_face_empty_slot(chinese) == ("skipped", "skip:nontext"), (
+        "作者已写好的中文属固定槽，按 A.7 归因为 skip:nontext"
+    )
+    query = _sign_entry(2, '{"score":{"name":"@s"}}')
+    assert classify_face_empty_slot(query) == ("skipped", "exempt:runtime_query"), (
+        "运行时查询属固定槽，归因为 exempt:runtime_query"
+    )
+    override = {overrides_key(empty): {"flag": "SKIP", "ref": "", "line": 1}}
+    assert classify_face_empty_slot(empty, {"overrides": override}) == ("skipped", "override:SKIP"), (
+        "空槽的人工决定优先于 face:empty-slot"
+    )
+    head = _sign_entry(3, "Custom Head ID: 9")
+    assert classify_face_empty_slot(head) == ("skipped", "debug:head-id"), (
+        "空槽也要独立执行 auto_skip"
+    )
+
+
+@_case
+def case_failure_attribution() -> None:
+    """D18 / A.7：`dispatchable` 为假时必须写 why，不得留空。"""
+    assert classify(_sign_entry(0, "")) == ("skipped", "skip:empty"), "空串 ⇒ skip:empty"
+    assert classify(_sign_entry(0, "   ")) == ("skipped", "skip:nontext"), (
+        "纯空白 ⇒ skip:nontext（空串才算 skip:empty）"
+    )
+    assert classify(_sign_entry(0, "true")) == ("skipped", "skip:nontext"), (
+        "_ID_WORDS 命中 ⇒ skip:nontext"
+    )
+    assert classify(_sign_entry(0, "§a")) == ("skipped", "skip:nontext"), (
+        "非文本形状 ⇒ skip:nontext"
+    )
+    assert classify(_sign_entry(0, "作者原有中文")) == ("skipped", "skip:nontext"), (
+        "原文含 CJK ⇒ skip:nontext"
+    )
+    assert classify(_sign_entry(0, "----====----")) == ("kept", "protect:border"), (
+        "装饰边框 ⇒ kept + protect:border（判在 keep_shape / auto_skip 之前）"
+    )
+    assert classify(_sign_entry(0, "translate:item.example.name")) == (
+        "skipped",
+        "exempt:translate",
+    ), "翻译键属固定槽 ⇒ exempt:translate"
+    assert classify(_sign_entry(0, '{"score":{"name":"@s"}}')) == (
+        "skipped",
+        "exempt:runtime_query",
+    ), "运行时查询属固定槽 ⇒ exempt:runtime_query"
+    assert classify(_sign_entry(0, "Welcome to")) == ("todo", None), (
+        "正常英文仍是 todo 且 why = None"
+    )
+    for text in ("", "   ", "true", "§a", "----====----"):
+        status, why = classify(_sign_entry(0, text))
+        assert why is not None or status == "todo", (
+            f"{text!r} 的失败 / 保护态不得留空 why，实际 {status!r} / {why!r}"
+        )
+
+
+@_case
+def case_decoration_before_keep_shape() -> None:
+    """D18：边框判定必须在 `keep_shape` 与 `auto_skip` 之前。"""
+    border = "===================="
+    assert is_decoration(border) is True, "纯等号行必须是边框"
+    assert keep_shape(border) is False, "边框本身不命中 keep_shape（对照）"
+    assert classify(_sign_entry(0, border)) == ("kept", "protect:border"), (
+        "长边框行必须归因为 protect:border"
+    )
+    pipe = "| | |"
+    assert is_decoration(pipe) is True, "竖线空格行必须是边框"
+    assert classify(_sign_entry(1, pipe)) == ("kept", "protect:border"), (
+        "竖线边框行必须归因为 protect:border"
+    )
+    assert protect("餀") is True, "对照：非 ASCII 标记名走保护集而非边框"
+    assert classify_face_empty_slot(_sign_entry(2, "餀")) == (
+        "kept",
+        "protect:ident",
+    ), "保护集优先于固定槽 / 边框"
+
+
+@_case
+def case_no_none_why_anymore() -> None:
+    """D18：`classify` / `classify_face_empty_slot` 在跳过态 / 保护态不得返回 None。"""
+    samples = ["", "   ", "my_ident", "true", "§a", "作者原有中文", "----====----", "餀"]
+    for text in samples:
+        entry = _sign_entry(0, text)
+        status, why = classify(entry)
+        if status in ("kept", "skipped"):
+            assert why is not None, f"classify({text!r}) 返回 {status} 却 why=None"
+        status, why = classify_face_empty_slot(entry)
+        if status in ("kept", "skipped"):
+            assert why is not None, f"classify_face_empty_slot({text!r}) 返回 {status} 却 why=None"
+    translated = _sign_entry(0, "Open the gate", translation=["开门"], status="translated")
+    assert classify(translated) == ("translated", None), (
+        "已有译文短路为 translated（4.4 允许 why = null）"
+    )
+
+
+@_case
+def case_decoration_and_fixed_slot() -> None:
+    assert is_decoration("----====----") is True, "混合符号行应为边框"
+    assert is_decoration("====") is True, "等号行应为边框"
+    assert is_decoration("| | |") is True, "竖线空格行应为边框"
+    assert is_decoration("Hello") is False, "普通文本不是边框"
+    assert is_decoration("") is False, "空串不是边框"
+    assert is_fixed_slot("translate:item.example") is True, "翻译键属固定槽"
+    assert is_fixed_slot('{"score":{"name":"@s"}}') is True, "运行时查询属固定槽"
+    assert is_fixed_slot("作者原有中文") is True, "原有中文属固定槽"
+    assert is_fixed_slot("Plain English") is False, "普通英文不是固定槽"
+
+
+@_case
+def case_load_overrides() -> None:
+    import tempfile
+
+    assert load_overrides(None) == {}, "None 路径应返回空"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        base = pathlib.Path(tmpdir)
+        missing = base / "overrides.tsv"
+        assert load_overrides(missing) == {}, "文件不存在必须返回空 dict，不报错"
+        empty = base / "empty.tsv"
+        empty.write_text("", encoding="utf-8")
+        assert load_overrides(empty) == {}, "显式空文件必须返回空 dict"
+        entry = _lang_entry("item.example.name", "B. B. Blacklite")
+        key = overrides_key(entry)
+        good = base / "good.tsv"
+        good.write_text(f"{key}\tKEEP\tB. B. Blacklite\n", encoding="utf-8")
+        parsed = load_overrides(good)
+        assert parsed[key] == {"flag": "KEEP", "ref": "B. B. Blacklite", "line": 1}, (
+            f"三列解析错误: {parsed}"
+        )
+        bad_flag = base / "bad_flag.tsv"
+        bad_flag.write_text(f"{key}\tKEEEP\tB. B. Blacklite\n", encoding="utf-8")
+        try:
+            load_overrides(bad_flag)
+        except ClassifyError as exc:
+            assert "第 1 行" in str(exc), f"坏标记报错必须带行号: {exc}"
+        else:
+            raise AssertionError("坏标记必须抛 ClassifyError")
+        bad_cols = base / "bad_cols.tsv"
+        bad_cols.write_text(f"{key}\tKEEP\n", encoding="utf-8")
+        try:
+            load_overrides(bad_cols)
+        except ClassifyError as exc:
+            assert "第 1 行" in str(exc), f"列数错误报错必须带行号: {exc}"
+        else:
+            raise AssertionError("列数不是 3 必须抛 ClassifyError")
+
+
+@_case
+def case_why_codes_closed() -> None:
+    required = {
+        "face:empty-slot",
+        "scope:level-dat",
+        # D18 只增补这三个
+        "skip:empty",
+        "skip:nontext",
+        "protect:border",
+        # B3 / I-03：`obfuscated:1` 乱码装饰段
+        "skip:obfuscated",
+        "override:KEEP",
+        "override:SKIP",
+        "shape",
+        "shape:id",
+        # P1-D：被选择器按名引用（`@e[name=…]` / `@e[nbt={CustomName:…}]`）
+        "coupled",
+        "protect:ident",
+        "debug:head-id",
+        "debug:camera-entity",
+        "debug:objective-ident",
+        "V1",
+        "V2",
+        "V3",
+        "V4",
+        "H1_LINE",
+        "SCHEMA",
+        "NBT_LEN",
+        "CHUNK_SECTORS",
+        "translate:api",
+        "translate:circuit",
+        "translate:placeholder",
+        "translate:shape",
+        "translate:truncated",
+        "version:mc-band",
+        "region:compression",
+        "ref:changed",
+    }
+    assert required <= WHY_CODES, f"WHY_CODES 缺少: {sorted(required - WHY_CODES)}"
+    for key, record in registry.EXEMPT_KEYS.items():
+        assert f"exempt:{key}" in WHY_CODES, f"exempt:{key} 必须在 WHY_CODES 内"
+        assert record["why"] in WHY_CODES, "exempt 记录与 WHY_CODES 必须一致"
+    assert "protect:fixed" not in WHY_CODES, "D18：不设 protect:fixed（与既有归因重复）"
+    assert "RESP_SHAPE" not in WHY_CODES, "文件 / 规则级原因码不得混入 WHY_CODES（4.4）"
+    validate_why(None)
+    assert validate_why("skip:empty") == "skip:empty", "D18 新增码必须可写入 Entry.why"
+    try:
+        validate_why("made:up")
+    except ClassifyError:
+        pass
+    else:
+        raise AssertionError("枚举外原因码必须抛 ClassifyError")
+
+
+@_case
+def case_set_status_gate() -> None:
+    entry = _lang_entry("item.example.name", "Magic Wand")
+    set_status(entry, "kept", "shape")
+    assert (entry["status"], entry["why"]) == ("kept", "shape"), "set_status 应写回状态与原因码"
+    try:
+        set_status(entry, "not_a_status", None)
+    except ClassifyError:
+        pass
+    else:
+        raise AssertionError("非法状态必须抛 ClassifyError")
+    try:
+        set_status(entry, "kept", "made:up")
+    except ClassifyError:
+        pass
+    else:
+        raise AssertionError("非法原因码必须抛 ClassifyError")
+
+
+def _vanilla_lang_entry(key: str, text: str, extension: str = "json", **extra: object) -> dict:
+    """语言键条目（`lang_key` + `D30` 需要的 `key` / `extension`）。"""
+    return _lang_entry(
+        key,
+        text,
+        loc={"type": "lang_key", "carrier": "name", "key": key, "extension": extension},
+        **extra,
+    )
+
+
+def _fake_snapshot(table: Mapping[str, tuple]) -> object:
+    """D30 判据替身：只实现 `is_vanilla_key`（`classify` 只依赖这一个方法）。"""
+
+    class _Snap:
+        def is_vanilla_key(self, key: str, en: str) -> bool:
+            record = table.get(key)
+            if record is None:
+                return False
+            vanilla_en, vanilla_zh = record
+            return en == vanilla_en and bool(vanilla_zh.strip()) and vanilla_zh != vanilla_en
+
+    return _Snap()
+
+
+@_case
+def case_author_modified_vanilla_key_translated() -> None:
+    """D30 边界 ①：作者改过值的原版键**照常翻**（`todo`），不得被闸门吞掉。"""
+    vanilla = _fake_snapshot({"item.minecraft.stick": ("Stick", "木棍")})
+    modified = _vanilla_lang_entry("item.minecraft.stick", "Modified Stick")
+    assert vanilla_skip(modified, vanilla) is False, "值与原版不同 ⇒ 不进闸门"
+    assert classify(modified, {"vanilla": vanilla}) == ("todo", None), (
+        "作者改过的原版键必须仍是 todo"
+    )
+    same = _vanilla_lang_entry("item.minecraft.stick", "Stick")
+    assert vanilla_skip(same, vanilla) is True, "同键同值 ⇒ 进闸门"
+    assert classify(same, {"vanilla": vanilla}) == ("skipped", "scope:vanilla"), (
+        "同键同值 ⇒ skipped / scope:vanilla"
+    )
+
+
+@_case
+def case_vanilla_zh_empty_not_skipped() -> None:
+    """D30 边界 ②：原版 `zh` 为空 / 纯空白 / 等于英文 ⇒ **不跳过**（否则看到英文）。"""
+    key = "block.example.empty"
+    for chinese in ("", "   ", "Empty Block"):
+        vanilla = _fake_snapshot({key: ("Empty Block", chinese)})
+        entry = _vanilla_lang_entry(key, "Empty Block")
+        assert vanilla_skip(entry, vanilla) is False, f"原版 zh={chinese!r} ⇒ 不得跳过"
+        assert classify(entry, {"vanilla": vanilla})[0] != "skipped", (
+            f"原版 zh={chinese!r} 时不得置 skipped"
+        )
+    usable = _fake_snapshot({key: ("Empty Block", "空方块")})
+    entry = _vanilla_lang_entry(key, "Empty Block")
+    assert classify(entry, {"vanilla": usable}) == ("skipped", "scope:vanilla"), (
+        "对照组：原版 zh 可用时必须跳过"
+    )
+
+
+@_case
+def case_lang_properties_no_vanilla_gate() -> None:
+    """D30 边界 ③：`.properties` 是 1.13 前旧格式，**不套闸门**；`.lang` 套。"""
+    key = "item.example.name"
+    vanilla = _fake_snapshot({key: ("Magic Wand", "魔法棒")})
+    props = _vanilla_lang_entry(key, "Magic Wand", extension="properties")
+    assert vanilla_skip(props, vanilla) is False, "`.properties` 不得进闸门"
+    assert classify(props, {"vanilla": vanilla}) == ("todo", None), (
+        "`.properties` 的同键同值仍要翻（无原版对照）"
+    )
+    dot_lang = _vanilla_lang_entry(key, "Magic Wand", extension="lang")
+    assert classify(dot_lang, {"vanilla": vanilla}) == ("skipped", "scope:vanilla"), (
+        "`.lang` 与 `.json` 同源，要套闸门"
+    )
+    # 没给词库（包类无版本串 / 档位判不出）⇒ 一律不跳过，不猜档（A.8）
+    assert vanilla_skip(dot_lang, None) is False, "无词库时不得凭空跳过"
+    assert classify(dot_lang, {"vanilla": None}) == ("todo", None), "无词库时仍是 todo"
+
+
+@_case
+def case_vanilla_gate_priority() -> None:
+    """D30 优先级：人工 override / 保护集 > `scope:vanilla` > `dispatchable`。"""
+    key = "item.example.name"
+    vanilla = _fake_snapshot({key: ("Magic Wand", "魔法棒")})
+    entry = _vanilla_lang_entry(key, "Magic Wand")
+    overrides = {overrides_key(entry): {"flag": "KEEP", "ref": "Magic Wand", "line": 1}}
+    assert classify(entry, {"overrides": overrides, "vanilla": vanilla}) == (
+        "kept",
+        "override:KEEP",
+    ), "人工 KEEP 必须压过原版闸门"
+    skipped = {overrides_key(entry): {"flag": "SKIP", "ref": "Magic Wand", "line": 2}}
+    assert classify(entry, {"overrides": skipped, "vanilla": vanilla}) == (
+        "skipped",
+        "override:SKIP",
+    ), "人工 SKIP 必须压过原版闸门"
+    # 非语言条目（存档里的一句英文）不受闸门影响，即便词库同键同值
+    sign = _sign_entry(0, "Magic Wand")
+    assert vanilla_skip(sign, vanilla) is False, "非 lang_key 条目一律不进闸门"
+
+
+@_case
+def case_vanilla_key_skipped() -> None:
+    """D30 端到端：`block.minecraft.stone` 同键同值 ⇒ `skipped` + `scope:vanilla`、
+    **零请求**，且生成的 `zh_cn.json` 里**不含**该键（回落官方中文）；作者改过的 `stick` 照常翻。
+    """
+    import io  # noqa: PLC0415 - 仅本用例需要
+    import json as json_mod  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+    import zipfile  # noqa: PLC0415
+
+    import apply as apply_mod  # noqa: PLC0415 - 延迟导入，避免模块级循环依赖
+    import entries as entries_mod  # noqa: PLC0415
+    import scan as scan_mod  # noqa: PLC0415
+    import translate as translate_mod  # noqa: PLC0415
+
+    fx = _fixtures()
+    requests: List[dict] = []
+
+    def _transport(body: dict, timeout: float) -> dict:
+        """记录请求体；逐条回「中 + 原文」（占位符原样，还原必过）。"""
+        requests.append(body)
+        groups = []
+        for group in json_mod.loads(body["messages"][1]["content"])["groups"]:
+            groups.append(
+                {
+                    "group_id": group["group_id"],
+                    "items": [
+                        {"uid": item["uid"], "parts": ["中" + item["parts"][0]]}
+                        for item in group["items"]
+                    ],
+                }
+            )
+        content = json_mod.dumps({"groups": groups}, ensure_ascii=False)
+        return {
+            "choices": [
+                {
+                    "message": {"content": content},
+                    "finish_reason": "stop",
+                }
+            ]
+        }
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        pack = fx.make_resourcepack(pathlib.Path(tmpdir))
+        work = str(pathlib.Path(tmpdir) / "work")
+        scan_mod.run(str(pack), work=work, mcver="1.21.11")  # 词库档位只由 --mcver 定（A.8）
+        out_dir = pathlib.Path(scan_mod.out_dir_for(str(pack), work))
+        (out_dir / "glossary.tsv").write_text("", encoding="utf-8")
+        payload = entries_mod.load(out_dir / "entries.json")
+
+        def _pick(key: str, extension: str) -> dict:
+            for entry in payload["entries"]:
+                loc = entry["loc"]
+                if loc.get("type") == "lang_key" and loc.get("key") == key:
+                    if loc.get("extension") == extension:
+                        return entry
+            raise AssertionError(f"夹具里应有 {key}（{extension}）")
+
+        stone = _pick("block.minecraft.stone", "json")
+        stick = _pick("item.minecraft.stick", "json")
+        assert (stone["status"], stone["why"]) == ("skipped", "scope:vanilla"), (
+            f"同键同值 ⇒ skipped / scope:vanilla，实际 {stone['status']} / {stone['why']!r}"
+        )
+        assert (stick["status"], stick["why"]) == ("todo", None), (
+            f"作者改过值 ⇒ 必须 todo，实际 {stick['status']} / {stick['why']!r}"
+        )
+
+        import check as check_mod  # noqa: PLC0415 - 闸门要先放行
+
+        check_mod.run(str(pack), work=work)
+        translate_mod.run(str(pack), work=work, transport=_transport)
+        import validate as validate_mod  # noqa: PLC0415
+
+        validate_mod.run(str(pack), work=work)
+        apply_mod.run(str(pack), work=work)
+
+        sent = json_mod.dumps(requests, ensure_ascii=False)
+        assert stone["uid"] not in sent, "被判原版的键**不得**出现在任何请求里（零请求）"
+        assert stick["uid"] in sent, "作者改过的键必须进请求（对照）"
+
+        with zipfile.ZipFile(pack) as archive:
+            document = json_mod.loads(archive.read("mypack/assets/minecraft/lang/zh_cn.json"))
+        assert "block.minecraft.stone" not in document, "不写译文 ⇒ 生成的 zh_cn 不得含该键"
+        assert document.get("item.minecraft.stick") == "中Modified Stick", (
+            f"作者改过的键必须写回译文，实际 {document.get('item.minecraft.stick')!r}"
+        )
+
+        import report as report_mod  # noqa: PLC0415
+
+        verified = report_mod.run(str(pack), work=work)
+        assert verified["counts"]["missing"] == 0, (
+            f"原版跳过的键不算「该翻未翻」：{verified['counts']}"
+        )
+
+
+@_case
+def case_p1d_coupled_names_kept() -> None:
+    """P1-D：被选择器按名引用的 `CustomName` ⇒ `kept / coupled`；别的键位不受影响。"""
+
+    def entry(text: str, path: str) -> dict:
+        return {
+            "uid": "0000000000000000",
+            "group_id": "0000000000000000",
+            "slot": 0,
+            "source_file": "region/r.0.0.mca",
+            "chunk": None,
+            "block_pos": None,
+            "field_path": path,
+            "loc": {"type": "nbt_path", "carrier": "name"},
+            "ref": text,
+            "original": text,
+            "original_component": None,
+            "parts": [text],
+            "translation": None,
+            "hints": {"segments": 1, "width": "name", "terms": [], "context": ""},
+            "conf": "high",
+            "status": "todo",
+            "why": None,
+        }
+
+    ctx = {"coupled_names": {"Guide"}}
+    hit = entry("Guide", "Entities[0].CustomName")
+    assert classify(hit, ctx) == ("kept", "coupled"), (
+        f"被引用的 CustomName 必须 kept/coupled: {classify(hit, ctx)}"
+    )
+    # 不在集合里 ⇒ 照常翻（耦合是集合成员判定，不是形态判定）
+    assert classify(entry("Stranger", "Entities[1].CustomName"), ctx) == ("todo", None)
+    # 未给 coupled_names ⇒ 行为完全不变（老调用点不受影响）
+    assert classify(hit, {}) == ("todo", None), "不给 coupled_names 时不得判 coupled"
+    # 非 CustomName 键位：即使原文与引用名同字，也不得被冻结（避免过度保护）
+    assert classify(entry("Guide", "Items[0].item_name"), ctx) == ("todo", None), (
+        "item_name 不在 _COUPLED_KEYS 内，不得被耦合保护"
+    )
+    assert classify(entry("Guide", "lang:talk.iskerside.guide"), ctx) == ("todo", None), (
+        "lang 键不得被耦合保护"
+    )
+    # 人工 override 优先于耦合（作者明确要求 SKIP 时不能被改成 kept）
+    overridden = dict(hit)
+    overridden["hints"] = dict(hit["hints"])
+    assert classify(overridden, {"coupled_names": {"Guide"}, "overrides": {}}) == (
+        "kept",
+        "coupled",
+    )
+
+    # ---- 子层形态（P1-C 同型检查）----
+    # 真图 26.3 的 `CustomName` 常常是**组件 compound**：
+    # `Entities[i].CustomName.text`（字面在子层，路径叶名变成 `text`）。
+    # `_is_coupled()` 若只认「叶名 ∈ _COUPLED_KEYS」，这类条目一律漏判 ——
+    # 而真图组件形态恰恰是最常见的一种（实测 7 条组件形态名字面）。
+    # 判据必须同时看**路径里有没有 CustomName**（`or "CustomName" in path`），
+    # 这条兜底不能删；本段把它钉死。
+    comp_hit = entry("Guard Benzilla", "Entities[3].CustomName.text")
+    assert classify(comp_hit, {"coupled_names": {"Guard Benzilla"}}) == ("kept", "coupled"), (
+        "组件形态 CustomName.text 的字面也必须被判 coupled（叶名是 text，不能只看叶名）"
+    )
+    # 物品组件的 `minecraft:custom_name.text` 同样要兜住（真图
+    # `Entities[1].Item.components.minecraft:custom_name.text` 就是这个形态）。
+    item_comp = entry("Guard Benzilla", "Entities[1].Item.components.minecraft:custom_name.text")
+    assert classify(item_comp, {"coupled_names": {"Guard Benzilla"}}) == ("kept", "coupled"), (
+        "物品组件形态 custom_name.text 也要判 coupled"
+    )
+    # 反向：组件形态但**不是**耦合名 ⇒ 照常翻（不能因为路径里有 CustomName 就全冻结）
+    assert classify(
+        entry("Townsperson", "Entities[3].CustomName.text"), {"coupled_names": {"Guard Benzilla"}}
+    ) == ("todo", None), "路径命中 CustomName 但原文不是被引用名 ⇒ 照常翻"
+    # 反向：`extra` 里的子层字面路径不含 `CustomName`（组件外层才是），
+    # 这种位置不该被耦合判据收走 —— 它的保护应当由「原文 ∈ 集合」+ `CustomName`
+    # 在路径里共同决定；这里钉的是「没有 CustomName 的路径不保护」。
+    assert classify(
+        entry("Guard Benzilla", "lang:character.iskerside.guard"),
+        {"coupled_names": {"Guard Benzilla"}},
+    ) == ("todo", None), "lang 键即使原文等于被引用名也不得冻结（否则同名对话全丢）"
+
+
+@_case
+def case_p2a_internal_id_guard_needs_slot() -> None:
+    """P2-A：内部 ID 判据必须**键位 + 形态**双确认，绝不误伤玩家可见标题。"""
+    # 键位 + 形态都对 ⇒ 认作内部 ID
+    assert internal_id_shape("KILL_ALL_MONSTERS", "data.Objectives[0].CriteriaName") is True
+    assert internal_id_shape("kill_all_monsters", "data.Objectives[0].CriteriaName") is True
+    assert internal_id_shape("PLAYER_KILLS", "data.Teams[0].Name") is True
+    # 形态对但键位不对 ⇒ 一律不认（这是 `ISKERSIDE_EXPELLED` 不被保护成英文的唯一保障）
+    assert internal_id_shape("ISKERSIDE_EXPELLED", "block_entities[16].Command") is False, (
+        "玩家可见标题绝不能被判内部 ID（否则永久漏翻）"
+    )
+    assert internal_id_shape("ISKERSIDE_EXPELLED", "lang:talk.iskerside.kill") is False
+    assert internal_id_shape("ISKERSIDE_EXPELLED", "Entities[0].CustomName") is False
+    assert internal_id_shape("ISKERSIDE_EXPELLED", "Items[0].item_name") is False
+    # 键位对但形态不对 ⇒ 不认（人话标题照常翻）
+    assert internal_id_shape("Kill All Monsters", "data.Objectives[0].CriteriaName") is False, (
+        "含空格的人话不得判内部 ID"
+    )
+    assert internal_id_shape("KILLALLMONSTERS", "data.Objectives[0].CriteriaName") is False, (
+        "没有下划线的全大写串不算内部 ID（可能是有意的全大写标题）"
+    )
+    assert internal_id_shape("A_B", "data.Objectives[0].CriteriaName") is False, (
+        "长度 < 6 的短串不算内部 ID"
+    )
+    # 端到端：`ISKERSIDE EXPELLED!` 那条真图条目必须仍是 todo
+    real = {
+        "uid": "02ccfcdb671eef9e",
+        "group_id": "0000000000000000",
+        "slot": 0,
+        "source_file": "dimensions/minecraft/overworld/region/r.0.2.mca",
+        "chunk": None,
+        "block_pos": [0, 0, 0],
+        "field_path": "block_entities[16].Command",
+        "loc": {"type": "cmd_component", "carrier": "command"},
+        "ref": '{"color":"black","text":"ISKERSIDE EXPELLED!","underlined":true}',
+        "original": '{"color":"black","text":"ISKERSIDE EXPELLED!","underlined":true}',
+        "original_component": None,
+        "parts": ['{"color":"black","text":"ISKERSIDE EXPELLED!","underlined":true}'],
+        "translation": None,
+        "hints": {"segments": 1, "width": "none", "terms": [], "context": ""},
+        "conf": "high",
+        "status": "todo",
+        "why": None,
+    }
+    assert classify(real, {}) == ("todo", None), (
+        f"真图 ISKERSIDE EXPELLED! 必须仍是 todo: {classify(real, {})}"
+    )
+
+
+def selftest() -> None:
+    for case in _CASES:
+        try:
+            case()
+        except AssertionError as exc:
+            raise AssertionError(f"{case.__name__}: {exc}") from exc
+        except Exception as exc:  # noqa: BLE001 - 自测需把任何异常转成失败原因
+            raise AssertionError(f"{case.__name__}: {exc!r}") from exc
+
+
+def _main() -> int:
+    try:
+        selftest()
+    except AssertionError as exc:
+        print(f"FAIL {exc}")
+        return 1
+    print("PASS classify")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_main())

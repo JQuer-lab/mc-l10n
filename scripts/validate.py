@@ -1,0 +1,980 @@
+"""`validate` 阶段：6.4 的 V1–V4 逐条判定 + 阶段入口的整组 / 跨条目扫描。
+
+职责边界（6.4 头段 MUST）：
+
+* `check()` 是**纯函数**：不读文件、不调 `cmdkit`、不调模型、不改 `entry` / `frozen`；
+  只返回问题列表，空列表 = 通过。
+* `run()` 负责阶段入口的三件事：`glossary_hash` 与冻结表一致性、整组（`face` 换行
+  合计守恒）、跨条目（同一专名两种以上定译），然后落状态与 `rejects.json`。
+* `validate` **只判不改**：不折行、不改段数、不修正译文（自动折行属 6.5 写回侧）。
+* 组级 / 跨条目失败按 E4 整组拒收：同组条目在 `write` 侧一律不写。
+
+`rule` 优先级（同一 `uid` 多条规则合并成一条时取最高）：`V1 > V2 > V3 > V4`。
+
+自测：`python scripts/validate.py`，全过打印 `PASS validate (n cases)` 并以 0 退出。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import sys
+import tempfile
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+
+import apply
+import cmdkit
+import entries
+import glossary
+import layout
+import report
+import scan
+import stats as stats_mod
+
+#: 4.6 `manifest.stage` 的校验完成值。
+STAGE_VALIDATED = "validated"
+#: `rejects.json` 行里的阶段名（D29：各阶段只替换自己阶段的旧行）。
+STAGE_NAME = "validate"
+
+#: 6.4 四条规则的优先级（数字小 = 优先）。
+RULE_PRIORITY: Dict[str, int] = {"V1": 0, "V2": 1, "V3": 2, "V4": 3}
+
+#: `__MC_KEEP_n__` 残留（V2）。
+_PLACEHOLDER_LEFT = layout._PLACEHOLDER  # noqa: SLF001 - 6.4 V2 与排版共用同一条正则
+
+
+class ValidateError(Exception):
+    """阶段前置条件不满足（术语表未冻结 / 已改动 / 产物缺失）⇒ CLI 退出码 2。"""
+
+
+# --------------------------------------------------------------------------
+# 6.4 V1–V4（纯函数）
+# --------------------------------------------------------------------------
+
+
+def _loc_type(entry: Mapping[str, object]) -> str:
+    loc = entry.get("loc")
+    if isinstance(loc, Mapping) and loc.get("type"):
+        return str(loc["type"])
+    return "null"
+
+
+def _head(entry: Mapping[str, object]) -> Optional[str]:
+    """`translation[0]`；不是长度 1 的数组时返回 `None`（形状问题另判 V1）。"""
+    translation = entry.get("translation")
+    if isinstance(translation, list) and len(translation) == 1:
+        head = translation[0]
+        if head is None:
+            return None
+        if isinstance(head, str):
+            return head
+    return None
+
+
+def _v1(entry: Mapping[str, object], face: bool) -> List[dict]:
+    """V1 分段完整性 + 空串 + 单条换行守恒（含 D11 三条 `face` 例外）。"""
+    original = str(entry.get("original") or "")
+    parts = entry.get("parts")
+    translation = entry.get("translation")
+    problems: List[dict] = []
+
+    if not isinstance(parts, list) or len(parts) != 1:
+        problems.append({"rule": "V1", "reason": "parts 长度必须恒为 1（D4 逐行建模）"})
+        return problems
+    if not isinstance(translation, list) or len(translation) != 1:
+        problems.append(
+            {"rule": "V1", "reason": "translation 必须是长度 1 的数组（len == len(parts)）"}
+        )
+        return problems
+
+    head = translation[0]
+    if head is not None and not isinstance(head, str):
+        problems.append(
+            {"rule": "V1", "reason": f"translation[0] 必须是 str 或 null，实际 {type(head).__name__}"}
+        )
+        return problems
+
+    if original:
+        # 原文非空段
+        if head is None:
+            if not face:
+                problems.append(
+                    {"rule": "V1", "reason": "原文非空段的 translation[0] 为 null，仅 face 组可刻意清空"}
+                )
+        elif head == "":
+            problems.append({"rule": "V1", "reason": "原文非空段对应译文不得为空串"})
+    else:
+        # 原文空段：D11 ① 允许 face 组给非空译文（把文本分布到空槽）
+        if head is not None and head != "" and not face:
+            problems.append(
+                {"rule": "V1", "reason": "原文为空段却给出非空译文，仅 face 组可写空槽"}
+            )
+
+    if head is not None and head.count("\n") != original.count("\n"):
+        problems.append(
+            {
+                "rule": "V1",
+                "reason": f"换行不守恒：原文 {original.count(chr(10))} 个，译文 {head.count(chr(10))} 个",
+            }
+        )
+    return problems
+
+
+def _v2(entry: Mapping[str, object]) -> List[dict]:
+    """V2 占位符残留：译文里不得还有 `__MC_KEEP_n__`。"""
+    head = _head(entry)
+    if head is None:
+        return []
+    if _PLACEHOLDER_LEFT.search(head):
+        return [{"rule": "V2", "reason": "译文残留 __MC_KEEP_n__ 占位符（译前片段未还原）"}]
+    return []
+
+
+def _v3(entry: Mapping[str, object]) -> List[dict]:
+    """V3 排版：按 `hints.width` 查 A.5；`hard` 拒收、`soft` 只告警；`book` 判折行行数。"""
+    head = _head(entry)
+    if head is None:
+        return []
+    hints = entry.get("hints")
+    kind = str((hints or {}).get("width") or "none") if isinstance(hints, Mapping) else "none"
+    if kind == "none":
+        return []  # 聊天栏无宽度约束
+    if kind not in layout.LIMITS:
+        return []  # 未知档位不臆判
+
+    # P1-C：`text_display` 的像素行宽是**逐实例**的（`hints.width_px` = `line_width`），
+    # 没有该字段时用档位默认值。取数字只经 `layout.limit_of()`（I8）。
+    width_px = hints.get("width_px") if isinstance(hints, Mapping) else None
+    limit, lines, enforce = layout.limit_of(
+        kind, width_px if isinstance(width_px, int) else None
+    )
+    if layout.checks_wrapped_lines(kind):
+        # 6.4（D35 第二步）：`book` 按 112px 折行后的行数判每页行数上限，不按单行像素拒收。
+        # `lines` 是每页行数预算（14），不是显式换行数 —— 无 `\n` 的长译文折行超 14 行
+        # 也会被客户端静默吞尾，故此处用 `layout.wrap_lines()` 客户端口径判定。
+        if cmdkit.is_component_literal(head):
+            # D35 补漏：`pages` 的元素是 `Filterable<Component>`，组件字面量页的真实宽度
+            # 要解析组件后才算得出，按 JSON 源码折行只会得到假溢出（真图 5025fb5f… 即此
+            # 类）⇒ 跳过行数判据。守卫只此一份（`cmdkit.is_component_literal`，I8）。
+            return []
+        wrapped = layout.wrap_lines(head, kind)
+        if wrapped > lines:
+            return [
+                {
+                    "rule": "V3",
+                    "reason": f"{kind} 每页折行 {wrapped} 行，超过 {lines} 行上限（{enforce}）",
+                }
+            ]
+        return []
+
+    ok, measured, limit_px, line_budget, enforce = layout.check(
+        head, kind, width_px if isinstance(width_px, int) else None
+    )
+    if ok:
+        return []
+    detail = (
+        f"{kind} 宽度 {measured}px 超过 {limit_px}px"
+        if measured > limit_px
+        else f"{kind} 渲染 {head.count(chr(10)) + 1} 行超过 {line_budget} 行"
+    )
+    if enforce == "soft":
+        return [{"rule": "V3", "warning": True, "reason": detail + "（soft：仅告警，不改状态）"}]
+    return [{"rule": "V3", "reason": detail + "（hard：拒收）"}]
+
+
+def _v4(entry: Mapping[str, object], frozen: Mapping[str, str]) -> List[dict]:
+    """V4 术语 + 数字守恒（判定本体在 `glossary`，此处只搬运，I8）。"""
+    head = _head(entry)
+    if head is None:
+        return []
+    original = str(entry.get("original") or "")
+    problems = [
+        {"rule": "V4", "reason": reason}
+        for reason in glossary.term_violations(original, head, frozen)
+    ]
+    if not glossary.digits_preserved(original, head):
+        problems.append({"rule": "V4", "reason": "数字不守恒：原文的阿拉伯数字未按序等量出现在译文"})
+    return problems
+
+
+def check(entry: Mapping[str, object], frozen: Mapping[str, str]) -> List[dict]:
+    """单条判定：返回 `[{"rule", "reason"}]`（V3 soft 额外带 `"warning": True`）。
+
+    空列表 = 通过。**不读文件、不调 `cmdkit`、不调模型、不改入参**（6.4 头段）。
+    """
+    face = entries.is_face_entry(entry)
+    problems: List[dict] = []
+    problems.extend(_v1(entry, face))
+    problems.extend(_v2(entry))
+    problems.extend(_v3(entry))
+    problems.extend(_v4(entry, frozen))
+    return problems
+
+
+# --------------------------------------------------------------------------
+# 阶段入口
+# --------------------------------------------------------------------------
+
+
+def _read_manifest(out_dir: pathlib.Path) -> dict:
+    path = out_dir / "manifest.json"
+    if not path.is_file():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _write_json(path: pathlib.Path, payload: object) -> None:
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _best_rule(rules: Sequence[str]) -> str:
+    return sorted(rules, key=lambda rule: RULE_PRIORITY.get(rule, 99))[0]
+
+
+def _face_groups(
+    candidates: Sequence[Mapping[str, object]]
+) -> Dict[str, List[Mapping[str, object]]]:
+    groups: Dict[str, List[Mapping[str, object]]] = {}
+    for entry in candidates:
+        if entries.is_face_entry(entry):
+            groups.setdefault(str(entry.get("group_id")), []).append(entry)
+    return groups
+
+
+def _cross_term_failures(
+    candidates: Sequence[Mapping[str, object]], frozen: Mapping[str, str]
+) -> List[Tuple[str, List[Mapping[str, object]]]]:
+    """6.4 步骤 5：同一英文专名出现两种以上中文定译 ⇒ 涉及的条目全部拒收。
+
+    「两种以上」的判据：`frozen` 里登记了 `英文 → 定译`，全图里含该专名的条目中，
+    一部分译文含定译、另一部分不含 ⇒ 说明同图出现了第二个译名（不含定译的那些
+    已由 V4 术语子项单独判；此处按跨条目一致性把**整批**一起拒收，`Gate` 分别译成
+    「大门」「城门」两条都进拒收清单）。只对 `frozen` 登记过的专名判。
+    """
+    failures: List[Tuple[str, List[Mapping[str, object]]]] = []
+    for english, chinese in frozen.items():
+        term = str(english).strip()
+        if not chinese or not glossary.mentions(term, term):
+            continue  # 不可查的短词由 glossary 的口径统一跳过
+        members = [
+            entry
+            for entry in candidates
+            if glossary.mentions(str(entry.get("original") or ""), term)
+        ]
+        if len(members) < 2:
+            continue
+        hits = [entry for entry in members if str(chinese) in (_head(entry) or "")]
+        if 0 < len(hits) < len(members):
+            failures.append((term, members))
+    return failures
+
+
+def run(root: str, work: str = scan.DEFAULT_WORK) -> dict:
+    """执行 `validate`；返回 `{"ok", "out_dir", "counts", "messages"}`。"""
+    messages: List[str] = []
+    out_dir = scan.out_dir_for(root, work)
+    entries_path = out_dir / "entries.json"
+    if not entries_path.is_file():
+        raise ValidateError(f"缺少 {entries_path.name}，请先跑 scan")
+    try:
+        payload = entries.load(entries_path)
+    except entries.EntriesError as exc:
+        raise ValidateError(f"entries.json 不可用: {exc}") from exc
+
+    glossary_path = out_dir / "glossary.tsv"
+    manifest = _read_manifest(out_dir)
+    recorded = manifest.get("glossary_hash")
+    current = glossary.frozen_hash(glossary_path)
+    if recorded is None:
+        raise ValidateError(
+            "manifest.glossary_hash 缺失：术语表尚未冻结，请先跑 check（4.7 第 3 条）"
+        )
+    if recorded != current:
+        raise ValidateError(
+            "术语表在 check 之后被改动（4.7 第 3 条）："
+            f"记录 {str(recorded)[:12]}…，当前 {current[:12]}…；请重跑 check"
+        )
+    try:
+        frozen = glossary.load_frozen(glossary_path)
+    except glossary.GlossaryError as exc:
+        raise ValidateError(f"术语表不可用: {exc}") from exc
+
+    candidates = [entry for entry in payload["entries"] if entry.get("status") == "translated"]
+    entry_rules: Dict[str, List[dict]] = {}
+    soft: List[dict] = []
+    for entry in candidates:
+        uid = str(entry.get("uid"))
+        for item in check(entry, frozen):
+            if item.get("warning"):
+                soft.append({**item, "uid": uid, "source_file": entry.get("source_file")})
+                continue
+            entry_rules.setdefault(uid, []).append(item)
+
+    # 步骤 4：整组 V1（face 换行合计守恒）
+    group_failures: List[dict] = []
+    by_group = _face_groups(candidates)
+    for group_id, members in by_group.items():
+        source_total = sum(str(entry.get("original") or "").count("\n") for entry in members)
+        target_total = sum((_head(entry) or "").count("\n") for entry in members)
+        if source_total == target_total:
+            continue
+        reason = (
+            f"整面换行合计不守恒：原文 {source_total} 个，译文 {target_total} 个"
+            f"（{len(members)} 条合计）"
+        )
+        for entry in members:
+            entry_rules.setdefault(str(entry.get("uid")), []).append({"rule": "V1", "reason": reason})
+        group_failures.append(
+            {
+                "group_id": group_id,
+                "rule": "V1",
+                "reason": reason,
+                "entries": list(members),
+            }
+        )
+
+    # 步骤 5：跨条目译名一致性
+    for term, members in _cross_term_failures(candidates, frozen):
+        reason = f"同一专名 {term!r} 在全图出现两种以上定译（跨条目一致性，rule=V4）"
+        for entry in members:
+            entry_rules.setdefault(str(entry.get("uid")), []).append({"rule": "V4", "reason": reason})
+
+    accepted: List[dict] = []
+    rejected: List[dict] = []
+    rejects: List[dict] = []
+    for entry in candidates:
+        uid = str(entry.get("uid"))
+        problems = entry_rules.get(uid, [])
+        if not problems:
+            if isinstance(entry, dict):
+                entry["status"] = "accepted"
+                entry["why"] = None
+            accepted.append(entry)
+            continue
+        rule = _best_rule([item["rule"] for item in problems])
+        reason = next(item["reason"] for item in problems if item["rule"] == rule)
+        if isinstance(entry, dict):
+            entry["status"] = "rejected"
+            entry["why"] = rule
+        rejected.append(entry)
+        rejects.append(
+            {
+                "uid": uid,
+                "group_id": str(entry.get("group_id")),
+                "original": entry.get("original"),
+                "translation": entry.get("translation"),
+                "rule": rule,
+                "reason": reason,
+                "stage": STAGE_NAME,
+            }
+        )
+
+    # 组级失败按组再补一条汇总（4.7：`uid` 为 list[str]）
+    for failure in group_failures:
+        rejects.append(
+            {
+                "uid": [str(entry.get("uid")) for entry in failure["entries"]],
+                "group_id": failure["group_id"],
+                "original": "",
+                "translation": None,
+                "rule": failure["rule"],
+                "reason": failure["reason"],
+                "stage": STAGE_NAME,
+            }
+        )
+
+    entries.save(entries_path, payload)
+
+    # D29：统一写入口径 —— 丢 `stage=="validate"` 的旧行再追加本次行，其它阶段的行
+    #（`translate` 的 RESP_TRUNCATED / `write` 的容量拒收）原样保留。
+    entries.write_stage_rejects(out_dir / "rejects.json", rejects, STAGE_NAME)
+
+    counter = stats_mod.Stats()
+    counter.set("validate", "entries", len(candidates))
+    counter.set("validate", "accepted", len(accepted))
+    counter.set("validate", "rejected", len(rejected))
+    stats_payload = counter.to_dict()
+    stats_path = out_dir / "stats.json"
+    if stats_path.is_file():
+        try:
+            previous_stats = json.loads(stats_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            previous_stats = {}
+    else:
+        previous_stats = {}
+    if isinstance(previous_stats, dict):
+        previous_stats["validate"] = stats_payload["validate"]
+        stats_payload = previous_stats
+    _write_json(stats_path, stats_payload)
+
+    _write_report_sections(out_dir, rejects, soft)
+
+    manifest["stage"] = STAGE_VALIDATED
+    _write_json(out_dir / "manifest.json", manifest)
+
+    if rejected:
+        messages.append(f"拒收 {len(rejected)} 条：规则分布 {_rule_histogram(rejects)}")
+    if soft:
+        messages.append(f"V3 soft 告警 {len(soft)} 条（不改状态，见 report.md）")
+    messages.append(
+        f"validate：{len(candidates)} 条 → accepted {len(accepted)} / rejected {len(rejected)}"
+    )
+    return {
+        "ok": not rejected,
+        "out_dir": str(out_dir),
+        "counts": {
+            "entries": len(candidates),
+            "accepted": len(accepted),
+            "rejected": len(rejected),
+            "warnings": len(soft),
+        },
+        "messages": messages,
+    }
+
+
+def _rule_histogram(rows: Sequence[Mapping[str, object]]) -> Dict[str, int]:
+    histogram: Dict[str, int] = {}
+    for row in rows:
+        rule = str(row.get("rule"))
+        histogram[rule] = histogram.get(rule, 0) + 1
+    return dict(sorted(histogram.items()))
+
+
+def _write_report_sections(
+    out_dir: pathlib.Path, rejects: Sequence[Mapping[str, object]], soft: Sequence[Mapping[str, object]]
+) -> None:
+    """`report.md` 只追加 / 替换「拒收清单」与「V3 宽度告警」两段（不重写其它段）。"""
+    report_path = out_dir / "report.md"
+    body: List[str] = []
+    if not rejects:
+        body.append("无")
+    else:
+        histogram = _rule_histogram(rejects)
+        for rule in sorted(histogram):
+            body.append("")
+            body.append(f"**{rule}**（{histogram[rule]}）")
+            body.append("")
+            for row in rejects:
+                if str(row.get("rule")) != rule:
+                    continue
+                uid = row.get("uid")
+                label = uid if isinstance(uid, str) else f"{len(uid)} 条"
+                original = str(row.get("original") or "").replace("\n", " ")[:24]
+                body.append(f"- `{label}` {original!r} — {row.get('reason')}")
+    report.merge_section(report_path, "拒收清单", body)
+
+    warn: List[str] = []
+    if not soft:
+        warn.append("无")
+    else:
+        for item in soft:
+            warn.append(
+                f"- `{item.get('uid')}` {item.get('reason')}（{item.get('source_file')}）"
+            )
+    report.merge_section(report_path, "V3 宽度告警", warn)
+
+
+# --------------------------------------------------------------------------
+# 自测
+# --------------------------------------------------------------------------
+
+_CASES: List = []
+_FIXTURES: object | None = None
+
+
+def _fixtures():
+    """惰性导入 `fixtures.py`（自测专用，**生产路径永不调用**）。
+
+    测试不在 skill 里（项目约定：skill 只放本体、测试放工作区），所以路径不能靠
+    `<skill>/tests` 推断 —— skill 也不该去猜开发者的测试放在哪。只认一个环境变量：
+
+        MC_L10N_TESTS=<工作区>/mc-l10n-tests
+
+    没设就抛一句明确的话。这条分支只在跑自测时才走得到，不影响任何生产行为。
+    """
+    global _FIXTURES
+    if _FIXTURES is None:
+        raw = os.environ.get("MC_L10N_TESTS")
+        if not raw:
+            raise RuntimeError(
+                "跑自测需要先设 MC_L10N_TESTS=<测试目录>（里面要有 fixtures.py）。"
+                "生产路径不需要它；这只是开发期跑自测用的。"
+            )
+        tests_dir = pathlib.Path(raw).expanduser()
+        if not (tests_dir / "fixtures.py").is_file():
+            raise RuntimeError(f"MC_L10N_TESTS={tests_dir} 下没有 fixtures.py")
+        if str(tests_dir) not in sys.path:
+            sys.path.insert(0, str(tests_dir))
+        import fixtures as module  # noqa: PLC0415 - 故意延迟到自测
+
+        _FIXTURES = module
+    return _FIXTURES
+
+
+def _case(fn):
+    _CASES.append(fn)
+    return fn
+
+
+def _entry(
+    original: str,
+    translation: object = ("译文",),
+    *,
+    width: str = "none",
+    face: bool = False,
+    uid: str = "0" * 16,
+    group_id: str = "g" * 16,
+    slot: int = 0,
+    source_file: str = "region/r.0.0.mca",
+    status: str = "translated",
+) -> dict:
+    """构造一条最小合法 `Entry`（默认非 face、`translation=["译文"]`）。"""
+    loc = {"type": "nbt_path", "carrier": "sign" if face else "text"}
+    field_path = f"front_text.messages[{slot}]" if face else "components.custom_name"
+    return {
+        "uid": uid,
+        "group_id": group_id,
+        "slot": slot,
+        "source_file": source_file,
+        "chunk": [0, 0] if face else None,
+        "block_pos": [0, 64, 0] if face else None,
+        "field_path": field_path,
+        "loc": loc,
+        "ref": original,
+        "original": original,
+        "original_component": None,
+        "parts": [original],
+        "translation": list(translation) if isinstance(translation, (list, tuple)) else translation,
+        "hints": {"segments": 1, "width": width, "terms": [], "context": ""},
+        "status": status,
+        "why": None,
+    }
+
+
+def _rules(problems: Sequence[Mapping[str, object]]) -> List[str]:
+    return [str(item["rule"]) for item in problems if not item.get("warning")]
+
+
+@_case
+def case_v1_face_empty_and_null_exceptions() -> None:
+    """⑪ D11 三条 `face` 例外都**不算** V1。"""
+    # ① 原文空段给非空译文（把文本分布到空槽）
+    entry = _entry("", ("填进来的文本",), face=True)
+    assert _rules(check(entry, {})) == [], f"face 空槽写文本不算 V1: {check(entry, {})}"
+    # ② 原文非空段译文为 null（刻意清空）
+    entry = _entry("Welcome to", (None,), face=True)
+    assert _rules(check(entry, {})) == [], f"face 刻意清空不算 V1: {check(entry, {})}"
+    # ③ 原文空段译文为 null（保持为空）
+    entry = _entry("", (None,), face=True)
+    assert _rules(check(entry, {})) == [], f"face 空槽保持为空不算 V1: {check(entry, {})}"
+
+    # 同三条搬到非 face 组 ⇒ V1
+    assert "V1" in _rules(check(_entry("", ("文本",)), {})), "非 face 空段写文本必须 V1"
+    assert "V1" in _rules(check(_entry("Hello", (None,)), {})), "非 face null 必须 V1"
+
+
+@_case
+def case_v1_non_face_null_or_empty_rejected() -> None:
+    """⑫ 非 face 组的 `null` / `""` / 换行不守恒 / 形状错误 ⇒ V1。"""
+    assert _rules(check(_entry("Hello", (None,)), {})) == ["V1"], "非 face null ⇒ V1"
+    assert "V1" in _rules(check(_entry("Hello", ("",)), {})), "非空段译文为空串 ⇒ V1"
+    assert "V1" in _rules(check(_entry("a\nb", ("甲乙",)), {})), "换行不守恒 ⇒ V1"
+    assert _rules(check(_entry("a\nb", ("甲\n乙",)), {})) == [], "换行守恒 ⇒ 通过"
+
+    broken = _entry("Hello", ("你好",))
+    broken["translation"] = ["你", "好"]
+    assert _rules(check(broken, {})) == ["V1"], "translation 长度 2 ⇒ V1"
+
+    broken = _entry("Hello", ("你好",))
+    broken["parts"] = ["He", "llo"]
+    assert _rules(check(broken, {})) == ["V1"], "parts 长度 2 ⇒ V1"
+
+    broken = _entry("Hello", ("你好",))
+    broken["translation"] = None
+    assert _rules(check(broken, {})) == ["V1"], "translation 为 null ⇒ V1"
+
+    broken = _entry("Hello", ("你好",))
+    broken["translation"] = [123]
+    assert _rules(check(broken, {})) == ["V1"], "元素非 str/null ⇒ V1"
+
+
+@_case
+def case_v1_group_newline_total_conserved() -> None:
+    """⑬ `face` 组整面换行合计不等 ⇒ 整组 rejected（组级 V1 汇总一条）。"""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work = _prepare(tmpdir, glossary_lines=[])
+        out_dir = pathlib.Path(scan.out_dir_for(str(world), work))
+        payload = entries.load(out_dir / "entries.json")
+        face = [entry for entry in payload["entries"] if entries.is_face_entry(entry)]
+        group_id = face[0]["group_id"]
+        members = [entry for entry in face if entry["group_id"] == group_id]
+        assert len(members) == 4, f"face 组应有 4 条: {len(members)}"
+        members[0]["original"] = "One\ntwo"
+        members[0]["parts"] = ["One\ntwo"]
+        for member in members:
+            member["translation"] = ["译文"]
+            member["status"] = "translated"
+        entries.save(out_dir / "entries.json", payload)
+
+        result = run(str(world), work=work)
+        after = entries.load(out_dir / "entries.json")
+        for member in members:
+            row = next(item for item in after["entries"] if item["uid"] == member["uid"])
+            assert row["status"] == "rejected", f"整组必须 rejected: {row['status']}"
+            assert row["why"] == "V1", f"why 应为 V1: {row['why']}"
+        rejects = json.loads((out_dir / "rejects.json").read_text(encoding="utf-8"))
+        group_rows = [row for row in rejects if isinstance(row["uid"], list)]
+        assert len(group_rows) == 1, f"组级失败按组写一条: {len(group_rows)}"
+        assert group_rows[0]["group_id"] == group_id, "汇总行的 group_id 不符"
+        assert len(group_rows[0]["uid"]) == len(members), "汇总行必须列出组内全部 uid"
+        assert group_rows[0]["rule"] == "V1", "组级 rule 应为 V1"
+        assert result["counts"]["rejected"] >= len(members), f"拒收数不符: {result['counts']}"
+
+
+@_case
+def case_v2_placeholder_residue() -> None:
+    """⑭ 译文残留 `__MC_KEEP_n__` ⇒ V2；原文里有占位符但译文已还原 ⇒ 通过。"""
+    assert "V2" in _rules(check(_entry("Hello 42", ("你好 __MC_KEEP_0__",)), {})), (
+        "残留占位符必须 V2"
+    )
+    assert _rules(check(_entry("Hello 42", ("你好 42",)), {})) == [], "已还原 ⇒ 通过"
+    # 原文含占位符（译前片段）不算问题，只有译文残留才算；
+    # 占位符内的数字不参与守恒（`__MC_KEEP_0__` 由片段清单原样还原）
+    assert _rules(check(_entry("Hello __MC_KEEP_0__", ("你好 英雄",)), {})) == [], (
+        "原文占位符不算 V2"
+    )
+    assert _rules(check(_entry("Hello __MC_KEEP_7__", ("你好 __MC_KEEP_7__",)), {})) == ["V2"], (
+        "译文照抄占位符必须 V2"
+    )
+
+
+@_case
+def case_v3_hard_rejects_soft_warns() -> None:
+    """⑮ 同一条超宽译文：`hard` 拒收 V3；`soft` 通过且进告警清单（不改状态）。"""
+    wide = "宽" * 20  # 20 × 9px = 180px > sign_line 的 88px
+    hard = _entry("Hi", (wide,), width="sign_line")
+    problems = check(hard, {})
+    assert _rules(problems) == ["V3"], f"hard 超宽必须 V3: {problems}"
+    assert not any(item.get("warning") for item in problems), "hard 不当成告警"
+
+    soft = _entry("Hi", (wide,), width="name")  # name 档 enforce=soft，limit=120，180px 超限
+    problems = check(soft, {})
+    assert _rules(problems) == [], f"soft 超宽不得拒收: {problems}"
+    assert [item for item in problems if item.get("warning")], f"soft 超宽必须告警: {problems}"
+
+    # 聊天栏（width=none）不查宽度
+    assert check(_entry("Hi", (wide,), width="none"), {}) == [], "宽度档 none 不查宽度"
+
+    # run() 里 soft 只进 report.md 的告警段
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work = _prepare(tmpdir, glossary_lines=[])
+        out_dir = pathlib.Path(scan.out_dir_for(str(world), work))
+        payload = entries.load(out_dir / "entries.json")
+        picked = [
+            entry
+            for entry in payload["entries"]
+            if entry.get("loc", {}).get("type") == "nbt_path" and entry["original"] == "Test World"
+        ]
+        assert picked, "夹具里应有 Data.LevelName"
+        picked[0]["translation"] = [wide]
+        picked[0]["status"] = "translated"
+        picked[0]["hints"]["width"] = "name"
+        entries.save(out_dir / "entries.json", payload)
+        run(str(world), work=work)
+        after = entries.load(out_dir / "entries.json")
+        row = next(item for item in after["entries"] if item["uid"] == picked[0]["uid"])
+        assert row["status"] == "accepted", f"soft 告警不得改状态: {row['status']}"
+        text = (out_dir / "report.md").read_text(encoding="utf-8")
+        assert "## V3 宽度告警" in text, "report.md 必须有 V3 告警段"
+        assert wide[:8] in text or "宽度" in text, "告警段必须写清问题"
+
+
+@_case
+def case_v3_sign_line_single_line() -> None:
+    """⑯ `sign_line` 的 `lines` 必须为 1：带换行的译文即使不超宽也拒收。"""
+    entry = _entry("Hi", ("甲\n乙",), width="sign_line")
+    # 换行守恒会先判 V1（原文无换行），这里单独看 V3 也在列
+    entry["original"] = "a\nb"
+    entry["parts"] = ["a\nb"]
+    problems = check(entry, {})
+    assert "V3" in _rules(problems), f"sign_line 两行必须 V3: {problems}"
+    assert "V1" not in _rules(problems), "换行守恒（1==1）不该误报 V1"
+
+    one = _entry("Hi", ("你好",), width="sign_line")
+    assert check(one, {}) == [], "单行 signage 应通过"
+
+    # 恰好等于 88px 的边界：不超限
+    boundary = "宽" * 8 + "i" * 8  # 8 × 9 + 8 × 2 = 88
+    assert layout.width(boundary) == 88, "边界夹具宽度应为 88px"
+    assert check(_entry("Hi", (boundary,), width="sign_line"), {}) == [], "等于上限不算超限"
+
+
+@_case
+def case_v3_book_checks_pages_only() -> None:
+    """⑯b `book` 只校验页数 ≤ `lines`，不按 `limit` 拒收。"""
+    wide = "宽" * 40  # 360px，远超 book 的 112px
+    entry = _entry("Hi", (wide,), width="book")
+    assert check(entry, {}) == [], f"book 超宽不该按 limit 拒收: {check(entry, {})}"
+
+    many = _entry("Hi", ("页\n" * 14 + "页",), width="book")
+    many["original"] = "a\n" * 14 + "a"
+    many["parts"] = [many["original"]]
+    problems = check(many, {})
+    assert "V3" in _rules(problems), f"book 15 页必须 V3: {problems}"
+
+
+@_case
+def case_v3_book_wrapped_15_lines_rejected() -> None:
+    """⑤ D35 核心漏检：book 页**无 `\\n`** 但按 112px 折行 15 行 ⇒ 必须 rejected。"""
+    head = "宽" * 175  # 1575px；按 112px 折行 = 15 行（无任何显式换行）
+    assert layout.wrap_lines(head, "book") == 15, "夹具必须折行 15 行"
+    assert "\n" not in head, "夹具不得含显式换行"
+    entry = _entry("Hi", (head,), width="book")
+    problems = check(entry, {})
+    assert "V3" in _rules(problems), f"无换行但折行 15 行必须 rejected: {problems}"
+    assert any("每页折行 15 行" in item["reason"] for item in problems), (
+        f"reason 必须点明折行行数: {problems}"
+    )
+
+
+@_case
+def case_v3_book_wrapped_10_lines_accepted() -> None:
+    """⑥ book 页折行 10 行（≤ 14）⇒ accepted。"""
+    head = "宽" * 120  # 1080px；按 112px 折行 = 10 行
+    assert layout.wrap_lines(head, "book") == 10, "夹具必须折行 10 行"
+    entry = _entry("Hi", (head,), width="book")
+    assert check(entry, {}) == [], f"折行 10 行不得拒收: {check(entry, {})}"
+
+
+@_case
+def case_v3_book_component_literal_skipped() -> None:
+    """⑨ D35 补漏：真图 `5025fb5f109f6624` 那一页是**组件字面量** ⇒ 跳过行数判据。
+
+    `pages` 元素是 `Filterable<Component>`，客户端渲染的是解析后的文本；按源码折行
+    17 行只是假溢出，不得因此拒收（代码级误杀）。
+
+    夹具用**渲染形态**（`\n` 已是裸换行，235 字符 / 1216px / 折行 17 行）—— 写回存档后
+    重扫拿到的就是这一种，也正是会被误判成「每页折行 17 行 > 14」的那一种；源码形态
+    （`\n` 两字符转义，241 字符 / 折行 12 行）一并断言。
+    """
+    rendered = (
+        '["-------------------\n",{"translate":"book.iskerside.rules.madeby"},'
+        '"\n-------------------\n",{"translate":"book.iskerside.rules.singleplayer"},'
+        '"\n-------------------\n",{"translate":"book.iskerside.rules.nextpage"},'
+        '"\n-------------------"]'
+    )
+    escaped = rendered.replace("\n", chr(92) + "n")
+    assert len(rendered) == 235 and len(escaped) == 241, "夹具形状必须是真图那一页"
+    assert cmdkit.is_component_literal(rendered) is True, "渲染形态必须被认成组件字面量"
+    assert cmdkit.is_component_literal(escaped) is True, "源码形态必须被认成组件字面量"
+    assert layout.wrap_lines(rendered, "book") > 14, "夹具按源码折行必须超 14 行（假溢出）"
+    entry = _entry("Hi", (rendered,), width="book")
+    # 原文与译文同形（真图这条 `original` 与 `translation[0]` 就是同一串），否则 V1 的
+    # 「换行守恒」会因夹具自身的不对称先报错，掩盖 V3 的断言点。
+    entry["original"] = rendered
+    entry["parts"] = [rendered]
+    assert check(entry, {}) == [], f"组件字面量页不得判 V3: {check(entry, {})}"
+    escaped_entry = _entry("Hi", (escaped,), width="book")
+    escaped_entry["original"] = escaped
+    escaped_entry["parts"] = [escaped]
+    assert check(escaped_entry, {}) == [], (
+        f"源码形态组件页同样不得判 V3: {check(escaped_entry, {})}"
+    )
+
+
+@_case
+def case_v3_book_bracket_text_still_rejected() -> None:
+    """⑪ 守卫不得把普通文本一起放过：以 `[` 开头但 JSON/SNBT 都不通、折行 15 行 ⇒ 仍 rejected。"""
+    head = "[" + "宽" * 175  # 以 `[` 开头，括号不配对 ⇒ 两种解析都失败
+    assert head.startswith("["), "夹具必须以 `[` 开头"
+    assert cmdkit.is_component_literal(head) is False, "夹具不得被认成组件字面量"
+    assert layout.wrap_lines(head, "book") == 15, "夹具必须折行 15 行"
+    entry = _entry("Hi", (head,), width="book")
+    problems = check(entry, {})
+    assert "V3" in _rules(problems), f"普通文本折行 15 行仍必须 rejected: {problems}"
+
+
+@_case
+def case_v4_term_and_digits() -> None:
+    """⑰ V4 复用 `glossary` 的真值：术语与数字守恒。"""
+    frozen = {"Gate": "大门", "Ancient Relic": "远古遗物"}
+    assert _rules(check(_entry("The Gate is open", ("大门已开",), ), frozen)) == [], "术语命中 ⇒ 通过"
+    problems = check(_entry("The Gate is open", ("城门已开",)), frozen)
+    assert "V4" in _rules(problems), f"术语缺失必须 V4: {problems}"
+    assert any("Gate" in item["reason"] for item in problems), "reason 必须点明专名"
+
+    # 整体匹配：Controller 不得被 Control 命中
+    assert _rules(check(_entry("Controller ready", ("控制器就绪",)), {"Control": "控制"})) == [], (
+        "Controller 不该被 Control 命中"
+    )
+
+    # 数字守恒
+    assert "V4" in _rules(check(_entry("Level 3 of 10", ("第三关",)), {})), "数字丢失必须 V4"
+    assert _rules(check(_entry("Level 3 of 10", ("第 3 关，共 10 关",)), {})) == [], "数字守恒 ⇒ 通过"
+    # 空术语表 ⇒ 术语子项跳过，数字守恒照常
+    assert "V4" in _rules(check(_entry("Level 3", ("第三关",)), {})), "空术语表也要判数字"
+    # 少于 3 字符的专名不查
+    assert _rules(check(_entry("Go now", ("走吧",)), {"Go": "走"})) == [], "≤3 字符专名不查"
+
+
+@_case
+def case_v4_cross_entry_two_renderings_rejected() -> None:
+    """⑱ `Gate` 分别译成「大门」「城门」⇒ 两条都 rejected（rule=V4）。"""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work = _prepare(tmpdir, glossary_lines=["Gate\t大门"])
+        out_dir = pathlib.Path(scan.out_dir_for(str(world), work))
+        payload = entries.load(out_dir / "entries.json")
+        targets = [
+            entry
+            for entry in payload["entries"]
+            if entry.get("loc", {}).get("type") == "nbt_path" and entry["status"] != "skipped"
+        ][:2]
+        assert len(targets) == 2, "需要两条可写条目"
+        targets[0]["original"] = "The Gate opens"
+        targets[0]["parts"] = ["The Gate opens"]
+        targets[0]["translation"] = ["大门开启"]
+        targets[0]["status"] = "translated"
+        targets[1]["original"] = "Behind the Gate"
+        targets[1]["parts"] = ["Behind the Gate"]
+        targets[1]["translation"] = ["城门之后"]
+        targets[1]["status"] = "translated"
+
+        # 夹具里原有两条 face 文案与本次无关，先置回 skipped 以免干扰计数
+        for entry in payload["entries"]:
+            if entry["uid"] not in {item["uid"] for item in targets}:
+                if entry["status"] == "translated":
+                    entry["status"] = "todo"
+                    entry["translation"] = None
+        entries.save(out_dir / "entries.json", payload)
+
+        run(str(world), work=work)
+        after = entries.load(out_dir / "entries.json")
+        for target in targets:
+            row = next(item for item in after["entries"] if item["uid"] == target["uid"])
+            assert row["status"] == "rejected", f"跨条目不一致必须拒收: {row['status']}"
+            assert row["why"] == "V4", f"why 应为 V4: {row['why']}"
+
+        rejects = json.loads((out_dir / "rejects.json").read_text(encoding="utf-8"))
+        hits = [row for row in rejects if row["rule"] == "V4"]
+        assert len(hits) == 2, f"两条都应有 V4 reject 行: {len(hits)}"
+        assert any("两种以上定译" in row["reason"] for row in hits), "必须点明跨条目不一致"
+
+
+@_case
+def case_validate_glossary_hash_mismatch_aborts() -> None:
+    """⑲ `glossary.tsv` 在 `check` 之后被改动 ⇒ `ValidateError` 中止。"""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work = _prepare(tmpdir, glossary_lines=["Gate\t大门"])
+        out_dir = pathlib.Path(scan.out_dir_for(str(world), work))
+        (out_dir / "glossary.tsv").write_text("Gate\t城门\n", encoding="utf-8")
+        try:
+            run(str(world), work=work)
+        except ValidateError as exc:
+            assert "改动" in str(exc), f"报错须说明被改动: {exc}"
+        else:
+            raise AssertionError("术语表被改动必须抛 ValidateError")
+
+    # 没跑过 check（manifest 无 glossary_hash）⇒ 也要中止
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fx = _fixtures()
+        world = fx.make_world(pathlib.Path(tmpdir) / "in")
+        work = str(pathlib.Path(tmpdir) / "work")
+        scan.run(str(world), work=work)
+        out_dir = pathlib.Path(scan.out_dir_for(str(world), work))
+        (out_dir / "glossary.tsv").write_text("", encoding="utf-8")
+        try:
+            run(str(world), work=work)
+        except ValidateError as exc:
+            assert "先跑 check" in str(exc), f"报错须指引先跑 check: {exc}"
+        else:
+            raise AssertionError("manifest 无 glossary_hash 必须抛 ValidateError")
+
+
+@_case
+def case_validate_writes_rejects_schema() -> None:
+    """⑳ `rejects.json` 字段齐全、`rule` 取值合法、`stage="validate"`。"""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work = _prepare(tmpdir, glossary_lines=[])
+        out_dir = pathlib.Path(scan.out_dir_for(str(world), work))
+        payload = entries.load(out_dir / "entries.json")
+        target = next(
+            entry
+            for entry in payload["entries"]
+            if entry.get("loc", {}).get("type") == "nbt_path" and entry["status"] != "skipped"
+        )
+        target["translation"] = ["__MC_KEEP_0__ 残留"]  # V2
+        target["status"] = "translated"
+        entries.save(out_dir / "entries.json", payload)
+
+        run(str(world), work=work)
+        rejects = json.loads((out_dir / "rejects.json").read_text(encoding="utf-8"))
+        assert rejects, "必须有 reject 行"
+        fields = {"uid", "group_id", "original", "translation", "rule", "reason", "stage"}
+        for row in rejects:
+            assert set(row) == fields, f"字段集合不符: {sorted(row)}"
+            assert row["rule"] in {"V1", "V2", "V3", "V4"}, f"rule 非法: {row['rule']}"
+            assert row["stage"] == "validate", f"stage 不符: {row['stage']}"
+            assert isinstance(row["reason"], str) and row["reason"], "reason 不得为空"
+            uid = row["uid"]
+            assert isinstance(uid, str) or (
+                isinstance(uid, list) and all(isinstance(item, str) for item in uid)
+            ), f"uid 必须是 str 或 list[str]: {uid!r}"
+
+        # 同一 uid 多条规则只留一条，且 rule 取优先级最高
+        counter: Dict[str, int] = {}
+        for row in rejects:
+            uid = row["uid"]
+            if isinstance(uid, str):
+                counter[uid] = counter.get(uid, 0) + 1
+        assert all(value == 1 for value in counter.values()), f"同一 uid 不得重复: {counter}"
+
+        stats_payload = json.loads((out_dir / "stats.json").read_text(encoding="utf-8"))
+        assert stats_payload["validate"]["rejected"] >= 1, f"stats.validate 不符: {stats_payload}"
+        assert "scan" in stats_payload, "不得清掉 scan 段"
+        manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["stage"] == STAGE_VALIDATED, f"stage 不符: {manifest['stage']}"
+        assert manifest["gate"] == "pass", "validate 不得改 gate"
+
+
+def _prepare(tmpdir: str, glossary_lines: Sequence[str]) -> Tuple[pathlib.Path, str]:
+    """造 world → scan → 写 `glossary.tsv` → `check`，返回 `(world, work)`。"""
+    import check as check_mod  # noqa: PLC0415 - 自测内复用闸门，避免模块级互导
+
+    fx = _fixtures()
+    world = fx.make_world(pathlib.Path(tmpdir) / "in")
+    work = str(pathlib.Path(tmpdir) / "work")
+    scan.run(str(world), work=work)
+    out_dir = pathlib.Path(scan.out_dir_for(str(world), work))
+    body = "\n".join(glossary_lines)
+    (out_dir / "glossary.tsv").write_text(body + ("\n" if body else ""), encoding="utf-8")
+    check_mod.run(str(world), work=work)
+    return world, work
+
+
+def selftest() -> None:
+    for case in _CASES:
+        try:
+            case()
+        except AssertionError as exc:
+            raise AssertionError(f"{case.__name__}: {exc}") from exc
+        except Exception as exc:  # noqa: BLE001 - 自测需把任何异常转成失败原因
+            raise AssertionError(f"{case.__name__}: {exc!r}") from exc
+
+
+def _main() -> int:
+    try:
+        selftest()
+    except AssertionError as exc:
+        print(f"FAIL {exc}")
+        return 1
+    print(f"PASS validate ({len(_CASES)} cases)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_main())
