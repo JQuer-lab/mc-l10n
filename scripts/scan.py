@@ -328,18 +328,23 @@ def _snapshot_for(tier: str | None) -> object | None:
 
 def _scan_sources(
     source_list: Iterable[sources.Source], mc_band: str
-) -> Tuple[dict, Dict[str, int], List[dict], List[dict], List[str]]:
-    """逐文件 `detect`；返回 `(payload, census, scan_failures, version_exempt, coupled)`。
+) -> Tuple[dict, Dict[str, int], List[dict], List[dict], List[str], List[dict]]:
+    """逐文件 `detect`；返回 `(payload, census, scan_failures, version_exempt, coupled,
+    book_translate)`。
 
     `coupled`（P1-D）是全图「被选择器按名引用的实体名」并集，供 `classify` 判
     `kept / coupled`。跨文件的并集是必须的：引用可能在 `.mcfunction` 里，而被引用的
     `CustomName` 在同图某个 `.mca` 的实体 NBT 里。
+
+    `book_translate`（D40）是全图成书里**靠 `translate` 键显示**的页清单。跨文件合并
+    同样必须：书在区块里，语言文件在资源包里，两边的键名要在 `manifest` 这一层才对得上。
     """
     payload = entries.new_payload()
     census: Dict[str, int] = {}
     scan_failures: List[dict] = []
     version_exempt: List[dict] = []
     coupled: set = set()
+    book_translate: List[dict] = []
 
     for source in source_list:
         if source.file_kind in _NON_TEXT_KINDS and not (
@@ -368,7 +373,8 @@ def _scan_sources(
         for chunk in result["skipped_compression"]:
             version_exempt.append({**chunk, "reason": "region:compression"})
         coupled.update(result.get("coupled_names") or [])
-    return payload, census, scan_failures, version_exempt, sorted(coupled)
+        book_translate.extend(result.get("book_translate") or [])
+    return payload, census, scan_failures, version_exempt, sorted(coupled), book_translate
 
 
 def _classify_all(
@@ -443,6 +449,43 @@ def _counts_of(payload: Mapping[str, object]) -> Dict[str, int]:
         status = str(entry.get("status") or "")
         tally[status] = tally.get(status, 0) + 1
     return tally
+
+
+def _book_translate_summary(
+    records: Sequence[Mapping[str, object]], payload: Mapping[str, object]
+) -> dict:
+    """D40：`manifest.book_translate` —— `translate` 页在**语言文件这一侧**的对账摘要。
+
+    `translate` 页的书页一个字节都不改（需求 §三「不做覆盖」），中文写进资源包
+    `zh_cn.*` 的同名键，所以「这些页到底翻到没有」只能在语言文件这一侧核对：
+
+    * `pages`：全图靠 `translate` 键显示的书页数；
+    * `books`：这些页分布在几本书里（按容器路径去重）；
+    * `keys`：去重后的键名个数；
+    * `uncovered`：书里引用了、但**没有任何 `lang_key` 条目提供该键**的键名（字典序）。
+      非空 ⇒ 玩家切到简体中文仍会看到英文，属交付缺口，必须在报告里显形。
+
+    覆盖率只按「条目里的 `loc.key`」算，不读文件 —— `scan` 阶段本来就刚把语言文件
+    逐键变成了条目，这是同一份数据，不另开一条读盘路径。
+    """
+    lang_keys = set()
+    for entry in payload.get("entries") or []:  # type: ignore[union-attr]
+        loc = entry.get("loc")
+        if isinstance(loc, Mapping) and loc.get("type") == "lang_key":
+            key = str(loc.get("key") or "")
+            if key:
+                lang_keys.add(key)
+    containers = {str(item.get("container") or "") for item in records}
+    keys = set()
+    for item in records:
+        for key in item.get("keys") or []:  # type: ignore[union-attr]
+            keys.add(str(key))
+    return {
+        "pages": len(records),
+        "books": len({name for name in containers if name}),
+        "keys": len(keys),
+        "uncovered": sorted(key for key in keys if key not in lang_keys),
+    }
 
 
 def _protect_rules(payload: Mapping[str, object]) -> List[str]:
@@ -550,7 +593,7 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
     if tier is not None and vanilla is None:
         messages.append(f"词库档位 {tier} 取不到快照：D30 原版闸门不生效（检查 data/snap）")
 
-    payload, census, scan_failures, version_exempt, coupled = _scan_sources(
+    payload, census, scan_failures, version_exempt, coupled, book_translate = _scan_sources(
         source_list, mc_band
     )
 
@@ -577,6 +620,7 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
     counts = _counts_of(payload)
     protect = _protect_rules(payload)
     coverage = _registry_coverage(payload)
+    book_summary = _book_translate_summary(book_translate, payload)
 
     manifest = {
         "schema": MANIFEST_SCHEMA,
@@ -597,6 +641,11 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
         # 8.2 / 5.4 的「本次未改写清单」：4.6 的 scanned 形态没有这个键，
         # 但 report.md 必须能列出它，故在此落一份（见报告 ⑦ 的偏差说明）
         "version_exempt": version_exempt,
+        # D40：`translate` 页的审计摘要。这类页书里只有键名、中文落在资源包
+        # `zh_cn.*`，所以「有没有翻到」只能在语言文件这一侧核对；`uncovered`
+        # 就是「书里引用了、但没有任何 en_us 语言文件提供该键」的键名清单 ——
+        # 它非空就意味着玩家切到简体中文仍会看到英文，属交付缺口，必须显形。
+        "book_translate": book_summary,
     }
     _write_json(out_dir / "manifest.json", manifest)
 
@@ -949,6 +998,7 @@ def case_manifest_key_set() -> None:
         "gate",
         "snapshot_tier",
         "version_exempt",
+        "book_translate",
     }
     with tempfile.TemporaryDirectory() as tmpdir:
         world = fx.make_world(pathlib.Path(tmpdir) / "src")

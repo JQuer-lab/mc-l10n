@@ -34,6 +34,7 @@ import sys
 import tempfile
 from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 
+import book
 import cmdkit
 import entries
 import packs
@@ -60,6 +61,11 @@ TEXT_KEYS: Tuple[str, ...] = ("text",)
 COMMAND_KEYS: Tuple[str, ...] = ("Command", "command")
 BOOK_LIST_KEYS: Tuple[str, ...] = ("pages",)
 LIST_KEYS: Tuple[str, ...] = ("lore", "separator")
+
+#: D40 / 需求 §2.4：成书的作者字段。**必须**限定在成书内容复合之下才建条目 ——
+#: `author` 是极常见的键名（书、模组数据、记分板存档都可能用），无条件建条目会
+#: 把无关字符串送进翻译。真图基线里 `author` 0 条（此前没有任何分支认它）。
+BOOK_AUTHOR_KEY = "author"
 
 #: 4.3 D11 #1：每面**固定** 4 个槽。
 FACE_SLOTS = 4
@@ -600,6 +606,11 @@ class _Context:
         self.coupled_names: set = set()
         #: P1-E：每个物品指纹组已占用的 `slot`（E3 要求组内 slot 唯一）。
         self.item_slots: Dict[str, set] = {}
+        #: D40：本书里**靠 `translate` 键显示**的页（书页不动，中文落在语言文件）。
+        #: 每条形如 `{source_file, container, page, field_path, keys: [...]}`。
+        #: 交给 `scan` 汇总成 `manifest.book_translate`，供报告审计「有多少 translate 页
+        #: 的键在语言文件里查不到」。**不产出条目** —— 它没有可见字面，没东西可写回书页。
+        self.book_translate: List[dict] = []
 
     # -- 计数器（6.1 #3） ---------------------------------------------------
     def bump(self, pattern_key: str) -> int:
@@ -767,6 +778,7 @@ class _Context:
             "scan_failures": self.scan_failures,
             "skipped_compression": self.skipped_compression,
             "coupled_names": sorted(self.coupled_names),
+            "book_translate": list(self.book_translate),
         }
 
     # -- 遍历 ---------------------------------------------------------------
@@ -912,9 +924,22 @@ class _Context:
                     width="name",
                     fingerprint=fingerprint,
                 )
+            elif name == BOOK_AUTHOR_KEY and value and book.is_book_content_path(path):
+                # D40 / 需求 §2.4：成书 `author` 是纯字符串（两个版本都是），此前走不到
+                # 任何分支 —— 真图 0 条。载体取 `name`（「一个人名」的语义位，与实体 /
+                # 物品名同档）；宽度取 `none` —— 作者名不进任何渲染箱体，套 `name` 的
+                # 120px 只会给出假超宽。写回走普通 `nbt.set_str`（不需要重建 pages）。
+                self._emit_simple(
+                    value, path, chunk, block_pos, carrier="name", width="none"
+                )
             elif name in BOOK_STRING_KEYS and value:
                 self._emit_book(
-                    [value], path, chunk, block_pos, single=True, fingerprint=fingerprint
+                    [value],
+                    path,
+                    chunk,
+                    block_pos,
+                    single=True,
+                    fingerprint=fingerprint,
                 )
             elif name in TEXT_KEYS and value:
                 # P1-E：物品的显示文本有两种落地形态 ——
@@ -961,6 +986,11 @@ class _Context:
                 # 一致性用）；**书页本身不按指纹合组** —— `emit()` 里 slot 唯一化只在
                 # 「无显式 group_id 的 single 组」生效，`book` 组有自己的凑组规则，
                 # 两本书的页序号仍各自从 0 起（D20），不会被挪动。
+                #
+                # D40：`translate` 页**不建条目**（它没有可见字面），但必须记账 ——
+                # 那类页的中文落在资源包 `zh_cn.*`，若语言文件里没有同名键，玩家切到
+                # 简体中文仍是英文。`book_translate` 就是给 `manifest` / 报告对账用的。
+                self._collect_book_translate(path, child)
                 self._emit_book(
                     _page_texts(child), path, chunk, block_pos, single=False, fingerprint=fingerprint
                 )
@@ -1092,6 +1122,36 @@ class _Context:
                 fingerprint=fingerprint,
             )
 
+    def _collect_book_translate(self, container: str, tag: nbt.Tag) -> None:
+        """D40 / 需求 §一.1：登记本书里**靠 `translate` 键显示**的页。
+
+        这些页书里只有键名、没有可见字面 ⇒ `_emit_book()` 不会给它们建条目
+        （`original` 空 ⇒ 被空页过滤掉），中文必须写进资源包 `zh_cn.*` 的同名键。
+        记录只用于 `manifest.book_translate` 与报告的「translate 页审计」：
+        语言文件里查不到同名键时，玩家切到简体中文看到的仍是英文 —— 那是交付缺口，
+        必须能被看见，不能因为「书页没条目」就静默消失。
+
+        `keys` 是**页内**全部 `translate` 键（页首组件 + `extra` 组件，去重保序），
+        带 `with` 参数的模板只记键名（插值参数由客户端按语言文件模板还原）。
+        """
+        if tag is None or tag.type_id != nbt.TAG_LIST:
+            return
+        for index, item in enumerate(tag.value.items):  # type: ignore[union-attr]
+            if book.page_kind(item) != "translate":
+                continue
+            keys = book.translate_keys(item)
+            if not keys:
+                continue
+            self.book_translate.append(
+                {
+                    "source_file": self.source_file,
+                    "container": container,
+                    "page": index,
+                    "field_path": f"{container}[{index}]",
+                    "keys": keys,
+                }
+            )
+
     def _emit_book(
         self,
         texts: Sequence[str],
@@ -1101,6 +1161,7 @@ class _Context:
         *,
         single: bool,
         fingerprint: str | None = None,
+        width: str = "book",
     ) -> None:
         """`book` 载体（`raw` / `pages`）：整本同组、`group_id` 不含 slot（D20）。
 
@@ -1109,6 +1170,12 @@ class _Context:
         `Items[i]`。`pages` 命中 `BOOK_LIST_KEYS` 后**直接走本函数、不经过 `walk`
         递归**，所以指纹只能经参数带进来 —— 不传的话书页永远拿不到指纹，
         「同一本书出现在 100 个箱子里」就退化成 100 个组各自翻译一遍。
+
+        `width`（D40）：页文本默认 `"book"`（每页 14 行、由 `apply` 拆溢出页）。
+        参数化的理由是 `raw` 这一支同时承载**书名**（`title: {raw: "书名"}`）——
+        书名有自己的 32 字符上限与 `title` 宽度档，将来要单独给它判宽度时不必再
+        复制一份本函数。**当前一律传默认 `"book"`**：改 `hints.width` 会改
+        `stable_key` ⇒ 既有书名条目全部换 `uid`、译文缓存全落空，不值得。
         """
         if single:
             if not texts or not texts[0]:
@@ -1120,7 +1187,7 @@ class _Context:
             self.emit(
                 original=texts[0],
                 loc={"type": "nbt_path", "carrier": "book"},
-                width="book",
+                width=width,
                 field_path=path,
                 slot=_nearest_slot(path),
                 chunk=chunk,
@@ -1139,7 +1206,7 @@ class _Context:
             self.emit(
                 original=text,
                 loc={"type": "nbt_path", "carrier": "book"},
-                width="book",
+                width=width,
                 field_path=f"{path}[{index}]",
                 slot=slot,
                 chunk=chunk,
@@ -1521,18 +1588,27 @@ def _page_texts(tag: nbt.Tag) -> List[str]:
     `_string_items()`，复合元素全被折成 `""`、再被 `_emit_book()` 的空页过滤吃掉 ⇒
     `pages` 路径 0 条 entry，页里的英文全漏。
 
-    取文本一律走 `nbt.component_text_tag()`（I8：与告示牌 / `apply` 读侧同一个解析器，
-    本模块不另写组件解析）：`TAG_String` 取原值、`TAG_Compound` 取自身 `text` 子字段、
-    只有 `translate` / `extra` / `hover_event` 等无可见字面量的组件 ⇒ **空串**。
-    一页仍然只是「一条 entry 或空」，`extra[]` 里的小字**不**拆成独立条目。
+    职责按层分开：`book` 负责「一页算什么文本、是不是 translate 页」，`detect` 只负责
+    「把每页的可见文本变成一条 entry 或空」。
+
+    * `page_kind(item) == "translate"` ⇒ **空串**，不建条目（D40 修正 1）。真图规则书的
+      分隔页是 `{text:"----\\n", extra:[{translate:"book.…madeby"}]}`：页首有可见字面
+      （分隔线），但整页靠键显示。若在这里返回分隔线，就会建出一条「分隔线」条目，
+      模型返回非空译文时**会写书页** —— 违反需求 §一.1「translate 页书页零字节改动」。
+    * 其它页取 `book.visible_text()`：页首槽 **+ `extra` 按渲染顺序拼接**（D40 修正 2）。
+      真图 5/8 的 `text` 页带 `extra`（新闻书第 0 页：标题在页首、整段英文在
+      `extra[0].text`），只抽页首的话那段英文永远抽不到、翻不了（需求 §2.3）。
+
+    一页仍然只是「一条 entry 或空」，`extra[]` 里的小字**不**拆成独立条目：它和页首
+    文本在同一个渲染块里，拆开会各翻一半、拼回去还重复。写回侧由
+    `book.rewrite_page()` 把页首写成译文、其余槽清空，所以不会重复渲染。
     """
     if tag is None or tag.type_id != nbt.TAG_LIST:
         return []
-    texts: List[str] = []
-    for item in tag.value.items:  # type: ignore[union-attr]
-        target = nbt.component_text_tag(item)
-        texts.append("" if target is None else str(target.value))
-    return texts
+    return [
+        "" if book.page_kind(item) == "translate" else book.visible_text(item)
+        for item in tag.value.items  # type: ignore[union-attr]
+    ]
 
 
 def _maybe_gunzip(raw: bytes) -> bytes:
@@ -2829,10 +2905,15 @@ def case_26_3_book_page_filterable_raw() -> None:
 
 
 @_case
-def case_26_3_book_page_extra_not_split() -> None:
-    """㉓ 页里只有 `color` + `extra[]` ⇒ **0 条**：不得把 `extra` 里的小字拆成独立条目。
+def case_26_3_book_page_extra_merged_not_split() -> None:
+    """㉓ 页里只有 `color` + `extra[]` ⇒ **1 条**，且 `extra` 里的小字**不拆成独立条目**。
 
-    一页永远只是「一条 entry 或空」；`extra` / `hover_event` / `click_event` 不是独立页。
+    D40 修正 2 把口径翻了一半，两条都要钉住：
+
+    * **`extra` 的字必须进 `original`** —— 真图新闻书第 0 页的整段英文就在
+      `extra[0].text` 里，不进 `original` 就等于「永远抽不到、永远翻不了」；
+    * **一页永远只是「一条 entry」** —— `field_path` 必须是 `pages[0]`（页），不是
+      `pages[0].extra[0]`（extra 元素）；拆成两条会各翻一半、拼回去还重复。
     """
     pages = nbt.make_list(
         nbt.TAG_COMPOUND,
@@ -2852,7 +2933,14 @@ def case_26_3_book_page_extra_not_split() -> None:
         ],
     )
     found = _book_entries(pages)
-    assert found == [], f"extra 里的小字不得成为条目: {found}"
+    assert len(found) == 1, f"一页只能一条 entry（extra 不拆条）: {found}"
+    assert str(found[0]["original"]) == "x", (
+        f"`extra` 里的字必须并入 original（否则整段英文抽不到）: {found[0]['original']!r}"
+    )
+    assert str(found[0]["field_path"]).endswith("pages[0]"), (
+        f"field_path 必须指向**页**而不是 extra 元素: {found[0]['field_path']}"
+    )
+    assert ".extra[" not in str(found[0]["field_path"]), "不得给 extra 元素单独建条目"
 
 
 @_case

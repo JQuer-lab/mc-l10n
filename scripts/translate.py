@@ -34,6 +34,7 @@ import urllib.error
 import urllib.request
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+import book
 import check
 import cmdkit
 import config
@@ -982,10 +983,11 @@ def _width_issue(
 
     D35 第二步三分为：
     - `layout.checks_single_line(kind)` ⇒ 单行像素路径（`layout.check`，`unit="px"`）；
-    - `layout.checks_wrapped_lines(kind)` ⇒ 按 `layout.wrap_lines()` 折行行数判定
-      （`book`，`unit="行"`，`measured=行数`、`limit=lines`、`enforce="hard"`）；
+    - `layout.checks_wrapped_lines(kind)` ⇒ **成书页**：判「拆页后是否超过成书 100 页
+      上限」（`unit="页"`）。D40 改了这一步的口径：超 14 行不再算超宽 —— 那种译文由
+      `apply` 拆成「原页 + 溢出页」，14 行只是**分页单位**，不是上限；
     - 其余 ⇒ `return None`（`none` / 表外档位不查）。
-    判据只此一份、全部委托 `layout`（I8），`translate` 不自写 book 分支。
+    判据只此一份、全部委托 `layout` / `book`（I8），`translate` 不自写 book 分支。
 
     D35 补漏：折行分支前先过 `cmdkit.is_component_literal()`（组件字面量页的宽度要解析
     组件才算得出，按 JSON 源码折行是假溢出）⇒ 命中则 `return None` 且**不静默**：
@@ -1008,17 +1010,16 @@ def _width_issue(
             if skips is not None:
                 skips["component_pages"] = skips.get("component_pages", 0) + 1
             return None
-        _limit, lines, enforce = layout.LIMITS[width_key]
-        wrapped = layout.wrap_lines(text, width_key)
-        if wrapped <= lines:
+        needed = book.pages_needed(text)
+        if needed <= book.MAX_PAGES:
             return None
         return {
             "width": width_key,
-            "measured": wrapped,
-            "limit": lines,
-            "lines": lines,
+            "measured": needed,
+            "limit": book.MAX_PAGES,
+            "lines": book.MAX_PAGES,
             "enforce": "hard",
-            "unit": "行",
+            "unit": "页",
         }
     return None
 
@@ -1359,9 +1360,12 @@ def _reemit_block(problems: Sequence[Mapping[str, object]]) -> str:
     for problem in problems:
         entry = problem["entry"]  # type: ignore[index]
         unit = problem.get("unit") or "px"
+        # D40：成书条目的超限口径从「行」变成「页」（拆页后超过 100 页），标签跟着换，
+        # 否则提示里会写成「上限=100页 行数=100」，模型看了只会更困惑。
+        measure = f"页数={problem['lines']}" if unit == "页" else f"行数={problem['lines']}"
         lines.append(
             f"- uid={entry['uid']} 载体={problem['width']} 上限={problem['limit']}{unit} "
-            f"行数={problem['lines']} 当前译文={problem['text']}\n"
+            f"{measure} 当前译文={problem['text']}\n"
         )
     return "".join(lines)
 

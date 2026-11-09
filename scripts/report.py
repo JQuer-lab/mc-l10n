@@ -26,9 +26,11 @@ import zipfile
 from typing import Dict, List, Mapping, Sequence, Tuple
 
 import apply
+import book
 import cmdkit
 import detect
 import entries
+import nbt
 import scan
 import sources
 import stats
@@ -48,6 +50,11 @@ _CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _SPEAKER_PREFIX = re.compile(r"^\s*\[[^\]\n]{1,40}\]\s*")
 _URL_IN_TEXT = re.compile(r"https?://|www\.", re.IGNORECASE)
 _ASCII_WORD = re.compile(r"[A-Za-z][A-Za-z'\-]+")
+
+#: D40 修正 3 的空白归一：拆页会重新折行，存档里的 `\n` 位置与 `split_pages()` 的结果
+#: 不一定逐字相同（同一段译文可能在第 13 行还是第 14 行断开），所以「逐字不丢」比的是
+#: **非空白字符序列**。这也正是玩家实际能看到的字。
+_WHITESPACE = re.compile(r"\s+")
 
 #: 残留英文的门限：≥3 个 ASCII 单词才算「像没翻」（1–2 词多为专名 / 自造词，单列统计）。
 RESIDUAL_MIN_WORDS = 3
@@ -175,12 +182,227 @@ def _verify_entries(
 
 
 def _expected(entry: Mapping[str, object]) -> str:
-    """该条在当前源里应有的值：`translation[0]`；`None`（刻意清空）⇒ 空串。"""
+    """该条在当前源里应有的值：`translation[0]`；`None`（刻意清空）⇒ 空串。
+
+    D40：**书页取首块**。`text` 页写回的是「整本重建 `pages` 列表」的结果 —— 译文超过
+    一页时，原页只存第一块，其余块在紧跟其后的溢出页里。若这里仍拿整段译文比，
+    每一条多页译文都会被永久列进「该翻未翻」，把真正的缺口埋掉。
+    """
     translation = entry.get("translation")
     if isinstance(translation, list) and translation:
         head = translation[0]
-        return "" if head is None else str(head)
+        text = "" if head is None else str(head)
+        if text and book.is_book_page_entry(entry):
+            return book.stored_value(text)
+        return text
     return ""
+
+
+def _book_rows(payload: Mapping[str, object]) -> List[dict]:
+    """D40：按**书容器**分组，算出每本书的页条目 / 已翻页 / 拆出的溢出页。
+
+    「溢出页」= `book.pages_needed(译文) - 1`：这些页是写回时插进 `pages` 列表的，
+    它们没有自己的条目（内容全部来自同一段译文），所以只能在所属页上计数。
+    """
+    rows: dict = {}
+    for entry in payload["entries"]:  # type: ignore[index]
+        if not book.is_book_page_entry(entry):
+            continue
+        container = book.container_of(str(entry.get("field_path") or "")) or ""
+        row = rows.setdefault(
+            container, {"container": container, "pages": 0, "done": 0, "overflow": 0}
+        )
+        row["pages"] += 1
+        translation = entry.get("translation")
+        if (
+            isinstance(translation, list)
+            and translation
+            and isinstance(translation[0], str)
+            and translation[0]
+        ):
+            row["done"] += 1
+            row["overflow"] += book.pages_needed(translation[0]) - 1
+    return [rows[key] for key in sorted(rows)]
+
+
+def _book_audit(
+    payload: Mapping[str, object], manifest: Mapping[str, object], rows: Sequence[Mapping[str, object]]
+) -> List[str]:
+    """D40：书本结论段 —— `text` 页拆页写回、`translate` 页只进语言文件。
+
+    这一段的用途是**让两条写回路径都能被逐条核对**：
+    `text` 页要能看出「翻了几页、拆出几页溢出页」；`translate` 页要能看出「书里引用了
+    哪些键、其中哪些在语言文件里查不到」（查不到 ⇒ 切到简体中文仍是英文）。
+    """
+    pages = sum(int(row["pages"]) for row in rows)
+    done = sum(int(row["done"]) for row in rows)
+    overflow = sum(int(row["overflow"]) for row in rows)
+    titles = [
+        entry
+        for entry in payload["entries"]  # type: ignore[index]
+        if isinstance(entry.get("loc"), Mapping)
+        and entry["loc"].get("carrier") == "book"
+        and not book.is_book_page_entry(entry)
+    ]
+    authors = [
+        entry
+        for entry in payload["entries"]  # type: ignore[index]
+        if book.is_book_content_path(str(entry.get("field_path") or ""))
+        and str(entry.get("field_path") or "").endswith(".author")
+    ]
+    summary = manifest.get("book_translate") or {}
+    if not isinstance(summary, Mapping):
+        summary = {}
+
+    lines: List[str] = [
+        "判据：`text` 页按「整本重建 `pages` 列表」写回 —— 超一页的译文拆成"
+        "「原页(前 14 行) + 紧接其后的溢出页」，只加页、不删页、不重排；"
+        "`translate` 页**一个字节都不改**，中文只写进资源包 `zh_cn.*` 的同名键。",
+        "",
+        f"- `text` 页条目 {pages} 条，涉及 {len(rows)} 本书，已翻 {done} 页",
+        f"- 拆出的溢出页 {overflow} 页（全部落在存档里，不丢字）",
+        f"- 书名条目 {len(titles)} 条、作者条目 {len(authors)} 条",
+        "",
+        "### translate 页（书页不改，中文在语言文件）",
+        "",
+        f"- 页数 {int(summary.get('pages') or 0)}，涉及 {int(summary.get('books') or 0)} 本书，"
+        f"去重键 {int(summary.get('keys') or 0)} 个",
+    ]
+    uncovered = [str(key) for key in (summary.get("uncovered") or [])]
+    if uncovered:
+        lines.append(
+            f"- **语言文件里查不到 {len(uncovered)} 个键**：这些页切到简体中文仍是英文"
+            "（书里只有键名，英文在材质包里，没有 `en_us` 源就无从翻译）"
+        )
+        lines.extend(f"  - `{key}`" for key in uncovered)
+    else:
+        lines.append("- 书里引用的 translate 键全部能在语言文件里定位（无缺口）")
+    if rows:
+        lines.extend(
+            [
+                "",
+                "| 书（页列表容器路径） | 页条目 | 已翻 | 溢出页 |",
+                "| --- | --- | --- | --- |",
+            ]
+        )
+        for row in rows:
+            lines.append(
+                f"| `{_cell(row['container'], 72)}` | {int(row['pages'])} | "
+                f"{int(row['done'])} | {int(row['overflow'])} |"
+            )
+    return lines
+
+
+def _first_difference(expected: str, actual: str, width: int = 24) -> str:
+    """缺口说明：指出**第一个不同的字**在哪、两侧各是什么（别只贴相同的开头）。
+
+    只贴前 40 字毫无诊断价值 —— 拆页出错时前 200 字往往一模一样，差的是尾巴。
+    """
+    limit = min(len(expected), len(actual))
+    at = next((index for index in range(limit) if expected[index] != actual[index]), limit)
+    left = max(0, at - width // 2)
+    return (
+        f"第 {at} 个字起不同：期望 …{expected[left : at + width]!r}…，"
+        f"实际 …{actual[left : at + width]!r}…"
+        f"（期望 {len(expected)} 字 / 实际 {len(actual)} 字）"
+    )
+
+
+def _book_completeness(
+    payload: Mapping[str, object], reader: apply.Reader
+) -> List[str]:
+    """D40 修正 3：**逐本**核对「拆页写回后一个字都没丢」（需求 §四 不可妥协项）。
+
+    为什么要单独一道判据：`_verify_entries()` 只比「原页那一条的当前值 == 译文首块」——
+    它证明的是**首块**写对了，完全看不到溢出页。溢出页被误删 / 被挤到别人书里 / 拆页
+    算错块数时，「该翻未翻」仍是 0，而玩家看到的书缺字。这里把整条链条拼回去。
+
+    做法（每本书独立走一遍，页下标按**原始页**升序、位置按**当前存档**顺序推）：
+
+    * 只审 `status == "written"` 的书页条目 —— 没写回的页本来就不该动；
+    * `cursor` = 当前存档 `pages` 里的位置游标。遇到「有译文」的原始页，按
+      `book.split_pages(译文)` 算出它应该占 `k` 页，取 `pages[cursor:cursor+k]` 的
+      **全部可见文本**（`book.visible_text`，含 `extra`）拼起来，与 `"".join(chunks)`
+      比（两侧都把空白归一，因为折行位置可能与存档里的换行不同）；不相等就缺字；
+      然后 `cursor += k`。「无译文」的原始页 ⇒ `cursor += 1`（它原样留在存档里）；
+    * 全部走完 `cursor != len(pages)` ⇒ 页数对不上（多插了 / 少插了 / 别人家的页）。
+
+    返回缺口清单（人类可读字符串）。空清单 = 逐本完整性成立。
+    """
+    groups: Dict[Tuple[str, str], List[dict]] = {}
+    for entry in payload["entries"]:  # type: ignore[index]
+        if not book.is_book_page_entry(entry):
+            continue
+        if str(entry.get("status") or "") != "written":
+            continue
+        container = book.container_of(str(entry.get("field_path") or "")) or ""
+        groups.setdefault((str(entry.get("source_file") or ""), container), []).append(entry)
+
+    gaps: List[str] = []
+    for (rel, container), members in sorted(groups.items()):
+        try:
+            pages_tag = nbt.get_path(reader.node_of(members[0]), container)
+        except (apply.ApplyError, nbt.NbtError) as exc:
+            gaps.append(f"`{container}`（{rel}）：读不到页列表 —— {exc}")
+            continue
+        if pages_tag.type_id != nbt.TAG_LIST:
+            gaps.append(f"`{container}`（{rel}）：`pages` 不是列表，无法核对完整性")
+            continue
+        pages = list(pages_tag.value.items)  # type: ignore[union-attr]
+
+        by_index: Dict[int, dict] = {}
+        for entry in members:
+            index = book.page_index(str(entry.get("field_path") or ""))
+            if index is not None:
+                by_index.setdefault(index, entry)
+        if not by_index:
+            continue
+
+        cursor = 0  # 当前存档 `pages` 里的位置
+        original = 0  # 下一个还没被走到的**原始**页下标
+        overflow_total = 0
+        for index in sorted(by_index):
+            cursor += index - original  # 中间的原始页没有译文 ⇒ 原样各占一格
+            original = index + 1
+            entry = by_index[index]
+            translation = entry.get("translation")
+            head = translation[0] if isinstance(translation, list) and translation else None
+            if not isinstance(head, str) or not head:
+                cursor += 1
+                continue
+            chunks = book.split_pages(head)
+            overflow_total += len(chunks) - 1
+            window = pages[cursor : cursor + len(chunks)]
+            expected = _WHITESPACE.sub("", "".join(chunks))
+            actual = _WHITESPACE.sub(
+                "", "".join(book.visible_text(page) for page in window)
+            )
+            if expected != actual:
+                gaps.append(
+                    f"`{container}`（{rel}）原始第 {index} 页：拆成 {len(chunks)} 页后拼回"
+                    f"对不上 —— {_first_difference(expected, actual)}"
+                )
+            cursor += len(chunks)
+
+        # 页数核对。`cursor` 只走到「最后一条条目所在的原始页 + 它拆出的溢出页」为止；
+        # 它**之后**的原始页（未建条目的 translate 页 / 空页）不该被算进 cursor，
+        # 所以不能拿 `cursor != len(pages)` 直接判（真图规则书整本都是 translate 页，
+        # 整本一条条目都没有，那样判必然误报）。能核的是两条恒等式：
+        #   ① 存档页数 − 溢出页数 = 原始页数 ⇒ 最后一条条目的原始下标必须落在其中；
+        #   ② 按条目推算消耗的格数不得比存档还多（多算 = 溢出页被吞了）。
+        original_count = len(pages) - overflow_total
+        if original_count <= max(by_index):
+            gaps.append(
+                f"`{container}`（{rel}）：页数对不上 —— 存档 {len(pages)} 页 − 溢出 "
+                f"{overflow_total} 页 = {original_count} 页原页，"
+                f"但有条目的原始页下标到 {max(by_index)}（溢出页把原页挤掉了）"
+            )
+        if cursor > len(pages):
+            gaps.append(
+                f"`{container}`（{rel}）：页数对不上 —— 按条目推算要占 {cursor} 格，"
+                f"存档里只有 {len(pages)} 页（有页被吞了）"
+            )
+    return gaps
 
 
 def _loc_type(entry: Mapping[str, object]) -> str:
@@ -722,7 +944,12 @@ def _full_status(
     failures: Mapping[str, int],
     empty_input: bool,
 ) -> Tuple[bool, List[str]]:
-    """6.6 全量段：`该翻未翻 = 0` **且** 五类失败态全为 0 才算达标。"""
+    """6.6 全量段：`该翻未翻 = 0` **且** 五类失败态全为 0 才算达标。
+
+    D40 修正 3 追加 `book_gaps = 0`：拆页写回的书必须能逐字拼回译文（需求 §四
+    「绝不丢字」是不可妥协项）。它和 `missing` **同级** —— 溢出页丢了一片字，
+    「该翻未翻」照样是 0，只有这道判据能看见。
+    """
     lines: List[str] = []
     ok = True
     if empty_input:
@@ -731,6 +958,9 @@ def _full_status(
         value = int(counts.get(name, 0))
         lines.append(f"- {name} = {value}")
         ok = ok and value == 0
+    book_gaps = int(counts.get("book_gaps", 0))
+    lines.append(f"- book_gaps = {book_gaps}（逐本完整性：拆页后逐字拼回必须等于译文）")
+    ok = ok and book_gaps == 0
     for name in FIVE_FAILURES:
         value = int(failures.get(name, 0))
         lines.append(f"- {name} = {value}")
@@ -888,6 +1118,9 @@ def run(
     done, missing, still_english, failed, unverified, residual = _verify_entries(
         payload, reader
     )
+    # D40 修正 3：逐本完整性（拆页写回后逐字拼回必须等于译文）。放在 `_verify_entries`
+    # 之后 —— 后者判「每条首块写对了没」，这里判「整本一个字都没丢」，两道互补。
+    book_gaps = _book_completeness(payload, reader)
     low_conf = _low_conf_rows(payload)
     version_exempt = manifest.get("version_exempt") or []
     cleared = [
@@ -911,7 +1144,19 @@ def run(
         "entries": len(payload["entries"]),
         "residual": len(residual),
         "low_conf": len(low_conf),
+        "book_pages": 0,
+        "book_overflow": 0,
+        "book_translate_pages": 0,
+        "book_uncovered": 0,
+        "book_gaps": len(book_gaps),
     }
+    book_rows = _book_rows(payload)
+    book_summary = manifest.get("book_translate") or {}
+    if isinstance(book_summary, Mapping):
+        counts["book_translate_pages"] = int(book_summary.get("pages") or 0)
+        counts["book_uncovered"] = len(book_summary.get("uncovered") or [])
+    counts["book_pages"] = sum(int(row["pages"]) for row in book_rows)
+    counts["book_overflow"] = sum(int(row["overflow"]) for row in book_rows)
     failures = _failure_counts(payload)
     by_design = _by_design_rows(payload)
     fixed = _fixed_rows(payload)
@@ -948,6 +1193,11 @@ def run(
         "unverified",
         "residual",
         "low_conf",
+        "book_pages",
+        "book_overflow",
+        "book_translate_pages",
+        "book_uncovered",
+        "book_gaps",
     ):
         table.append(f"| {name} | {counts[name]} |")
     for name in FIVE_FAILURES:
@@ -1087,8 +1337,36 @@ def run(
         heading=f"## 原版闸门（scope:vanilla，{len(vanilla_rows)} 条）",
     )
 
-    full_ok, full_body = _full_status(counts, failures, not payload["entries"])
-    # B1-1：残留英文默认只告警；`RESIDUAL_BLOCKS = True` 时才计入不达标
+    # D40：书本结论段。两条写回路径分开写清楚 —— `text` 页看「翻了几页 / 拆出几页」，
+    # `translate` 页看「引用了哪些键、哪些在语言文件里查不到」。
+    book_body = _book_audit(payload, manifest, book_rows)
+    book_body.extend(["", "### 逐本完整性（拆页后逐字拼回）", ""])
+    if book_gaps:
+        book_body.append(
+            f"**{len(book_gaps)} 处对不上**（需求 §四「绝不丢字」不成立，全量段因此不达标）："
+        )
+        book_body.extend(f"- {gap}" for gap in book_gaps)
+    else:
+        book_body.append(
+            "无：每个已写回的书页按 `book.split_pages()` 拆成 k 页后，"
+            "存档里对应位置 k 页的可见文本拼回去与译文逐字相同。"
+        )
+    merge_section(
+        report_path,
+        # 段名必须**不含括号**：`merge_section()` 的匹配规则是
+        # `line == "## <title>"` 或 `line.startswith("## <title>（")`，
+        # 段名里自带 `（D40）` 会让匹配串变成 `## 书本（D40）（`，永远匹配不上自己写出的
+        # `## 书本（2 本 / 4 页条目）` ⇒ 每跑一次 `report` 就**多一段**旧的书本结论。
+        "书本",
+        book_body,
+        heading=(
+            f"## 书本（{len(book_rows)} 本 / {counts['book_pages']} 页条目"
+            + (f" / {len(book_gaps)} 处缺口" if book_gaps else "")
+            + "）"
+        ),
+    )
+
+    full_ok, full_body = _full_status(counts, failures, not payload["entries"])    # B1-1：残留英文默认只告警；`RESIDUAL_BLOCKS = True` 时才计入不达标
     if residual:
         if RESIDUAL_BLOCKS:
             full_ok = False
@@ -1176,7 +1454,7 @@ def run(
     messages.append(
         f"verify：已翻 {counts['translated']} / 该翻未翻 {counts['missing']}"
         f" / 仍英文 {counts['still_english']} / 失败态 {counts['failed']}"
-        f" / 残留 {counts['residual']}"
+        f" / 残留 {counts['residual']} / 书本缺口 {counts['book_gaps']}"
         f" / 全量段 {'达标' if full_ok else '不达标'}"
         + ("" if replay_ok is None else f" / 重放段 {'达标' if replay_ok else '不达标'}")
     )

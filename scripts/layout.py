@@ -229,6 +229,51 @@ def wrap_lines(text: str, kind: str) -> int:
     return total
 
 
+def split_pages(text: str, kind: str = "book", lines: int | None = None) -> List[str]:
+    """把一段译文切成若干**整页**文本，每页渲染行数 `<= lines`（`book` 专用，D40）。
+
+    这是「超长页拆成原页 + 溢出页」的唯一实现：`apply` 用它决定插入几页，
+    `validate` / `translate` 用它数「这段译文要占几页」。**不是**独立的重分页阶段，
+    也不改任何既有页 —— 调用方只把第 1 页写回原页、把其余页作为新页插在它后面。
+
+    三条不变量（自测逐条守住）：
+
+    1. **非空白字符逐字保留**：`"".join(result)` 去掉空白后与 `text` 去掉空白后完全相同
+       —— 折行只在空白处断，绝不切字符串、绝不丢字；显式 `\\n` 保留成硬换行。
+    2. **每页不超行数预算**：`wrap_lines(page, kind) <= lines`。这条守的是客户端行为：
+       26.3 的成书对每页折行后只画前 `LIMITS[kind][1]`（14）行，第 15 行起静默不画。
+    3. **`§` 颜色码不被拆开**：`§x` 两字符作为一个不可分单元参与折行，不会分在两页。
+
+    `lines` 缺省取 `LIMITS[kind][1]`；显式传入必须是正整数（`0` / 负数会让下面的
+    打包步进变成 `range(0, n, 0)` 抛 `ValueError`，故在此显式拒掉）。
+    """
+    if kind not in LIMITS:
+        raise LayoutError(f"未知宽度档: {kind!r}，合法档位为 {sorted(LIMITS)}")
+    limit, budget, _enforce = LIMITS[kind]
+    page_lines = budget if lines is None else int(lines)
+    if page_lines <= 0:
+        raise LayoutError(f"split_pages 需要正整数行数上限，收到 {lines!r}")
+
+    # ① 先按硬换行切段，再逐段按渲染宽度折行 —— 与 `wrap_lines()` 的口径一致，
+    #    所以「行数」这里的算法和判据那边数出来的是同一个数。
+    segments: List[List[object]] = [[]]
+    for unit in _units(text):
+        if unit is _HARD:
+            segments.append([])
+        else:
+            segments[-1].append(unit)
+    rendered: List[str] = []
+    for segment in segments:
+        rendered.extend(_merge_widow(_break_segment(segment, limit), limit))
+
+    # ② 按页容量打包。空文本 ⇒ 1 个空页（与 `wrap_lines("") == 1` 同口径）。
+    pages = [
+        "\n".join(rendered[start:start + page_lines])
+        for start in range(0, len(rendered), page_lines)
+    ]
+    return pages or [""]
+
+
 # --------------------------------------------------------------------------
 # 整面断行（仅 face 组）
 # --------------------------------------------------------------------------
@@ -545,6 +590,80 @@ def case_merge_widow_rule() -> None:
     assert _merge_widow(["a" * 14, "b"], 88) == ["a" * 14, "b"], "并回会超宽时不得并回"
     assert _merge_widow(["ab", "cd"], 88) == ["ab", "cd"], "末行多于 1 字不得并回"
     assert _merge_widow(["单行"], 88) == ["单行"], "单行不得改动"
+
+
+def _strip_ws(text: str) -> str:
+    """去掉全部空白字符（`split_pages()` 不变量①的比对口径：只比非空白字符）。"""
+    return "".join(ch for ch in text if not ch.isspace())
+
+
+@_case
+def case_split_pages_keeps_every_char() -> None:
+    """D40 不变量①：折页后**非空白字符逐字保留**，显式 `\\n` 仍然是硬换行。"""
+    text = (
+        "第一行有内容\n"
+        + "长" * 200
+        + "\n"
+        + "Word " * 40
+        + "末尾。"
+    )
+    pages = split_pages(text, "book")
+    assert len(pages) >= 2, f"超长文本必须拆成多页，实际 {len(pages)} 页"
+    flatten = "\n".join(pages)
+    assert _strip_ws(flatten) == _strip_ws(text), "拆页不得丢字 / 加字（非空白字符必须逐字一致）"
+    assert flatten.count("\n") >= text.count("\n"), "显式换行必须保留"
+    assert "末尾。" in pages[-1], f"最后一段必须落在末页: {pages[-1][-20:]!r}"
+    # 空文本 ⇒ 1 个空页（与 `wrap_lines("") == 1` 同口径）
+    assert split_pages("", "book") == [""], "空文本应给 1 个空页"
+
+
+@_case
+def case_split_pages_respects_line_budget() -> None:
+    """D40 不变量②：每页 `wrap_lines(page) <= lines`（客户端第 15 行起不画）。"""
+    budget = LIMITS["book"][1]
+    text = "a" * 350  # 6px/字 ⇒ 每行 18 字，共 20 行
+    pages = split_pages(text, "book")
+    assert len(pages) == 2, f"20 行应按每页 {budget} 行拆成 2 页，实际 {len(pages)} 页"
+    for index, page in enumerate(pages):
+        wrapped = wrap_lines(page, "book")
+        assert wrapped <= budget, f"第 {index} 页折行 {wrapped} 行，超过 {budget} 行预算"
+        assert max_line_width(page) <= 112, f"第 {index} 页有行超过 112px 折行宽度"
+    assert wrap_lines(pages[0], "book") == budget, "首页必须用满预算（否则会多出空页）"
+    assert _strip_ws("".join(pages)) == text, "无空白文本拆页后必须逐字拼回原串"
+    # 显式 `lines` 覆盖
+    for page in split_pages(text, "book", 3):
+        assert wrap_lines(page, "book") <= 3, "显式 lines 必须生效"
+    assert len(split_pages(text, "book", 3)) == 7, "20 行按 3 行/页应为 7 页"
+    try:
+        split_pages("x", "book", 0)
+    except LayoutError:
+        pass
+    else:
+        raise AssertionError("lines=0 必须报 LayoutError")
+    try:
+        split_pages("x", "nope")
+    except LayoutError:
+        pass
+    else:
+        raise AssertionError("未知宽度档必须报 LayoutError")
+
+
+@_case
+def case_split_pages_keeps_color_codes_whole() -> None:
+    """D40 不变量③：`§x` 颜色码与 `__MC_KEEP_n__` 占位符不跨页被切开。"""
+    text = "\u00a7c" + "红" * 180  # 12 字/行 ⇒ 15 行 ⇒ 2 页
+    pages = split_pages(text, "book")
+    assert len(pages) == 2, f"15 行应拆成 2 页，实际 {len(pages)} 页"
+    assert sum(page.count("\u00a7") for page in pages) == text.count("\u00a7"), "颜色码前缀被丢"
+    for page in pages:
+        assert not page.endswith("\u00a7"), f"颜色码被切在页尾: {page[-4:]!r}"
+        assert not page.startswith("c"), "颜色码被切在页首（第二字符单独成页）"
+    kept = "__MC_KEEP_0__" + "尾" * 180
+    holder = [page for page in split_pages(kept, "book") if "__MC_KEEP_0__" in page]
+    assert len(holder) == 1, f"占位符必须完整落在某一页内，实际 {len(holder)} 页含它"
+    assert not any("__MC_KEEP" in page and "__MC_KEEP_0__" not in page for page in split_pages(kept, "book")), (
+        "占位符被截断"
+    )
 
 
 def selftest() -> None:

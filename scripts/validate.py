@@ -24,6 +24,7 @@ import tempfile
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import apply
+import book
 import cmdkit
 import entries
 import glossary
@@ -150,20 +151,27 @@ def _v3(entry: Mapping[str, object]) -> List[dict]:
         kind, width_px if isinstance(width_px, int) else None
     )
     if layout.checks_wrapped_lines(kind):
-        # 6.4（D35 第二步）：`book` 按 112px 折行后的行数判每页行数上限，不按单行像素拒收。
-        # `lines` 是每页行数预算（14），不是显式换行数 —— 无 `\n` 的长译文折行超 14 行
-        # 也会被客户端静默吞尾，故此处用 `layout.wrap_lines()` 客户端口径判定。
+        # D40（原 D35 第二步已改口径）：`book` **不再**因「折行超过 14 行」拒收 ——
+        # 超一页的译文由 `apply` 拆成「原页 + 紧接其后的溢出页」，所以 14 行不是上限
+        # 而是**分页单位**。唯一还该拒收的是「拆出来超过成书 100 页上限」（客户端
+        # `WrittenBookContent` 的 `pages` codec 上限），那种书写出来整本读不出。
+        #
+        # 这条判据与 `translate._width_issue()` 同一个来源（`book.exceeds_capacity`），
+        # 避免「自检说超宽、终判说过得去」这种两边不一致。
         if cmdkit.is_component_literal(head):
             # D35 补漏：`pages` 的元素是 `Filterable<Component>`，组件字面量页的真实宽度
             # 要解析组件后才算得出，按 JSON 源码折行只会得到假溢出（真图 5025fb5f… 即此
             # 类）⇒ 跳过行数判据。守卫只此一份（`cmdkit.is_component_literal`，I8）。
             return []
-        wrapped = layout.wrap_lines(head, kind)
-        if wrapped > lines:
+        needed = book.pages_needed(head)
+        if needed > book.MAX_PAGES:
             return [
                 {
                     "rule": "V3",
-                    "reason": f"{kind} 每页折行 {wrapped} 行，超过 {lines} 行上限（{enforce}）",
+                    "reason": (
+                        f"{kind} 拆页后 {needed} 页，超过成书 {book.MAX_PAGES} 页上限"
+                        f"（{enforce}：拒收）"
+                    ),
                 }
             ]
         return []
@@ -716,7 +724,13 @@ def case_v3_sign_line_single_line() -> None:
 
 @_case
 def case_v3_book_checks_pages_only() -> None:
-    """⑯b `book` 只校验页数 ≤ `lines`，不按 `limit` 拒收。"""
+    """⑯b `book` 只校验**页数**（D40），不按 `limit` 像素宽拒收、也不按 14 行拒收。
+
+    D40 换了口径：14 行是**分页单位**不是上限 —— 超一页的译文由 `apply` 拆成「原页 +
+    紧接其后的溢出页」，所以「15 行」「20 行」都不该拒收（拒收等于让本来能完整显示的
+    长译文被判失败，还要模型反复重出压字数）。唯一还拒收的是「拆页后超过成书 100 页」，
+    那条由 `case_v3_book_over_capacity_rejected` 守。
+    """
     wide = "宽" * 40  # 360px，远超 book 的 112px
     entry = _entry("Hi", (wide,), width="book")
     assert check(entry, {}) == [], f"book 超宽不该按 limit 拒收: {check(entry, {})}"
@@ -724,21 +738,44 @@ def case_v3_book_checks_pages_only() -> None:
     many = _entry("Hi", ("页\n" * 14 + "页",), width="book")
     many["original"] = "a\n" * 14 + "a"
     many["parts"] = [many["original"]]
-    problems = check(many, {})
-    assert "V3" in _rules(problems), f"book 15 页必须 V3: {problems}"
+    assert check(many, {}) == [], f"15 行只拆成 2 页，不该拒收: {check(many, {})}"
+    assert book.pages_needed(str(many["translation"][0])) == 2, "15 行应拆成 2 页"
 
 
 @_case
-def case_v3_book_wrapped_15_lines_rejected() -> None:
-    """⑤ D35 核心漏检：book 页**无 `\\n`** 但按 112px 折行 15 行 ⇒ 必须 rejected。"""
+def case_v3_book_over_capacity_rejected() -> None:
+    """D40：拆页后**超过 100 页** ⇒ V3 拒收（客户端 `pages` codec 上限，写出来整本读不出）。"""
+    per_page = 12 * layout.LIMITS["book"][1]  # 每页 14 行 × 12 个汉字 = 168 字
+    exact = "宽" * (per_page * book.MAX_PAGES)
+    assert book.pages_needed(exact) == book.MAX_PAGES, "16800 字应恰好 100 页"
+    assert check(_entry("Hi", (exact,), width="book"), {}) == [], "恰好 100 页必须放行"
+
+    over = exact + "宽"  # 多一个字 ⇒ 101 页
+    problems = check(_entry("Hi", (over,), width="book"), {})
+    assert "V3" in _rules(problems), f"101 页必须拒收: {problems}"
+    assert any(str(book.MAX_PAGES) in item["reason"] for item in problems), (
+        f"reason 必须点明成书页上限: {problems}"
+    )
+    # 其它档位不受影响：`sign` 仍是 88px 硬约束
+    assert "V3" in _rules(check(_entry("Hi", ("x" * 30,), width="sign"), {})), (
+        "sign 的硬约束不得回退"
+    )
+
+
+@_case
+def case_v3_book_wrapped_15_lines_split_not_rejected() -> None:
+    """⑤ D40：book 页**无 `\\n`** 但按 112px 折行 15 行 ⇒ 拆成 2 页，不拒收。
+
+    D35 时代这条是「硬超宽必须拒收」，靠重出把译文压回 14 行；D40 改成拆页之后，
+    14 行只是分页单位 —— 所以此处断言从「必须 rejected」翻成「必须 accepted，且正好
+    2 页」。真正的护栏搬到页数上限那条用例，不是把断言删掉了事。
+    """
     head = "宽" * 175  # 1575px；按 112px 折行 = 15 行（无任何显式换行）
     assert layout.wrap_lines(head, "book") == 15, "夹具必须折行 15 行"
     assert "\n" not in head, "夹具不得含显式换行"
-    entry = _entry("Hi", (head,), width="book")
-    problems = check(entry, {})
-    assert "V3" in _rules(problems), f"无换行但折行 15 行必须 rejected: {problems}"
-    assert any("每页折行 15 行" in item["reason"] for item in problems), (
-        f"reason 必须点明折行行数: {problems}"
+    assert book.pages_needed(head) == 2, "15 行必须正好拆成 2 页"
+    assert check(_entry("Hi", (head,), width="book"), {}) == [], (
+        "15 行拆 2 页不该拒收（D40：超一页走溢出页）"
     )
 
 
@@ -789,14 +826,24 @@ def case_v3_book_component_literal_skipped() -> None:
 
 @_case
 def case_v3_book_bracket_text_still_rejected() -> None:
-    """⑪ 守卫不得把普通文本一起放过：以 `[` 开头但 JSON/SNBT 都不通、折行 15 行 ⇒ 仍 rejected。"""
+    """⑪ 守卫不得把普通文本一起放过：以 `[` 开头但 JSON/SNBT 都不通 ⇒ 仍走页数判据。
+
+    本用例原先守的是「组件字面量守卫不得把普通文本一起放过 ⇒ 折行 15 行仍拒收」。
+    D40 之后 15 行不再是拒收理由（拆 2 页），所以判据改成**超容**：普通文本读不出
+    组件 ⇒ 必须走 `book.pages_needed()`，超 100 页照样拒收 —— 守卫只跳过「读不出真实
+    宽度的那一类」，不能让普通文本变成永远通过。
+    """
     head = "[" + "宽" * 175  # 以 `[` 开头，括号不配对 ⇒ 两种解析都失败
     assert head.startswith("["), "夹具必须以 `[` 开头"
     assert cmdkit.is_component_literal(head) is False, "夹具不得被认成组件字面量"
-    assert layout.wrap_lines(head, "book") == 15, "夹具必须折行 15 行"
-    entry = _entry("Hi", (head,), width="book")
-    problems = check(entry, {})
-    assert "V3" in _rules(problems), f"普通文本折行 15 行仍必须 rejected: {problems}"
+    assert check(_entry("Hi", (head,), width="book"), {}) == [], (
+        "普通文本 15 行也是 2 页，不该拒收"
+    )
+    over = "[" + "宽" * (12 * layout.LIMITS["book"][1] * book.MAX_PAGES) + "\n宽"
+    assert cmdkit.is_component_literal(over) is False, "超容夹具同样不得被认成组件字面量"
+    assert book.pages_needed(over) > book.MAX_PAGES, "夹具必须超过成书页上限"
+    problems = check(_entry("Hi", (over,), width="book"), {})
+    assert "V3" in _rules(problems), f"普通文本超容仍必须 rejected: {problems}"
 
 
 @_case

@@ -554,6 +554,101 @@ def set_str(node: Node | Tag, path: str, value: str) -> None:
     target.value = str(value)
 
 
+def format_path(tokens: Sequence[str | int]) -> str:
+    """把 `parse_path()` 的 token 序列拼回 `field_path` 字符串（`set_tag` 的逆运算）。
+
+    `parse_path(format_path(tokens)) == list(tokens)` 恒成立（`nbt` 自测用例守住）：
+    字符串 token 之间用 `.`、整数 token 用 `[n]` 且**紧跟**前一个 token（首 token
+    是整数时直接以 `[n]` 开头）。键名里含 `.` / `[` 时无法用本格式表达 —— 真图的
+    书页路径（`components.minecraft:written_book_content.pages[0]`）不含这两个字符。
+    """
+    out: List[str] = []
+    for token in tokens:
+        if isinstance(token, int):
+            out.append(f"[{int(token)}]")
+        else:
+            if out:
+                out.append(".")
+            out.append(str(token))
+    return "".join(out)
+
+
+def set_tag(node: Node | Tag, path: str, tag: Tag) -> None:
+    """把 `path` 处的子 Tag **整体替换**成给定 `tag`；兄弟字段一律不动（D40）。
+
+    目标可以落在 compound 子键（`a.b`）或 `TAG_List` 元素（`a[3]`）上：compound 走
+    「原位替换、保持键序」，列表走「原位替换 + 元素类型号一致」。
+
+    与 `set_str()` 的分工：`set_str` 只改**叶子字符串的 value**（保住组件兄弟字段），
+    本函数换的是**整棵子树**，用于「重建成书 `pages` 列表」这类结构性写回 —— 书页
+    超长时要往列表中间**插入**溢出页，`set_str` 表达不了。
+
+    路径不存在、父容器类型不匹配、新 Tag 与列表元素类型号不符 ⇒ `NbtError`。绝不
+    静默新建键或改元素类型：那会把「写错路径 / 写错类型」变成「往存档里塞垃圾」，
+    而客户端遇到非法 `pages` 元素会整本书读不出来。
+    """
+    if not isinstance(tag, Tag):
+        raise NbtError(f"set_tag 需要 Tag，收到 {type(tag).__name__}")
+    if tag.type_id == TAG_END:
+        raise NbtError("set_tag 不接受 TAG_End（会写出非法 NBT）")
+    tokens = parse_path(path)
+    if not tokens:
+        raise NbtError(f"set_tag 需要指向子节点的路径，收到 {path!r}")
+    parent_path = format_path(tokens[:-1])
+    parent = get_path(node, parent_path) if parent_path else _as_tag(node)
+    last = tokens[-1]
+    if isinstance(last, int):
+        if parent.type_id != TAG_LIST:
+            raise NbtError(
+                f"路径 {path!r} 的父容器是 {TAG_NAMES.get(parent.type_id, parent.type_id)}，"
+                "不是 TAG_List"
+            )
+        value = parent.value
+        if not isinstance(value, ListValue):
+            raise NbtError("TAG_List 的载荷不是 ListValue")
+        if last >= len(value.items):
+            raise NbtError(f"路径 {path!r} 的列表下标 {last} 越界（长度 {len(value.items)}）")
+        if value.elem_type not in (TAG_END, tag.type_id):
+            raise NbtError(
+                f"路径 {path!r} 所在列表的元素类型是 {TAG_NAMES.get(value.elem_type)}，"
+                f"不能替换成 {TAG_NAMES.get(tag.type_id)}"
+            )
+        value.items[last] = tag
+        if value.elem_type == TAG_END:
+            value.elem_type = tag.type_id  # 空列表（elem_type=TAG_End）首个元素定类型
+        return
+    if parent.type_id != TAG_COMPOUND:
+        raise NbtError(
+            f"路径 {path!r} 的父容器是 {TAG_NAMES.get(parent.type_id, parent.type_id)}，"
+            "不是 TAG_Compound"
+        )
+    for index, (name, _child) in enumerate(parent.value):
+        if name == last:
+            parent.value[index] = (name, tag)  # 原位替换：键序不变 ⇒ dump 保序
+            return
+    raise NbtError(f"路径 {path!r} 在 {parent_path or '<root>'} 处缺少键 {last!r}")
+
+
+def set_int(node: Node | Tag, path: str, value: int) -> None:
+    """只改 `path` 处 `TAG_Int` 的 `value`（类型号必须是 `TAG_Int`）。
+
+    `TAG_Byte` / `TAG_Short` 也装得下小整数，但把类型号悄悄改掉会让同一字段在
+    两份存档里类型不同；本函数**只**接受 `TAG_Int`，别的一律 `NbtError`。
+    用途：讲台 `Page` 指针在插入溢出页后按偏移量修正（§5 caveat）。
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise NbtError(f"set_int 需要 int，收到 {type(value).__name__}")
+    if not -(2**31) <= value < 2**31:
+        raise NbtError(f"set_int 的值 {value} 超出 TAG_Int 范围")
+    target = get_path(node, path)
+    if target.type_id != TAG_INT:
+        raise NbtError(
+            f"路径 {path!r} 指向 {TAG_NAMES.get(target.type_id, target.type_id)}，"
+            "不是 TAG_Int"
+        )
+    target.value = int(value)
+
+
 def clone(node: Node) -> Node:
     """结构克隆：返回一棵新树，容器逐层复制，标量（int / float / str / bytes / tuple）共享。
 
@@ -945,6 +1040,147 @@ def case_component_writeback_preserves_siblings() -> None:
     plain = Node("", make_compound([("LevelName", make_string("Old"))]))
     set_str(plain, "LevelName", "New")
     assert get_path(plain, "LevelName").value == "New", "TAG_String 路径不得回退"
+
+
+@_case
+def case_set_tag_and_set_int() -> None:
+    """D40：`set_tag` 换整棵子树（compound 键 + 列表元素），`set_int` 只改 `TAG_Int`。
+
+    夹具照**真图实测路径**造（`block_entities[9].Items[0].components.minecraft:
+    written_book_content.pages[0]`，见 `.mc-l10n/s4` 的 `entries.json`）：路径是纯点号
+    形态（键名不含 `.` / `[`），书页是 `TAG_Compound` 元素，兄弟字段 `click_event` 在
+    同一个复合里。堆两层列表下标，正是要压住「`format_path` 拼回去之后还能导航」。
+    """
+    click = make_compound(
+        [("action", make_string("change_page")), ("page", make_int(2))]
+    )
+    page0 = make_compound(
+        [
+            ("raw", make_compound([("text", make_string("Hello")), ("click_event", click)])),
+        ]
+    )
+    page1 = make_compound([("raw", make_compound([("text", make_string("World"))]))])
+    content = make_compound(
+        [
+            ("author", make_string("Steve")),
+            ("generation", make_int(0)),
+            ("pages", make_list(TAG_COMPOUND, [page0, page1])),
+            ("resolved", make_int(0)),
+            ("title", make_compound([("raw", make_string("My Book"))])),
+        ]
+    )
+    book = make_compound([("count", make_int(1)), ("id", make_string("minecraft:written_book"))])
+    stack = make_compound(
+        [
+            ("count", make_int(1)),
+            ("id", make_string("minecraft:written_book")),
+            (
+                "components",
+                make_compound([("minecraft:written_book_content", content)]),
+            ),
+        ]
+    )
+    root = Node(
+        "",
+        make_compound(
+            [
+                (
+                    "block_entities",
+                    make_list(
+                        TAG_COMPOUND,
+                        [make_compound([("Items", make_list(TAG_COMPOUND, [book, stack]))])],
+                    ),
+                )
+            ]
+        ),
+    )
+
+    base = (
+        "block_entities[0].Items[1].components.minecraft:written_book_content"
+    )
+    assert get_path(root, f"{base}.pages[1]") is page1, "导航到第 2 页失败"
+
+    # ① compound 键原位替换：键序不变、兄弟字段不动
+    before = dump(root)
+    set_tag(root, f"{base}.title.raw", make_string("我的书"))
+    assert get_path(root, f"{base}.title.raw").value == "我的书", "compound 键替换失败"
+    names = [name for name, _ in get_path(root, f"{base}.title").value]
+    assert names == ["raw"], f"compound 键序被改动: {names}"
+    assert dump(root).count(b"Steve") == before.count(b"Steve"), "author 兄弟字段被改动"
+
+    # ② 列表元素原位替换：长度不变、元素类型号不变、其它元素仍是原对象
+    set_tag(root, f"{base}.pages[1]", make_compound([("raw", make_compound([("text", make_string("世界"))]))]))
+    pages = get_path(root, f"{base}.pages")
+    assert pages.type_id == TAG_LIST and len(pages.value.items) == 2, "列表被改长了"
+    assert pages.value.elem_type == TAG_COMPOUND, "元素类型号被改动"
+    assert pages.value.items[0] is page0, "未被替换的元素身份不得变化"
+    assert component_text_at(root, f"{base}.pages[1]") == "世界", "替换后的页读不到新文本"
+
+    # ③ 只改目标页：第 1 页的 click_event 兄弟字段逐字节保留
+    assert compound_get(compound_get(pages.value.items[0], "raw"), "click_event") is not None, (
+        "兄弟字段 click_event 不得丢"
+    )
+
+    # ④ set_int 只改 TAG_Int
+    set_int(root, f"{base}.resolved", 1)
+    assert get_path(root, f"{base}.resolved").value == 1, "set_int 失败"
+
+    # ⑤ 整棵树仍可逐字节往返（set_tag 换进去的子树必须类型自洽）
+    out = dump(root)
+    assert dump(parse(out)) == out, "set_tag / set_int 之后 dump(parse(x)) 必须逐字节一致"
+
+    # ⑥ format_path 与 parse_path 互逆（含列表下标 + 冒号键名）
+    tokens = [t for t in parse_path(f"{base}.pages[1]")]
+    assert format_path(tokens) == f"{base}.pages[1]", f"format_path 不可逆: {format_path(tokens)}"
+    assert parse_path(format_path(tokens)) == tokens, "format_path(parse_path(x)) 必须等于 tokens"
+    assert format_path([0, "a"]) == "[0].a", "首 token 是整数时的拼法错误"
+
+    # ⑦ 四类错误必须显式报错（绝不静默新建 / 改类型）
+    for bad_path, bad_tag, why in (
+        (f"{base}.nope", make_string("x"), "缺失键"),
+        (f"{base}.pages[9]", make_string("x"), "列表下标越界"),
+        (f"{base}.pages[0]", make_string("x"), "元素类型号不符（compound 列表塞字符串）"),
+        (f"{base}.author.x", make_string("x"), "父容器不是 compound"),
+    ):
+        try:
+            set_tag(root, bad_path, bad_tag)
+        except NbtError:
+            pass
+        else:
+            raise AssertionError(f"{why} 必须报 NbtError: {bad_path}")
+    try:
+        set_tag(root, f"{base}.title.raw", Tag(TAG_END, None))
+    except NbtError:
+        pass
+    else:
+        raise AssertionError("TAG_End 必须拒收")
+    try:
+        set_int(root, f"{base}.author", 1)
+    except NbtError:
+        pass
+    else:
+        raise AssertionError("set_int 遇到 TAG_String 必须报 NbtError")
+    try:
+        set_int(root, f"{base}.resolved", True)
+    except NbtError:
+        pass
+    else:
+        raise AssertionError("set_int 不接受 bool")
+    try:
+        set_int(root, f"{base}.resolved", 2**31)
+    except NbtError:
+        pass
+    else:
+        raise AssertionError("set_int 超出 TAG_Int 范围必须报错")
+
+    # ⑧ 空列表没有下标可替换 ⇒ 必须报越界（不静默加元素：`set_tag` 只替换，不插入）
+    empty = Node("", make_compound([("pages", make_list(TAG_END, []))]))
+    try:
+        set_tag(empty, "pages[0]", make_string("x"))
+    except NbtError:
+        pass
+    else:
+        raise AssertionError("空列表 set_tag([0]) 必须报越界")
 
 
 def selftest() -> None:

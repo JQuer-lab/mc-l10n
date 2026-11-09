@@ -46,6 +46,7 @@ import tempfile
 import zipfile
 from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 
+import book
 import classify
 import cmdkit
 import config
@@ -164,6 +165,12 @@ def ref_current(entry: Mapping[str, object], source_value: object) -> bool:
         return True
     if entries.is_face_entry(entry) and translation[0] is None and value == "":
         return True
+    if isinstance(translation[0], str) and _is_book_page(entry):
+        # D40：书页写回的是**首块**（其余块在紧跟其后的溢出页里）⇒ 二次写时必须拿
+        # 首块比，否则每一条多页译文都会被判 `ref_mismatch`（破坏 8.6 幂等）。
+        head = translation[0]
+        if head and value == book.stored_value(head):
+            return True
     return False
 
 
@@ -191,6 +198,10 @@ def apply_one(entry: Mapping[str, object], current_value: str) -> str | None:
     if not isinstance(target, str):
         raise ApplyError(f"translation[0] 必须是 str 或 null，收到 {type(target).__name__}")
     if target == current_value:
+        return None
+    if _is_book_page(entry) and target and current_value == book.stored_value(target):
+        # D40：书页已经存着这块译文的**首块** ⇒ 本页已按拆页写回过，再走一次重建会
+        # 在它后面**再插一遍**溢出页（列表越跑越长）。这一步是二次写的幂等闸门。
         return None
     return target
 
@@ -256,11 +267,203 @@ def _nbt_value_of(node: nbt.Node, entry: Mapping[str, object]) -> str:
 
     `line_key` / `cmd_component` / `cmd_snbt` 的字段存的是**整行命令**，条目值是该行
     第 `slot` 个字面量，必须先整行解析再取槽（8.4：字面量值只作 `ref` 比对）。
+
+    D40：书页先按内容锚**重新对齐页下标** —— 写回会往列表中间插溢出页，`field_path`
+    记的是扫描时的下标，二次写时它已不是那一页（详见 `_book_page_index()`）。
     """
+    if _is_book_page(entry):
+        pages_tag = _book_pages_of(node, entry)
+        index = _book_page_index(pages_tag, entry)
+        return book.visible_text(pages_tag.value.items[index])  # type: ignore[union-attr]
     raw = _string_at(node, str(entry.get("field_path") or ""))
     if _loc_type(entry) in LINE_LOCS:
         return _line_literal(entry, raw)
     return raw
+
+
+# --------------------------------------------------------------------------
+# D40：成书页的定位、整本重建与讲台指针
+# --------------------------------------------------------------------------
+
+
+def _is_book_page(entry: Mapping[str, object]) -> bool:
+    """该条是否「成书的一页」（`loc.carrier == "book"` 且 `field_path` 以 `pages[N]` 结尾）。
+
+    判据本体在 `book.is_book_page_entry()`（I8，`report` 也用它），这里只是本模块的
+    短名字。它**排除书名**（`…title.raw` 同 carrier 但不在 `pages` 列表里，走 `set_str`）。
+    """
+    return book.is_book_page_entry(entry)
+
+
+def _book_pages_of(node: nbt.Node, entry: Mapping[str, object]) -> nbt.Tag:
+    """取出该条目所在那本书的 `pages` 列表 Tag；取不到 ⇒ `ApplyError`。"""
+    field_path = str(entry.get("field_path") or "")
+    container = book.container_of(field_path)
+    if container is None:
+        raise ApplyError(f"书页条目的 field_path 不是 pages[N]：{field_path!r}")
+    try:
+        pages_tag = nbt.get_path(node, container)
+    except nbt.NbtError as exc:
+        raise ApplyError(f"书页容器 {container} 在源里不存在：{exc}") from exc
+    if pages_tag.type_id != nbt.TAG_LIST:
+        raise ApplyError(f"书页容器 {container} 不是 TAG_List，无法重建")
+    return pages_tag
+
+
+def _page_anchors(entry: Mapping[str, object]) -> List[str]:
+    """该页在列表里「可能长什么样」的文本锚：`original` / 已写译文首块 / 整段译文。
+
+    首块优先于整段：单页译文两者相同，多页译文的首块才是存档里实际存的值。
+    """
+    anchors: List[str] = []
+    original = str(entry.get("original") or "")
+    if original:
+        anchors.append(original)
+    translation = _translation_list(entry)
+    if translation and isinstance(translation[0], str) and translation[0]:
+        head = translation[0]
+        for candidate in (book.stored_value(head), head):
+            if candidate and candidate not in anchors:
+                anchors.append(candidate)
+    return anchors
+
+
+def _book_page_index(pages_tag: nbt.Tag, entry: Mapping[str, object]) -> int:
+    """把条目定位到**当前**列表里的页下标（写回插页后下标会漂移）。
+
+    条目 `field_path` 里的下标是**扫描时**的，写回在页中间插了溢出页之后就不准了：
+    原第 j 页会变成第 j+k 页。所以先看记录的下标本身是否还是这一页（内容等于
+    `original` 或已写译文），不是就**从它往后**找第一个内容对得上的页，最后才回绕到
+    前面找（极端情况：前面的页被搬走）。
+
+    这么做而不是「在 `pages` 里加标记字段」：Minecraft 的组件 codec 是严格的，
+    多一个未知键会让整本书解析失败 —— 标记不能写进存档，只能靠内容对齐。
+    """
+    items = pages_tag.value.items  # type: ignore[union-attr]
+    recorded = book.page_index(str(entry.get("field_path") or ""))
+    anchors = _page_anchors(entry)
+    recorded = 0 if recorded is None else recorded
+    if 0 <= recorded < len(items) and book.visible_text(items[recorded]) in anchors:
+        return recorded
+    order = list(range(recorded + 1, len(items))) + list(range(0, min(recorded, len(items))))
+    for index in order:
+        if book.visible_text(items[index]) in anchors:
+            return index
+    raise ApplyError(
+        f"书页在源里定位不到（记录下标 {recorded}，原文 "
+        f"{str(entry.get('original') or '')[:24]!r}）"
+    )
+
+
+def _shift_lectern_page(
+    node: nbt.Node,
+    container: str,
+    overflow: Mapping[int, int],
+    page_count: int,
+) -> None:
+    """讲台 `Page` 指针按「**它前面**插了几个溢出页」偏移（需求 §四 caveat）。
+
+    只增页、不删不重排 ⇒ 原第 P 页的内容仍在，只是前面多插了 k 页，下标变成 P+k；
+    插在 P 之后的溢出页不影响 P 自己（讲台打开的那页内容不变）。
+
+    只改 `TAG_Int`；`Page` 字段不存在 / 类型不对 / 指针越界（客户端会自己夹紧）⇒ 不动。
+    这不是「顺手猜」，指针越界时按偏移改反而会把讲台翻到内容之外。
+    """
+    if not overflow:
+        return
+    pointer_path = book.lectern_path(container)
+    if pointer_path is None:
+        return
+    try:
+        pointer = nbt.get_path(node, pointer_path)
+    except nbt.NbtError:
+        return
+    if pointer.type_id != nbt.TAG_INT:
+        return
+    current = int(pointer.value)
+    if not 0 <= current < page_count:
+        return
+    offset = sum(count for index, count in overflow.items() if index < current)
+    if offset:
+        nbt.set_int(node, pointer_path, current + offset)
+
+
+def _apply_books(
+    node: nbt.Node, targets: Sequence[dict]
+) -> Tuple[List[dict], List[dict]]:
+    """D40：按书分组、**整本**重建 `pages` 列表（拆溢出页 + 修讲台指针）。
+
+    返回 `(已写入, 因拆页后超容而整本拒收)`。同一本书要么整本写、要么整本不写 ——
+    重建是列表级操作，写一半会让溢出页与源页错位成「别人的第 3 页」。
+
+    调用方必须已经把这些条目判成 `apply`；本函数不改 `kind`（除了超容那一档，它会
+    置 `toolong` 并写 `detail`，由调用方重跑 `_drop_blocked_groups()` 把整组翻成
+    `group_blocked`）。
+    """
+    by_container: Dict[str, List[dict]] = {}
+    for item in targets:
+        container = book.container_of(str(item["entry"].get("field_path") or ""))
+        if container is None:
+            raise ApplyError(
+                f"书页条目的 field_path 不是 pages[N]：{item['entry'].get('field_path')!r}"
+            )
+        by_container.setdefault(container, []).append(item)
+
+    applied: List[dict] = []
+    rejected: List[dict] = []
+    for container in sorted(by_container):
+        group = by_container[container]
+        pages_tag = _book_pages_of(node, group[0]["entry"])
+        page_count = len(pages_tag.value.items)  # type: ignore[union-attr]
+        translations: Dict[int, str] = {}
+        for item in group:
+            index = _book_page_index(pages_tag, item["entry"])
+            if index in translations:
+                raise ApplyError(
+                    f"{container} 的两条条目定位到了同一页（下标 {index}）："
+                    "书页身份不唯一，拒绝写回"
+                )
+            translations[index] = str(item["target"])
+        try:
+            items, overflow = book.rebuild_pages(pages_tag, translations)
+        except book.BookCapacity as exc:
+            for item in group:
+                item["kind"] = "toolong"
+                item["detail"] = f"{exc}（整本不写）"
+            rejected.extend(group)
+            continue
+        except book.BookError as exc:
+            raise ApplyError(f"重建书页失败 {container}：{exc}") from exc
+        nbt.set_tag(
+            node, container, nbt.make_list(pages_tag.value.elem_type, items)  # type: ignore[union-attr]
+        )
+        _shift_lectern_page(node, container, overflow, page_count)
+        applied.extend(group)
+    return applied, rejected
+
+
+def _write_node(
+    node: nbt.Node,
+    targets: Sequence[dict],
+    rebuilt_lines: Mapping[Tuple[str, str, str], str],
+) -> Tuple[List[dict], List[dict]]:
+    """把一批 `apply` 条目写进 `node`（**必须是克隆体**）。
+
+    普通字段逐条 `nbt.set_str`；书页整本重建（`_apply_books`）。书页**不能**走逐条
+    路径：插入溢出页会让同一本书里排在后面的页下标全部 +1，逐条写就会写到别人的页上。
+    """
+    plain = [item for item in targets if not _is_book_page(item["entry"])]
+    books = [item for item in targets if _is_book_page(item["entry"])]
+    writes = _field_writes(plain, rebuilt_lines)
+    for path in sorted(writes):
+        nbt.set_str(node, path, writes[path])
+    applied: List[dict] = list(plain)
+    rejected: List[dict] = []
+    if books:
+        done, refused = _apply_books(node, books)
+        applied.extend(done)
+        rejected.extend(refused)
+    return applied, rejected
 
 
 # --------------------------------------------------------------------------
@@ -617,6 +820,28 @@ class Reader:
         """
         return self._chunk_node(source, index)
 
+    def node_of(self, entry: Mapping[str, object]) -> nbt.Node:
+        """该条目所在文件的 NBT 树（`mca` 按 `entry["chunk"]` 取 chunk，其余取整棵树）。
+
+        给**只读校验**用的公开入口（`report` 的逐本完整性审计）：`_chunk_node` /
+        `_nbt_node` 都是私有的，而 `value_of()` 只回一个字符串、拿不到 `pages` 列表。
+        与 `chunk_node()` 同一条纪律：返回**只读模板**，调用方不得原地改。
+
+        `.mcfunction` / `.json` / `.lang` 这些非 NBT 载体 ⇒ `ApplyError`（它们没有 NBT 树）。
+        """
+        source = self._source_of(entry)
+        if source.file_kind == "mca":
+            index = _chunk_index(entry.get("chunk"))
+            if index is None:
+                raise ApplyError(f"{source.rel} 的条目缺少合法 chunk 坐标")
+            node = self._chunk_node(source, index)
+            if node is None:
+                raise ApplyError(f"{source.rel} 的 chunk {index} 不可解析")
+            return node
+        if source.file_kind in ("nbt", "dat", "level_dat"):
+            return self._nbt_node(source)
+        raise ApplyError(f"{source.rel} 不是 NBT 载体（{source.file_kind}），没有 NBT 树")
+
 
 # --------------------------------------------------------------------------
 # 8.6 单文件落盘协议
@@ -848,7 +1073,6 @@ def plan_mca(
 
     chunk_of = {id(item): _chunk_index(item["entry"].get("chunk")) for item in verdicts}
     applied: List[dict] = []
-    equal: List[dict] = []
     changed: Dict[int, bytes] = {}
     for index in sorted(nodes):
         base = nodes[index]
@@ -859,18 +1083,21 @@ def plan_mca(
             for item in verdicts
             if chunk_of[id(item)] == index and item["kind"] == "apply"
         ]
-        for item in verdicts:
-            if chunk_of[id(item)] == index and item["kind"] == "equal":
-                equal.append(item)
         if not targets:
             continue
         # 只克隆要改的那一份：`base` 是缓存模板（或本次独立解析的树），都不能原地改
         node = nbt.clone(base)
-        writes = _field_writes(targets, rebuilt_lines)
-        for path in sorted(writes):
-            nbt.set_str(node, path, writes[path])
-        applied.extend(targets)
-        changed[index] = nbt.dump(node)
+        # D40：普通字段逐条写、书页整本重建（`_write_node` 一次分派，两处调用点同源）。
+        done, refused = _write_node(node, targets, rebuilt_lines)
+        if refused:
+            # 整本超容 ⇒ 该组其余条目也不写（8.2 整组不写）；主循环后统一翻状态
+            _drop_blocked_groups(verdicts)
+        if done:
+            applied.extend(done)
+            changed[index] = nbt.dump(node)
+    # `equal` 在写回阶段**之后**才收口：整本超容会把同组的 `equal` 条目一起翻成
+    # `group_blocked`，先收会把「没写进去的」算成「已相等」。
+    equal: List[dict] = [item for item in verdicts if item["kind"] == "equal"]
 
     chunk_rejects: List[dict] = []
     old_bytes = source.read_bytes()
@@ -968,18 +1195,22 @@ def plan_nbt(
     rebuilt_lines, syntax_bad = _rebuild_lines(verdicts, raw_line_of)
 
     applies = [item for item in verdicts if item["kind"] == "apply"]
-    equal: List[dict] = [item for item in verdicts if item["kind"] == "equal"]
     # 没有 apply 就不克隆（大 `level.dat` 克隆一次也不便宜）
     node = nbt.clone(base) if applies else base
-    writes = _field_writes(applies, rebuilt_lines)
-    for path in sorted(writes):
-        nbt.set_str(node, path, writes[path])
-    new_bytes = gzip.compress(nbt.dump(node), 9, mtime=0) if applies else raw
+    # D40：书页整本重建（会插溢出页），普通字段逐条 `set_str` —— 同一处分派。
+    applied: List[dict] = []
+    if applies:
+        applied, refused = _write_node(node, applies, rebuilt_lines)
+        if refused:
+            _drop_blocked_groups(verdicts)
+    # `equal` 在写回阶段之后才收口（整本超容会把同组的 `equal` 一起翻成 group_blocked）
+    equal: List[dict] = [item for item in verdicts if item["kind"] == "equal"]
+    new_bytes = gzip.compress(nbt.dump(node), 9, mtime=0) if applied else raw
     return {
         "source_file": source.rel,
         "old_bytes": raw,
         "new_bytes": new_bytes,
-        "applied": applies,
+        "applied": applied,
         "equal": equal,
         "verdicts": verdicts,
         "chunk_rejects": [],
