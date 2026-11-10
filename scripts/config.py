@@ -139,6 +139,16 @@ def _check_positive_number(value: object) -> str | None:
     return None if value > 0 else "必须是正数"
 
 
+def _check_any_int(value: object) -> str | None:
+    """任意整数（`bool` 与字符串不算）：`concurrency` 用（D47）。
+
+    为什么**不**用 `_check_positive_int`：D47 的约定是「`<= 0` 一律按 1 处理」——
+    那是**夹取**不是报错。写成「必须正整数」会让 `concurrency: 0`（手滑/占位）变成
+    一整轮 translate 启动失败，代价远大于把它当 1。
+    """
+    return None if _is_int(value) else "必须是整数"
+
+
 def _check_response_format(value: object) -> str | None:
     if not isinstance(value, dict):
         return "必须是对象"
@@ -158,6 +168,7 @@ SCHEMA: Dict[str, object] = {
     "max_tokens_oversize": _check_optional_positive_int,
     "batch_size": _check_positive_int,
     "max_chars_per_batch": _check_positive_int,
+    "concurrency": _check_any_int,
     "timeout": _check_timeout,
     "timeout_oversize": _check_positive_number,
     "retries": _check_non_negative_int,
@@ -165,7 +176,18 @@ SCHEMA: Dict[str, object] = {
     "prompt_version": _check_model,
 }
 
-REQUIRED_KEYS: Tuple[str, ...] = tuple(SCHEMA)
+#: 并发度缺省值 / 下限（D47：`<= 0` 一律按 1 处理；缺省与 `config.default.json` 同为 12）。
+DEFAULT_CONCURRENCY = 12
+
+#: D47：**可缺省**的调优键 → 缺省取值。
+#:
+#: 分发出去的旧 `config.default.json`（以及别人的 `config.local.json` 里手写的旧副本）
+#: 不会有 `concurrency`；把它写进 `REQUIRED_KEYS` 会让整轮 translate 直接报「缺少必填
+#: 配置键」—— 升级一次 skill 就把现有部署打死，代价不可接受。所以这些键**只校验类型、
+#: 不要求存在**，缺了就补默认值。
+OPTIONAL_KEYS: Dict[str, object] = {"concurrency": DEFAULT_CONCURRENCY}
+
+REQUIRED_KEYS: Tuple[str, ...] = tuple(key for key in SCHEMA if key not in OPTIONAL_KEYS)
 
 
 class Config(dict):
@@ -210,6 +232,13 @@ def validate(data: Mapping[str, object]) -> None:
             raise ConfigError(f"缺少必填配置键 {key!r}")
         checker = SCHEMA[key]
         reason = checker(data[key])  # type: ignore[operator]
+        if reason is not None:
+            raise ConfigError(f"配置键 {key!r} 形态非法：{reason}")
+    # D47：可缺省键 —— 出现就校验类型，不出现就由 `load()` 补默认值。
+    for key in OPTIONAL_KEYS:
+        if key not in data:
+            continue
+        reason = SCHEMA[key](data[key])  # type: ignore[operator]
         if reason is not None:
             raise ConfigError(f"配置键 {key!r} 形态非法：{reason}")
 
@@ -321,6 +350,16 @@ def load(path: str | pathlib.Path | None = None, require_key: bool = True) -> Co
         local = local_raw  # type: ignore[assignment]
 
     merged = Config(raw)  # type: ignore[arg-type]
+    # D47：可缺省键补默认值；`concurrency <= 0` 一律按 1 处理（夹取，不报错）。
+    for key, default in OPTIONAL_KEYS.items():
+        merged.setdefault(key, default)
+    # 注意不能写 `merged.get(...) or 默认值`：`0` 是假值，会被错当成「没配」而变成 12，
+    # 而 D47 要的是 `0 ⇒ 1`。
+    try:
+        workers = int(merged.get("concurrency", DEFAULT_CONCURRENCY))
+    except (TypeError, ValueError):  # pragma: no cover - validate() 已挡住非整数
+        workers = DEFAULT_CONCURRENCY
+    merged["concurrency"] = max(1, workers)
     merged[API_KEY_FIELD] = _resolve_api_key(local, require_key)
     merged[BASE_URL_FIELD] = _resolve_base_url(local)
     proxy, proxy_mode = _resolve_proxy(local)
@@ -433,18 +472,28 @@ def _expect_error(callable_, *fragments: str) -> str:
 
 @_case
 def case_default_config_shape() -> None:
+    """出厂配置逐键钉死（**D47 提速口径**：按官方 131,072 输出上限放大）。
+
+    `batch_size=300` / `max_chars_per_batch=12000` / `concurrency=12`：真图 23.7 万
+    字符 ⇒ 装箱后约 25–35 批、12 路并发（原 10 组 / 3500 字符 / 串行 871 批 62 分钟）。
+
+    `timeout=[6, 180]` / `timeout_oversize=600` **必须与 `max_tokens` 配对**：12,000
+    字符源文约 8,000 中文字 ≈ 6,000 输出 token，按实测 ~58 tok/s 要 100 s 以上，
+    45 s 会把大批判超时、整批失败。改 `max_tokens` 而不改读超时是最容易犯的错。
+    """
     data = _default_config_data()
     assert data == {
         "backend": "openai-compatible",
         "model": "qwen3.8-flash",
         "enable_thinking": False,
         "temperature": 0.2,
-        "max_tokens_batch": 8192,
-        "max_tokens_oversize": 12288,
-        "batch_size": 10,
-        "max_chars_per_batch": 3500,
-        "timeout": [6, 45],
-        "timeout_oversize": 300,
+        "max_tokens_batch": 16384,
+        "max_tokens_oversize": 32768,
+        "batch_size": 300,
+        "max_chars_per_batch": 12000,
+        "concurrency": 12,
+        "timeout": [6, 240],
+        "timeout_oversize": 600,
         "retries": 2,
         "response_format": {"type": "json_object"},
         "prompt_version": "v2",
@@ -463,7 +512,7 @@ def case_load_merges_env() -> None:
     assert config["api_key"] == SECRET, "密钥字段名必须是 api_key"
     assert config["base_url"] == DEFAULT_BASE_URL, "缺省端点应取代码内常量"
     assert config["model"] == "qwen3.8-flash", "默认模型错误"
-    assert config["timeout"] == [6, 45], "timeout 应为 [6, 45]"
+    assert config["timeout"] == [6, 240], "timeout 应为 [6, 240]（D48）"
     assert config["response_format"] == {"type": "json_object"}, "response_format 错误"
     assert config["proxy_mode"] == PROXY_MODE_SYSTEM, "缺省应跟随系统代理"
     assert config[PROXY_FIELD] is None, "系统无代理设置时应为 None"
@@ -500,6 +549,35 @@ def case_repr_does_not_leak_key() -> None:
     assert SECRET not in str(config), "str 不得包含密钥"
     assert SECRET not in f"{config}", "格式化输出不得包含密钥"
     assert "'model': 'qwen3.8-flash'" in text, "非敏感键应照常显示"
+
+
+@_case
+def case_d47_concurrency_default_and_clamp() -> None:
+    """D47：`concurrency` 可缺省（旧配置文件没有它 ⇒ 取 12），且 `<= 0` 一律按 1 处理。"""
+    with _patched_env({ENV_API_KEY: SECRET}), _isolated() as path:
+        assert load(path)["concurrency"] == DEFAULT_CONCURRENCY, "缺省应为 12"
+
+    for value, expected in ((0, 1), (-4, 1), (1, 1), (16, 16)):
+        data = _default_config_data()
+        data["concurrency"] = value
+        with _patched_env({ENV_API_KEY: SECRET}), tempfile.TemporaryDirectory() as tmpdir:
+            assert load(_write_config(tmpdir, data))["concurrency"] == expected, (
+                f"concurrency={value} 应夹取成 {expected}"
+            )
+
+    # 旧分发副本（根本没有这个键）必须照常加载，不许报「缺少必填配置键」
+    data = _default_config_data()
+    del data["concurrency"]
+    with _patched_env({ENV_API_KEY: SECRET}), tempfile.TemporaryDirectory() as tmpdir:
+        assert load(_write_config(tmpdir, data))["concurrency"] == DEFAULT_CONCURRENCY, (
+            "旧配置缺 concurrency 时必须补默认值，不得报错"
+        )
+
+    # 类型不对仍要报错（`"8"` 不是整数）
+    data = _default_config_data()
+    data["concurrency"] = "8"
+    with _patched_env({ENV_API_KEY: SECRET}), tempfile.TemporaryDirectory() as tmpdir:
+        _expect_error(lambda: load(_write_config(tmpdir, data)), "concurrency")
 
 
 @_case

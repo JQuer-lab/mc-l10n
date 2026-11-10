@@ -422,6 +422,11 @@ def _detect(line: str) -> tuple:
     lead = len(text) - len(stripped)
     slash = 1 if stripped.startswith("/") else 0
     probe = stripped[slash:].rstrip() + " "
+    # D46：`.mcfunction` 宏行（行首 `$`）。宏参数 `$(var)` 可以落在引号内或 NBT 里，
+    # 剥掉 `$` 再当普通命令解析会把宏变量当字面量、写回时把命令撕开 —— 所以整体判
+    # 「已认出、无字面量」，**不**做任何后续解析。region 取行尾 ⇒ `_collect` 见空 raw。
+    if probe.startswith("$"):
+        return registry.MACRO_FAMILY, None, len(text)
     for pattern, family in _COMPILED_PATTERNS:
         match = pattern.match(probe)
         if match is None:
@@ -540,7 +545,7 @@ def _collect(text: str, family: str, mode: str | None, region: int) -> List[Lite
     P0-C：`data … storage …` 的裸字符串值额外补收（见 `_collect_storage_bare()`）——
     必须在**过滤 `collected` 之前**跑，否则那条 `value` 早被丢掉了。
     """
-    if family in ("other", "say"):
+    if family in ("other", "say") or family == registry.MACRO_FAMILY:
         return []
     if family in registry.STRUCTURAL_FAMILIES:
         return []
@@ -1894,10 +1899,10 @@ def case_k1_family_table_is_single_source() -> None:
     """I8：census 白名单（check 第 2 道）与本模块识别（第 1 道）共用一张表。"""
     import check as check_mod  # noqa: PLC0415 - 延迟导入，避免 registry↔check 循环
 
-    assert check_mod.known_prefixes() == frozenset(registry.COMMAND_FAMILIES), (
-        "表外前缀与 unsupported 必须同源收敛（5.5 #2 / I8）"
-    )
-    assert len(registry.COMMAND_FAMILIES) == 38, "8 + 3 + 27 = 38 族"
+    assert check_mod.known_prefixes() == frozenset(registry.COMMAND_FAMILIES) | {
+        registry.MACRO_FAMILY
+    }, "表外前缀与 unsupported 必须同源收敛（5.5 #2 / I8；D46 额外认 macro 桶）"
+    assert len(registry.COMMAND_FAMILIES) == 44, "8 pattern + 4 component + 32 structural = 44 族"
     # `pattern` 八族仍由 A.3 / A.4 的既有前缀驱动，行为不回退
     for line, family in (
         ('tellraw @a {"text":"x"}', "tellraw"),
@@ -1907,6 +1912,33 @@ def case_k1_family_table_is_single_source() -> None:
     ):
         assert scan_line(line)["family"] == family, f"A.3/A.4 既有族判定不得回退: {line!r}"
     assert len(registry.COMMAND_PATTERNS) == 7, "A.3 七条正则不得因 K1 改动"
+
+
+@_case
+def case_d46_macro_lines_are_structural() -> None:
+    """D46：`.mcfunction` 宏行整体判「已认出、零字面量」，且重建逐字节不变。
+
+    真图 Timeless 有 140 条宏行（`$execute …` 42、`$$(command1)` 6、`$scoreboard` 等 33、
+    6 个原版命令 59 条另计）。宏参数 `$(var)` 可以落在引号内或 NBT 里，静态解析不可靠 ——
+    剥掉 `$` 再当普通命令解析，会把 `$(ladder_pos)` 当字面量、写回时把命令撕开。
+    """
+    lines = (
+        "$execute if block $(ladder_pos) minecraft:ladder run say hi",
+        '$scoreboard players set $(key) obj 1 {"text":"not a literal"}',
+        "$$(command1)",
+        '$summon zombie ~ ~ ~ {CustomName:\'"$(n)"\'}',
+        "/$execute run tellraw @a {\"text\":\"hello\"}",
+    )
+    for line in lines:
+        scan = scan_line(line)
+        assert scan["family"] == registry.MACRO_FAMILY, f"宏行须归 macro: {line!r} → {scan['family']}"
+        assert scan["recognized"] is True, f"宏行必须判「已认出」，否则进 unsupported: {line!r}"
+        assert scan["literals"] == [], f"宏行不得抽任何字面量: {line!r} → {scan['literals']}"
+        assert rebuild_line(line, []) == line, f"宏行重建必须逐字节不变: {line!r}"
+
+    # 非宏行不受影响：`$` 只在**行首**（可带一个前导斜杠）才算宏
+    assert scan_line("say $not_a_macro")["family"] == "say", "行内 $ 不是宏标记"
+    assert scan_line("execute run say $x")["family"] == "execute", "行中 $ 不得改判族"
 
 
 @_case

@@ -24,6 +24,8 @@
 
 from __future__ import annotations
 
+import collections
+import concurrent.futures
 import datetime
 import json
 import pathlib
@@ -375,6 +377,64 @@ def build_body(
 # --------------------------------------------------------------------------
 
 
+#: D47：**可以按字符切片**的载体（`loc.type == "nbt_path"` 且 `carrier` 属于这四类）。
+#:
+#: 判据不是「组很大就切」，而是「切了不会破坏任何跨条目的不变量」：
+#:
+#: * `text` / `book` / `name` / `text_display`：一条就是一个独立字符串，切到哪一刀
+#:   都不影响别条 —— 真图的 24,876 字结局成书（90 条）与 20,446 字 /1,642 条的同名物品
+#:   组都属于这一类，不切就会一次吐 25k 字、超过 `max_tokens_oversize` 直接截断。
+#: * **`face` 绝对不切**：告示牌一面 4 行必须同批 —— 宽度档（`sign_line`）与「4 槽等长
+#:   数组」的整组校验都依赖四条同时在场，切了就是永远过不了三重校验。
+#: * **`line_key` / `cmd_component` / `cmd_snbt` 绝对不切**：一行命令的全部字面量必须
+#:   在同一批，`apply.rebuild_line()` 拿到残缺的字面量集合会把命令写坏（真图 `line[29]`
+#:   一组 129 个字面量 / 3,511 字，正是这种）。
+SPLIT_CARRIERS: frozenset = frozenset({"text", "book", "name", "text_display"})
+
+
+def _splittable(group: Mapping[str, object]) -> bool:
+    """该组能不能按字符切片（D47：只有 `nbt_path` + 安全载体，且每一条都得满足）。"""
+    rows = list(group["entries"])  # type: ignore[index]
+    if not rows:
+        return False
+    for row in rows:
+        loc = row.get("loc")
+        if not isinstance(loc, Mapping):
+            return False
+        if str(loc.get("type") or "") != "nbt_path":
+            return False
+        if str(loc.get("carrier") or "") not in SPLIT_CARRIERS:
+            return False
+    return True
+
+
+def _split_group(
+    group: Mapping[str, object], batch_size: int, max_chars: int
+) -> List[dict]:
+    """把一个超限组按**原有 slot 顺序**连续切成若干片（D47）。
+
+    每片 ≤ `batch_size` 条、≤ `max_chars` 字符，**保留原 `group_id`**。单条本身就超字符
+    上限时无法再切（一条是原子的），那一片就让它超，交给 oversize 批去处理。
+    """
+    rows = list(group["entries"])  # type: ignore[index]
+    chunks: List[List[Mapping[str, object]]] = []
+    current: List[Mapping[str, object]] = []
+    chars = 0
+    for row in rows:
+        size = len(str(row.get("original") or ""))
+        if current and (len(current) >= batch_size or chars + size > max_chars):
+            chunks.append(current)
+            current, chars = [], 0
+        current.append(row)
+        chars += size
+    if current:
+        chunks.append(current)
+    return [
+        {"group_id": group["group_id"], "entries": chunk, "split": True}
+        for chunk in chunks
+    ]
+
+
 def plan_batches(
     groups: Sequence[Mapping[str, object]], batch_size: int, max_chars: int
 ) -> List[dict]:
@@ -382,34 +442,71 @@ def plan_batches(
 
     逐组预判（`chars` 按**占位符保护前**的 `original` 计）：
 
-    * 组自身条数 `>= batch_size` 或字符数 `>= max_chars` ⇒ **单独成批、`oversize=True`**，
-      先 flush 当前批再放入，绝不与任何组同批；
+    * 组自身条数 `> batch_size` 或字符数 `> max_chars` ⇒ 超限组（**严格大于**：
+      恰好装满一批的组放得下，且切片产物「每片正好一批的量」不会被重新判超限）：
+      - **可切片的载体**（`_splittable()`：`nbt_path` + `text`/`book`/`name`/`text_display`）
+        先按 `_split_group()` 切成若干片，**每片仍算一个组**（`group_id` 原样保留），
+        照常参与后面的装箱，不各占一个 oversize 批（D47）；
+      - 切不动 / 不属于安全载体的（`face`、`line_key`、`cmd_component`、`cmd_snbt` …）
+        ⇒ **单独成批、`oversize=True`**，先 flush 当前批再放入，绝不与任何组同批。
     * 否则当前批非空且（条数或字符数将超限）⇒ flush，以本组开新批；
-    * 整组永不拆分（4.3 等长数组与整组拒收都依赖它）。
-    """
-    planned: List[dict] = []
-    current: List[Mapping[str, object]] = []
-    current_count = 0
-    current_chars = 0
+    * **除上述安全载体外整组永不拆分**（4.3 等长数组与整组拒收都依赖它）。
 
+    装箱时另有一条硬约束（D47）：**同一个 `group_id` 的两片绝不同批** —— 响应是按
+    `group_id` 归档的（`by_id.setdefault`），同批出现两个同 id 的组会让第二片永远
+    对不上而被判 `translate:shape`。
+    """
+    # 第一步：把「可切且切得动」的超限组摊成若干片，和普通组一起进同一轮装箱 ——
+    # 这样 25k 字成书切出来的 5 片能跟别的小组拼批，而不是各占一个批。
+    expanded: List[Mapping[str, object]] = []
     for group in groups:
         rows = list(group["entries"])  # type: ignore[index]
         count = len(rows)
         chars = sum(len(str(row.get("original") or "")) for row in rows)
-        if count >= batch_size or chars >= max_chars:
-            if current:
-                planned.append({"groups": current, "oversize": False})
-                current, current_count, current_chars = [], 0, 0
+        # 判据用 **严格大于**（「超过一批的容量」才叫超限）：装箱侧的 flush 条件也是
+        # `> batch_size`，恰好装满一批的组本来就放得下。用 `>=` 会让 `_split_group()`
+        # 切出的「每片正好 batch_size 条」立刻被重新判成超限批 —— D47 的切片等于白做。
+        if (count > batch_size or chars > max_chars) and _splittable(group):
+            pieces = _split_group(group, batch_size, max_chars)
+            if len(pieces) > 1:
+                expanded.extend(pieces)
+                continue
+        expanded.append(group)
+
+    planned: List[dict] = []
+    current: List[Mapping[str, object]] = []
+    current_count = 0
+    current_chars = 0
+    current_ids: set = set()
+
+    def flush() -> None:
+        nonlocal current, current_count, current_chars, current_ids
+        if current:
+            planned.append({"groups": current, "oversize": False})
+        current, current_count, current_chars = [], 0, 0
+        current_ids = set()
+
+    for group in expanded:
+        rows = list(group["entries"])  # type: ignore[index]
+        count = len(rows)
+        chars = sum(len(str(row.get("original") or "")) for row in rows)
+        if count > batch_size or chars > max_chars:
+            # 切片后仍超限（组里有一条本身就超过字符上限，或该载体不可切）⇒ 只能单独走 oversize。
+            flush()
             planned.append({"groups": [group], "oversize": True})
             continue
-        if current and (current_count + count > batch_size or current_chars + chars > max_chars):
-            planned.append({"groups": current, "oversize": False})
-            current, current_count, current_chars = [], 0, 0
+        group_id = str(group.get("group_id") or "")
+        if current and (
+            current_count + count > batch_size
+            or current_chars + chars > max_chars
+            or group_id in current_ids
+        ):
+            flush()
         current.append(group)
         current_count += count
         current_chars += chars
-    if current:
-        planned.append({"groups": current, "oversize": False})
+        current_ids.add(group_id)
+    flush()
     return planned
 
 
@@ -506,10 +603,13 @@ def _backoff(attempt: int) -> float:
 
 
 #: 读超时兜底（配置缺失或形态不合规时用；`config.SCHEMA` 已保证正常配置不会走到）。
-TIMEOUT_DEFAULT = 45.0
-#: 超限批读超时兜底（D27：与 `config.default.json` 的 300 一致；配合
-#: `max_tokens_oversize = 8192` 把最坏输出钉死，8192 / 58 tok/s ≈ 141 s，300 s 留 2.1 倍余量）。
-OVERSIZE_TIMEOUT_DEFAULT = 300.0
+TIMEOUT_DEFAULT = 240.0
+#: 超限批读超时兜底（D47：与 `config.default.json` 的 600 一致）。
+#:
+#: 依据：`max_tokens_oversize = 32768`，按实测 ~58 tok/s 要 ≈ 565 s，600 s 只留 1.06
+#: 倍余量 —— 这是**有意贴着实测值放**的：`32768` 已经把单次输出钉死，超时再放大只是
+#: 让失败的批多等，不会让本装不下的内容变得装得下（规格 7.1 的「配对」原则）。
+OVERSIZE_TIMEOUT_DEFAULT = 600.0
 
 
 def _read_timeout(cfg: Mapping[str, object], oversize: bool = False) -> float:
@@ -517,16 +617,17 @@ def _read_timeout(cfg: Mapping[str, object], oversize: bool = False) -> float:
 
     取舍：连接超时更短（6s）本是防「握手挂死」，但 `urlopen` 的 timeout 同时约束
     连接与读，取小值会让慢批必然超时、取大值只是更耐心。批请求的瓶颈是生成而非
-    握手，故取 `timeout[1]`（45s）；连接层失败由操作系统与 DNS 超时兜底。
+    握手，故取 `timeout[1]`（D48 起 240s）；连接层失败由操作系统与 DNS 超时兜底。
 
     **D26**：端点**不流式返回**，首字节在整段生成完成后才到，`opener.open(timeout=)`
-    因此实际等价于「整批生成时长上限」。常规批用 `timeout[1]`（45 s），单组超限批
-    用 `timeout_oversize`（D27 起 300 s）：8904 字符的成书命令按实测 58 tok/s 需要
-    ≈141 s，45 s 装不下。两者都只约束**单次请求**，不随批内条数线性放大。
+    因此实际等价于「整批生成时长上限」。常规批用 `timeout[1]`（D48 起 240 s），单组
+    超限批用 `timeout_oversize`（D47 起 600 s）。两者都只约束**单次请求**，不随批内
+    条数线性放大。
 
-    **D27**：超时值与 `max_tokens_oversize` **配对**才有意义 —— 不钉 `max_tokens`
-    上限时输出长度不可控，超时再大也只是在等一个可能无限长的生成（二轮 180 s 连
-    `finish_reason` 都没拿到）。8192 把最坏输出钉死，300 s 是它的 2.1 倍余量。
+    **D47**：超时值与 `max_tokens` **配对**才有意义 —— `max_chars_per_batch=12000`
+    的源文约 6,000 输出 token，按实测 58 tok/s 要 ≈103 s；`max_tokens_batch=16384`
+    打满要 282 s，故 240 s（覆盖到约 13.9k token，现实批 ~7,700 token 有 3 倍余量）；
+    `max_tokens_oversize=32768` 按同速率要 ≈565 s，故 oversize 档给 600 s。
     """
     if oversize:
         value = cfg.get("timeout_oversize")
@@ -537,6 +638,21 @@ def _read_timeout(cfg: Mapping[str, object], oversize: bool = False) -> float:
     if isinstance(value, (list, tuple)) and len(value) == 2:
         return float(value[1])  # type: ignore[arg-type]
     return TIMEOUT_DEFAULT
+
+
+def _workers_of(cfg: Mapping[str, object]) -> int:
+    """D47：并发路数 = `config["concurrency"]`，下限 1。
+
+    `config.load()` 已把该键补齐并把 `<= 0` 夹成 1；这里再兜一次是为了让直接构造
+    `cfg` 的调用方（自测 / 冒烟脚本）也安全 —— 一条 `max(1, ...)` 比一次
+    `ThreadPoolExecutor(max_workers=0)` 的 `ValueError` 便宜得多。
+    """
+    value = cfg.get("concurrency", config.DEFAULT_CONCURRENCY)
+    try:
+        workers = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        workers = config.DEFAULT_CONCURRENCY
+    return max(1, workers)
 
 
 def _is_number(value: object) -> bool:
@@ -1410,6 +1526,7 @@ def _reemit(
     messages: List[str],
     cfg: Optional[Mapping[str, object]] = None,
     rows: Sequence[Tuple[str, str]] = (),
+    scope: Optional[Sequence[str]] = None,
 ) -> List[str]:
     """重出一次：成功则把 `placed` 里的译文换成重出结果，返回被替换的组 id。
 
@@ -1418,7 +1535,20 @@ def _reemit(
 
     D36：重出回包同样可能缺组，`parse_content` 之后先过一次 `_repair_missing()`
     （`cfg` / `rows` 缺省为 `None` / 空 ⇒ 只做「不补发」的退路，不改变既有语义）。
+
+    **D47 `scope`**：本次重出**只关心**哪些组（`group_id` 列表），缺省 `None` = 全部
+    `placed`。必须传而不能靠「整批都算」：D47 把一批从 10 组放大到 300 组之后，
+    重出体里通常只有 1 个组（只有它硬超宽），而 `placed` 是**整批**的成功组 ——
+    拿 `placed` 去补发会把「重出体里本来就没问的几十个组」全判成「缺组」，当场再发
+    一个几十组的请求，既白花钱又会把这些组的译文用第二轮结果覆盖掉。
     """
+    allowed = None if scope is None else {str(group_id) for group_id in scope}
+    targets = [
+        record
+        for record in placed
+        if allowed is None or str(record["group"]["group_id"]) in allowed
+    ]
+
     try:
         content, _finish = _content_of(_send(sender, body, timeout, retries))
         if content is None:
@@ -1434,7 +1564,7 @@ def _reemit(
             parsed = dict(
                 _repair_missing(
                     sender,
-                    [record["group"] for record in placed],
+                    [record["group"] for record in targets],
                     parsed,
                     cfg,
                     rows,
@@ -1453,7 +1583,8 @@ def _reemit(
             by_id.setdefault(str(item["group_id"]), item.get("items"))
 
     replaced: List[str] = []
-    for record in placed:
+    # D47：只在 `targets`（本次重出真正问过的组）里替换 —— 理由见 docstring 的 `scope`。
+    for record in targets:
         group = record["group"]
         group_id = str(group["group_id"])
         if group_id not in by_id:
@@ -1568,7 +1699,29 @@ def _write_report(
     report.merge_section(report_path, "未完成组（供 --only）", failed_body)
 
 
-def _run_batch(
+def _new_outcome(index: int) -> dict:
+    """一批的「待落盘判定」空壳 —— `_fetch_batch()` 的唯一返回类型（D47）。
+
+    字段含义：
+    * `messages`：本批要追加进 `run()` 的提示（线程内先攒着，落盘时按批序合并）；
+    * `failures`：`[{"entries", "why", "row"}]`，按产生顺序落盘（整组失败）；
+    * `placements`：`[{"group", "texts"}]`，成功组与它的 `uid → 译文`；
+    * `re_emit`：本批是否触发过「硬超宽重出」（0/1，落盘时加到 `counts["re_emit"]`）；
+    * `skips`：`component_pages` 之类的跳过计数（**每批一份**，避免多线程抢写同一 dict）；
+    * `hard_uids`：重出后仍超宽的 uid 集合（落盘时用来决定要不要报那一行）。
+    """
+    return {
+        "index": index,
+        "messages": [],
+        "failures": [],
+        "placements": [],
+        "re_emit": 0,
+        "skips": {},
+        "hard_uids": set(),
+    }
+
+
+def _fetch_batch(
     *,
     sender: Callable[[dict, float], dict],
     body: Mapping[str, object],
@@ -1578,20 +1731,18 @@ def _run_batch(
     oversize: bool = False,
     timeout_oversize: float = OVERSIZE_TIMEOUT_DEFAULT,
     cfg: Mapping[str, object],
-    glossary_hash: str,
     rows: Sequence[Tuple[str, str]],
-    connection: "sqlite3.Connection",
     pending: Sequence[Mapping[str, object]],
-    messages: List[str],
-    counts: Dict[str, int],
-    reject_rows: List[dict],
-    failed_uids: set,
     index: int,
-    skips: Optional[Dict[str, int]] = None,
-) -> Tuple[List[dict], int]:
-    """处理一批：请求 → 解析 → 逐组校验 → 还原 → 宽度重出 → 回填。
+) -> dict:
+    """处理一批的**网络与解析**部分：请求 → 解析 → 逐组校验 → 还原 → 宽度重出。
 
-    返回 `(本批 rejects 汇总行, 成功回填的组数)`；失败只落状态，不抛出。
+    D47：本函数**只发请求、只算判定**，返回 `_new_outcome()` 结构 —— **不碰**
+    `payload`（`entries`）/`counts`/`connection`/共享 `messages`，因此可以被
+    `ThreadPoolExecutor` 并发调用；所有副作用由主线程 `_land_batch()` 按提交顺序落地。
+    SQLite 连接始终只有一个线程在用。
+
+    失败只落判定，不抛出（worker 抛出的异常由 `run()` 侧兜成该批失败）。
 
     **D26**：本批的**所有**发请求动作（主请求、以及宽度硬超宽的 `_reemit` 重出）
     一律用 `effective` —— 端点不流式返回，超时即「整批生成时长上限」，超限批
@@ -1599,21 +1750,23 @@ def _run_batch(
     会让重出必超时。
     """
     effective = timeout_oversize if oversize else timeout
+    outcome = _new_outcome(index)
+    messages: List[str] = outcome["messages"]
+    #: 本批的跳过计数（**每批一份**：共享一个 dict 会让 8 个线程互相踩）。
+    skips: Dict[str, int] = outcome["skips"]
 
-    def fail_group(group: Mapping[str, object], why: str, row: Optional[dict] = None) -> None:
-        """整组失败：只改 `status` / `why`，**不碰 `translation`**（7.4 末句）。
+    def fail(
+        group_entries: Sequence[Mapping[str, object]], why: str, row: Optional[dict] = None
+    ) -> None:
+        """整组失败：**只记判定**，`entries` 的 `status` / `why` 由 `_land_batch()` 改。
 
         D28：不再向 `report.md` 的累加器投递（那两段改成从 `entries.json` 全量状态
-        推导了），这里只维护 `failed_uids`（`counts["translate_failed"]` 要它）与
-        `reject_rows`（`rejects.json` 要它）。
+        推导了），这里只攒「要写进 `rejects.json` 的行」与「失败 uid」。
         """
-        _fail_entries(group["entries"], why)  # type: ignore[arg-type]
-        uids = [str(member.get("uid")) for member in group["entries"]]  # type: ignore[index]
-        failed_uids.update(uids)
-        if row is not None:
-            reject_rows.append(row)
+        outcome["failures"].append(
+            {"entries": list(group_entries), "why": str(why), "row": row}
+        )
 
-    batch_rows: List[dict] = []
 
     try:
         response = _send(sender, body, effective, retries)
@@ -1631,11 +1784,10 @@ def _run_batch(
                     RULE_RESP_TRUNCATED,
                     f"超限批请求失败（{exc}），整组不写",
                 )
-                fail_group(group, WHY_TRUNCATED, row)
-                batch_rows.append(row)
+                fail(group["entries"], WHY_TRUNCATED, row)
             else:
-                fail_group(group, WHY_API)
-        return batch_rows, 0
+                fail(group["entries"], WHY_API)
+        return outcome
 
     content, finish = _content_of(response)
     if finish == "length":
@@ -1646,9 +1798,8 @@ def _run_batch(
                 RULE_RESP_TRUNCATED,
                 "响应 finish_reason=length（触顶 max_tokens），整组不写",
             )
-            fail_group(group, WHY_TRUNCATED, row)
-            batch_rows.append(row)
-        return batch_rows, 0
+            fail(group["entries"], WHY_TRUNCATED, row)
+        return outcome
 
     if content is None or not str(content).strip():
         # §11：`content` 缺失**或为空**都按 `translate:api` 处理（不是 shape）。
@@ -1660,8 +1811,8 @@ def _run_batch(
             f"response_format（Q3 未生效时输出会整段落在 reasoning 字段里）"
         )
         for group in pending:
-            fail_group(group, WHY_API)
-        return batch_rows, 0
+            fail(group["entries"], WHY_API)
+        return outcome
 
     try:
         parsed = parse_content(content, use_response_format)
@@ -1669,9 +1820,8 @@ def _run_batch(
         messages.append(f"第 {index} 批响应不可解析（{exc}）：整批按 translate:shape 处理")
         for group in pending:
             row = mark_group_failure(group["entries"])  # type: ignore[arg-type]
-            fail_group(group, WHY_SHAPE, row)
-            batch_rows.append(row)
-        return batch_rows, 0
+            fail(group["entries"], WHY_SHAPE, row)
+        return outcome
 
     # D36：缺组补发（三重校验之前）。`effective` 与主请求同一读超时（D26）。
     parsed = _repair_missing(
@@ -1702,8 +1852,7 @@ def _run_batch(
         if group_id not in by_id:
             messages.append(f"组 {group_id} 未出现在响应里：整组 RESP_SHAPE")
             row = mark_group_failure(group["entries"])  # type: ignore[arg-type]
-            fail_group(group, WHY_SHAPE, row)
-            batch_rows.append(row)
+            fail(group["entries"], WHY_SHAPE, row)
             continue
         items = _items_of_group(by_id[group_id])
         try:
@@ -1711,13 +1860,12 @@ def _run_batch(
         except ResponseShapeError as exc:
             messages.append(f"组 {group_id} 三重校验不过（{exc}）：整组不写")
             row = mark_group_failure(group["entries"])  # type: ignore[arg-type]
-            fail_group(group, WHY_SHAPE, row)
-            batch_rows.append(row)
+            fail(group["entries"], WHY_SHAPE, row)
             continue
         passing.append((group, items))
 
     if not passing:
-        return batch_rows, 0
+        return outcome
 
     # 还原 + 形状自检（7.5 / E2）
     placed: List[dict] = []
@@ -1727,19 +1875,18 @@ def _run_batch(
             # §7.5：任一占位符还原不过 ⇒ **该批全部条目**不写，也不写 rejects 行（D22）
             messages.append(f"第 {index} 批占位符自检失败（{problem}）：本批全部条目不写")
             for pending_group in pending:
-                fail_group(pending_group, WHY_PLACEHOLDER)
-            return batch_rows, 0
+                fail(pending_group["entries"], WHY_PLACEHOLDER)
+            return outcome
         if why == WHY_SHAPE:
             # `len(translation) == len(parts) == 1` 不成立：只废该组，不牵连整批
             messages.append(f"组 {group['group_id']} 形状自检失败（{problem}）：整组不写")
             row = mark_group_failure(group["entries"])  # type: ignore[arg-type]
-            fail_group(group, WHY_SHAPE, row)
-            batch_rows.append(row)
+            fail(group["entries"], WHY_SHAPE, row)
             continue
         placed.append({"group": group, "texts": restored})
 
     if not placed:
-        return batch_rows, 0
+        return outcome
 
     # 宽度自检 + 硬超宽重出（同批次内最多一次）
     need_re_emit: List[dict] = []
@@ -1769,7 +1916,7 @@ def _run_batch(
     hard_uids = {str(problem["entry"]["uid"]) for problem in need_re_emit}
 
     if need_re_emit:
-        counts["re_emit"] += 1
+        outcome["re_emit"] = 1
         reemit_groups: List[dict] = []
         seen: set = set()
         for problem in need_re_emit:
@@ -1794,12 +1941,64 @@ def _run_batch(
             messages,
             cfg=cfg,
             rows=rows,
+            # D47：重出体里只有这几组，补发与替换都必须限制在它们之内（否则整批
+            # 几十个没被问过的组会被误判成「缺组」再发一轮，译文也被第二轮覆盖）。
+            scope=sorted(seen),
         )
         if replaced:
             messages.append(f"重出 {len(replaced)} 组并采用重出译文（每组最多重出一次）")
 
-    # 回填 + 整组写缓存
-    for record in placed:
+    # 回填与写缓存的副作用一律留给 `_land_batch()`（D47：worker 不许改 payload /
+    # connection）。这里只把「成功组 + 译文」攒进判定，附上重出后仍需报的 uid 集合。
+    outcome["placements"] = placed
+    outcome["hard_uids"] = hard_uids
+    return outcome
+
+
+def _land_batch(
+    outcome: Mapping[str, object],
+    *,
+    connection: "sqlite3.Connection",
+    counts: Dict[str, int],
+    messages: List[str],
+    reject_rows: List[dict],
+    failed_uids: set,
+    skips: Dict[str, int],
+    cfg: Mapping[str, object],
+    glossary_hash: str,
+    land_aliases: Optional[
+        Callable[[Mapping[str, object], Mapping[str, Optional[str]]], int]
+    ] = None,
+) -> int:
+    """把 `_fetch_batch()` 的判定落到 `payload` / `counts` / 缓存 / `rejects` 上（D47）。
+
+    **只在主线程按提交顺序调用**：`entries.json` 的字节与串行执行逐字节相同，
+    SQLite 连接也永远只有一个线程在写。返回本批成功回填的组数（熔断判据用）。
+
+    `land_aliases`（D48）：一组新译文落盘后，把同一缓存键的别名组就地抄一遍。回调由
+    `run()` 提供（它握着 `aliases` 表与 `counts`）；本函数只负责「在正确时机叫一次」，
+    保持自己与别名表解耦。
+    """
+    messages.extend(outcome["messages"])  # type: ignore[arg-type]
+    counts["re_emit"] += int(outcome["re_emit"])  # type: ignore[arg-type]
+
+    # ① 整组失败：改状态 + 记失败 uid + 汇总 rejects 行（顺序与串行时一致）
+    for item in outcome["failures"]:  # type: ignore[union-attr]
+        group_entries = list(item["entries"])
+        _fail_entries(group_entries, str(item["why"]))
+        failed_uids.update(str(member.get("uid")) for member in group_entries)
+        if item["row"] is not None:
+            reject_rows.append(item["row"])
+
+    # ② 每批一份的跳过计数并回全局
+    for key, value in (outcome["skips"] or {}).items():  # type: ignore[union-attr]
+        skips[key] = skips.get(key, 0) + int(value)
+
+    hard_uids = outcome["hard_uids"] or set()  # type: ignore[assignment]
+    placements = list(outcome["placements"] or [])  # type: ignore[arg-type]
+
+    # ③ 回填 + 整组写缓存
+    for record in placements:
         group = record["group"]
         texts = record["texts"]
         for entry in group["entries"]:
@@ -1822,7 +2021,11 @@ def _run_batch(
         key = str(group.get("cache_key") or "")
         if key:
             _cache_store(connection, key, str(group["group_id"]), texts, cfg, glossary_hash)
-    return batch_rows, len(placed)
+        # D48：同键别名组就地回填（不占请求、不占批次）。切片出的片没有别名表条目，
+        # 回调自己会早退；整组 primary 才有。
+        if land_aliases is not None and not group.get("split"):
+            land_aliases(group, texts)  # type: ignore[arg-type]
+    return len(placements)
 
 
 def run(
@@ -1892,6 +2095,9 @@ def run(
         "groups": len(groups),
         "requested_groups": 0,
         "cache_hit_groups": 0,
+        #: D48：同轮去重掉的组数（与 `cache_hit_groups` 分开计 —— 那不是 DB 命中，
+        #: 是「本轮 primary 已经翻过一遍、别名直接抄」）。
+        "deduped_groups": 0,
         "translated": 0,
         "translate_failed": 0,
         "batches": 0,
@@ -1910,9 +2116,10 @@ def run(
                 messages.append(f"--only 未命中任何 todo 条目（传入 {len(list(only))} 个 uid）")
         return {"ok": True, "out_dir": str(out_dir), "counts": counts, "messages": messages}
 
-    # ---- 切批 / 参数 / 缓存
-    batches = plan_batches(groups, int(cfg["batch_size"]), int(cfg["max_chars_per_batch"]))
-    counts["batches"] = len(batches)
+    # ---- 切批阈值（去重与切批都要用，先取出来）
+    batch_size = int(cfg["batch_size"])
+    max_chars = int(cfg["max_chars_per_batch"])
+
     frozen = glossary.load_frozen(glossary_path)
     rows = sorted(frozen.items())  # 固定顺序 ⇒ 同 glossary_hash 的 system content 逐字节一致
     model = str(cfg["model"])
@@ -1934,22 +2141,87 @@ def run(
     #: `run()` 末尾汇总成一行提示，避免「跳过了但没人知道」。
     skips: Dict[str, int] = {"component_pages": 0}
 
-    cached: Dict[str, Dict[str, Optional[str]]] = {}
+    # ---- D48 同轮去重：同一个组级缓存键只发一次
+    #
+    # 背景：`cache.sqlite` 只在**开局**查一次，本轮刚翻出来的组要到下一轮才进缓存 ⇒
+    # 同一段文字在**同一次运行里**被反复送（真图实测 5,675 组只对应 2,888 个键，
+    # 重复最狠的键出现 698 次 —— 77% 的字符是重复劳动）。
+    #
+    # 安全性论证：`entries.group_cache_key()` 已把 `parts` / `width` / `width_px` /
+    # `context` / `loc_type`（经每条 `cache_key`）+ `prompt_version` / `model` /
+    # `glossary_hash` 全部入键。**同键 ⇒ 送给模型的提示词逐字节相同 ⇒ 译文必然相同**，
+    # 这正是「下一次运行命中缓存」会给出的结果，我们只是把它提前到同轮生效。
+    # 所以这里不是「猜」，是把已有的缓存语义前移一步。
+    #
+    # 两个例外，都**不**参与去重（各自照常发请求，行为与 D47 一致）：
+    #   * 超限组（条数/字符越界）：它们要么被切片、要么单独成 oversize 批，键是**片级**
+    #     的（`_split_group` 之后每片 entries 不同），拿父组键当别名会把不同片的译文串起来；
+    #   * 切片后的片本身就不是「组」，没有别名可言。
+    # 真图上超大组只有 3 个（且互不相同），付出「可能多花 1~2 个 oversize 请求」换掉
+    # 整条「片级别名」逻辑，是划算的。
+    def _oversized_rows(group: Mapping[str, object]) -> bool:
+        rows = list(group["entries"])  # type: ignore[index]
+        chars = sum(len(str(row.get("original") or "")) for row in rows)
+        return len(rows) > batch_size or chars > max_chars
+
+    primaries: List[Mapping[str, object]] = []
+    aliases: Dict[str, List[Mapping[str, object]]] = {}
+    owners: Dict[str, Mapping[str, object]] = {}
     for group in groups:
-        key = _cache_key_of(group["entries"], prompt_version, model, digest)
+        if _oversized_rows(group):
+            primaries.append(group)  # 键在下面的逐组打标里算（不参与去重）
+            continue
+        key = _cache_key_of(group["entries"], prompt_version, model, digest)  # type: ignore[arg-type]
         group["cache_key"] = key
-        hit = _cache_lookup(connection, key, group["entries"])
-        if hit is not None:
-            cached[str(group["group_id"])] = hit
+        owner = owners.get(key)
+        if owner is None:
+            owners[key] = group
+            group["cached_texts"] = _cache_lookup(connection, key, group["entries"])  # type: ignore[arg-type]
+            primaries.append(group)
+            continue
+        # 别名：不查库、不进批、不发请求，等 primary 落盘后按槽位顺序抄过来。
+        group["cached_texts"] = None
+        aliases.setdefault(key, []).append(group)
+
+    counts["deduped_groups"] = sum(len(items) for items in aliases.values())
+    if counts["deduped_groups"]:
+        saved = sum(
+            len(str(row.get("original") or ""))
+            for items in aliases.values()
+            for group in items
+            for row in group["entries"]
+        )
+        messages.append(
+            f"同轮去重：{counts['deduped_groups']} 组 / {saved} 字符与 "
+            f"{len(aliases)} 个缓存键重复，复用首批译文、不发请求"
+        )
+
+    # ---- 切批：**只拿 primary 组**（别名组一个都不进批，也就不占请求）
+    batches = plan_batches(primaries, batch_size, max_chars)
+    counts["batches"] = len(batches)
+
+    # D47：缓存打标**在切批之后**补做 —— 被切开的片各有自己的 `entries`，缓存键必须按片
+    # 算（拿父组的键会让几片互相覆盖）。已经打过标的组（primary）不重算：它们的键必须是
+    # **整组**键，别名表就是按整组键挂的。
+    for batch in batches:
+        for group in batch["groups"]:
+            if "cache_key" in group:
+                continue
+            key = _cache_key_of(group["entries"], prompt_version, model, digest)  # type: ignore[arg-type]
+            group["cache_key"] = key
+            group["cached_texts"] = _cache_lookup(connection, key, group["entries"])  # type: ignore[arg-type]
 
     def _save() -> None:
         entries.save(entries_path, payload)
 
+    def _is_cached(group: Mapping[str, object]) -> bool:
+        return group.get("cached_texts") is not None
+
     def _land_cached(group: Mapping[str, object]) -> None:
         """组级缓存命中：整组按 `uid` 回填，仍要过宽度自检（4.7）。"""
-        texts = cached[str(group["group_id"])]
+        texts = group["cached_texts"]  # type: ignore[assignment]
         for member in group["entries"]:  # type: ignore[index]
-            text = texts.get(str(member.get("uid")))
+            text = texts.get(str(member.get("uid")))  # type: ignore[union-attr]
             _land_entry(member, text)  # type: ignore[arg-type]
             counts["translated"] += 1
             if text is None:
@@ -1965,10 +2237,61 @@ def run(
                     f"{issue['measured']}{issue['unit']} > {issue['limit']}{issue['unit']}，交由 validate 终判"
                 )
 
+    def _land_aliases(primary: Mapping[str, object], texts: Mapping[str, Optional[str]]) -> int:
+        """D48 / D49：把 primary 的逐**位置**译文抄给同键别名组，返回回填的条目数。
+
+        **必须按位置 zip，不能按 `slot` 值查表**（D49 真图崩溃的根因）：
+
+        * `entries.cache_key()` **不含 slot 值**（只含 `parts` / `width` / `width_px` /
+          `context` / `loc_type` / 版本），`group_cache_key()` 只是「按 slot 升序把每条
+          `cache_key` 串起来哈希」；
+        * 所以「同键」只保证**内容序列相同**，**不保证 slot 数值相同**。真图里
+          `emit()` 指纹合并出的 `text` 组 slot 是不连续的（0、2、3、4…1966），两个不同
+          容器里的同内容组各有一套编号 —— 拿 slot 值当字典键查表必然落空，落空就传
+          `None`，`_land_entry` 写 `[null]`，而 `[null]` **只有 face 组合法**（4.3 #2），
+          非 face 组会让 `entries.save()` 的 schema 自检抛错、整轮 translate 崩掉。
+
+        正确做法：两边都按 slot 升序排序（与 `group_cache_key` 的排序同口径）后
+        **按位置 zip**，槽位数值根本不参与。
+
+        条数不同（键不该相同，只可能是键被谁改坏了）⇒ **整组跳过、保持 todo**，一个字
+        都不写：写半截或写 `[null]` 都会把 `entries.json` 弄成非法状态，那比「这轮没翻
+        完」严重得多。跳过只记一行 message，下一轮这些组自然成为 primary 各自重试。
+
+        宽度自检**不重复做**：`width` / `width_px` 都在缓存键里，别名与 primary 的判定
+        逐字节相同，再报一遍只会让「698 个别名」刷出 698 条一样的告警。
+        """
+        key = str(primary.get("cache_key") or "")
+        if not key:
+            return 0
+        group_list = aliases.get(key)
+        if not group_list:
+            return 0
+        primary_sorted = sorted(
+            primary["entries"], key=lambda member: int(member.get("slot") or 0)  # type: ignore[index,union-attr]
+        )
+        landed = 0
+        for alias in group_list:
+            alias_sorted = sorted(
+                alias["entries"], key=lambda member: int(member.get("slot") or 0)  # type: ignore[index,union-attr]
+            )
+            if len(alias_sorted) != len(primary_sorted):
+                first_uid = ""
+                if alias_sorted:
+                    first_uid = str(alias_sorted[0].get("uid"))
+                messages.append(
+                    f"同键别名组条目数不一致（{len(alias_sorted)} vs {len(primary_sorted)}），"
+                    f"整组跳过、保持 todo：uid={first_uid}"
+                )
+                continue
+            for member, donor in zip(alias_sorted, primary_sorted):
+                _land_entry(member, texts.get(str(donor.get("uid"))))  # type: ignore[arg-type]
+                counts["translated"] += 1
+                landed += 1
+        return landed
+
     # ---- 7.4 冒烟试译：常规批前置、独立请求、不回填 / 不改状态 / 不计入 translated
-    pending_any = any(
-        str(group["group_id"]) not in cached for batch in batches for group in batch["groups"]
-    )
+    pending_any = any(not _is_cached(group) for batch in batches for group in batch["groups"])
     if pending_any:
         # 只拿**未命中缓存**的常规批做冒烟（命中缓存的组没有请求可冒烟）
         smoke_batch = next(
@@ -1976,7 +2299,7 @@ def run(
                 batch
                 for batch in batches
                 if not batch["oversize"]
-                and any(str(group["group_id"]) not in cached for group in batch["groups"])
+                and any(not _is_cached(group) for group in batch["groups"])
             ),
             None,
         )
@@ -1985,9 +2308,7 @@ def run(
             sample = _smoke_sample(
                 {
                     "groups": [
-                        group
-                        for group in smoke_batch["groups"]
-                        if str(group["group_id"]) not in cached
+                        group for group in smoke_batch["groups"] if not _is_cached(group)
                     ],
                     "oversize": False,
                 }
@@ -2033,60 +2354,121 @@ def run(
     circuit = False
     circuit_at = 0
     zero_streak = 0
-    for index, batch in enumerate(batches, start=1):
-        success = 0
+    # D47：并发度从 `config["concurrency"]` 来（`<= 0` 已由 config 夹成 1）。
+    workers = _workers_of(cfg)
+    messages.append(f"并发发送：{workers} 路，{len(batches)} 批")
 
-        # ① 缓存命中先整组回填
-        pending: List[Mapping[str, object]] = []
-        for group in batch["groups"]:
-            if str(group["group_id"]) in cached:
-                _land_cached(group)
-                counts["cache_hit_groups"] += 1
-                success += 1
+    #: `index → 该批待发的组`，供 worker 异常兜底时把「这一批没落盘」变成明确的失败。
+    plan_batches_index: Dict[int, List[Mapping[str, object]]] = {}
+
+    def _prepare(index: int, batch: Mapping[str, object]) -> Tuple[int, dict, list]:
+        """提交前的**纯读**步骤：分出缓存命中 / 待发。"""
+        pending: List[Mapping[str, object]] = [
+            group for group in batch["groups"] if not _is_cached(group)  # type: ignore[union-attr]
+        ]
+        return index, dict(batch), pending
+
+    def _submit(pool: "concurrent.futures.ThreadPoolExecutor", index: int, batch: Mapping[str, object]):
+        """把一批挂到线程池；缓存命中的组不产生请求（落盘时才回填）。"""
+        index, frozen_batch, pending = _prepare(index, batch)
+        plan_batches_index[index] = pending
+        if not pending:
+            # 整批都命中缓存：不需要占线程，给一个已完成的 future 保持流水线同构。
+            done: "concurrent.futures.Future" = concurrent.futures.Future()
+            done.set_result(_new_outcome(index))
+            return index, frozen_batch, pending, done
+        counts["requested_groups"] += len(pending)
+        counts["chars_sent"] += _chars_of(pending)
+        body = build_body({"groups": pending, "oversize": bool(frozen_batch["oversize"])}, cfg, rows)
+        future = pool.submit(
+            _fetch_batch,
+            sender=sender,
+            body=body,
+            timeout=timeout,
+            retries=retries,
+            use_response_format=use_response_format,
+            oversize=bool(frozen_batch["oversize"]),
+            timeout_oversize=oversize_timeout,
+            cfg=cfg,
+            rows=rows,
+            pending=pending,
+            index=index,
+        )
+        return index, frozen_batch, pending, future
+
+    def _outcome_of(future, index: int) -> dict:
+        """取一个 worker 的结果；**任何异常都兜成该批失败**，不许掀翻整轮、不许静默丢批。"""
+        try:
+            return future.result()
+        except BaseException as exc:  # noqa: BLE001 - worker 异常必须只影响本批
+            outcome = _new_outcome(index)
+            outcome["messages"].append(f"第 {index} 批 worker 异常：{exc!r}")
+            for group in plan_batches_index.get(index, []):
+                outcome["failures"].append(
+                    {"entries": list(group["entries"]), "why": WHY_API, "row": None}
+                )
+            return outcome
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        inflight: "collections.deque" = collections.deque()
+        upcoming = iter(enumerate(batches, start=1))
+
+        def pump() -> bool:
+            """塞下一个批；没有更多批时返回 False。"""
+            item = next(upcoming, None)
+            if item is None:
+                return False
+            index, batch = item
+            prepared = _submit(pool, index, batch)
+            plan_batches_index[index] = prepared[2]
+            inflight.append(prepared)
+            return True
+
+        while len(inflight) < workers and pump():
+            pass
+        while inflight:
+            index, batch, pending, future = inflight.popleft()
+            outcome = _outcome_of(future, index)
+            success = 0
+
+            # ① 缓存命中先整组回填（仍在主线程、按批序）
+            for group in batch["groups"]:
+                if _is_cached(group):
+                    _land_cached(group)
+                    counts["cache_hit_groups"] += 1
+                    # D48：DB 命中的 primary 也要把译文抄给同键别名组
+                    _land_aliases(group, group["cached_texts"])  # type: ignore[arg-type]
+                    success += 1
+
+            # ② 网络判定落盘（**按提交顺序**，与串行执行逐字节相同）
+            if pending:
+                success += _land_batch(
+                    outcome,
+                    connection=connection,
+                    counts=counts,
+                    messages=messages,
+                    reject_rows=rejects,
+                    failed_uids=failed_uids,
+                    skips=skips,
+                    cfg=cfg,
+                    glossary_hash=digest,
+                    land_aliases=_land_aliases,
+                )
+
+            _save()
+            if success:
+                zero_streak = 0
             else:
-                pending.append(group)
-
-        if pending:
-            counts["requested_groups"] += len(pending)
-            counts["chars_sent"] += _chars_of(pending)
-            # 本批的 rejects 汇总行由 `_run_batch` 直接追加进 `rejects`（P1：熔断也不回删）。
-            _batch_rows, landed = _run_batch(
-                sender=sender,
-                body=build_body(
-                    {"groups": pending, "oversize": bool(batch["oversize"])}, cfg, rows
-                ),
-                timeout=timeout,
-                retries=retries,
-                use_response_format=use_response_format,
-                oversize=bool(batch["oversize"]),
-                timeout_oversize=oversize_timeout,
-                cfg=cfg,
-                glossary_hash=digest,
-                rows=rows,
-                connection=connection,
-                pending=pending,
-                messages=messages,
-                counts=counts,
-                reject_rows=rejects,
-                failed_uids=failed_uids,
-                index=index,
-                skips=skips,
-            )
-            success += landed
-
-        _save()
-        if success:
-            zero_streak = 0
-            continue
-        zero_streak += 1
-        if zero_streak >= CIRCUIT_LIMIT:
-            # P1：熔断只做三件事 —— 置标记、记批次、跳出。
-            # **不改判任何组、不删任何已写的 rejects 汇总行**：零成功批里的组各自保留
-            # 它自己那条具体 `why`（shape / truncated / api / placeholder），比笼统的
-            # `translate:circuit` 更可行动；已落盘的 RESP_TRUNCATED / RESP_SHAPE 行一条不少。
-            circuit = True
-            circuit_at = index
-            break
+                zero_streak += 1
+                if zero_streak >= CIRCUIT_LIMIT:
+                    # P1：熔断只做三件事 —— 置标记、记批次、跳出。
+                    # **不改判任何组、不删任何已写的 rejects 汇总行**：零成功批里的组各自保留
+                    # 它自己那条具体 `why`（shape / truncated / api / placeholder），比笼统的
+                    # `translate:circuit` 更可行动；已落盘的 RESP_TRUNCATED / RESP_SHAPE 行一条不少。
+                    circuit = True
+                    circuit_at = index
+                    break
+            pump()
 
     circuit_line: Optional[str] = None
     if circuit:
@@ -2699,6 +3081,42 @@ def case_b1_low_conf_not_dispatched() -> None:
     explicit = _row("c" * 16, "n" * 16, 0, "explicit high line")
     explicit["conf"] = "high"
     assert len(_select_groups({"entries": [explicit]}, None)) == 1, "显式 high 必须派发"
+
+
+@_case
+def case_d47_max_tokens_follows_config() -> None:
+    """`build_body()` 发出的 `max_tokens` 必须**等于配置值**（两档各一条）。
+
+    存在的理由：`max_tokens` 是唯一「改了配置却不生效也看不出来」的字段 —— 它不发出去
+    时模型按端点默认上限生成，跑得通、结果也像样，只是会在长批上悄悄 `length` 截断。
+    `batch_size` / `timeout` 写错会立刻报错或超时，这个不会。所以钉死：
+    常规批取 `max_tokens_batch`、oversize 批取 `max_tokens_oversize`，且**与
+    `config.default.json` 的出厂值一致**（防止「只改配置文件、没接进请求体」）。
+    """
+    default = config._default_config_data()  # noqa: SLF001 - 自测需要出厂值本体
+    base = {
+        "model": "m",
+        "enable_thinking": False,
+        "temperature": 0.2,
+        "max_tokens_batch": default["max_tokens_batch"],
+        "max_tokens_oversize": default["max_tokens_oversize"],
+        "response_format": None,
+    }
+    group = _select_groups({"entries": [_row("a" * 16, "g" * 16, 0, "One line")]}, None)[0]
+    normal = build_body({"groups": [group], "oversize": False}, base, [])
+    over = build_body({"groups": [group], "oversize": True}, base, [])
+    assert normal["max_tokens"] == default["max_tokens_batch"], (
+        f"常规批 max_tokens 必须等于 max_tokens_batch="
+        f"{default['max_tokens_batch']}，实际 {normal.get('max_tokens')!r}"
+    )
+    assert over["max_tokens"] == default["max_tokens_oversize"], (
+        f"超限批 max_tokens 必须等于 max_tokens_oversize="
+        f"{default['max_tokens_oversize']}，实际 {over.get('max_tokens')!r}"
+    )
+    # 配置改了必须跟着改（不是把常量写死进 body）
+    bumped = dict(base, max_tokens_batch=111, max_tokens_oversize=222)
+    assert build_body({"groups": [group], "oversize": False}, bumped, [])["max_tokens"] == 111
+    assert build_body({"groups": [group], "oversize": True}, bumped, [])["max_tokens"] == 222
 
 
 def selftest() -> None:

@@ -51,6 +51,10 @@ COMPRESSION_CUSTOM = 127
 #: 可读可改写的压缩类型；`4` / `127` 只原样保留（8.2 读侧 MUST）。
 SUPPORTED_COMPRESSION = (COMPRESSION_GZIP, COMPRESSION_ZLIB, COMPRESSION_NONE)
 
+#: 长度字段不可信时可以「整段重试」的类型：这两种都自带校验和，重试不会误收脏数据。
+#: 类型 3（无压缩）没有校验，不做重试，避免把补零读进正文。
+_SALVAGEABLE = (COMPRESSION_GZIP, COMPRESSION_ZLIB)
+
 CHUNKS_PER_AXIS = 32
 
 
@@ -140,8 +144,40 @@ def _decompress(compression: int, payload: bytes) -> bytes | None:
     return None
 
 
+def _salvage(
+    compression: int, payload: bytes
+) -> Tuple[bytes, bytes] | None:
+    """长度字段不可信时的兜底：把整段候选都喂进去，成功则返回 `(解压结果, 精确载荷)`。
+
+    只在「按声明的长度解压失败」时才走这里（真图 Timeless 有 422 个 chunk 的 4 字节
+    长度字段比实际 zlib 流短：声明 507 字节、实际流 4231 字节，`zlib.decompress`
+    报 `Error -5 incomplete or truncated stream`，正文其实完好）。
+    zlib / gzip 自带 Adler-32 / CRC 校验，喂进来的尾巴是邻块数据或补零都只会解出
+    原来的正文（`unused_data` 会告诉我们流在哪里结束），所以这条兜底不会读进脏数据。
+    """
+    try:
+        if compression == COMPRESSION_GZIP:
+            stream = zlib.decompressobj(zlib.MAX_WBITS | 16)
+        elif compression == COMPRESSION_ZLIB:
+            stream = zlib.decompressobj(zlib.MAX_WBITS)
+        else:  # pragma: no cover - 调用方已按 `_SALVAGEABLE` 过滤
+            return None
+        out = stream.decompress(payload)
+        out += stream.flush()
+        if not stream.eof:
+            return None
+        used = len(payload) - len(stream.unused_data)
+        return out, payload[:used]
+    except zlib.error:
+        return None
+
+
 def read(path: str | pathlib.Path) -> Region:
-    """读取 `.mca`；截断头、`.mcc` 外部块与坏载荷均不抛异常。"""
+    """读取 `.mca`；截断头、`.mcc` 外部块与坏载荷均不抛异常。
+
+    长度字段（每块开头 4 字节）**不可信时按扇区上限纠回**：声明短了会用本块被分配的
+    整段重试解压，声明长了会截到本块末尾 —— 两种情况都不许读到邻块的字节。
+    """
     region = Region()
     region.path = pathlib.Path(path)
     data = region.path.read_bytes()
@@ -170,8 +206,23 @@ def read(path: str | pathlib.Path) -> Region:
             continue
         length = int.from_bytes(data[start:start + 4], "big")
         compression = data[start + 4]
-        payload_len = max(0, length - 1)
-        payload = data[start + 5:start + 5 + payload_len]
+        # 本块被分配的载荷上限（扣掉 4 字节长度 + 1 字节类型）：长度字段越界时
+        # 不得越过它去读邻块的字节。
+        allowance = min(sector_count * SECTOR_BYTES - 5, len(data) - start - 5)
+        declared_raw = length - 1
+        declared = max(0, min(declared_raw, allowance))
+        payload = data[start + 5:start + 5 + declared]
+        nbt_bytes = _decompress(compression, payload)
+        # 长度字段与「本块被分配的字节数」对不上就说明它不可信（真图 Timeless
+        # `r.1.-2.mca` / `r.0.-2.mca` 共 422 个 chunk 声明得比实际 zlib 流短）：
+        # 声明短了 ⇒ 上面必然解压失败，用整段重试；声明长了 ⇒ 载荷里混进了补零，
+        # 用 `unused_data` 修回精确长度。声明正好时一步都不多做。
+        if compression in _SALVAGEABLE and allowance > 0 and (
+            nbt_bytes is None or declared_raw > allowance
+        ):
+            salvaged = _salvage(compression, data[start + 5:start + 5 + allowance])
+            if salvaged is not None:
+                nbt_bytes, payload = salvaged
         chunk_x = index % CHUNKS_PER_AXIS
         chunk_z = index // CHUNKS_PER_AXIS
         region.chunks[index] = Chunk(
@@ -180,7 +231,7 @@ def read(path: str | pathlib.Path) -> Region:
             z=chunk_z,
             compression=compression,
             raw_payload=payload,
-            nbt_bytes=_decompress(compression, payload),
+            nbt_bytes=nbt_bytes,
             offset=sector_offset,
             sectors=sector_count,
         )
@@ -430,6 +481,67 @@ def case_truncated_header_tolerated() -> None:
         cut = read(truncated)
         assert cut.chunks == {}, "截断数据区不得崩溃"
         assert 0 in cut.broken, "定位不到的 chunk 应登记到 broken"
+
+
+@_case
+def case_short_length_field_salvaged() -> None:
+    """长度字段比实际 zlib 流短：按扇区上限兜底读回，且载荷修到精确长度。
+
+    真图 Timeless（26.1.2）`r.1.-2.mca` 271 个、`r.0.-2.mca` 151 个 chunk 就是这样：
+    声明 507 字节、实际流 4231 字节，`zlib.decompress` 报 `Error -5`，正文却完好。
+    改动前这 422 个 chunk 全部掉进 `scan_failures`、正文年久失收。
+    """
+    nbt_bytes = _chunk_nbt(0, 0, "Salvage me " * 20)
+    stamps = _timestamp_table()
+    raw = bytearray(_assemble_region([(0, nbt_bytes, COMPRESSION_ZLIB)], stamps))
+    start = 2 * SECTOR_BYTES
+    real = int.from_bytes(raw[start:start + 4], "big")
+    assert real > 60, f"夹具太短，压缩后只有 {real} 字节"
+    raw[start:start + 4] = (real - 40).to_bytes(4, "big")  # 声明少 40 字节，正文完好
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = _write_temp(tmpdir, "short.mca", bytes(raw))
+        region = read(path)
+        chunk = region.chunks[0]
+        assert chunk.nbt_bytes is not None, "长度字段短了也必须解出来（不能只记 scan_failure）"
+        assert chunk.nbt_bytes == nbt_bytes, "解出来的正文必须与原始 NBT 一致"
+        assert chunk.raw_payload == zlib.compress(nbt_bytes, ZLIB_LEVEL), (
+            "载荷必须精确等于原 zlib 流（不含补零），否则重建会把垃圾写回去"
+        )
+
+        # 写侧连带修复：重建后长度字段应是真实值，正文仍可解
+        out = rebuild(region, {})
+        again = read(_write_temp(tmpdir, "rebuilt.mca", out))
+        assert again.chunks[0].nbt_bytes == nbt_bytes, "重建后仍要解出同一份正文"
+        fixed = int.from_bytes(out[2 * SECTOR_BYTES:2 * SECTOR_BYTES + 4], "big")
+        assert fixed == real, f"重建必须把长度字段写回真实值 {real}，实际 {fixed}"
+
+
+@_case
+def case_declared_length_beyond_allocation_capped() -> None:
+    """长度字段比本块扇区还大：载荷必须截到本块末尾，不许吃进邻块字节。"""
+    stamps = _timestamp_table()
+    first_nbt = _chunk_nbt(0, 0, "First")
+    raw = bytearray(
+        _assemble_region(
+            [
+                (0, first_nbt, COMPRESSION_ZLIB),
+                (1, _chunk_nbt(1, 0, "Second"), COMPRESSION_ZLIB),
+            ],
+            stamps,
+        )
+    )
+    first_start = 2 * SECTOR_BYTES
+    raw[first_start:first_start + 4] = (99999).to_bytes(4, "big")  # 声明远超 1 扇区
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        region = read(_write_temp(tmpdir, "over.mca", bytes(raw)))
+        first = region.chunks[0]
+        assert first.raw_payload == zlib.compress(first_nbt, ZLIB_LEVEL), (
+            "声明长度越界时要用 `unused_data` 把载荷修回精确长度（既不吃邻块、也不留补零）"
+        )
+        assert first.nbt_bytes == first_nbt, "正文仍要解出来"
+        assert region.chunks[1].nbt_bytes is not None, "邻块必须仍可读（指针没跑偏）"
 
 
 def selftest() -> None:

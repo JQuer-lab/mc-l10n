@@ -188,22 +188,42 @@ def parent_path(path: str | None) -> str:
     return strip_indices(_TRAILING_INDEX.sub("", str(path)))
 
 
-#: `loc.carrier` 为它时，稳定键必须保住「容器内第几格」（D39）。
-_BOOK_CARRIER = "book"
+def stem_path(field_path: str | None) -> str:
+    """稳定键的**路径词干**：只去掉**末尾**的 `[n]`，其余下标原样保留。
 
+    ## 为什么不能剥掉全部下标（`strip_indices()`）
 
-def _book_container_path(field_path: str | None) -> str:
-    """`book` 载体：**只**去末尾页下标，保留其余下标（D39）。
+    `uid = sha256([source_file, stable_key, slot])`。而「同一个容器里有两个及以上结构相同
+    的对象」在真存档里极其常见：箱子 `Items[0]` / `Items[1]`、实体列表 `Entities[0]` /
+    `Entities[1]`、复合组件的 `extra[0]` / `extra[1]`。把下标全剥掉之后这些路径逐字相同，
+    `slot` 又往往都是 0 ⇒ `uid` 撞车 ⇒ `validate_schema` 抛 `uid 重复` ⇒ **整盘 `scan`
+    中止、一个条目都产不出**。
 
-    同一个容器可以放多本书（`Items[0]` / `Items[1]` / `Offers.Recipes[0].sell` /
-    `equipment.mainhand`），`parent_path()` 会把所有下标全剥掉 ⇒ 两本书的第 0 页
-    落到同一个稳定键、`slot` 又都是 0 ⇒ uid 撞车（真图 `r.1.0.mca` 的
-    `block_entities[9].Items[0]` 与 `Items[1]` 就是这一对）。这里只去掉**末尾**的
-    页下标 `pages[N]`，容器下标原样保留。
+    真图 Timeless（26.1.2 / DataVersion 4790）实测：`region/r.0.-2.mca` 一个文件
+    558 处重复 / 159 个重复 uid，最严重的一条 uid 出现 25 次；
+    `entities/r.1.-2.mca` 的 `Entities[0].CustomName.extra[0].text` 与
+    `Entities[1].CustomName.extra[0].text` 也撞在一起。
+
+    ## 为什么只去末尾下标
+
+    末尾那个下标是被我们**改写**的可变位置（成书 `pages[N]` 是页序号，翻页/插溢出页都会
+    变），它进键会让「页数一变 uid 就变」。去掉它，保住的是「容器内第几格」这一层身份 ——
+    恰好就是同一容器多对象之间唯一不同的那一层。
+
+    ## 代价（已写进 `SKILL.md` 的「已知限制」）
+
+    物品在容器内换格会换 `uid`，已译内容需重放。「挪格后复用译文」与「同容器多对象必须
+    可区分」在数学上不可兼得；取后者，因为前者只是省钱，后者不满足就根本跑不出条目。
     """
     if not field_path:
         return ""
     return _TRAILING_INDEX.sub("", str(field_path))
+
+
+#: D39 时代的名字：`book` 载体当初是唯一需要「保住容器下标」的载体（`Items[0]` / `Items[1]`
+#: 里两本书的第 0 页）。现在这条规则推广到了**全部** `nbt_path` / `json_string`（见
+#: `stem_path()`），旧名字保留为别名，调用点与注释不必跟着改名。
+_book_container_path = stem_path
 
 
 def side_of(field_path: str | None) -> str | None:
@@ -341,7 +361,7 @@ def stable_key(
     pattern_key: str | None = None,
     hit_no: int | None = None,
 ) -> List[object]:
-    """4.7 五档稳定键（不含可变 `[n]` 下标）。
+    """4.7 五档稳定键。
 
     `line_key` / `cmd_component` / `cmd_snbt` 与 `loc = null` 三档取「行身份」，
     必须由 `detect` 现算的 `pattern_key`（行骨架哈希）与 `hit_no`（该骨架第几次
@@ -349,11 +369,16 @@ def stable_key(
     （4.7「行身份」/ D17）。这两个值本身按 4.2 不持久化 —— 持久化的是算好的
     `stable_key` 序列化串（见 `stable_key_str` / `record`）。
 
+    路径词干（`nbt_path` / `json_string`）取 `stem_path()`：**只去末尾** `[n]`，保留
+    容器下标。它不是「不变」的（物品挪格会变），但这是必须的取舍 —— 剥光下标会让
+    「同容器多对象」的路径失去区分度 ⇒ `uid` 撞车 ⇒ 整盘 `scan` 中止。详见
+    `stem_path()`。
+
     **D31**：`nbt_path` / `json_string` 且 `block_pos = null` 的分档为
-    `[source_file, chunk, 剥掉 [n] 的 field_path, slot]`。`chunk` 是区块坐标（不是
-    可变下标，与 `block_pos` 分档同源），用于分开**同一 `.mca` 内不同 chunk**、
-    但剥完下标后路径与 `slot` 都相同的实体条目（真图 `Entities[0].CustomName` 在
-    多个 chunk 各出现一次）。非 `.mca` 载体 `chunk = null`，仍是确定值。
+    `[source_file, chunk, 路径词干, slot]`。`chunk` 是区块坐标（不是可变下标，与
+    `block_pos` 分档同源），用于分开**同一 `.mca` 内不同 chunk**、但路径词干与 `slot`
+    都相同的实体条目（真图 `Entities[0].CustomName` 在多个 chunk 各出现一次）。
+    非 `.mca` 载体 `chunk = null`，仍是确定值。
     `uid` 公式不变（4.2 / I8）：仍只有 `sha256([source_file, stable_key, slot])[:16]`
     一条，本函数只是让 `stable_key` 的分档输入多一个稳定字段。
     """
@@ -363,7 +388,6 @@ def stable_key(
         raise EntriesError("stable_key 需要整数 slot")
     loc = entry.get("loc")
     field_path = entry.get("field_path")
-    stripped = strip_indices(str(field_path)) if field_path else ""
 
     if loc is None:
         if pattern_key is None or hit_no is None:
@@ -380,25 +404,21 @@ def stable_key(
         raise EntriesError(f"未知 loc.type {loc_type!r}")
 
     if loc_type in ("nbt_path", "json_string"):
-        # D39：只有 `book` 载体需要保住「容器内第几格」；sign / text / name / list 等
-        # 一律走原逻辑（一个字符都不变，告示牌 2208 条 uid 必须逐条不变）。
-        is_book = loc.get("carrier") == _BOOK_CARRIER
+        # 路径词干一律走 `stem_path()`（只去末尾下标），**不再按 carrier 分流**：
+        # 全剥下标会让「同容器多对象」的 uid 撞车、整盘中止（真图 Timeless 实测
+        # 558 处重复），见 `stem_path()` 的注释。唯一的例外是告示牌面 —— 它的身份就是
+        # `front_text` / `back_text` **两面**，行号由 `slot` 承载，真图 2208 条告示牌的
+        # uid 必须逐条不变。
         block_pos = entry.get("block_pos")
         if block_pos is not None:
             chunk = entry.get("chunk")
             side = side_of(str(field_path) if field_path else None)
-            if side is not None:
-                stem = side
-            elif is_book:
-                stem = _book_container_path(field_path)  # type: ignore[arg-type]
-            else:
-                stem = parent_path(field_path)  # type: ignore[arg-type]
+            stem = side if side is not None else stem_path(field_path)  # type: ignore[arg-type]
             position = [stem, slot]
             return [_as_list(chunk), list(block_pos), *position]  # type: ignore[arg-type]
         # D31：区块坐标入键，分开同一 `.mca` 内不同 chunk 的同结构实体。
         # `chunk` 是稳定坐标，不是可变 `[n]` 下标；非 `.mca` 载体取 null。
-        path_part = _book_container_path(field_path) if is_book else stripped  # type: ignore[arg-type]
-        return [source_file, _as_list(entry.get("chunk")), path_part, slot]
+        return [source_file, _as_list(entry.get("chunk")), stem_path(field_path), slot]  # type: ignore[arg-type]
 
     if loc_type == "lang_key":
         return [source_file, field_path or ""]
@@ -1300,22 +1320,39 @@ def case_strip_indices() -> None:
 
 
 @_case
-def case_stable_key_has_no_variable_index() -> None:
+def case_d41_stable_key_strips_only_trailing_index() -> None:
+    """D41：稳定键的路径词干**只去末尾** `[n]`，容器下标必须保住。
+
+    **本轮口径变更（原用例名 `case_stable_key_has_no_variable_index`）**：原来断言
+    「路径里一个 `[n]` 都不许有」，这条在第二张真图上直接崩盘 —— 剥光下标后
+    「同容器多对象」的路径完全相同、`slot` 又都是 0 ⇒ `uid` 撞车 ⇒ `scan` 整盘中止。
+    现在保留的是**真正该守的那条**：会被我们改写的**末尾**下标不得进键。
+
+    逐条对照（旧断言值 → 新断言值）：
+
+    * 告示牌 `block_entities[5].front_text.messages[3]` → `front_text`：**不变**
+      （`side` 分支本来就不用路径）；
+    * `block_entities[0].custom_name` → 旧 `block_entities.custom_name`
+      ⇒ 新 `block_entities[0].custom_name`。
+    """
     entry = _sign_entry(3, "x")
     key = stable_key(entry)
     assert key == [[0, 0], [10, 64, 10], "front_text", 3], f"带 block_pos 的稳定键错误: {key}"
-    assert "[3]" not in canon(key).decode("utf-8"), "稳定键不得含 [n] 下标"
+    assert "[3]" not in canon(key).decode("utf-8"), "末尾槽下标不得进稳定键"
     name = _name_entry()
-    # D31：block_pos = null 的分档为 `[source_file, chunk, stripped, slot]`；
-    # 非 .mca 载体 chunk = null，仍是确定值（不是可变 [n] 下标）。
-    assert stable_key(name) == ["w/r.0.0.mca", None, "block_entities.custom_name", 0], (
+    # D31：block_pos = null 的分档为 `[source_file, chunk, 路径词干, slot]`；
+    # 非 .mca 载体 chunk = null，仍是确定值。
+    assert stable_key(name) == ["w/r.0.0.mca", None, "block_entities[0].custom_name", 0], (
         f"nbt_path 稳定键错误: {stable_key(name)}"
     )
     chunked = _name_entry()
     chunked["chunk"] = [3, 7]
-    assert stable_key(chunked) == ["w/r.0.0.mca", [3, 7], "block_entities.custom_name", 0], (
-        f"D31 带 chunk 的稳定键错误: {stable_key(chunked)}"
-    )
+    assert stable_key(chunked) == [
+        "w/r.0.0.mca",
+        [3, 7],
+        "block_entities[0].custom_name",
+        0,
+    ], f"D31 带 chunk 的稳定键错误: {stable_key(chunked)}"
     assert stable_key(chunked) != stable_key(name), "D31：不同 chunk 的稳定键必须不同"
     assert make_uid("w/r.0.0.mca", stable_key(chunked), 0) != make_uid(
         "w/r.0.0.mca", stable_key(name), 0
@@ -1647,19 +1684,39 @@ def case_d39_book_keeps_container_index() -> None:
 
 
 @_case
-def case_d39_non_book_uids_unchanged() -> None:
-    """D39 的另一半：非 `book` 载体的 uid 一个都不能变（逐条钉死改动前的值）。
+def case_d41_uid_matrix_after_stem_change() -> None:
+    """D41：路径词干改成「只去末尾下标」后，各类载体的 uid 变化面必须**逐条钉死**。
 
-    `carrier != "book"` 一律走原 `parent_path()` / `strip_indices()` 逻辑；真图 2208 条
-    告示牌、命令组件条目（D34 基线里已翻）uid 一变就会丢映射。
+    **原用例名 `case_d39_non_book_uids_unchanged`，原断言是「非 book 载体 uid 一个都不许
+    变」**。那条在第二张真图上不成立也无法成立：`CustomName` / `item_name` / `lore` 之类
+    的路径里带容器下标（`Items[0]`、`Entities[0]`、`extra[0]`），剥光就与兄弟撞车
+    ⇒ `scan` 整盘中止。于是本用例改成**矩阵**：哪些变、哪些不变，一个个钉住。
+
+    实测对照（旧值 → 新值）：
+
+    | 载体 / 路径形态 | 旧 uid | 新 uid | 结论 |
+    | --- | --- | --- | --- |
+    | `sign` `block_entities[5].front_text.messages[0]` | `240673e7c7b13b53` | 同 | **不变**（`side` 分支） |
+    | `sign` `…messages[1]` | `78559ac8b0e65889` | 同 | **不变** |
+    | `name` `block_entities[0].custom_name` | `3900ef97f893ef26` | `b988d5e76c08b336` | **变**（路径含 `[0]`） |
+    | `text` `block_entities[0].CustomName` | `f8bf9232dd62d183` | `e6f56a88642b3c9b` | **变**（同上） |
+    | `cmd_component`（行身份） | `c1483f73508716f9` | 同 | **不变**（行骨架 + hit_no） |
+
+    真图 2208 条告示牌与全部命令行条目因此**一条都不漂**；会漂的只有「路径里含容器下标」
+    的那批（箱子里的 `custom_name` / `lore` / `item_name`、实体的 `CustomName`、复合组件的
+    `extra[i]`）——这是「挪格复用译文」与「同容器多对象必须可区分」不可兼得时，选后者的
+    必然代价，已写进 `SKILL.md` 的「已知限制」。
     """
     sign_slot0 = _sign_entry(0, "Alpha")
     sign_slot1 = _sign_entry(1, "Beta")
     assert sign_slot0["uid"] == "240673e7c7b13b53", f"告示牌 slot0 uid 变了: {sign_slot0['uid']}"
     assert sign_slot1["uid"] == "78559ac8b0e65889", f"告示牌 slot1 uid 变了: {sign_slot1['uid']}"
 
+    # `name` / `text`：D41 起路径里的容器下标进键 ⇒ uid 必然变（旧值写在上面的表里）
     name_entry = _name_entry(0, "Magic Wand", 0)
-    assert name_entry["uid"] == "3900ef97f893ef26", f"name 载体 uid 变了: {name_entry['uid']}"
+    assert name_entry["uid"] == "b988d5e76c08b336", (
+        f"name 载体 uid 与 D41 口径不符: {name_entry['uid']}"
+    )
 
     text_entry = new_entry(
         uid="0" * 16,
@@ -1673,12 +1730,15 @@ def case_d39_non_book_uids_unchanged() -> None:
         original="Hello",
         status="todo",
     )
-    assert _uid_of(text_entry) == "f8bf9232dd62d183", (
-        f"text 载体 uid 变了（parent_path 仍须剥光下标）: {_uid_of(text_entry)}"
+    assert _uid_of(text_entry) == "e6f56a88642b3c9b", (
+        f"text 载体 uid 与 D41 口径不符: {_uid_of(text_entry)}"
     )
     text_key = stable_key(text_entry)
-    assert text_key[2] == "block_entities.CustomName", "text 载体的键仍是剥光下标的父路径"
+    assert text_key[2] == "block_entities[0].CustomName", (
+        f"text 载体的键必须保住容器下标: {text_key[2]}"
+    )
 
+    # 行身份类（`cmd_component`）不读 `field_path` ⇒ 一个都不许变
     cmd_entry = new_entry(
         uid="0" * 16,
         group_id="g",

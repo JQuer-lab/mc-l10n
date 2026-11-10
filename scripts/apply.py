@@ -27,6 +27,10 @@
   数据源，只能退化成「只有条数」。这两项由 `write` 每次重写（幂等）。
 * 一律**整文件重建 + `os.replace`**，不用 `r+b` 就地覆写；未参与写回的 chunk 由
   `region.rebuild` 原样保留其压缩字节。
+* **P0-1 前置比对**：动第一个字节之前，先拿 `scan` 落下的存档指纹比一次；存档在扫描后
+  被改写（典型：用户开过游戏）就**整轮拒绝**，`counts` 全零、`ok=False`、一个文件都不写。
+  写回成功后把指纹刷新到 `stage="written"`（否则下一次 `write` 会被自己刚才的写回拦住）。
+  与 `check` 第 0 道共用 `fingerprint.drift()` 与同一段文案（I8：一份判定，两个调用方）。
 * **不做备份**（10 M5 硬约束）。
 
 自测：`python scripts/apply.py`，全过打印 `PASS apply` 并以 0 退出。
@@ -52,6 +56,7 @@ import cmdkit
 import config
 import detect
 import entries
+import fingerprint
 import nbt
 import packs
 import region
@@ -1708,6 +1713,91 @@ def _load_stats(path: pathlib.Path) -> dict:
     return loaded if isinstance(loaded, dict) else {}
 
 
+def _refused_counts() -> dict:
+    """P0-1 整轮拒绝时的计数：**全零**，键集合与正常返回完全一致。
+
+    键集合一致是有意的：调用方（`cli` / 测试 / `report.md`）不必为「被拒绝」分叉一套
+    分支，读到 0 就是 0，真相在那段 message 里。
+    """
+    return {
+        "written": 0,
+        "accepted_noop": 0,
+        "ref_mismatch": 0,
+        "syntax_bad": 0,
+        "capacity_rejected": 0,
+        "protected_skipped": 0,
+        "file_failed": 0,
+        "files_replaced": 0,
+        "cleared_slots": 0,
+        "lang_created": 0,
+        "lang_kept_existing": 0,
+    }
+
+
+def _refuse_if_save_changed(
+    root: str, out_dir: pathlib.Path, dry_run: bool, messages: List[str]
+) -> dict | None:
+    """P0-1：**动第一个文件之前**比一次存档指纹；不一致就整轮拒绝（返回结果字典）。
+
+    这是 `check` 第 0 道的写回侧孪生：同一份 `fingerprint.drift()` 口径、同一段文案
+    （`fingerprint.describe()`），只是这次的意义更硬 —— 一边是「别往下走」，另一边是
+    「一个字节都不许写」。
+
+    为什么值得单独拦：`write` 内部对每条都有 `ref_current` 三重验收，存档被改写时它会
+    逐条报 `ref_mismatch`，**但那时前面的文件已经 `os.replace` 过了**（8.6 的单文件事务
+    只管一个文件）。真事故里 1,159 条 `ref 不符` 就是这么来的：一份掺了半截译文的存档，
+    谁也说不清哪几个文件是干净的。所以在第一个字节之前一次性拦住。
+
+    `dry_run=True` 只报告不落盘（3.6：一个字节不落），但结论同样给 `ok=False` ——
+    「会拒绝」和「已拒绝」是同一件事的两面，只是没有人真的被改动。
+
+    指纹**缺失**（老产物）⇒ 放行，但加一条 message：这道检测本该在却不在，用户有权知道。
+    """
+    state = fingerprint.drift(root, out_dir)
+    if state["status"] == fingerprint.STATUS_MISSING:
+        # 放行 —— 旧产物必须还能 write，但**必须说出来**：静默放行等于这道前置检测不存在。
+        messages.append(f"{fingerprint.missing_note()}。本次照常 write：旧产物不该被这条拦住")
+        return None
+    if state["status"] != fingerprint.STATUS_DRIFT:
+        return None
+    messages.extend(fingerprint.describe(state["report"]))
+    messages.append(
+        ("[dry-run] " if dry_run else "")
+        + "write 已拒绝，存档未被改动：扫描之后这份存档被改写过（大概率是开过游戏）。"
+        "请先关闭游戏，重跑 scan 后再 write —— 已译内容在 cache.sqlite 里，重扫后自动复用"
+    )
+    return {
+        "ok": False,
+        "out_dir": str(out_dir),
+        "counts": _refused_counts(),
+        "messages": messages,
+    }
+
+
+def _refresh_fingerprint(
+    root: str, out_dir: pathlib.Path, replaced_files: Sequence[str], messages: List[str]
+) -> None:
+    """写回成功后把指纹刷到 `stage="written"`（否则下一次 `write` 会被自己拦住）。
+
+    两个不刷新的分支，各有理由：
+
+    * `replaced_files` 为空（全部 `equal`，一个字节没改）⇒ 扫描时那份快照**仍然成立**，
+      刷新只会白白丢掉「之后又被改过」这条信息；
+    * 有文件失败（`halted`）⇒ 存档处在「一半新一半旧」的状态，此时刷新等于把这份混血
+      快照当成基线。保持 `scanned` 那份，下一次 `write` 一定被拦住并提示重跑 scan，
+      这正是我们要的行为。
+    """
+    try:
+        payload = fingerprint.write(out_dir, root, stage=fingerprint.STAGE_WRITTEN)
+    except fingerprint.FingerprintError as exc:
+        messages.append(f"存档指纹未能刷新：{exc}（下次 write 前请重跑 scan）")
+        return
+    messages.append(
+        f"存档指纹已刷新：{payload['count']} 个源文件（stage=written）—— "
+        "下次 write 不必重跑 scan"
+    )
+
+
 def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict:
     """执行 `write`；返回 `{"ok", "out_dir", "counts", "messages"}`。"""
     messages: List[str] = []
@@ -1728,6 +1818,12 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         source_map = {item.rel: item for item in sources.iter_sources(root)}
     except sources.SourcesError as exc:
         raise ApplyError(str(exc)) from exc
+
+    # P0-1：**先比指纹，再算任何计划**。放在最前面是刻意的 —— 拒绝时不该先吐五条
+    # 「低置信 / 保护集 / E4」之类的过程消息，那段话就是结论。
+    refused = _refuse_if_save_changed(root, out_dir, dry_run, messages)
+    if refused is not None:
+        return refused
 
     # B1-2：`conf == "low"` 不写回（保持 `accepted` 等人工确认），口径统一取
     # `entries.conf_of()`，与 `translate` 的派发口径同源（I8）。
@@ -1987,6 +2083,16 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
             manifest_path.write_text(
                 json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
+
+        # P0-1：全部替换成功 ⇒ 刷新指纹到「写回后」；部分失败 ⇒ 保持扫描时那份，
+        # 让下一次 write 被拦住而不是踩在半新半旧的存档上继续写。
+        if halted:
+            if replaced_files:
+                messages.append(
+                    "部分文件已替换，存档指纹保持扫描时的快照：请重跑 scan 后再 write"
+                )
+        elif replaced_files:
+            _refresh_fingerprint(root, out_dir, replaced_files, messages)
 
     if replaced_files:
         messages.append("已替换：" + " / ".join(replaced_files))
@@ -2334,6 +2440,11 @@ def case_write_ref_changed() -> None:
         nbt.set_str(node, "Data.LevelName", "Renamed")
         level_path.write_bytes(gzip.compress(nbt.dump(node), 9, mtime=0))
         digest_level = _digest(level_path)
+        # P0-1：改动发生在 scan 之后 ⇒ 真机上 `run()` 会在协议层整轮拒绝（那条由
+        # `case_p0_write_refuses_on_drift` 钉）。本用例要验的是**指纹放行之后**的逐条
+        # `ref_current` 判定 —— 也就是「size 与 mtime 恰好都没变」这种 stat 看不出来的
+        # 漏网改写（`touch -r` 之类）。第二道防线必须还在，所以这里把指纹对齐到当前磁盘。
+        fingerprint.write(out_dir, world)
 
         result = run(str(world), work=work)
         assert result["counts"]["ref_mismatch"] == 1, f"应 1 条 ref_mismatch: {result['counts']}"
@@ -2951,6 +3062,97 @@ def case_b1_low_conf_not_written() -> None:
         assert _value_in_chunk(region_path, 0, str(high["field_path"])) == "中文甲", (
             "高置信那一条必须已写中文"
         )
+
+
+@_case
+def case_p0_write_refuses_on_drift() -> None:
+    """P0-1：`scan` 之后存档被改写 ⇒ 整轮拒绝，**一个文件都不许写**。
+
+    真事故的写回侧：存档被游戏重写后逐条报 1,159 条 `ref_mismatch`，而那时前面的文件
+    已经 `os.replace` 过了 —— 留下一个掺了半截译文的存档。所以这条检查必须跑在
+    「算计划之前、写第一个字节之前」，并且 `dry_run` 也只报告、同样不写。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work = _prepare(tmpdir)
+        out_dir, payload = _scan_and_load(world, work)
+        _accept(payload, _nbt_picks(payload)[:2], "中文P一")
+        _save(out_dir, payload)
+        entries_before = _digest(out_dir / "entries.json")
+
+        # 模拟「scan 之后又开了一局」：源被整体重写（内容 + 大小 + mtime 全变）
+        (world / "region" / "r.0.0.mca").write_bytes(b"rewritten-by-the-game")
+        broken_tree = _tree_digest(world)
+
+        result = run(str(world), work=work)
+        assert result["ok"] is False, "存档被改写后必须拒绝写回"
+        assert all(value == 0 for value in result["counts"].values()), (
+            f"拒绝时计数必须全零: {result['counts']}"
+        )
+        assert _tree_digest(world) == broken_tree, "拒绝后存档必须一个字节都没被改（含临时文件）"
+        assert _digest(out_dir / "entries.json") == entries_before, "条目状态一个都不许动"
+        text = " ".join(result["messages"])
+        assert "write 已拒绝，存档未被改动" in text, f"必须逐字给出这句话: {text}"
+        assert "第0道：存档在扫描后被修改" in text, f"必须说明根因: {text}"
+        assert "region/r.0.0.mca" in text, f"必须点名被改的文件: {text}"
+
+        # dry-run 同样报、同样不写（3.6）
+        planned = run(str(world), work=work, dry_run=True)
+        assert planned["ok"] is False, "dry-run 也要如实报「会拒绝」"
+        assert _tree_digest(world) == broken_tree, "dry-run 更是不得动存档"
+        assert any("[dry-run]" in item for item in planned["messages"]), "dry-run 必须带前缀"
+
+
+@_case
+def case_p0_write_refreshes_fingerprint() -> None:
+    """P0-1：写回成功后指纹刷到 `stage=written`，**下一次 write 不能拒绝自己**。"""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work = _prepare(tmpdir)
+        out_dir, payload = _scan_and_load(world, work)
+        _accept(payload, _nbt_picks(payload)[:2], "中文P二")
+        _save(out_dir, payload)
+
+        scanned = fingerprint.load(out_dir)
+        assert scanned is not None and scanned["stage"] == fingerprint.STAGE_SCANNED
+
+        first = run(str(world), work=work)
+        assert first["ok"] is True, f"首次写回应成功: {first['messages']}"
+        assert first["counts"]["files_replaced"] >= 1
+        written = fingerprint.load(out_dir)
+        assert written is not None
+        assert written["stage"] == fingerprint.STAGE_WRITTEN, f"必须刷新 stage: {written['stage']}"
+        assert written["digest"] != scanned["digest"], "源已被写回，指纹必须跟着变"
+        assert fingerprint.drift(str(world), out_dir)["status"] == fingerprint.STATUS_OK
+        assert any("存档指纹已刷新" in item for item in first["messages"]), (
+            f"必须告知指纹已刷新: {first['messages']}"
+        )
+
+        # 第二次 write：幂等，且**不得**被自己刚才的写回判成「存档被改过」
+        second = run(str(world), work=work)
+        assert not any("write 已拒绝" in item for item in second["messages"]), (
+            f"写回后必须刷新指纹，否则第二次会被自己拦住: {second['messages']}"
+        )
+
+
+@_case
+def case_p0_write_allows_missing_fingerprint() -> None:
+    """P0-1：旧产物没有指纹 ⇒ **照常写回**，但 message 里要说清「这次没做前置比对」。
+
+    放行与告知缺一不可：老 work 目录不该因为缺一个文件就再也写不了，而「静默放行」
+    会让「检测不存在」和「检测通过」在界面上长得一模一样。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work = _prepare(tmpdir)
+        out_dir, payload = _scan_and_load(world, work)
+        _accept(payload, _nbt_picks(payload)[:2], "中文P三")
+        _save(out_dir, payload)
+        (out_dir / fingerprint.FILE_NAME).unlink()
+
+        result = run(str(world), work=work)
+        assert result["ok"] is True, f"旧产物必须还能写: {result['messages']}"
+        assert result["counts"]["written"] == 2, f"该写的照写: {result['counts']}"
+        text = " ".join(result["messages"])
+        assert "指纹缺失" in text, f"必须告知前置比对没做: {result['messages']}"
+        assert "本次照常 write" in text, f"必须说明放行了: {text}"
 
 
 def selftest() -> None:

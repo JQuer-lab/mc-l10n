@@ -1,4 +1,16 @@
-"""`check` 阶段：5.5 的七道闸门（翻译前覆盖闸门）。
+"""`check` 阶段：5.5 的七道闸门（翻译前覆盖闸门）+ P0-1 的第 0 道。
+
+**第 0 道（P0-1）先跑、先报**：存档在 `scan` 之后有没有被改过。真事故里 `scan` 23:55
+跑完，用户凌晨开游戏跑了一局，`level.dat` / `region/*.mca` / `entities/*.mca` /
+`scoreboard.dat` 全被重写，次日 `check` 报 **1,159 条 `ref 不符`** —— 检测没错，但一屏
+条目级差异里没人看得出根因是「你开过游戏」。第 0 道用**一句话**把这个根因摆在最前面，
+后面那 1,159 条自然就读成「后果」而不是「谜题」。
+
+三态（口径见 `fingerprint.drift()`，与 `write` 侧共用同一份判定，不各写一套）：
+
+* 指纹缺失（老产物）⇒ 只 `_note` 一句「跳过检测、建议重跑 scan」，**不拦**；
+* 一致 ⇒ **静默**（没有消息就是好消息）；
+* 有差异 ⇒ `_fail` 一段竖排清单（最多 5 个文件，超出「另有 N 个」），**不列条目 uid**。
 
 七道闸门**全部跑完再汇总**（不第一道失败就 return），缺口清单一一次给全：
 
@@ -47,6 +59,7 @@ import apply
 import classify
 import cmdkit
 import entries
+import fingerprint
 import glossary
 import nbt
 import packs
@@ -101,8 +114,11 @@ def known_prefixes() -> frozenset:
     A.4 三条自有前缀的族名，另两类是真图实测登记的 `component` / `structural` 族。
     不在表中即**表外前缀**（5.5 #2）。首词归一化走 `registry.command_word()`，
     与 `detect.count_command()` 同源，不做正则反解。
+
+    D46：`registry.MACRO_FAMILY`（`.mcfunction` 宏行 `$…`）也是合法桶键 —— 它不在
+    `COMMAND_FAMILIES` 里（没有「首词 + 参数」形态），但 census 会把宏行统一记成这一个桶。
     """
-    return frozenset(registry.COMMAND_FAMILIES)
+    return frozenset(registry.COMMAND_FAMILIES) | {registry.MACRO_FAMILY}
 
 
 # --------------------------------------------------------------------------
@@ -410,8 +426,34 @@ def _gate_overrides(
 # --------------------------------------------------------------------------
 
 
+def _gate_fingerprint(root: str, out_dir: pathlib.Path) -> dict:
+    """第 0 道（P0-1）：存档在 `scan` 之后有没有被改过。
+
+    **纯只读**：只 `os.stat` 登记过的那批源文件，不读内容、不碰 `entries.json`。
+    三态里只有 `drift` 会 `_fail`；`missing`（老产物）与 `ok` 都只留一条**信息项**，
+    而信息项一律会由 `run()` 提升成 message、并写进 `report.md` 的「闸门提示」段 ——
+    「这行提示被吞掉」就等于这道闸门静默失效（旧产物永远存在，所以这不是一次性问题）。
+
+    为什么必须在第 4 道**之前**：第 4 道是「`ref` 与当前源比对」，存档被改写时它会报
+    上千条 `ref 不符` —— 那是**后果**。第 0 道报的是**根因**，且只有一行结论，用户不用
+    自己去比 mtime。
+    """
+    bucket = _check(0, "fingerprint", "存档在扫描后未被修改")
+    state = fingerprint.drift(root, out_dir)
+    if state["status"] == fingerprint.STATUS_MISSING:
+        _note(bucket, fingerprint.missing_note())
+    elif state["status"] == fingerprint.STATUS_DRIFT:
+        _fail(bucket, fingerprint.block_text(state["report"]))
+    else:
+        # 一致时也留一条信息项：报告里「有这一行」本身就是「检测真的跑了」的证据。
+        # 否则「跑了且干净」与「压根没跑」在 `report.md` 上长得一模一样 —— 正是这次
+        # 被独立验收抓到的那个缺口。
+        _note(bucket, fingerprint.summary(state["report"] or {}))
+    return bucket
+
+
 def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
-    """跑完七道闸门并汇总（**纯只读**，不落盘）；返回 `checks` / `gaps` / `gate`。
+    """跑完第 0 道 + 七道闸门并汇总（**纯只读**，不落盘）；返回 `checks` / `gaps` / `gate`。
 
     **前置：源仍为原文。** 第 4 道以「组内全槽取 `original` 再写回 ⇒ 源逐字节不变」为
     判据，靠 `ref` 与当前源比对完成；`write` 之后源已是译文，本道必然报
@@ -436,6 +478,9 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     empty_input = not row_list or todo == 0
 
     checks: List[dict] = []
+
+    # 0. 存档在 scan 之后未被修改（P0-1）
+    checks.append(_gate_fingerprint(root, out_dir))
 
     # 1. unsupported 清单为空
     bucket = _check(1, "unsupported", "unsupported 清单为空")
@@ -552,6 +597,35 @@ def _write_json(path: pathlib.Path, payload: object) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def _notes_body(result: Mapping[str, object]) -> List[str]:
+    """`report.md` 的「闸门提示」段：各道闸门的**信息项**（该道通过时也照列）。
+
+    以前这些 `notes` 只活在 `gate()` 的返回值里：`run()` 不吐 message、`report.md` 不写。
+    真图验收时「存档指纹缺失，跳过检测」就这样被吞掉 —— `grep -c 指纹 report.md` = 0，
+    用户看到「8 道闸门、1 道不通过」只会以为一切正常。信息项不该因为该道通过而消失。
+    """
+    body: List[str] = ["各道闸门的信息项，不参与判定；该道通过时也照列。"]
+    for bucket in result["checks"]:  # type: ignore[union-attr]
+        notes = list(bucket.get("notes") or [])
+        if not notes:
+            continue
+        body.append("")
+        body.append(f"**第 {bucket['no']} 道 · {bucket['title']}**")
+        body.append("")
+        for note in notes:
+            body.append(f"- {note}")
+    return body
+
+
+def _note_messages(result: Mapping[str, object]) -> List[str]:
+    """把每道闸门的信息项提升成一行 message（CLI 打印时统一带「提示:」前缀）。"""
+    lines: List[str] = []
+    for bucket in result["checks"]:  # type: ignore[union-attr]
+        for note in bucket.get("notes") or []:
+            lines.append(f"第 {bucket['no']} 道 · {bucket['title']}：{note}")
+    return lines
+
+
 def _gap_body(result: Mapping[str, object]) -> List[str]:
     """`report.md` 缺口清单段正文。"""
     body: List[str] = []
@@ -559,7 +633,9 @@ def _gap_body(result: Mapping[str, object]) -> List[str]:
         body.append("闸门通过（`manifest.gate = pass`）。")
         if result["empty_input"]:
             body.append("")
-            body.append("无可译文本（空输入）：七道闸门照常执行，`empty_input = true`。")
+            body.append(
+                "无可译文本（空输入）：第 0 道 + 七道闸门照常执行，`empty_input = true`。"
+            )
         return body
     body.append(f"闸门 **blocked**：{len(result['gaps'])} / {len(result['checks'])} 道不通过。")
     for bucket in result["gaps"]:
@@ -612,12 +688,17 @@ def run(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     if not report_path.is_file():
         report_path.write_text("# mc-l10n 验收报告\n", encoding="utf-8")
     report.merge_section(report_path, "闸门缺口清单", _gap_body(result))
+    # 信息项单独成段：缺口清单只说「哪几道不通过」，而「第 0 道跑了没有」属于另一类事实
+    # —— 它必须在 gate=pass 时也留下痕迹（否则=静默失效）。
+    report.merge_section(report_path, "闸门提示", _notes_body(result))
 
     if result["empty_input"]:
         report.merge_section(report_path, "无可译文本", ["`entries == []` 或 `todo == 0`：本图没有待译文本。"])
         messages.append("无可译文本（空输入）：闸门照跑、产物照写（5.5）")
     for bucket in result["gaps"]:
         messages.append(f"第 {bucket['no']} 道不通过：{bucket['title']}（{len(bucket['items'])} 项）")
+    # 缺口在前、信息项在后：先给「必须处理的事」，再给「你应该知道的事」。
+    messages.extend(_note_messages(result))
     messages.append(
         f"check：gate={result['gate']}，{len(result['checks'])} 道闸门，"
         f"{len(result['gaps'])} 道不通过"
@@ -738,7 +819,7 @@ def case_gate_blocks_on_unsupported() -> None:
         _patch_payload(out_dir, inject)
         result = gate(str(world), work=work)
         assert result["gate"] == GATE_BLOCKED, "有 unsupported 必须 blocked"
-        first = result["checks"][0]
+        first = result["checks"][1]
         assert first["ok"] is False, "第 1 道必须 ok=False"
         assert any("u" * 16 in item for item in first["items"]), "缺口必须列出 uid"
         assert any("no-rebuilder" in item for item in first["items"]), "缺口必须列出 why"
@@ -754,7 +835,7 @@ def case_gate_blocks_on_census_prefix() -> None:
         # 一个确实没登记的伪造首词来验「表外前缀 ⇒ blocked」这条判据本身。
         _patch_manifest(out_dir, census={"tellraw": 2, "fakecommand": 5})
         result = gate(str(world), work=work)
-        second = result["checks"][1]
+        second = result["checks"][2]
         assert second["ok"] is False, "表外前缀必须 blocked"
         text = " ".join(second["items"])
         assert "fakecommand" in text and "5" in text, f"必须带上前缀与次数: {second['items']}"
@@ -787,7 +868,7 @@ def case_gate_registry_selftest_called() -> None:
         finally:
             registry.selftest = real
         assert calls, "第 3 道必须调用 registry.selftest()"
-        assert result["checks"][2]["ok"] is True, "正常的 registry 自检应通过"
+        assert result["checks"][3]["ok"] is True, "正常的 registry 自检应通过"
 
         def failing() -> None:
             raise AssertionError("双向断言：detect 认了但 registry 没登记")
@@ -797,8 +878,8 @@ def case_gate_registry_selftest_called() -> None:
             broken = gate(str(world), work=work)
         finally:
             registry.selftest = real
-        assert broken["checks"][2]["ok"] is False, "自检失败必须 blocked"
-        assert "双向断言" in " ".join(broken["checks"][2]["items"]), "断言文本必须原样带出"
+        assert broken["checks"][3]["ok"] is False, "自检失败必须 blocked"
+        assert "双向断言" in " ".join(broken["checks"][3]["items"]), "断言文本必须原样带出"
 
 
 @_case
@@ -819,7 +900,7 @@ def case_gate_rebuild_roundtrip_per_group() -> None:
         finally:
             apply.plan_file = real
 
-        rebuild = result["checks"][3]
+        rebuild = result["checks"][4]
         assert rebuild["ok"] is True, f"world 的重建往返必须全过: {rebuild['items']}"
         groups = rebuild["groups"]
         assert groups >= 1, "夹具里应有分组"
@@ -852,7 +933,7 @@ def case_gate_rebuild_detects_broken_field_path() -> None:
 
         _patch_payload(out_dir, mutate)
         result = gate(str(world), work=work)
-        rebuild = result["checks"][3]
+        rebuild = result["checks"][4]
         assert rebuild["ok"] is False, "坏 field_path 必须 blocked"
         text = " ".join(rebuild["items"])
         assert target_group in text, f"必须列出 group_id {target_group}: {rebuild['items']}"
@@ -877,7 +958,7 @@ def case_gate_rebuild_detects_broken_field_path() -> None:
 
         _patch_payload(out_dir, break_slot)
         located = gate(str(world), work=work)
-        fourth = located["checks"][3]
+        fourth = located["checks"][4]
         assert fourth["ok"] is False, "越界 slot 必须 blocked"
         wording = " ".join(fourth["items"])
         assert "定位失败" in wording, f"必须点明是定位问题: {fourth['items']}"
@@ -890,22 +971,22 @@ def case_gate_glossary_missing_and_empty() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         world, work, out_dir = _prepare(tmpdir, None)
         result = gate(str(world), work=work)
-        assert result["checks"][4]["ok"] is False, "缺术语表必须 blocked"
-        text = " ".join(result["checks"][4]["items"])
-        assert "glossary.candidates.tsv" in text, f"必须给候选表路径: {result['checks'][4]['items']}"
+        assert result["checks"][5]["ok"] is False, "缺术语表必须 blocked"
+        text = " ".join(result["checks"][5]["items"])
+        assert "glossary.candidates.tsv" in text, f"必须给候选表路径: {result['checks'][5]['items']}"
         assert "glossary.tsv" in text, "必须给建表指引"
 
         (out_dir / "glossary.tsv").write_text("", encoding="utf-8")
         passed = gate(str(world), work=work)
-        assert passed["checks"][4]["ok"] is True, "显式空文件必须通过"
+        assert passed["checks"][5]["ok"] is True, "显式空文件必须通过"
         assert passed["hashes"]["glossary_hash"] == glossary.frozen_hash(out_dir / "glossary.tsv")
         assert passed["hashes"]["glossary_hash"] == __import__("hashlib").sha256(b"").hexdigest()
 
         # 格式坏 ⇒ 带行号
         (out_dir / "glossary.tsv").write_text("Gate\t大门\nonlyone\n", encoding="utf-8")
         broken = gate(str(world), work=work)
-        assert broken["checks"][4]["ok"] is False, "坏行必须 blocked"
-        assert "第 2 行" in " ".join(broken["checks"][4]["items"]), "必须带行号"
+        assert broken["checks"][5]["ok"] is False, "坏行必须 blocked"
+        assert "第 2 行" in " ".join(broken["checks"][5]["items"]), "必须带行号"
 
 
 @_case
@@ -922,33 +1003,33 @@ def case_gate_overrides_bad_line() -> None:
             '["nope","nope",0]\tKEEP\tanything\n', encoding="utf-8"
         )
         result = gate(str(world), work=work)
-        assert result["checks"][5]["ok"] is False, "坏 stable_key 必须 blocked"
-        assert "第 1 行" in " ".join(result["checks"][5]["items"]), "必须带行号"
+        assert result["checks"][6]["ok"] is False, "坏 stable_key 必须 blocked"
+        assert "第 1 行" in " ".join(result["checks"][6]["items"]), "必须带行号"
 
         # ② 坏 ref
         (out_dir / "overrides.tsv").write_text(
             f"{key}\tKEEP\t不存在的 ref\n", encoding="utf-8"
         )
         result = gate(str(world), work=work)
-        assert result["checks"][5]["ok"] is False, "坏 ref 必须 blocked"
-        assert "ref" in " ".join(result["checks"][5]["items"]), "必须点明 ref 不一致"
+        assert result["checks"][6]["ok"] is False, "坏 ref 必须 blocked"
+        assert "ref" in " ".join(result["checks"][6]["items"]), "必须点明 ref 不一致"
 
         # ③ 标记非 KEEP / SKIP
         (out_dir / "overrides.tsv").write_text(f"{key}\tMAYBE\t{entry['ref']}\n", encoding="utf-8")
         result = gate(str(world), work=work)
-        assert result["checks"][5]["ok"] is False, "坏标记必须 blocked"
-        assert "第 1 行" in " ".join(result["checks"][5]["items"]), "必须带行号"
+        assert result["checks"][6]["ok"] is False, "坏标记必须 blocked"
+        assert "第 1 行" in " ".join(result["checks"][6]["items"]), "必须带行号"
 
         # ④ 合法行 ⇒ 通过
         (out_dir / "overrides.tsv").write_text(f"{key}\tKEEP\t{entry['ref']}\n", encoding="utf-8")
         result = gate(str(world), work=work)
-        assert result["checks"][5]["ok"] is True, f"合法行必须通过: {result['checks'][5]['items']}"
+        assert result["checks"][6]["ok"] is True, f"合法行必须通过: {result['checks'][6]['items']}"
 
         # ⑤ 不存在 / 空 ⇒ 视为空，不阻断
         (out_dir / "overrides.tsv").unlink()
-        assert gate(str(world), work=work)["checks"][5]["ok"] is True, "缺文件必须视为空"
+        assert gate(str(world), work=work)["checks"][6]["ok"] is True, "缺文件必须视为空"
         (out_dir / "overrides.tsv").write_text("", encoding="utf-8")
-        assert gate(str(world), work=work)["checks"][5]["ok"] is True, "空文件必须视为空"
+        assert gate(str(world), work=work)["checks"][6]["ok"] is True, "空文件必须视为空"
 
 
 @_case
@@ -961,7 +1042,7 @@ def case_gate_scan_failures_blocks() -> None:
             scan_failures=[{"source_file": "region/r.0.0.mca", "chunk_index": 7, "reason": "SCAN_PARSE"}],
         )
         result = gate(str(world), work=work)
-        seventh = result["checks"][6]
+        seventh = result["checks"][7]
         assert seventh["ok"] is False, "scan_failures 非空必须 blocked"
         text = " ".join(seventh["items"])
         assert "r.0.0.mca" in text and "7" in text and "SCAN_PARSE" in text, (
@@ -1011,8 +1092,8 @@ def case_gate_empty_input_passes() -> None:
         checks = result["gaps"]
         assert checks == [], "空输入不该有缺口"
         tagged = gate(str(base), work=work)
-        assert tagged["checks"][2]["ok"] is True, "空输入仍须跑 registry.selftest"
-        assert any("表内前缀" in note for note in tagged["checks"][1]["notes"]), (
+        assert tagged["checks"][3]["ok"] is True, "空输入仍须跑 registry.selftest"
+        assert any("表内前缀" in note for note in tagged["checks"][2]["notes"]), (
             "空输入仍须做 census 普查"
         )
 
@@ -1098,7 +1179,7 @@ def case_gate_does_not_parse_untouched_chunks() -> None:
         finally:
             nbt.parse = real
 
-        rebuild = result["checks"][3]
+        rebuild = result["checks"][4]
         assert rebuild["ok"] is True, f"第 4 道仍须通过：{rebuild['items']}"
         # 上界 = 参与的 chunk（1）+ level.dat 的 plan_file（1）+ level.dat 载荷自检（1）+ 余量
         assert len(seen) <= 6, (
@@ -1138,7 +1219,7 @@ def case_gate_rebuild_after_write_says_rescan() -> None:
 
         # 写回后闸门仍按原 ref 判 ⇒ blocked，且必须点明「源已被改写 / 重跑 scan」
         after = gate(str(world), work=work)
-        rebuild = after["checks"][3]
+        rebuild = after["checks"][4]
         assert rebuild["ok"] is False, "写回后第 4 道必然 blocked（源里已是译文）"
         text = " ".join(rebuild["items"])
         assert group in text, f"缺口必须点出 group_id {group}: {rebuild['items']}"
@@ -1152,7 +1233,7 @@ def case_gate_rebuild_after_write_says_rescan() -> None:
         # 照提示重跑 scan（重取 ref）后恢复通过
         scan.run(str(world), work=work)
         again = gate(str(world), work=work)
-        assert again["checks"][3]["ok"] is True, f"重跑 scan 后应恢复：{again['checks'][3]['items']}"
+        assert again["checks"][4]["ok"] is True, f"重跑 scan 后应恢复：{again['checks'][4]['items']}"
 
 
 @_case
@@ -1180,7 +1261,7 @@ def case_gate_lang_files_roundtrip_pass() -> None:
         (out_dir / "glossary.tsv").write_text("", encoding="utf-8")  # 第 5 道：冻结术语表
 
         result = gate(str(pack), work=work)
-        rebuild = result["checks"][3]
+        rebuild = result["checks"][4]
         assert rebuild["ok"] is True, (
             f"第 4 道不得因 `.lang` 不是 JSON 而 blocked：{rebuild['items']}"
         )
@@ -1192,12 +1273,13 @@ def case_census_and_recognition_share_one_table() -> None:
     """K1 / D33 / I8：第 1 道（识别）与第 2 道（census）共用同一份命令族登记表。
 
     任何登记在 `registry.COMMAND_FAMILIES` 里的族，`cmdkit.scan_line()` 都必须
-    判为已识别；`known_prefixes()` 必须恰等于该表的键集。这样「表外前缀」与
-    「unsupported」不可能一边收敛、另一边漏掉（不许两套实现各自维护清单）。
+    判为已识别；`known_prefixes()` 必须恰等于该表的键集（D46 起再并上 `macro` 桶：
+    宏行不在登记表里，但 census 会统一记成这一个桶，不许当表外前缀）。这样「表外
+    前缀」与「unsupported」不可能一边收敛、另一边漏掉（不许两套实现各自维护清单）。
     """
-    assert known_prefixes() == frozenset(registry.COMMAND_FAMILIES), (
-        "census 白名单必须逐字取自 registry.COMMAND_FAMILIES（I8）"
-    )
+    assert known_prefixes() == frozenset(registry.COMMAND_FAMILIES) | {
+        registry.MACRO_FAMILY
+    }, "census 白名单必须是 registry.COMMAND_FAMILIES ∪ {macro}（I8 / D46）"
     for family in sorted(registry.COMMAND_FAMILIES):
         # `say @s 0 0 0` 的整段尾部本身就是玩家可见文本（A.4 的裸文本命令），
         # 这里取 `say` 的空行形态；其余族用无组件 / 无位置文本的纯结构形态。
@@ -1213,6 +1295,153 @@ def case_census_and_recognition_share_one_table() -> None:
     assert registry.STRUCTURAL_FAMILIES | registry.COMPONENT_FAMILIES | {
         name for name, cls in registry.COMMAND_FAMILIES.items() if cls == "pattern"
     } == frozenset(registry.COMMAND_FAMILIES), "三类集合必须恰好划分登记表"
+
+
+@_case
+def case_p0_save_changed_blocks_before_gate4() -> None:
+    """P0-1：`scan` 之后存档被改写 ⇒ 第 0 道先拦，且**排在缺口清单最前面**。
+
+    真事故里这一条被 1,159 条 `ref 不符` 埋在中间，用户看不出根因是「你开过游戏」。
+    本用例钉三件事：① 只动 mtime（游戏重写文件就是这个形态）⇒ 第 0 道红、其余七道
+    仍绿（不误伤，也不依赖别的道）；② 内容也改了 ⇒ 仍然只有第 0 道先说；③ 缺口文案
+    里是文件名 + 时间，**不是条目 uid**（报告里不许把因果倒过来）。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir = _prepare(tmpdir, [])
+        baseline = gate(str(world), work=work)
+        assert baseline["gate"] == GATE_PASS, "基线必须 pass"
+        assert any("存档指纹一致" in note for note in baseline["checks"][0]["notes"]), (
+            f"一致时要留一条信息项: {baseline['checks'][0]}"
+        )
+
+        # ① 只动 mtime：内容一个字节没改，但「被重写过」这件事已经发生
+        region = world / "region" / "r.0.0.mca"
+        info = region.stat()
+        os.utime(region, ns=(info.st_atime_ns, info.st_mtime_ns + 5_000_000_000))
+        touched = gate(str(world), work=work)
+        assert touched["gate"] == GATE_BLOCKED, "存档被重写必须 blocked"
+        gaps = [bucket["no"] for bucket in touched["gaps"]]
+        assert gaps == [0], f"只该第 0 道红（其余七道不受影响），实际 {gaps}"
+        text = " ".join(touched["checks"][0]["items"])
+        assert "第0道：存档在扫描后被修改" in text, f"结论必须原样带出: {text}"
+        assert "region/r.0.0.mca" in text, f"必须点名文件: {text}"
+        assert "重跑 scan" in text, f"必须给下一步: {text}"
+        uids = {str(entry["uid"]) for entry in entries.load(out_dir / "entries.json")["entries"]}
+        assert not any(uid in text for uid in uids), "第 0 道不得列条目 uid（那是后果，不是根因）"
+
+        # ② 内容也改了：源已不可信，但结论仍是同一句、仍在第一位
+        import gzip  # noqa: PLC0415 - 仅自测需要
+
+        level = world / "level.dat"
+        node = nbt.parse(gzip.decompress(level.read_bytes()))
+        nbt.set_str(node, "Data.LevelName", "RenamedAfterScan")
+        level.write_bytes(gzip.compress(nbt.dump(node), 9, mtime=0))
+        broken = gate(str(world), work=work)
+        assert broken["gaps"][0]["no"] == 0, "缺口清单第一条必须是第 0 道"
+        assert broken["checks"][0]["ok"] is False
+        assert "level.dat" in " ".join(broken["checks"][0]["items"]), "必须点名被改的文件"
+
+
+@_case
+def case_p0_missing_fingerprint_warns_only() -> None:
+    """P0-1：老产物没有 `fingerprint.json` ⇒ 只提示、**不拦**，但提示必须真的出现在
+    `run()` 的 messages 与 `report.md` 里（`gate()` 里的 `_note` 被吞掉过一次）。
+
+    这条钉子来自独立验收：真图上 `check.run()` 只吐两行（第 4 道、汇总），
+    `grep -c 指纹 report.md` = 0 —— 第 0 道静默失效。旧产物会一直存在，所以这条
+    必须钉在**用户看得见的那两层**上，而不是 `gate()` 的返回值里。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir = _prepare(tmpdir, [])
+        (out_dir / fingerprint.FILE_NAME).unlink()
+
+        broken_state = gate(str(world), work=work)
+        first = broken_state["checks"][0]
+        assert first["no"] == 0 and first["name"] == "fingerprint"
+        assert first["ok"] is True and first["items"] == [], "缺指纹不得产生缺口项"
+
+        result = run(str(world), work=work)
+        assert result["ok"] is True, f"缺指纹不得拦: {result['gaps']}"
+        text = " ".join(result["messages"])
+        assert "指纹缺失" in text, f"降级提示必须提升成 message: {result['messages']}"
+        assert "跳过「存档在扫描后被改写」检测" in text, f"必须说明哪条检测没生效: {text}"
+
+        report_text = (out_dir / "report.md").read_text(encoding="utf-8")
+        assert "## 闸门提示" in report_text, "report.md 必须有「闸门提示」段"
+        assert "指纹缺失" in report_text, "report.md 必须能看到降级提示"
+        assert "建议重跑 scan" in report_text, "report.md 必须给出下一步"
+
+        # 损坏的指纹按「缺失」处理（不猜、不拦、同样要说出来）
+        (out_dir / fingerprint.FILE_NAME).write_text("{ 半截", encoding="utf-8")
+        again = run(str(world), work=work)
+        assert again["ok"] is True, "坏指纹同样只提示"
+        assert "指纹缺失" in " ".join(again["messages"])
+
+
+@_case
+def case_p0_pass_leaves_note_in_report() -> None:
+    """P0-1：指纹一致时也要在 `report.md` / messages 留一行 —— 证明检测真的跑过。
+
+    否则「跑了且干净」与「压根没跑」在报告上长得一模一样，这正是上一轮被验收抓到的
+    那个缺口的另一半。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir = _prepare(tmpdir, [])
+        result = run(str(world), work=work)
+        assert result["ok"] is True, f"基线必须 pass: {result['gaps']}"
+        assert any("存档指纹一致" in item for item in result["messages"]), (
+            f"一致时也要吐一行信息项: {result['messages']}"
+        )
+        report_text = (out_dir / "report.md").read_text(encoding="utf-8")
+        assert "存档指纹一致" in report_text, "report.md 要能证明第 0 道跑过"
+        assert "第 0 道 · 存档在扫描后未被修改" in report_text, "信息项要标明是哪一道"
+
+
+@_case
+def case_p0_session_lock_ignored() -> None:
+    """P0-1：`session.lock` 不登记 —— 游戏每次进出世界都重写它，比它必然假漂移。"""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fx = _fixtures()
+        world = fx.make_world(pathlib.Path(tmpdir) / "in")
+        lock = world / "session.lock"
+        lock.write_bytes(b"lock-at-scan")
+        work = str(pathlib.Path(tmpdir) / "work")
+        scan.run(str(world), work=work)
+        out_dir = pathlib.Path(scan.out_dir_for(str(world), work))
+        (out_dir / "glossary.tsv").write_text("", encoding="utf-8")
+        assert gate(str(world), work=work)["gate"] == GATE_PASS, "基线必须 pass"
+
+        recorded = fingerprint.load(out_dir)
+        assert recorded is not None
+        assert not [rel for rel in recorded["files"] if rel.endswith("session.lock")], (
+            "session.lock 不得登记"
+        )
+        lock.write_bytes(b"lock-rewritten-and-longer")
+        result = gate(str(world), work=work)
+        assert result["gate"] == GATE_PASS, f"session.lock 被重写不算存档改动: {result['gaps']}"
+
+
+@_case
+def case_p0_untracked_file_ignored() -> None:
+    """P0-1：扫描之后**新增**的文件不参与比对（取舍见 `fingerprint` 模块头）。
+
+    代价说清楚：扫描后新落一个 `.mca` 不会被报出来。它属于「新增」而不是「被改写」，
+    `entries.json` 里没有它的任何 `ref`，所以不会造成半截译文的存档 —— 而「被改写」
+    才会让 ref 失效，那才是 P0-1 要拦的东西。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir = _prepare(tmpdir, [])
+        recorded = fingerprint.load(out_dir)
+        assert recorded is not None
+        known = set(recorded["files"])
+        (world / "region" / "r.9.9.mca").write_bytes(b"brand new region")
+        (world / "screenshots").mkdir()
+        (world / "screenshots" / "2026-11-10_00.19.58.png").write_bytes(b"\x89PNG")
+        result = gate(str(world), work=work)
+        assert result["gate"] == GATE_PASS, f"新增文件不得报 drift: {result['gaps']}"
+        assert "region/r.9.9.mca" not in known, "扫描时并不存在，本就不该被登记"
+        report = fingerprint.compare(str(world), recorded)
+        assert report["missing"] == [] and report["changed"] == [], "逐条比对也必须干净"
 
 
 def selftest() -> None:

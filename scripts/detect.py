@@ -1419,16 +1419,22 @@ class _Context:
 
     def _assign_contexts(self) -> None:
         usable = [face for face in self.faces if face["block_pos"] is not None]
+        # **D41-P1 性能**：三档判据原本每个面都要扫全部面 / 全部实体（O(面数²)）。
+        # 一个区块文件里出现几千个带字面时（真图 Timeless 的 r.0.-1.mca 有 3950 面、
+        # 3698 个方块实体）单文件就要 100 秒以上，整图 scan 跑不完。
+        # 这里先把面 / 实体装进空间索引，逐面查询时只看同一排 / 3×3 桶 / 27 个实体格，
+        # 判据本身（半径、跨度、去重、排序、并列时取先出现者）一个字都没改。
+        index = _ContextIndex(usable, self.entities)
         for face in usable:
-            face["near"] = _near_types(face, self.entities)
+            face["near"] = _near_types(face, self.entities, index)
         for face, links in self.face_links:
             if face["block_pos"] is None:
                 text = ""
             else:
                 text = (
-                    _chain_context(face, usable)
-                    or _bucket_context(face, usable)
-                    or _entity_context(face, self.entities)
+                    _chain_context(face, usable, index)
+                    or _bucket_context(face, usable, index)
+                    or _entity_context(face, self.entities, index, face.get("near", ()))
                     or ""
                 )
             for entry in links:
@@ -1451,34 +1457,146 @@ def _same_block(item: Mapping[str, object], face: Mapping[str, object]) -> bool:
     return list(item["block_pos"]) == list(face["block_pos"])  # type: ignore[arg-type]
 
 
+#: 实体格边长：取 `ENTITY_RADIUS + 1`，保证「欧氏距离 ≤ 半径」的实体一定落在
+#: 相邻的 27 个格子里（`|dx| ≤ r` ⇒ `⌊x/格⌋` 相差不超过 1）。格子只是**超集**，
+#: 真正的判据仍是 `dx² + dy² + dz² ≤ r²`，所以取大一点不会漏、也不会多算。
+_ENTITY_CELL = ENTITY_RADIUS + 1
+
+
+class _ContextIndex:
+    """A.9 三档判据的空间索引：把逐面全表扫描换成按需查表。
+
+    只做**定位**：① 同排接续按 `(side, y, 另一轴坐标)` 归类并按轴排好；
+    ② 一般邻域按 `(x//5, z//5)` 分桶；③ 邻域实体按 `(x//9, y//9, z//9)` 分格。
+    命中/去重/门槛/并列取舍全部由原判据函数自己算，索引不参与判断。
+    """
+
+    __slots__ = ("faces", "order", "lines", "line_offsets", "buckets", "entity_cells")
+
+    def __init__(
+        self,
+        faces: Sequence[Mapping[str, object]],
+        entities: Sequence[Tuple[Tuple[int, int, int], str]],
+    ) -> None:
+        self.faces = faces
+        #: `id(face) → 它在 `faces` 里的下标`：并列时「先出现者优先」要靠它还原。
+        self.order: Dict[int, int] = {id(face): order for order, face in enumerate(faces)}
+        #: `(side, y, 另一轴坐标, axis) → 该排上的面（沿 axis 升序）`
+        self.lines: Dict[Tuple[object, int, int, int], List[Mapping[str, object]]] = {}
+        #: 同一把键下 `id(face) → 它在排内第几个`
+        self.line_offsets: Dict[Tuple[object, int, int, int], Dict[int, int]] = {}
+        #: `(x//BUCKET_SIZE, z//BUCKET_SIZE) → 落在这个桶里的面（保持 faces 原序）`
+        self.buckets: Dict[Tuple[int, int], List[Mapping[str, object]]] = {}
+        #: `(x//_ENTITY_CELL, y//_ENTITY_CELL, z//_ENTITY_CELL) → [(pos, type), ...]`
+        self.entity_cells: Dict[Tuple[int, int, int], List[Tuple[Tuple[int, int, int], str]]] = {}
+
+        for face in faces:
+            position = face["block_pos"]
+            assert position is not None  # 调用方只传 usable（block_pos 非空）
+            for axis in (0, 2):
+                other = 2 if axis == 0 else 0
+                key = (face["side"], int(position[1]), int(position[other]), axis)
+                self.lines.setdefault(key, []).append(face)
+            self.buckets.setdefault(
+                (int(position[0]) // BUCKET_SIZE, int(position[2]) // BUCKET_SIZE), []
+            ).append(face)
+
+        for key, items in self.lines.items():
+            axis = key[3]
+            # 稳定排序：同排不同块的轴坐标必不相同（同一坐标就是同一块），
+            # 故并列只可能来自同一块的两个面，而它们 `side` 不同、根本不在这把键下。
+            items.sort(key=lambda item: int(item["block_pos"][axis]))  # type: ignore[index]
+            self.line_offsets[key] = {id(item): order for order, item in enumerate(items)}
+
+        for entity_pos, entity_type in entities:
+            cell = (
+                int(entity_pos[0]) // _ENTITY_CELL,
+                int(entity_pos[1]) // _ENTITY_CELL,
+                int(entity_pos[2]) // _ENTITY_CELL,
+            )
+            self.entity_cells.setdefault(cell, []).append((entity_pos, entity_type))
+
+    # -- ① 同排接续 ---------------------------------------------------------
+    def line(self, face: Mapping[str, object], axis: int) -> Tuple[List[Mapping[str, object]], int]:
+        """返回（该面所在的那一排，面在排内的下标）。"""
+        position = face["block_pos"]
+        if position is None:  # pragma: no cover - usable 之外的面不会走到这里
+            return [face], 0
+        other = 2 if axis == 0 else 0
+        key = (face["side"], int(position[1]), int(position[other]), axis)
+        items = self.lines.get(key)
+        if items is None:  # pragma: no cover - 建表时本面必然入过表
+            return [face], 0
+        return items, self.line_offsets[key][id(face)]
+
+    # -- ② 一般邻域 ---------------------------------------------------------
+    def neighbor_buckets(self, face: Mapping[str, object]) -> List[Mapping[str, object]]:
+        """3×3 桶里的全部面（顺序不保证，判据函数自带并列取舍）。"""
+        position = face["block_pos"]
+        if position is None:  # pragma: no cover
+            return []
+        bx = int(position[0]) // BUCKET_SIZE
+        bz = int(position[2]) // BUCKET_SIZE
+        found: List[Mapping[str, object]] = []
+        for ox in (-1, 0, 1):
+            for oz in (-1, 0, 1):
+                found.extend(self.buckets.get((bx + ox, bz + oz), ()))
+        return found
+
+    # -- ③ 邻域实体 ---------------------------------------------------------
+    def entities_around(self, position: Sequence[int]) -> List[Tuple[Tuple[int, int, int], str]]:
+        """半径上限内的候选实体（27 个格子，仍是超集）。"""
+        cx = int(position[0]) // _ENTITY_CELL
+        cy = int(position[1]) // _ENTITY_CELL
+        cz = int(position[2]) // _ENTITY_CELL
+        found: List[Tuple[Tuple[int, int, int], str]] = []
+        for ox in (-1, 0, 1):
+            for oy in (-1, 0, 1):
+                for oz in (-1, 0, 1):
+                    found.extend(self.entity_cells.get((cx + ox, cy + oy, cz + oz), ()))
+        return found
+
+
 def _chain_on_axis(
-    face: Mapping[str, object], faces: Sequence[Mapping[str, object]], axis: int
+    face: Mapping[str, object],
+    faces: Sequence[Mapping[str, object]],
+    axis: int,
+    index: "_ContextIndex | None" = None,
 ) -> str | None:
-    """① 同排接续（单一轴、固定另一轴、相邻差 ≤ `span`、链长 ≥ 2）。"""
+    """① 同排接续（单一轴、固定另一轴、相邻差 ≤ `span`、链长 ≥ 2）。
+
+    `index` 为空间索引（`_assign_contexts` 建好传进来）；不传就退回逐面全表扫描，
+    两条路径的判据与并列取舍完全一致，仅为速度差别。
+    """
     position = face["block_pos"]
     other = 2 if axis == 0 else 0
-    peers = [
-        item
-        for item in faces
-        if item is not face
-        and not _same_block(item, face)
-        and item["side"] == face["side"]
-        and item["block_pos"][1] == position[1]  # type: ignore[index]
-        and item["block_pos"][other] == position[other]  # type: ignore[index]
-    ]
-    if not peers:
-        return None
-    peers = peers + [face]
-    peers.sort(key=lambda item: (item["block_pos"][axis], item["block_pos"][other]))  # type: ignore[index]
-    index = next(order for order, item in enumerate(peers) if item is face)
+    if index is not None:
+        peers, index_of_face = index.line(face, axis)
+        if len(peers) < 2:
+            return None
+    else:
+        peers = [
+            item
+            for item in faces
+            if item is not face
+            and not _same_block(item, face)
+            and item["side"] == face["side"]
+            and item["block_pos"][1] == position[1]  # type: ignore[index]
+            and item["block_pos"][other] == position[other]  # type: ignore[index]
+        ]
+        if not peers:
+            return None
+        peers = peers + [face]
+        peers.sort(key=lambda item: (item["block_pos"][axis], item["block_pos"][other]))  # type: ignore[index]
+        index_of_face = next(order for order, item in enumerate(peers) if item is face)
 
-    low = index
+    low = index_of_face
     while low > 0 and (
         peers[low]["block_pos"][axis] - peers[low - 1]["block_pos"][axis]  # type: ignore[index]
         <= CHAIN_SPAN
     ):
         low -= 1
-    high = index
+    high = index_of_face
     while high < len(peers) - 1 and (
         peers[high + 1]["block_pos"][axis] - peers[high]["block_pos"][axis]  # type: ignore[index]
         <= CHAIN_SPAN
@@ -1492,33 +1610,47 @@ def _chain_on_axis(
     if not any(_starts_continuation(face_text(item)) for item in chain[1:]):
         return None
 
+    # **下标重基**：`index_of_face` 是 `peers` 里的下标，而 `chain = peers[low:high+1]`
+    # 是从 `low` 起切的子列表 ⇒ 拿去索引 `chain` 必须先减 `low`。此前直接用
+    # `chain[index ± 1]`：`low > 0` 时读到的是错位的一块（「前一块」变成别人的块），
+    # `low == 0` 且 `index == high` 时 `chain[index + 1]` 直接越界。
+    # 真图 Timeless（26.1.2）`dimensions/minecraft/overworld/entities/r.1.-2.mca` 就是
+    # 「取 context 的牌在链中间、且 `low > 0`」⇒ `IndexError: list index out of range`，
+    # 整个 `scan` 中止。上一张图的告示牌链恰好 `low == 0` 才没炸。
+    offset = index_of_face - low
     parts: List[str] = []
-    if index > low and face_text(chain[index - 1]):
-        parts.append(f"{CONNECT_PREV}「{face_text(chain[index - 1])}」")
-    if index < high and face_text(chain[index + 1]):
-        parts.append(f"{CONNECT_NEXT}「{face_text(chain[index + 1])}」")
+    if offset > 0 and face_text(chain[offset - 1]):
+        parts.append(f"{CONNECT_PREV}「{face_text(chain[offset - 1])}」")
+    if offset < len(chain) - 1 and face_text(chain[offset + 1]):
+        parts.append(f"{CONNECT_NEXT}「{face_text(chain[offset + 1])}」")
     return " ".join(parts) if parts else None
 
 
 def _chain_context(
-    face: Mapping[str, object], faces: Sequence[Mapping[str, object]]
+    face: Mapping[str, object],
+    faces: Sequence[Mapping[str, object]],
+    index: "_ContextIndex | None" = None,
 ) -> str | None:
     """① 档入口：两轴同时满足时按 `x` 优先、只取一条链（A.9 MUST）。"""
     for axis in (0, 2):
-        found = _chain_on_axis(face, faces, axis)
+        found = _chain_on_axis(face, faces, axis, index)
         if found:
             return found
     return None
 
 
 def _bucket_context(
-    face: Mapping[str, object], faces: Sequence[Mapping[str, object]]
+    face: Mapping[str, object],
+    faces: Sequence[Mapping[str, object]],
+    index: "_ContextIndex | None" = None,
 ) -> str | None:
     """② 一般邻域：`(x//5, z//5)` 3×3 桶 + 距离上限，取最近一条。"""
     position = face["block_pos"]
-    bx, bz = position[0] // BUCKET_SIZE, position[2] // BUCKET_SIZE  # type: ignore[index]
-    ranked: List[Tuple[Tuple[int, int, int, int], Mapping[str, object]]] = []
-    for item in faces:
+    # 有索引就只扫 3×3 桶（判据里的桶距离检查照旧，作为「桶内也可能超距」的兜底）。
+    candidates = index.neighbor_buckets(face) if index is not None else faces
+    best: Mapping[str, object] | None = None
+    best_rank: Tuple[int, int, int, int, int] | None = None
+    for item in candidates:
         if item is face or _same_block(item, face):
             continue
         if not face_text(item):
@@ -1530,24 +1662,38 @@ def _bucket_context(
         dz = other[2] - position[2]  # type: ignore[index]
         if abs(dy) > NEIGHBOR_DY or max(abs(dx), abs(dz)) > NEIGHBOR_DIST:
             continue
-        if abs(other[0] // BUCKET_SIZE - bx) > 1 or abs(other[2] // BUCKET_SIZE - bz) > 1:  # type: ignore[index]
+        if abs(other[0] // BUCKET_SIZE - position[0] // BUCKET_SIZE) > 1 or (  # type: ignore[index]
+            abs(other[2] // BUCKET_SIZE - position[2] // BUCKET_SIZE) > 1  # type: ignore[index]
+        ):
             continue
-        ranked.append(((abs(dy), abs(dx) + abs(dz), other[0], other[2]), item))  # type: ignore[index]
-    if not ranked:
+        # 最后一档是「先出现者优先」：老实现靠 `list.sort` 的稳定性，
+        # 这里显式带上全局面序，保证索引打乱遍历顺序后取舍结果不变。
+        rank = (
+            abs(dy),
+            abs(dx) + abs(dz),
+            int(other[0]),  # type: ignore[index]
+            int(other[2]),  # type: ignore[index]
+            index.order[id(item)] if index is not None else 0,
+        )
+        if best_rank is None or rank < best_rank:
+            best, best_rank = item, rank
+    if best is None:
         return None
-    ranked.sort(key=lambda pair: pair[0])
-    return f"{NEAR_PREV}「{face_text(ranked[0][1])}」"
+    return f"{NEAR_PREV}「{face_text(best)}」"
 
 
 def _near_types(
-    face: Mapping[str, object], entities: Iterable[Tuple[Tuple[int, int, int], str]]
+    face: Mapping[str, object],
+    entities: Iterable[Tuple[Tuple[int, int, int], str]],
+    index: "_ContextIndex | None" = None,
 ) -> List[str]:
     """③ 档素材：半径 `r=8`（欧氏）内的方块实体类型，去重、字典序、最多 4 个。"""
     position = face["block_pos"]
     if position is None:
         return []
+    candidates = index.entities_around(position) if index is not None else entities
     found = set()
-    for entity_pos, entity_type in entities:
+    for entity_pos, entity_type in candidates:
         if list(entity_pos) == list(position):
             continue
         dx = entity_pos[0] - position[0]  # type: ignore[index]
@@ -1559,13 +1705,18 @@ def _near_types(
 
 
 def _entity_context(
-    face: Mapping[str, object], entities: Iterable[Tuple[Tuple[int, int, int], str]]
+    face: Mapping[str, object],
+    entities: Iterable[Tuple[Tuple[int, int, int], str]],
+    index: "_ContextIndex | None" = None,
+    types: Iterable[str] | None = None,
 ) -> str | None:
     """③ 邻域实体类型档。"""
-    types = _near_types(face, entities)
-    if not types:
+    # `types` 是 `_assign_contexts` 已经算好的 `face["near"]`：同一批实体、
+    # 同一套判据，没必要再扫一遍（真图上这就是每面 3698 次重复遍历）。
+    resolved = list(types) if types is not None else _near_types(face, entities, index)
+    if not resolved:
         return None
-    return f"{BESIDE_PREV} {', '.join(types)}"
+    return f"{BESIDE_PREV} {', '.join(resolved)}"
 
 
 # --------------------------------------------------------------------------

@@ -84,6 +84,10 @@ _DECORATION_MARK = set("-=_~+|/*\\<>")
 _QUERY = re.compile(r'\{\s*"(?:score|selector|nbt|keybind)"\s*:')
 _CJK_ANY = re.compile(r"[\u2e80-\u9fff\uf900-\ufaff]")
 
+#: 书页里的命令（WorldEdit `//set` / 原版 `/give`）：翻成中文就把命令废了。
+#: 只认「斜杠 + 字母」，`//////////` 这种分隔线不匹配。
+_COMMAND_PAGE = re.compile(r"^//?[A-Za-z]")
+
 #: 4.4 的 `why` 封闭枚举；`exempt:<键名>` 由 `registry.EXEMPT_KEYS` 派生。
 #: D18 只增补 `skip:empty` / `skip:nontext` / `protect:border` 三个码，
 #: **不设** `protect:fixed`（固定槽复用 `exempt:<键名>` / `protect:ident`，会重复）。
@@ -97,6 +101,9 @@ WHY_CODES: frozenset = frozenset(
         # B3 / I-03：`obfuscated:1` 的乱码装饰段（翻掉会毁效果）—— 只在组件 compound
         # 的读侧判（`detect._is_obfuscated()`），不进 `classify()` 的全局链。
         "skip:obfuscated",
+        # D45：成书页里存的是命令（WorldEdit `//set …` / 原版 `/give …`）。翻成中文
+        # 命令就废了 —— 这类页是地图作者的**搭建说明**，必须原样留在英文/命令形态。
+        "skip:command",
         "protect:border",
         "override:KEEP",
         "override:SKIP",
@@ -210,7 +217,7 @@ def looks_text(text: str) -> bool:
 
 
 def auto_skip(text: str, path: str) -> str | None:
-    """A.6 `auto_skip`：仅三条 100% 确定的形状，返回原因码。"""
+    """A.6 `auto_skip`：四条 100% 确定的形状，返回原因码。"""
     s = (text or "").strip()
     p = path or ""
     if s.startswith("Custom Head ID:"):
@@ -219,6 +226,15 @@ def auto_skip(text: str, path: str) -> str | None:
         return "debug:camera-entity"
     if p.endswith("DisplayName") and "Objectives" in p and re.fullmatch(_IDENT, s):
         return "debug:objective-ident"
+    # D45 ④ 成书页里的命令。两条判据必须**同时**成立，缺一条都会误杀：
+    # 1. 只看文本形状不够 —— 告示牌上写 `/spawn` 是给玩家看的提示，那条必须翻，
+    #    所以还要钉住「路径是成书页」；
+    # 2. 只判 `startswith("/")` 也不够 —— 书页里的 `//////////` 是分隔线不是命令，
+    #    所以要求斜杠后面紧跟字母。
+    if _COMMAND_PAGE.match(s) and ".pages[" in p and (
+        "written_book_content" in p or "writable_book_content" in p
+    ):
+        return "skip:command"
     return None
 
 
@@ -844,6 +860,31 @@ def case_auto_skip_rules() -> None:
 
 
 @_case
+def case_command_book_page_skipped() -> None:
+    """D45：成书页里的命令必须跳过，但不能误杀告示牌上的斜杠提示与分隔线。"""
+    writable = "block_entities[0].Items[0].components.minecraft:writable_book_content.pages[0]"
+    written = "block_entities[3].Items[0].components.minecraft:written_book_content.pages[3]"
+
+    assert auto_skip("//set stone", writable) == "skip:command", (
+        "WorldEdit 风格的 //set 落在书写书页上应跳过"
+    )
+    assert auto_skip("/give @p stone", written) == "skip:command", (
+        "原版 /give 落在成书页上应跳过"
+    )
+
+    # 同样的文本放在告示牌上 ⇒ 是给玩家看的提示，必须照翻
+    sign_path = "block_entities[0].front_text.messages[0]"
+    assert auto_skip("//set stone", sign_path) is None, (
+        "告示牌上的斜杠提示不得被当成命令跳过"
+    )
+    sign_entry = _sign_entry(0, "//set stone")
+    assert dispatchable(sign_entry) is True, "告示牌提示仍须可派发"
+
+    # 书页里的分隔线不是命令
+    assert auto_skip("//////////", writable) is None, "书页分隔线不得被当成命令跳过"
+
+
+@_case
 def case_ident_shape() -> None:
     assert re.fullmatch(_IDENT, "some_ident_withCaps") is not None, "标识符形状应命中 _IDENT"
     assert re.fullmatch(_IDENT, "plain_lower") is not None, "全小写标识符应命中"
@@ -1316,7 +1357,12 @@ def case_vanilla_key_skipped() -> None:
 
         sent = json_mod.dumps(requests, ensure_ascii=False)
         assert stone["uid"] not in sent, "被判原版的键**不得**出现在任何请求里（零请求）"
-        assert stick["uid"] in sent, "作者改过的键必须进请求（对照）"
+        # **D48 同轮去重**：同一段文字只会有一个 primary 进请求。本夹具里
+        # `item.minecraft.stick` 在两个资源包各出现一次、原文完全相同 ⇒ 只有其中一个 uid
+        # 会真的被发出去。所以这里钉「这段文字被送出去了」，不再钉「这个具体 uid 出现过」；
+        # 「确实翻到并写回 zh_cn」由下面那条 `document.get(...) == "中Modified Stick"` 兜底
+        # —— 那条才是本用例真正要证明的东西（它没被 `scope:vanilla` 误杀）。
+        assert "Modified Stick" in sent, "作者改过的键必须进请求（对照）"
 
         with zipfile.ZipFile(pack) as archive:
             document = json_mod.loads(archive.read("mypack/assets/minecraft/lang/zh_cn.json"))

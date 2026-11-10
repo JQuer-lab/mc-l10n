@@ -1,12 +1,18 @@
-"""`scan` 阶段：只读盘点，产出 `entries.json` / `manifest.json` / `stats.json` / 候选表。
+"""`scan` 阶段：只读盘点，产出 `entries.json` / `manifest.json` / `stats.json` / 候选表
+/ 存档指纹 `fingerprint.json`。
 
 规格落点：6.1（扫描流程与扫描期落盘）、4.1 / 4.6 / 4.9（产物与产物根）、2.1（版本
-判定链）、5.4 ②（census）、A.8（词库档位）、8.6（重扫搬运与 `.mcl10n.tmp` 检测）。
+判定链）、5.4 ②（census）、A.8（词库档位）、8.6（重扫搬运与 `.mcl10n.tmp` 检测）、
+P0-1（存档在扫描后被改写的硬检测）。
 
 职责边界：
 
 * 本阶段**一个字节都不改 `root` 下的文件**（2.2）：`pack.mcmeta` / `level.dat` /
   `.mca` / `.mcfunction` 全部只读。
+* 扫描**最后一步**落 `fingerprint.json`（P0-1）：只登记「本次真正读过的源文件」的
+  `(size, mtime_ns)`，不读内容 ⇒ 不是第二次扫描，也不改变「只读」这条性质。
+  落盘失败只降级成一条 message（`check` 侧按「指纹缺失」放行），不把 scan 打断在
+  一个已经产出完整结果的时刻。
 * `detect` 负责「找文本 + 定身份」，`classify` 负责「该不该翻」，本模块只做**编排 +
   产物落盘**，不另写任何一条判定（I8）。
 * 重扫搬运用 `entries.carry()`（D17/D19）：旧侧稳定键只取自旧 `stable_keys`，不重算。
@@ -35,6 +41,7 @@ import classify
 import config
 import detect
 import entries
+import fingerprint
 import glossary
 import nbt
 import registry
@@ -561,6 +568,30 @@ def _carry_previous(out_dir: pathlib.Path, payload: dict, messages: List[str]) -
     return carried
 
 
+def _write_fingerprint(
+    out_dir: pathlib.Path, root: str, messages: List[str]
+) -> dict | None:
+    """P0-1：把「本次扫描读了哪些源文件、各自多大 / 何时改」落到 `fingerprint.json`。
+
+    失败的两种情形都**不抛**（scan 的产物此时已经齐了，抛出去只会白扔一轮扫描）：
+
+    * `FingerprintError`：清点或落盘失败 ⇒ 一条 message，`check` 侧按「指纹缺失」放行；
+    * 源文件在扫描与拍指纹之间被删 ⇒ 少登记一条，下一次比对会以「缺失」报出来。
+
+    返回写下的那份指纹（落盘失败返回 `None`）。
+    """
+    try:
+        payload = fingerprint.write(out_dir, root, stage=fingerprint.STAGE_SCANNED)
+    except fingerprint.FingerprintError as exc:
+        messages.append(f"存档指纹未能落盘：{exc}（check 将跳过存档变更检测，建议重跑 scan）")
+        return None
+    messages.append(
+        f"存档指纹：{payload['count']} 个源文件已登记（{fingerprint.FILE_NAME}）"
+        "—— 若扫描后开过游戏，check / write 会直接点出这一条"
+    )
+    return payload
+
+
 def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
     """执行 `scan`；返回 `{"ok", "out_dir", "counts", "messages"}`。"""
     messages: List[str] = []
@@ -663,6 +694,10 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
             stats_payload["scan"][key] = value
     _write_json(out_dir / "stats.json", stats_payload)
 
+    # P0-1：**最后一步**拍存档指纹（放在所有产物写完之后，绝不插在中间 —— 万一落盘
+    # 失败也不影响任何既有产物）。只 stat 不读内容，300+ 个 `.mca` 也只是毫秒级。
+    _write_fingerprint(out_dir, root, messages)
+
     if collisions:
         messages.append(f"组键撞车 {collisions} 组：该组条目已置 unsupported（D20）")
     if counts["entries"] == 0:
@@ -747,7 +782,13 @@ def case_world_scan_writes_full_artifacts() -> None:
         result = run(str(world), work=str(pathlib.Path(tmpdir) / "work"))
         assert result["ok"] is True, "world 扫描应成功"
         out_dir = pathlib.Path(result["out_dir"])
-        for name in ("entries.json", "manifest.json", "stats.json", "glossary.candidates.tsv"):
+        for name in (
+            "entries.json",
+            "manifest.json",
+            "stats.json",
+            "glossary.candidates.tsv",
+            fingerprint.FILE_NAME,  # P0-1：存档指纹与其它产物同级
+        ):
             assert (out_dir / name).is_file(), f"缺少产物 {name}"
         payload = entries.load(out_dir / "entries.json")
         entries.validate_schema(payload)
@@ -768,6 +809,28 @@ def case_world_scan_writes_full_artifacts() -> None:
         expected_hash = hashlib.sha256(str(world).encode("utf-8")).hexdigest()[:8]
         assert out_dir.name == f"{world.name}_{expected_hash}", (
             f"hash8 必须由传入串算出: {out_dir.name} != {world.name}_{expected_hash}"
+        )
+
+        # P0-1：指纹六项、`count` 与登记条数一致、`digest` 是 sha256 hex
+        recorded = fingerprint.load(out_dir)
+        assert recorded is not None, "scan 结束必须落 fingerprint.json"
+        assert set(recorded) == {"schema", "taken_at", "stage", "digest", "count", "files"}, (
+            f"指纹只该有六项: {sorted(recorded)}"
+        )
+        assert recorded["schema"] == fingerprint.SCHEMA
+        assert recorded["stage"] == fingerprint.STAGE_SCANNED, f"stage 不符: {recorded['stage']}"
+        assert recorded["count"] == len(recorded["files"]), "count 必须等于登记条数"
+        assert len(recorded["digest"]) == 64 and all(
+            ch in "0123456789abcdef" for ch in recorded["digest"]
+        ), "digest 必须是 sha256 hex"
+        assert {"level.dat", "region/r.0.0.mca"} <= set(recorded["files"]), (
+            f"扫描读过的源文件必须登记: {sorted(recorded['files'])}"
+        )
+        assert not [rel for rel in recorded["files"] if rel.endswith("session.lock")], (
+            "session.lock 不得登记（游戏每次进出都重写它）"
+        )
+        assert any("存档指纹" in item for item in result["messages"]), (
+            f"必须告知已登记指纹: {result['messages']}"
         )
         print(f"  world 条目 {result['counts']['entries']} 条（todo {result['counts']['todo']}）")
 

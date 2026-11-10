@@ -264,8 +264,7 @@ COMMAND_FAMILIES: Dict[str, str] = {
     # `loot` 不登记 ⇒ 落 `other`（标准写法不携带玩家可见文本，不构成漏扫）。
     "item": "component",
     # -- 纯结构命令、无玩家可见文本（26 族） ----------------------------------
-    "playsound": "structural",
-    "schedule": "structural",
+    "playsound": "structural",    "schedule": "structural",
     "tp": "structural",
     "function": "structural",
     "fill": "structural",
@@ -290,6 +289,21 @@ COMMAND_FAMILIES: Dict[str, str] = {
     "difficulty": "structural",
     "recipe": "structural",
     "spawnpoint": "structural",
+    # -- D46：真图实测「被漏登记」的原版结构命令（6 族） -----------------------
+    # Timeless（26.1.2）的 `.mcfunction` 里 `return` 43 条、`attribute` 9 条、`xp` 4 条、
+    # `time` 2 条、`defaultgamemode` 1 条 —— 全是原版命令，只是这张图才第一次用上，
+    # 落在表外就会整行进 `unsupported`，把第 1 道闸门卡死。`random` 一并登记（同型）。
+    #
+    # **已知限制**：`return run <子命令>` 里嵌的可见文本（如
+    # `return run tellraw @a {"text":"…"}`）本工具**不抽** —— 归 structural 即 0 字面量。
+    # 真图这 43 条 `return` 全是 `return fail` / `return 1`，无损失；将来若出现
+    # `return run tellraw`，需要把 `return` 改归 component 并自测其子命令递归。
+    "return": "structural",
+    "time": "structural",
+    "xp": "structural",
+    "attribute": "structural",
+    "random": "structural",
+    "defaultgamemode": "structural",
 }
 
 #: 从登记表派生的只读集合（`cmdkit._detect` / `_collect` 用；不另抄清单）。
@@ -300,14 +314,28 @@ STRUCTURAL_FAMILIES: frozenset = frozenset(
     name for name, cls in COMMAND_FAMILIES.items() if cls == "structural"
 )
 
+#: `.mcfunction` 宏行（行首 `$`）。宏参数 `$(var)` 可以在任意位置出现（引号内、NBT 里、
+#: 甚至整个首词就是 `$(thecommand)`），静态解析不可靠；真图实测 140 条宏行里 25 条带
+#: 引号字面量，逐条看完全是物品 ID / `tag=` / NBT 键值，没有一句自然语言
+#: （`[A-Za-z]{2,}\s+[A-Za-z]{2,}` 零命中）⇒ 整体归 structural、不抽任何文本，零损失。
+#:
+#: 单独成族而**不塞进 `COMMAND_FAMILIES`**：它没有「首词 + 参数」的固定形态，
+#: 塞进去会破坏 `selftest()` 的合成行校验（那里会拿族名造一行命令去跑）。
+MACRO_FAMILY = "macro"
+
 
 def command_word(text: str) -> str:
     """命令首词（小写、去前导空白与单个 '/'）；census 桶键与 `_detect` 共用。
 
     I8：`detect._first_word()` 与 `cmdkit` 的首词判定都走这一份，避免两套实现
     在「前导斜杠 / 大小写」上漂移（`check.known_prefixes()` 也用本表同一口径）。
+
+    D46：`$` 开头的宏行一律归 `MACRO_FAMILY` 一个桶 —— 否则 `$execute` /
+    `$$(command1)` / `$(thecommand)` 会各成一句「表外前缀」，把第 2 道闸门卡死。
     """
     stripped = (text or "").strip().lstrip("/")
+    if stripped.startswith("$"):
+        return MACRO_FAMILY
     return stripped.split()[0].lower() if stripped else ""
 
 
@@ -711,9 +739,10 @@ def case_command_family_table() -> None:
     `COMMAND_FAMILIES`，不往 `COMMAND_PATTERNS` 里塞位置型正则（那 7 条只描述
     「显示名是位置参数」的五族，语义不同）。
     """
-    # P0-A：item 从 structural 提为 component ⇒ 8 pattern + 4 component + 26 structural
-    assert len(COMMAND_FAMILIES) == 38, (
-        f"8 pattern + 4 component + 26 structural = 38 族，实际 {len(COMMAND_FAMILIES)}"
+    # P0-A：item 从 structural 提为 component ⇒ 8 pattern + 4 component + 32 structural
+    # D46：structural 26 → 32（补 return / time / xp / attribute / random / defaultgamemode）
+    assert len(COMMAND_FAMILIES) == 44, (
+        f"8 pattern + 4 component + 32 structural = 44 族，实际 {len(COMMAND_FAMILIES)}"
     )
     assert set(COMMAND_FAMILIES.values()) == set(COMMAND_FAMILY_CLASSES), (
         "登记类别必须严格取三值之一"
@@ -726,8 +755,9 @@ def case_command_family_table() -> None:
         "component 族须是真图/字节码实测确有非空可收字面量的族；"
         "P0-A 把 item 从 structural 提为 component（内联 item_name/custom_name 是漏点）"
     )
-    assert len(STRUCTURAL_FAMILIES) == 26, (
-        f"structural 应为 26 族（P0-A 之后 item 已移出），实际 {len(STRUCTURAL_FAMILIES)}"
+    assert len(STRUCTURAL_FAMILIES) == 32, (
+        f"structural 应为 32 族（P0-A 移出 item；D46 补 6 个原版结构命令），"
+        f"实际 {len(STRUCTURAL_FAMILIES)}"
     )
     # 不许一把梭 exempt：EXEMPT_KEYS 仍是 A.6 的四条，未因 K1 增加任何一项
     assert set(EXEMPT_KEYS) == {"playsound", "translate", "hidden_nbt_name", "runtime_query"}, (
@@ -737,6 +767,18 @@ def case_command_family_table() -> None:
     assert command_word("  /TELLRAW @a ") == "tellraw", "前导空白 / 斜杠 / 大小写须归一"
     assert command_word("") == "", "空串首词为空"
     assert command_word("/") == "", "只有斜杠时首词为空"
+    # D46：宏行统一一个桶，且不进 COMMAND_FAMILIES（没有「首词 + 参数」形态）
+    for macro in (
+        "$execute if block ~ ~ ~ stone run say hi",
+        "$scoreboard players set a b 1",
+        "$$(command1)",
+        "$(thecommand) run",
+        "/$execute run say hi",
+    ):
+        assert command_word(macro) == MACRO_FAMILY, f"宏行须归 {MACRO_FAMILY}: {macro!r}"
+    assert MACRO_FAMILY not in COMMAND_FAMILIES, (
+        "macro 不得塞进 COMMAND_FAMILIES（selftest 会拿族名造合成行，且它无固定形态）"
+    )
     # A.3 未受影响：仍须是 7 条、5 族、serialize 21 条记录
     assert len(COMMAND_PATTERNS) == 7, "K1 不得改动 A.3 七条正则"
     assert len(serialize()) == 21, "K1 不得改动 registry 记录集条数"
