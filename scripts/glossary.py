@@ -70,6 +70,11 @@ _KEEP_TOKEN = re.compile(r"__MC_KEEP_\d+__")
 #: 阿拉伯数字序列（数字守恒的最小口径，不认汉字数字与序数词）。
 _DIGITS = re.compile(r"\d+")
 
+#: **字面** `\uXXXX`（反斜杠 + u + 四位十六进制，六个字符）。
+#: 前面的 `(?<!\\)` 负向断言不能省：作者写 `\\u0020`（转义过的反斜杠，玩家真要看到
+#: `\u0020` 这串文本）时不得归一，否则「数字守恒」会漏掉它。
+_ESCAPE = re.compile(r"(?<!\\)\\u([0-9a-fA-F]{4})")
+
 #: 「缩写 + 点」形状（`B. B. Blacklite` 这类作者名 / 签名），命中其后的词不算专名。
 _ABBR_BEFORE = re.compile(r"(?:[A-Z]\.\s*)+$")
 
@@ -273,14 +278,31 @@ def term_violations(
     return problems
 
 
+def _unescape_literal(text: str) -> str:
+    """把**字面** `\\uXXXX` 还原成对应字符（只做这一层，不做其它反转义）。
+
+    只用于 V4 数字守恒的入参归一：`\\u0020` 里的 `0020` 是转义码位，不是玩家可见的
+    数字；模型把它还原成空格是**正确**行为，不该因此被判「数字不守恒」。
+
+    归一是**单向、只此一处**的：不改任何入口数据、不回写 `entries.json`，
+    也不影响返回值语义（`digits_preserved` 仍只回 bool）。
+    """
+    return _ESCAPE.sub(lambda match: chr(int(match.group(1), 16)), text or "")
+
+
 def digits_preserved(original: str, translation: str) -> bool:
     """6.4 V4 数字守恒：原文中**未被占位符保护**的阿拉伯数字序列，按序等量出现在译文。
 
     「按序 + 等量」即两条序列逐位相等；`__MC_KEEP_n__` 内的数字由译前片段清单负责
     原样还原，不参与守恒（译文中也不该残留占位符，V2 另行拒收）。
+
+    **两侧都先做一次「字面 `\\uXXXX` → 字符」归一**（P0-5）：原文里的字面转义
+    （反斜杠 + `u` + 四位十六进制，六个字符）本身带数字（`0020`），模型把它还原成
+    真空格后数字序列就"少了一段" ⇒ 误判不守恒。只归一原文会制造**反向**误判
+    （原文 `\\u0031` 玩家看到 `1`，译文写 `1` 是正确译法），所以必须两侧同归一。
     """
-    source_numbers = _DIGITS.findall(_KEEP_TOKEN.sub(" ", original or ""))
-    target_numbers = _DIGITS.findall(_KEEP_TOKEN.sub(" ", translation or ""))
+    source_numbers = _DIGITS.findall(_KEEP_TOKEN.sub(" ", _unescape_literal(original)))
+    target_numbers = _DIGITS.findall(_KEEP_TOKEN.sub(" ", _unescape_literal(translation)))
     if len(source_numbers) != len(target_numbers):
         return False
     return all(left == right for left, right in zip(source_numbers, target_numbers))
@@ -459,6 +481,38 @@ def case_digits_preserved_rules() -> None:
     assert digits_preserved("__MC_KEEP_0__ keys", "把钥匙") is True, "保护片段内的数字不参与"
     assert digits_preserved("No numbers", "没有数字") is True, "无数字时恒通过"
     assert digits_preserved("3 keys", "3 把钥匙 3 个") is False, "多出数字必须拒收"
+
+
+@_case
+def case_v4_literal_escape_not_counted_as_digits() -> None:
+    """P0-5：原文里的**字面** `\\u0020`（六个字符）不贡献数字 —— 还原成空格是正确译法。"""
+    assert digits_preserved("a\\u0020b", "a b") is True, (
+        "字面转义里的 0020 是码位、不是玩家可见数字"
+    )
+    assert digits_preserved("a\\u0020b", "a\\u0020b") is True, "两侧都不还原也应一致（同归一）"
+    assert digits_preserved("Tip\\u003a 3 keys", "提示：3 把钥匙") is True, "非数字码位同理"
+    # 归一不得放过真数字：归一后仍然对不上就要拒收
+    assert digits_preserved("a\\u0020b 3", "a b") is False, "真数字 3 丢了必须拒收"
+
+
+@_case
+def case_v4_literal_escape_on_both_sides() -> None:
+    """**两侧**都要归一：只归一原文会制造反向误判（`\\u0031` = 玩家看到的 `1`）。"""
+    assert digits_preserved("x\\u0031", "x1") is True, "译文写 `1` 是正确译法"
+    assert digits_preserved("x\\u0031", "x") is False, "归一后确实丢了数字 1，必须仍能拦住"
+    assert digits_preserved("x1", "x\\u0031") is True, "反向同理：译文写成转义也算保留"
+
+
+@_case
+def case_v4_double_backslash_not_unescaped() -> None:
+    """`\\\\u0020`（双反斜杠，玩家真要看到这串文本）里的 `0020` **仍参与**守恒。"""
+    assert digits_preserved("a\\\\u0020b", "a b") is False, (
+        "双反斜杠不得归一 ⇒ 0020 仍是原文数字，译文缺它必须拒收"
+    )
+    assert digits_preserved("a\\\\u0020b", "a \\u0020 b") is False, (
+        "译文的单反斜杠转义归一后是空格 ⇒ 数字 0020 仍然缺"
+    )
+    assert digits_preserved("a\\\\u0020b", "a 0020 b") is True, "把 0020 原样译出应通过"
 
 
 @_case

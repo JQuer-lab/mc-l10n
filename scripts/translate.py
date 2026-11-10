@@ -1872,11 +1872,19 @@ def _fetch_batch(
     for group, items in passing:
         restored, why, problem = _restore_group(group, items)
         if why == WHY_PLACEHOLDER:
-            # §7.5：任一占位符还原不过 ⇒ **该批全部条目**不写，也不写 rejects 行（D22）
-            messages.append(f"第 {index} 批占位符自检失败（{problem}）：本批全部条目不写")
-            for pending_group in pending:
-                fail(pending_group["entries"], WHY_PLACEHOLDER)
-            return outcome
+            # §7.5「任一占位符还原不过 ⇒ 整批不写」是**安全**判据（缺 token 的译文比不翻
+            # 更糟），但「整批」不该是 300 组：一组的 token 对不上就把同批其余组一起废掉，
+            # 等于每批只有「全对」与「全丢」两种结局（P0-4）。改成组级隔离 —— 与下面
+            # `WHY_SHAPE` 分支同构：只废该组、`continue` 处理其余组，本轮修好一处、
+            # 其余照常推进。
+            #
+            # 不传 rejects 行：D22 明文规定 `translate:placeholder` 不写 `rejects.json`；
+            # 且 `mark_group_failure()` 是 shape 专用（默认 `RULE_RESP_SHAPE`，还会把
+            # `why` 写成 `WHY_SHAPE`），拿它落占位符行会把两种原因混成一种。证据不丢：
+            # message 里带 `group_id` 与具体 `problem`，事后照样能判是漏 token 还是转义。
+            messages.append(f"组 {group['group_id']} 占位符自检失败（{problem}）：整组不写")
+            fail(group["entries"], WHY_PLACEHOLDER)
+            continue
         if why == WHY_SHAPE:
             # `len(translation) == len(parts) == 1` 不成立：只废该组，不牵连整批
             messages.append(f"组 {group['group_id']} 形状自检失败（{problem}）：整组不写")

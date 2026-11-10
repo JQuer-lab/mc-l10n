@@ -18,7 +18,8 @@
 2. `census` 无表外前缀；
 3. `registry.selftest()` 双向断言通过；
 4. **重建器往返自检**：按 `group_id` 聚合已认领条目（`loc != null`），每组构造
-   「组内全部槽取 `original`」的临时副本，调用 `apply.plan_file()` **一次**，
+   「组内全部槽取 `original`（**已写回的条目取真实译文**，见 `_rebuild_copy`）」的
+   临时副本，调用 `apply.plan_file()` **一次**，
    比对**载荷层**是否与源逐字节相同；`.mca` 只校验**本次有条目参与的 chunk**；
 5. `glossary.tsv` 存在且格式合法（允许显式空文件），写 `manifest.glossary_hash`；
 6. `overrides.tsv` 格式合法 + 能反查到 `uid` + `ref` 一致，写 `manifest.overrides_hash`；
@@ -227,6 +228,28 @@ def _touched_chunks(payload: Mapping[str, object]) -> Dict[str, set]:
     return touched
 
 
+def _rebuild_copy(member: Mapping[str, object]) -> dict:
+    """第 4 道用的临时副本：让「按组重建」变成一次**恒等往返**。
+
+    三种情形各不相同，混成一条必然出错（P0-3 就是这么来的）：
+
+    1. `lang_key`：写回目标是同目录的 `zh_cn.*`，源 `en_us.*` 一个字节都不该动 ⇒
+       副本永远取 `original`。这与 status 无关，是本道「源逐字节不变」的判据本体。
+    2. 已 `written` 的其它载体：`apply.run()` 是 `written` 的**唯一**设置点，它等于
+       「这些字已经进了源」。而 `apply.ref_current()` 是 8.6 三接受、**不按 status
+       分支**（I4）—— 副本硬塞 `original` 就成了「源里中文、期望值英文」⇒ 必然
+       `mismatch`（真产物 4249 项），补翻一次就再也过不去。这类条目保留真实译文。
+    3. 其余（`accepted` / `translated` / `todo` / `skipped`）：源里仍是英文 ⇒ 必须用
+       `original`；用译文反而把「已翻未写」判成不一致（反方向的误判）。
+
+    `status` 刻意不改写：`plan_file()` 一路只看 `translation` 与 `ref`，不读 `status`
+    （`apply.run()` 里那三处 `status == "accepted"` 是挑写回条目的，与重建无关）。
+    """
+    if str(member.get("status") or "") == "written" and apply._loc_type(member) != "lang_key":  # noqa: SLF001
+        return dict(member)
+    return dict(member, translation=[str(member.get("original") or "")], status="accepted")
+
+
 def _gate_rebuild(
     payload: Mapping[str, object],
     source_map: Mapping[str, sources.Source],
@@ -248,11 +271,9 @@ def _gate_rebuild(
             _fail(bucket, f"{group_id}：源文件不在输入中（{rel}）")
             continue
 
-        # 临时副本：组内全部槽取 original、status=accepted（不写回 entries.json）
-        copies = [
-            dict(member, translation=[str(member.get("original") or "")], status="accepted")
-            for member in members
-        ]
+        # 临时副本（不写回 entries.json）：已写回的保留真实译文、其余回到 original，
+        # 逐条理由见 `_rebuild_copy` 的 docstring（P0-3）。
+        copies = [_rebuild_copy(member) for member in members]
         calls = len(copies)
         try:
             plan = apply.plan_file(source, copies, reader=reader)
@@ -294,7 +315,7 @@ def _gate_rebuild(
                     )
                 recorder.append(group_id)
                 continue
-            _fail(bucket, f"{where}写回 original 却产生变更：{bad}")
+            _fail(bucket, f"{where}重建往返产生变更（应恒等）：{bad}")
             recorder.append(group_id)
             continue
         if len(kinds) != calls:
@@ -305,7 +326,7 @@ def _gate_rebuild(
             # 语言文件（8.5）例外：译文写进**同目录的 `zh_cn.*`**，源 `en_us.*` 一个字节
             # 都不该动。它的「往返恒等」体现在 `verdicts` 全是 `equal`（下面已独立断言）
             # 与 `writes` 不指向源文件，而不是「新字节 == 源字节」——拿后者判必然误报。
-            _fail(bucket, f"{group_id}（{rel}）写回 original 仍改动了文件字节")
+            _fail(bucket, f"{group_id}（{rel}）重建往返仍改动了文件字节")
             recorder.append(group_id)
             continue
 
@@ -774,6 +795,24 @@ def _patch_payload(out_dir: pathlib.Path, mutate) -> dict:
     return payload
 
 
+def _first_nbt_group(out_dir: pathlib.Path) -> List[dict]:
+    """取第一个 `nbt_path` 的 todo 组（整组，不做半截组）。"""
+    payload = entries.load(out_dir / "entries.json")
+    order: List[str] = []
+    groups: Dict[str, List[dict]] = {}
+    for entry in payload["entries"]:  # type: ignore[index]
+        if entry.get("status") != "todo" or not isinstance(entry.get("loc"), Mapping):
+            continue
+        if entry["loc"].get("type") != "nbt_path":  # type: ignore[union-attr]
+            continue
+        gid = str(entry["group_id"])
+        if gid not in groups:
+            order.append(gid)
+        groups.setdefault(gid, []).append(entry)
+    assert order, "夹具里必须有 nbt_path 的 todo 组"
+    return groups[order[0]]
+
+
 def _manifest_of(out_dir: pathlib.Path) -> dict:
     return json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
 
@@ -1188,11 +1227,96 @@ def case_gate_does_not_parse_untouched_chunks() -> None:
 
 
 @_case
-def case_gate_rebuild_after_write_says_rescan() -> None:
-    """⑫ 写回后再 `check` ⇒ 第 4 道 blocked 且报「源已被改写…请重跑 scan」，不是含糊的 mismatch。
+def case_p0_rebuild_accepts_written_translation() -> None:
+    """P0-3：`write` 之后闸门 4 必须 **0 项** —— `written` 条目按**真实译文**重放。
 
-    第 4 道靠 `ref` 与**当前源**比对，写回后源里已是译文 ⇒ 一定不符。根因是**顺序错了**
-    （闸门只在写回前有意义），报错必须直说，且按提示重跑 `scan` 后应恢复通过。
+    修前副本硬塞 `original`：源里已是中文、期望值却是英文 ⇒ 必然 `mismatch`
+    （真产物 Timeless 上是 4249 项），用户补翻一次就再也过不去。先钉住机制本身：
+    `ref_current(written 条目, original)` 是 False、`ref_current(…, 译文)` 是 True ——
+    「修好了」不靠记忆，靠这条判据链。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir = _prepare(tmpdir, [])
+        members = _first_nbt_group(out_dir)
+
+        probe = dict(members[0])
+        probe["translation"] = ["中文P三"]
+        assert apply.ref_current(probe, "中文P三") is True, (
+            "机制钉子①：三接受的第二条必须命中 —— 修后 `written` 条目靠它恒等"
+        )
+        stale = dict(members[0], translation=[str(members[0]["original"])])
+        assert apply.ref_current(stale, "中文P三") is False, (
+            "机制钉子②：老副本（硬塞 original）拿源里已写成的中文去比，两条都不命中"
+            " ⇒ 必然 `mismatch` —— 修前就是它报的 4249 项"
+        )
+
+        payload = entries.load(out_dir / "entries.json")
+        by_uid = {str(entry["uid"]): entry for entry in payload["entries"]}  # type: ignore[index]
+        for member in members:
+            target = by_uid[str(member["uid"])]
+            target["translation"] = ["中文P三"]
+            target["status"] = "accepted"
+        entries.save(out_dir / "entries.json", payload)
+
+        result = apply.run(str(world), work=work)
+        assert result["ok"] is True and result["counts"]["written"] >= 1, result["counts"]
+        payload = entries.load(out_dir / "entries.json")
+        by_uid = {str(entry["uid"]): entry for entry in payload["entries"]}  # type: ignore[index]
+        assert all(by_uid[str(m["uid"])]["status"] == "written" for m in members), "该组必须已 written"
+
+        g = gate(str(world), work=work)
+        rebuild = g["checks"][4]
+        assert rebuild["ok"] is True, f"写回后闸门 4 必须 0 项: {rebuild['items'][:5]}"
+        assert rebuild["items"] == [], "一条都不许有"
+        assert g["gate"] == GATE_PASS, f"其余七道本来就绿: {[b['no'] for b in g['gaps']]}"
+
+
+@_case
+def case_p0_rebuild_accepted_still_uses_original() -> None:
+    """P0-3 反方向钉子：`accepted`（已翻未写）**必须**仍走 `original`，不得走译文。
+
+    源里还是英文时，副本若取译文会反过来误判「源被改写」；把源偷偷变成中文
+    （写回后人工把 status 拨回 accepted 的漂移态）就必须红 —— 若副本对 accepted
+    也取译文，这一步会假绿。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir = _prepare(tmpdir, [])
+        members = _first_nbt_group(out_dir)
+
+        # ① 已翻未写：源里仍是英文 ⇒ 副本用 original，闸门 4 必须 0 项
+        payload = entries.load(out_dir / "entries.json")
+        by_uid = {str(entry["uid"]): entry for entry in payload["entries"]}  # type: ignore[index]
+        for member in members:
+            target = by_uid[str(member["uid"])]
+            target["translation"] = ["中文P四"]
+            target["status"] = "accepted"
+        entries.save(out_dir / "entries.json", payload)
+        before = gate(str(world), work=work)
+        assert before["checks"][4]["ok"] is True and before["checks"][4]["items"] == [], (
+            f"accepted + 英文源必须全绿: {before['checks'][4]['items'][:5]}"
+        )
+
+        # ② 源变成中文、条目却不是 written（人工拨回 accepted）⇒ 必须红
+        result = apply.run(str(world), work=work)
+        assert result["ok"] is True, result["counts"]
+        payload = entries.load(out_dir / "entries.json")
+        by_uid = {str(entry["uid"]): entry for entry in payload["entries"]}  # type: ignore[index]
+        for member in members:
+            by_uid[str(member["uid"])]["status"] = "accepted"
+        entries.save(out_dir / "entries.json", payload)
+        broken = gate(str(world), work=work)
+        rebuild = broken["checks"][4]
+        assert rebuild["ok"] is False, "accepted 不得走译文分支：源已变中文必须报出"
+        assert any("源已被改写" in item for item in rebuild["items"]), rebuild["items"][:3]
+
+
+@_case
+def case_gate_rebuild_after_write_says_rescan() -> None:
+    """⑫ 写回后再 `check`：第 4 道 **0 项**（P0-3）；而**源被外人改写**时仍必须报
+    「源已被改写…重跑 scan」—— 那条分支的触发器是「源 ≠ 条目记录」，不是「写没写过」。
+
+    修前的报法（写回 ⇒ 4249 项 `ref 不符`）是闸门自己造错了副本；修后照提示重跑
+    `scan` 的出路保留给真正的源漂移。
     """
     with tempfile.TemporaryDirectory() as tmpdir:
         world, work, out_dir = _prepare(tmpdir, [])
@@ -1208,7 +1332,6 @@ def case_gate_rebuild_after_write_says_rescan() -> None:
             and entry["loc"].get("type") == "nbt_path"
         ]
         assert picks, "夹具里应有 level.dat 的 nbt_path 条目"
-        group = str(picks[0]["group_id"])
         for entry in picks:
             entry["translation"] = ["测试世界"]
             entry["status"] = "accepted"
@@ -1217,20 +1340,26 @@ def case_gate_rebuild_after_write_says_rescan() -> None:
         written = apply.run(str(world), work=work)
         assert written["counts"]["files_replaced"] == 1, f"应替换 1 个文件：{written['counts']}"
 
-        # 写回后闸门仍按原 ref 判 ⇒ blocked，且必须点明「源已被改写 / 重跑 scan」
+        # ① 写回后第 4 道 0 项（P0-3）：written 条目按真实译文重放，往返恒等
         after = gate(str(world), work=work)
         rebuild = after["checks"][4]
-        assert rebuild["ok"] is False, "写回后第 4 道必然 blocked（源里已是译文）"
-        text = " ".join(rebuild["items"])
-        assert group in text, f"缺口必须点出 group_id {group}: {rebuild['items']}"
-        assert "源已被改写" in text, f"必须点明根因是源被改写: {rebuild['items']}"
-        assert "重跑 scan" in text, f"必须给「重跑 scan」的出路: {rebuild['items']}"
-        assert "写回 original 却产生变更" not in text, (
-            f"源被改写时不该再报含糊的 mismatch: {rebuild['items']}"
-        )
-        assert after["gate"] == GATE_BLOCKED
+        assert rebuild["ok"] is True, f"写回后第 4 道必须全绿: {rebuild['items'][:5]}"
+        assert after["gate"] == GATE_PASS, f"其余七道本来就绿: {[b['no'] for b in after['gaps']]}"
 
-        # 照提示重跑 scan（重取 ref）后恢复通过
+        # ② 外人改写源（非 written 条目的行）：第 4 道仍必须点明「源已被改写 / 重跑 scan」
+        # （`say` 行是 line_key：改一个同长度的词，ref 失配、current 取得到 ⇒ 走 drifted 分支）
+        function = world / "datapacks" / "demo" / "data" / "demo" / "function" / "main.mcfunction"
+        body = function.read_text(encoding="utf-8")
+        assert "say Hello brave adventurer" in body
+        function.write_text(body.replace("Hello", "Hillo"), encoding="utf-8")
+        broken = gate(str(world), work=work)
+        rebuild = broken["checks"][4]
+        assert rebuild["ok"] is False, "源被外人改写必须 blocked"
+        text = " ".join(rebuild["items"])
+        assert "源已被改写" in text, f"必须点明根因是源被改写: {rebuild['items'][:5]}"
+        assert "重跑 scan" in text, f"必须给「重跑 scan」的出路: {rebuild['items'][:5]}"
+
+        # ③ 照提示重跑 scan（重取 ref）后恢复通过
         scan.run(str(world), work=work)
         again = gate(str(world), work=work)
         assert again["checks"][4]["ok"] is True, f"重跑 scan 后应恢复：{again['checks'][4]['items']}"
