@@ -30,6 +30,7 @@ import book
 import cmdkit
 import detect
 import entries
+import glossary
 import nbt
 import scan
 import sources
@@ -543,6 +544,76 @@ FAILURE_STATUSES = ("unsupported",) + FIVE_FAILURES
 
 #: `--export-unsupported` 的产物名（3.6 辅助开关 / 6.6「必须可导出 unsupported 清单」）。
 UNSUPPORTED_NAME = "unsupported.tsv"
+
+
+#: T01：`syntax_bad` 的三档 `why`（分列显示用）与「已放行」的 warning 码。
+#: 直接引用 `apply` 的常量，**不另起一套字符串**（I8：同一口径只写一份）。
+SYNTAX_WHY_BAD_TRANSLATION = apply.H1_WHY_BAD_TRANSLATION
+SYNTAX_WHY_UNLOCALIZED = apply.H1_WHY_UNLOCALIZED
+SYNTAX_WHY_LEGACY = apply.RULE_H1_LINE
+MISJUDGE_WHY = apply.H1_WHY_MISJUDGE
+
+
+def _h1_misjudge_rows(out_dir: pathlib.Path) -> List[dict]:
+    """`rejects.json` 里「体检器误判（已放行）」的行（T01：`why = H1_CHECKER_MISJUDGE`）。
+
+    这些条目**不在** `entries.json` 的失败态里（它们照常写回、`status = written`），
+    所以这一段只能从 `rejects.json` 取数 —— 那也是「放行但仍留痕」的唯一凭据。
+    """
+    rows = entries.load_rejects(pathlib.Path(out_dir) / "rejects.json")
+    return [row for row in rows if str(row.get("why") or "") == MISJUDGE_WHY]
+
+
+def _syntax_bad_body(payload: Mapping[str, object], out_dir: pathlib.Path) -> List[str]:
+    """6.6「命令结构异常」正文：按 T01 的三档 `why` 分列 + 单列「体检器误判（已放行）」。
+
+    为什么必须分列：三档的处置完全不同 —— `H1_LINE_BAD_TRANSLATION` 是真坏译文
+    （该槽退回英文），`H1_LINE_UNLOCALIZED` 是定位不到槽（整行退回），
+    `H1_CHECKER_MISJUDGE` **已经写回去了**（只是留痕）。混在一个数字里会让人以为
+    「32 条结构异常」都是要人工兜的坏译文，实际上它们全是体检器误判（issue 16/17）。
+    """
+    rows = [
+        entry
+        for entry in payload["entries"]  # type: ignore[index]
+        if str(entry.get("status") or "") == "syntax_bad"
+    ]
+    body: List[str] = [
+        "三档按 `why` 分列（T01 原行基线差分）：只有前两档是**真的没写回去**。",
+        "",
+    ]
+    buckets = (
+        (SYNTAX_WHY_BAD_TRANSLATION, "译文引入结构问题（已定位到真凶槽）"),
+        (SYNTAX_WHY_UNLOCALIZED, "定位不到真凶槽（整行退回英文）"),
+        (SYNTAX_WHY_LEGACY, "旧产物未细分（`why = H1_LINE`）"),
+        ("", "`why` 缺失"),
+    )
+    for why, title in buckets:
+        picked = [entry for entry in rows if str(entry.get("why") or "") == why]
+        body.extend([f"### {title}（{len(picked)}）", ""])
+        body.extend(_section_body(picked, out_dir, f"syntax-bad-{why or 'none'}"))
+        body.append("")
+    warned = _h1_misjudge_rows(out_dir)
+    body.extend(
+        [
+            f"### 体检器误判（已放行）（{len(warned)}）",
+            "",
+            "判据：行级体检报出的问题在**原行里就已经存在**（基线差分后无新增）⇒ "
+            "不是这一版译文弄坏的 ⇒ 照常写回（`status = written`），"
+            f"只在 `rejects.json` 留 `why = {MISJUDGE_WHY}` 的痕。",
+            "",
+        ]
+    )
+    if not warned:
+        body.append("无")
+    else:
+        for row in warned[:INLINE_LIMIT]:
+            uids = row.get("uid")
+            ids = "、".join(str(item) for item in (uids if isinstance(uids, list) else [uids]))
+            body.append(f"- `{ids}` {_cell(row.get('original'))!r}（{row.get('reason')}）")
+        if len(warned) > INLINE_LIMIT:
+            body.append(f"- …（其余 {len(warned) - INLINE_LIMIT} 条见 rejects.json）")
+    body.append("")
+    return body
 
 
 def _failure_counts(payload: Mapping[str, object]) -> Dict[str, int]:
@@ -1384,11 +1455,7 @@ def run(
     merge_section(
         report_path,
         "命令结构异常",
-        _section_body(
-            [entry for entry in payload["entries"] if entry.get("status") == "syntax_bad"],
-            out_dir,
-            "syntax-bad",
-        )
+        _syntax_bad_body(payload, out_dir)
         + [""]
         + ["（全图现状另见「全图命令体检」段）"],
         heading=f"## 命令结构异常（{failures['syntax_bad']}）",
@@ -1689,6 +1756,54 @@ def case_verify_detects_missing_translation() -> None:
 
 
 @_case
+def case_report_splits_h1_by_why() -> None:
+    """T01：`syntax_bad` 必须按三档 `why` 分列，且「体检器误判（已放行）」单列成段。
+
+    混在一个数字里会让人以为「32 条结构异常」全是待人工兜的坏译文 —— 真图实测它们
+    全是体检器误判。这段把「谁真的没写回去」与「谁只是留痕」在报告里分开。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir, payload = _prepare(tmpdir)
+        # 造两条 syntax_bad（一档一条）+ 一条已放行的 warning 行
+        victims = [entry for entry in payload["entries"] if entry.get("status") == "written"][:2]
+        assert len(victims) == 2, "夹具里应有已写回条目"
+        victims[0]["status"] = "syntax_bad"
+        victims[0]["why"] = SYNTAX_WHY_BAD_TRANSLATION
+        victims[1]["status"] = "syntax_bad"
+        victims[1]["why"] = SYNTAX_WHY_UNLOCALIZED
+        entries.save(out_dir / "entries.json", payload)
+        rejects_path = out_dir / "rejects.json"
+        rejects_path.write_text(
+            json.dumps(
+                [
+                    {
+                        "uid": [str(victims[0]["uid"])],
+                        "group_id": str(victims[0]["group_id"]),
+                        "original": str(victims[0]["original"]),
+                        "translation": None,
+                        "rule": "H1_LINE",
+                        "why": MISJUDGE_WHY,
+                        "reason": "行级体检问题在原文中已存在（非本次译文引入），已放行写回：M: x",
+                        "baseline_issues": ["M: x"],
+                        "stage": "write",
+                    }
+                ],
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        run(str(world), work=work)
+        text = (out_dir / "report.md").read_text(encoding="utf-8")
+        assert "## 命令结构异常（2）" in text, "段头计数应为 2（放行的那条不算失败）"
+        assert "### 译文引入结构问题（已定位到真凶槽）（1）" in text, text[:400]
+        assert "### 定位不到真凶槽（整行退回英文）（1）" in text, text[:400]
+        assert "### 体检器误判（已放行）（1）" in text, text[:400]
+        assert MISJUDGE_WHY in text, "报告必须点明放行判据的原因码"
+
+
+@_case
 def case_verify_reports_zero_when_clean() -> None:
     """⑪ 正常写完 ⇒ `ok is True`、`report.md` 六段齐全。"""
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -1724,6 +1839,8 @@ def case_verify_lang_kept_existing_counts_as_done() -> None:
         scan.run(str(pack), work=work)
         out_dir = pathlib.Path(scan.out_dir_for(str(pack), work))
         (out_dir / "glossary.tsv").write_text("", encoding="utf-8")
+        # T03a：0 行表只在「无候选」时合法；本用例只关心 lang_key 的已翻口径
+        glossary.write_candidates(out_dir / "glossary.candidates.tsv", [])
         check_mod.run(str(pack), work=work)
 
         payload = entries.load(out_dir / "entries.json")

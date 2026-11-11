@@ -72,8 +72,16 @@ REJECT_STAGE = "write"
 #: 8.6 / 4.7：本阶段会用到的两个 `rejects.json` 规则码。
 RULE_NBT_LEN = "NBT_LEN"
 RULE_CHUNK_SECTORS = "CHUNK_SECTORS"
-#: 8.4 行级体检不过时的规则码（`Entry.why = H1_LINE`）。
+#: 8.4 行级体检不过时的规则码（`rejects.json` 的 `rule`；`why` 见下面三档）。
 RULE_H1_LINE = "H1_LINE"
+#: T01：行级体检（H1）的三档归因码，与 `classify.WHY_CODES` 同名同义。
+#: * `H1_LINE_BAD_TRANSLATION` —— 单点修补定位到真凶槽：译文自己把结构弄坏了
+#: * `H1_LINE_UNLOCALIZED`     —— 定位不到真凶槽（多槽相互作用）⇒ 整行退回英文
+#: * `H1_CHECKER_MISJUDGE`     —— 原行本来就有同样的结构问题（不是本次译文引入）
+#:                              ⇒ **放行写回**，只记 warning，`status` 照常 `written`
+H1_WHY_BAD_TRANSLATION = "H1_LINE_BAD_TRANSLATION"
+H1_WHY_UNLOCALIZED = "H1_LINE_UNLOCALIZED"
+H1_WHY_MISJUDGE = "H1_CHECKER_MISJUDGE"
 
 #: 8.6 文件级失败原因码（4.4 `FILE_FAILURE_CODES` 的写回分支）。
 REASON_FS_WRITE = "FS_WRITE"
@@ -628,12 +636,25 @@ def _line_identity(entry: Mapping[str, object]) -> Tuple[str, str, str]:
 
 def _rebuild_lines(
     verdicts: Sequence[dict], raw_line_of
-) -> Tuple[Dict[Tuple[str, str, str], str], List[dict]]:
-    """按行身份聚组 → 每组**只重建一次** → 行级体检 → 返回 `(新整行, 体检不过清单)`。
+) -> Tuple[Dict[Tuple[str, str, str], str], List[dict], List[dict]]:
+    """按行身份聚组 → 每组**只重建一次** → 行级体检（原行基线差分）→ 三级回退。
 
     `raw_line_of(entry)` 给出该行**当前整行原文**（`.mcfunction` 取该行，NBT 取字段值）。
-    体检不过 ⇒ 该组全部 `apply` 项就地改成 `syntax_bad` 并计入返回值第二项，
-    该行不改（**整行退回英文**，8.4）；其余组照常重建。
+
+    T01 的核心：**体检必须相对原行做差分**，不能只看重建行。原行自己就可能有结构问题
+    （真图里作者写坏的 `tellraw` 行确实存在），只判重建行会把每一版译文都判死 ——
+    这正是 issue 16/17 的机制（32 条 `syntax_bad` 里 EN / ZH 判定完全相同）。
+
+    ```
+    baseline = set(cmd_issue(raw)); after = set(cmd_issue(rebuilt)); fresh = after - baseline
+    ① fresh 为空 → 放行写回；after 非空则记 warning H1_CHECKER_MISJUDGE（不改 status）
+    ② fresh 非空 → 逐槽单独 check_line 定位真凶槽；真凶槽 → syntax_bad /
+                   H1_LINE_BAD_TRANSLATION，其余槽照常写回
+    ③ 修补仍失败 → 整行退回 why=H1_LINE_UNLOCALIZED，rejects 行带 baseline_issues
+    ```
+
+    返回值第三项是 warning 清单（形状与 `syntax_bad` 相同，只多一个 `why`），由
+    `write()` 写进 `rejects.json`；它**不计入** `stats.write.syntax_bad`。
     """
     groups: Dict[Tuple[str, str, str], List[dict]] = {}
     for item in verdicts:
@@ -642,29 +663,101 @@ def _rebuild_lines(
 
     rebuilt_lines: Dict[Tuple[str, str, str], str] = {}
     syntax_bad: List[dict] = []
+    warnings: List[dict] = []
     for identity in sorted(groups):
         items = groups[identity]
         active = [item for item in items if item["kind"] == "apply"]
         if not active:
             continue
         raw = raw_line_of(active[0]["entry"])
+        baseline = set(cmdkit.cmd_issue(raw))
         targets = {str(item["entry"].get("uid")): str(item["target"]) for item in active}
         rebuilt = _rebuilt_line(raw, [item["entry"] for item in items], targets)
-        issues = cmdkit.cmd_issue(rebuilt)
-        if issues:
-            for item in active:
+        after = set(cmdkit.cmd_issue(rebuilt))
+        fresh = after - baseline
+        group_id = str(active[0]["entry"].get("group_id"))
+        if not fresh:
+            # ① 译文没有引入新问题 ⇒ 放行写回（原行自身的缺陷不是这条译文的账）
+            rebuilt_lines[identity] = rebuilt
+            if after:
+                warnings.append(
+                    {
+                        "group_id": group_id,
+                        "entries": [item["entry"] for item in active],
+                        "issues": sorted(after),
+                        "baseline_issues": sorted(baseline),
+                        "why": H1_WHY_MISJUDGE,
+                    }
+                )
+            continue
+
+        # ② 单点修补：逐槽单独体检（其余槽保持原文），只认**该槽自己**新引入的问题
+        culprits: List[dict] = []
+        isolated: Dict[str, List[str]] = {}
+        for item in active:
+            uid = str(item["entry"].get("uid"))
+            try:
+                own = check_line(item["entry"], str(item["target"]), line=raw)
+            except ApplyError:
+                # 单点自证不成立（slot / 行骨架对不上）⇒ 保守按真凶处理
+                own = sorted(fresh)
+            isolated[uid] = own
+            if own:
+                culprits.append(item)
+        culprit_uids = {str(item["entry"].get("uid")) for item in culprits}
+        innocent = [item for item in active if str(item["entry"].get("uid")) not in culprit_uids]
+        repaired = _rebuilt_line(
+            raw,
+            [item["entry"] for item in items],
+            {str(item["entry"].get("uid")): str(item["target"]) for item in innocent},
+        )
+        repaired_fresh = set(cmdkit.cmd_issue(repaired)) - baseline
+        if culprits and not repaired_fresh:
+            # 真凶槽已定位：它们整组退回，其余槽照常写回
+            if innocent:
+                rebuilt_lines[identity] = repaired
+            for item in culprits:
                 item["kind"] = "syntax_bad"
-                item["issues"] = issues
+                item["issues"] = isolated[str(item["entry"].get("uid"))]
             syntax_bad.append(
                 {
-                    "group_id": str(active[0]["entry"].get("group_id")),
-                    "entries": [item["entry"] for item in active],
-                    "issues": issues,
+                    "group_id": group_id,
+                    "entries": [item["entry"] for item in culprits],
+                    "issues": sorted(fresh),
+                    "baseline_issues": sorted(baseline),
+                    "why": H1_WHY_BAD_TRANSLATION,
                 }
             )
             continue
-        rebuilt_lines[identity] = rebuilt
-    return rebuilt_lines, syntax_bad
+
+        # ③ 定位不到真凶槽（多槽相互作用）⇒ 整行退回英文
+        #
+        # **可达性说明（施工单要求保留三级，故不删；但当前判据下这一档走不到）**：
+        # 走 ③ 需要「`fresh` 非空，却没有任何单个槽独自产生 fresh 问题」。实测与推演都
+        # 指向它不可达 ——
+        #   * 本图 426 条命令载体重建后 `baseline` 全为空（15/17 条放宽后 `cmd_issue` 已
+        #     不再误报 M），所以「原文自带问题」这条路进不来；
+        #   * 引号槽重建一律**转义**（`rebuild_line`），译文无法靠引号/括号真的破坏结构；
+        #   * `Q` / `B` / `K` 三类**不带位置**，谁的译文改动都改变不了它们（原文有就有、
+        #     没有就没有）⇒ 单槽差分与原行同值；
+        #   * `M` 的位置取「被跟随单元的起点」，只有真正拼接出「紧邻值」的槽才会改变它，
+        #     而那种槽单点体检自己就报得出来（落 ②）；
+        #   * `JSON:` 判据只要组件位任一改动就可能 fresh，同样单槽即可复现（落 ②）。
+        # 结论：保留为**防御性兜底**（判据或 `rebuild_line` 将来放宽转义时它就是最后一道
+        # 保护），下一个人不必再为它找用例。
+        for item in active:
+            item["kind"] = "syntax_bad"
+            item["issues"] = sorted(fresh)
+        syntax_bad.append(
+            {
+                "group_id": group_id,
+                "entries": [item["entry"] for item in active],
+                "issues": sorted(fresh),
+                "baseline_issues": sorted(baseline),
+                "why": H1_WHY_UNLOCALIZED,
+            }
+        )
+    return rebuilt_lines, syntax_bad, warnings
 
 
 class Reader:
@@ -995,6 +1088,7 @@ def plan_container(container: pathlib.Path, member_plans: Sequence[dict]) -> dic
     equal: List[dict] = []
     verdicts: List[dict] = []
     syntax_bad: List[dict] = []
+    warnings: List[dict] = []
     chunk_rejects: List[dict] = []
     lang_summaries: List[dict] = []
     member_rels: Dict[str, str] = {}
@@ -1003,6 +1097,7 @@ def plan_container(container: pathlib.Path, member_plans: Sequence[dict]) -> dic
         equal.extend(plan["equal"])
         verdicts.extend(plan["verdicts"])
         syntax_bad.extend(plan.get("syntax_bad", []))
+        warnings.extend(plan.get("warnings", []))
         chunk_rejects.extend(plan.get("chunk_rejects", []))
         lang_summaries.extend(plan.get("langs", []))
         for rel, blob in plan.get("writes", []):
@@ -1026,6 +1121,7 @@ def plan_container(container: pathlib.Path, member_plans: Sequence[dict]) -> dic
         "verdicts": verdicts,
         "chunk_rejects": chunk_rejects,
         "syntax_bad": syntax_bad,
+        "warnings": warnings,
         "writes": [],
         "langs": lang_summaries,
         "members": member_rels,
@@ -1074,7 +1170,7 @@ def plan_mca(
         return _string_at(node, str(entry.get("field_path") or ""))
 
     _drop_blocked_groups(verdicts)
-    rebuilt_lines, syntax_bad = _rebuild_lines(verdicts, raw_line_of)
+    rebuilt_lines, syntax_bad, line_warnings = _rebuild_lines(verdicts, raw_line_of)
 
     chunk_of = {id(item): _chunk_index(item["entry"].get("chunk")) for item in verdicts}
     applied: List[dict] = []
@@ -1116,6 +1212,7 @@ def plan_mca(
             "verdicts": verdicts,
             "chunk_rejects": chunk_rejects,
             "syntax_bad": syntax_bad,
+            "warnings": line_warnings,
             "writes": [],
         }
     while True:
@@ -1152,6 +1249,7 @@ def plan_mca(
         "verdicts": verdicts,
         "chunk_rejects": chunk_rejects,
         "syntax_bad": syntax_bad,
+        "warnings": line_warnings,
         "writes": [],
     }
 
@@ -1197,7 +1295,7 @@ def plan_nbt(
         return _string_at(base, str(entry.get("field_path") or ""))
 
     _drop_blocked_groups(verdicts)
-    rebuilt_lines, syntax_bad = _rebuild_lines(verdicts, raw_line_of)
+    rebuilt_lines, syntax_bad, line_warnings = _rebuild_lines(verdicts, raw_line_of)
 
     applies = [item for item in verdicts if item["kind"] == "apply"]
     # 没有 apply 就不克隆（大 `level.dat` 克隆一次也不便宜）
@@ -1220,6 +1318,7 @@ def plan_nbt(
         "verdicts": verdicts,
         "chunk_rejects": [],
         "syntax_bad": syntax_bad,
+        "warnings": line_warnings,
         "writes": [],
     }
 
@@ -1232,7 +1331,7 @@ def plan_nbt(
 def check_line(
     entry: Mapping[str, object], new_value: str, *, line: str | None = None
 ) -> List[str]:
-    """8.4 行级体检：把该组整行重建后交给 `cmdkit.cmd_issue`，返回问题列表。
+    """8.4 单点行级体检（**原行基线差分**口径）：只返回该槽**新引入**的问题。
 
     * `loc.type` 属 `LINE_LOCS`（`line_key` / `cmd_component` / `cmd_snbt`）⇒ 真判；
     * 其余（`nbt_path` / `json_string` / `lang_key`）⇒ 返回 `[]`。
@@ -1242,6 +1341,10 @@ def check_line(
 
     `line` 为整行原文。单条 `Entry` 拿不到同组其它条目的原文与整行骨架，因此
     写回侧（`plan_text`）必须显式传入；缺参时抛 `ApplyError` 而不是猜一个行为。
+
+    **基线差分（T01）**：先把原行自己的体检结果当基线，只把「换了这个槽之后**新增**的
+    问题」算到这条译文头上。否则原行本来就有的结构问题（作者写坏的行）会让每一版译文
+    都被判死。整行级的同一口径在 `_rebuild_lines()`。
     """
     if _loc_type(entry) not in LINE_LOCS:
         return []
@@ -1253,8 +1356,10 @@ def check_line(
     slot = entry.get("slot")
     if not isinstance(slot, int) or isinstance(slot, bool) or not 0 <= slot < len(texts):
         raise ApplyError(f"slot {slot!r} 超出该行字面量范围（{len(texts)} 条）")
+    baseline = set(cmdkit.cmd_issue(line))
     texts[slot] = new_value
-    return cmdkit.cmd_issue(cmdkit.rebuild_line(line, texts))
+    after = cmdkit.cmd_issue(cmdkit.rebuild_line(line, texts))
+    return [item for item in after if item not in baseline]
 
 
 def _rebuilt_line(
@@ -1344,7 +1449,7 @@ def plan_text(
             raise ApplyError("行载体的 line[n] 越界")
         return lines[index]
 
-    rebuilt_lines, syntax_bad = _rebuild_lines(verdicts, raw_line_of)
+    rebuilt_lines, syntax_bad, line_warnings = _rebuild_lines(verdicts, raw_line_of)
 
     applied: List[dict] = []
     for item in verdicts:
@@ -1367,6 +1472,7 @@ def plan_text(
         "verdicts": verdicts,
         "chunk_rejects": [],
         "syntax_bad": syntax_bad,
+        "warnings": line_warnings,
         "writes": [],
         "lines": {
             line_no: (lines[line_no], new_lines[line_no])
@@ -1655,18 +1761,42 @@ def _chunk_reject_row(summary: Mapping[str, object]) -> dict:
 
 
 def _line_reject_row(summary: Mapping[str, object]) -> dict:
-    """8.4 行级体检不过：按**组**写一条 `rule = H1_LINE`（`uid` 为 `list[str]`）。"""
+    """8.4 行级体检：按**组**写一条 `rule = H1_LINE`（`uid` 为 `list[str]`）。
+
+    `why` 区分 T01 的三档（`apply._rebuild_lines` 的原行基线差分）：
+
+    * `H1_LINE_BAD_TRANSLATION` —— 译文自己把结构弄坏了（已定位到真凶槽）
+    * `H1_LINE_UNLOCALIZED`     —— 定位不到真凶槽 ⇒ 整行退回英文
+    * `H1_CHECKER_MISJUDGE`     —— 原行本来就有同样的结构问题 ⇒ **已放行写回**，
+                                   这条只是留痕（所以它不该被当成失败来读）
+
+    `baseline_issues` 是**原行自己**的体检结果，写进去是为了复盘时一眼看出
+    「这些问题不是这一版译文带来的」。
+    """
     victims = list(summary["entries"])  # type: ignore[arg-type]
     issues = list(summary["issues"])  # type: ignore[arg-type]
-    return {
+    why = str(summary.get("why") or RULE_H1_LINE)
+    detail = " / ".join(str(item) for item in issues)
+    if why == H1_WHY_MISJUDGE:
+        reason = f"行级体检问题在原文中已存在（非本次译文引入），已放行写回：{detail}"
+    elif why == H1_WHY_BAD_TRANSLATION:
+        reason = f"译文引入结构问题，这些槽退回英文（同组其余槽照常写回）：{detail}"
+    else:
+        reason = f"行级体检不过且定位不到具体槽，整行退回英文：{detail}"
+    row = {
         "uid": [str(item.get("uid")) for item in victims],
         "group_id": str(summary["group_id"]),
         "original": victims[0].get("original") if victims else "",
         "translation": victims[0].get("translation") if victims else None,
         "rule": RULE_H1_LINE,
-        "reason": "行级体检不过，整行退回英文：" + " / ".join(str(item) for item in issues),
+        "why": why,
+        "reason": reason,
         "stage": REJECT_STAGE,
     }
+    baseline = [str(item) for item in (summary.get("baseline_issues") or [])]
+    if baseline:
+        row["baseline_issues"] = baseline
+    return row
 
 
 def _plan_path(plan: Mapping[str, object], source_map: Mapping[str, sources.Source]) -> pathlib.Path:
@@ -1925,6 +2055,9 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
     equal: List[dict] = []
     mismatched: List[dict] = []
     syntax_bad: List[dict] = []
+    #: T01：体检器误判（原行本来就有同样问题）⇒ 已放行写回，只进 `rejects.json` 留痕。
+    #: **不计入** `syntax_bad`、不改 `status`、不进五类失败态。
+    line_warnings: List[dict] = []
     lang_summaries: List[dict] = []
     for plan in plans:
         applied.extend(plan["applied"])
@@ -1937,10 +2070,14 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
                 rejects.append(_reject_row(item["entry"], RULE_NBT_LEN, item["detail"]))
         for summary in plan["chunk_rejects"]:
             rejects.append(_chunk_reject_row(summary))
-        # 8.4：行级体检不过 ⇒ 该组全部 syntax_bad / H1_LINE，**整行退回英文**
+        # 8.4：行级体检不过 ⇒ 真凶槽 / 整行 `syntax_bad`（`why` 见 T01 三档）
         for summary in plan.get("syntax_bad", []):
             rejects.append(_line_reject_row(summary))
             syntax_bad.extend(summary["entries"])
+        # T01：原行本来就有同样的结构问题 ⇒ 已放行写回，只留痕（不进五类失败态）
+        for summary in plan.get("warnings", []):
+            line_warnings.append(summary)
+            rejects.append(_line_reject_row(summary))
 
     kept_existing = sum(len(summary["skipped_existing"]) for summary in lang_summaries)
     created_files = sum(1 for summary in lang_summaries if summary["created"])
@@ -2011,9 +2148,16 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
                     victim["status"] = "capacity_rejected"
                     victim["why"] = RULE_CHUNK_SECTORS
             for victim in plan.get("syntax_bad", []):
+                why = str(victim.get("why") or RULE_H1_LINE)
                 for entry in victim["entries"]:
                     entry["status"] = "syntax_bad"
-                    entry["why"] = RULE_H1_LINE
+                    entry["why"] = why
+
+    if line_warnings:
+        messages.append(
+            f"行级体检放行 {len(line_warnings)} 组：问题在原行里已存在（why={H1_WHY_MISJUDGE}），"
+            "不退回英文，明细见 rejects.json"
+        )
 
     cleared = [
         item["entry"]
@@ -2753,18 +2897,25 @@ def case_write_line_key_rebuilds_line_once() -> None:
 
 @_case
 def case_write_line_syntax_bad_reverts_whole_line() -> None:
-    """⑭ 行级体检不过 ⇒ 该组全 `syntax_bad` / `H1_LINE`，**整行退回英文**（8.4）。
+    """⑭ 行级体检的三档（T01 原行基线差分）：真坏译文退回，原行已有的问题放行。
 
-    用 `say` 这一行做靶子：`say` 的实参是**裸文本**，重建时不会替译文加引号或转义，
-    因此译文里多一个大括号就会让整行结构上必然执行不了 —— 这正是 8.4 五项体检要拦的
-    形态。（`tellraw` 那类组件行由 `rebuild_line` 负责转义，一般拦不到，属正常。）
+    用 `say` 这一类行做靶子：`say` 的实参是**裸文本**，重建时不会替译文加引号或转义，
+    所以「译文里多一个 `{`」这种结构破坏拦得到（`tellraw` 那类组件行由 `rebuild_line`
+    负责转义，一般拦不到，属正常）。
+
+    * 第一段（本用例原名覆盖的判据）：译文引入新问题、且单点修补能定位到真凶槽
+      ⇒ 该条 `syntax_bad` / `why = H1_LINE_BAD_TRANSLATION`，**整行退回英文**；
+    * 第二段（T01 的主症状）：原行**本来**就带同一个结构问题（作者写坏了行尾的引号），
+      译文照原样保留它 ⇒ 不是这一版译文的账 ⇒ **放行写回** + `why = H1_CHECKER_MISJUDGE`
+      的 warning 行（`status` 照常 `written`）。
     """
     fx = _fixtures()
     with tempfile.TemporaryDirectory() as tmpdir:
         pack = fx.make_datapack(pathlib.Path(tmpdir) / "in")
         work = str(pathlib.Path(tmpdir) / "work")
-        out_dir, payload = _scan_and_load(pack, work)
         func_rel = "data/x/function/a.mcfunction"
+        # 第一段：译文里多一个大括号 ⇒ 括号不配对 ⇒ `cmd_issue` 必须报（8.4 五项之一）
+        out_dir, payload = _scan_and_load(pack, work)
         victim = [
             entry
             for entry in payload["entries"]
@@ -2773,7 +2924,6 @@ def case_write_line_syntax_bad_reverts_whole_line() -> None:
             and entry.get("original") == "Hello brave adventurer"
         ]
         assert len(victim) == 1, f"夹具里应有一条 say 字面量: {len(victim)}"
-        # 裸文本里多一个大括号 ⇒ 括号不配对 ⇒ `cmd_issue` 必须报（8.4 五项之一）
         victim[0]["translation"] = ["未闭合的 { 大括号"]
         victim[0]["status"] = "accepted"
         _save(out_dir, payload)
@@ -2785,10 +2935,57 @@ def case_write_line_syntax_bad_reverts_whole_line() -> None:
         after = _reload(out_dir)
         now = _by_uid(after, victim[0]["uid"])
         assert now["status"] == "syntax_bad", f"状态应为 syntax_bad: {now['status']}"
-        assert now["why"] == RULE_H1_LINE, f"why 应为 {RULE_H1_LINE}: {now['why']}"
+        assert now["why"] == H1_WHY_BAD_TRANSLATION, (
+            f"真坏译文的 why 应为 {H1_WHY_BAD_TRANSLATION}: {now['why']}"
+        )
         rows = json.loads((out_dir / "rejects.json").read_text(encoding="utf-8"))
         assert [row["rule"] for row in rows] == [RULE_H1_LINE], f"rejects 规则码不符: {rows}"
         assert isinstance(rows[0]["uid"], list), "按组写一条，uid 必须是列表"
+        assert rows[0]["why"] == H1_WHY_BAD_TRANSLATION, f"rejects 的 why 不符: {rows[0]}"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # 第二段：原行自己就有一个未闭合的引号（作者写坏的行）
+        pack = fx.make_datapack(pathlib.Path(tmpdir) / "in")
+        broken = 'say He said "hello\n'
+        target = pack / "data" / "x" / "function" / "a.mcfunction"
+        target.write_text(target.read_text(encoding="utf-8") + broken, encoding="utf-8")
+        work = str(pathlib.Path(tmpdir) / "work")
+        out_dir, payload = _scan_and_load(pack, work)
+        func_rel = "data/x/function/a.mcfunction"
+        victim = [
+            entry
+            for entry in payload["entries"]
+            if entry["source_file"] == func_rel
+            and entry.get("status") == "todo"
+            and entry.get("original") == 'He said "hello'
+        ]
+        assert len(victim) == 1, f"夹具里应有一条坏引号的 say 字面量: {len(victim)}"
+        baseline_issues = cmdkit.cmd_issue(broken.rstrip("\n"))
+        assert any(item.startswith("Q:") for item in baseline_issues), (
+            f"夹具前提：原行必须自带未闭合引号：{baseline_issues}"
+        )
+        # 译文保留同一个未闭合引号 ⇒ 重建行的体检结果与原行**逐字相同**
+        victim[0]["translation"] = ['他说 "你好']
+        victim[0]["status"] = "accepted"
+        _save(out_dir, payload)
+
+        result = run(str(pack), work=work)
+        assert result["ok"] is True, result["messages"]
+        after = _reload(out_dir)
+        now = _by_uid(after, victim[0]["uid"])
+        assert now["status"] == "written", f"同因必须放行写回，实际 {now['status']}"
+        assert now["why"] is None, f"放行写回不得留 why: {now['why']}"
+        assert '他说 "你好' in target.read_text(encoding="utf-8"), "译文必须真的写回文件"
+        rows = [
+            row
+            for row in json.loads((out_dir / "rejects.json").read_text(encoding="utf-8"))
+            if row["rule"] == RULE_H1_LINE
+        ]
+        assert len(rows) == 1, f"放行也要留一条痕: {rows}"
+        assert rows[0]["why"] == H1_WHY_MISJUDGE, f"warning 的 why 不符: {rows[0]}"
+        assert rows[0].get("baseline_issues") == sorted(baseline_issues), (
+            f"rejects 行必须带原行基线问题: {rows[0]}"
+        )
 
 
 @_case

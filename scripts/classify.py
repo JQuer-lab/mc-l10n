@@ -123,7 +123,16 @@ WHY_CODES: frozenset = frozenset(
         "V2",
         "V3",
         "V4",
+        # H1_LINE 是**旧产物兼容码**（T01 之前 `syntax_bad` 只有这一个原因码）。
+        # T01 起按「原行基线差分」分三档（见 `apply._rebuild_lines`）：
+        #   * `H1_LINE_BAD_TRANSLATION` —— 单点修补定位到真凶槽：译文自己把结构弄坏了
+        #   * `H1_LINE_UNLOCALIZED`     —— 定位不到真凶槽（多槽相互作用）⇒ 整行退回英文
+        #   * `H1_CHECKER_MISJUDGE`     —— 原行本来就有同样的结构问题（不是本次译文引入）
+        #                                  ⇒ **放行写回**，只记 warning，不改 status
         "H1_LINE",
+        "H1_LINE_BAD_TRANSLATION",
+        "H1_LINE_UNLOCALIZED",
+        "H1_CHECKER_MISJUDGE",
         "SCHEMA",
         "NBT_LEN",
         "CHUNK_SECTORS",
@@ -1134,6 +1143,10 @@ def case_why_codes_closed() -> None:
         "V3",
         "V4",
         "H1_LINE",
+        # T01 的三档细分（`apply._rebuild_lines` 的原行基线差分）
+        "H1_LINE_BAD_TRANSLATION",
+        "H1_LINE_UNLOCALIZED",
+        "H1_CHECKER_MISJUDGE",
         "SCHEMA",
         "NBT_LEN",
         "CHUNK_SECTORS",
@@ -1291,6 +1304,7 @@ def case_vanilla_key_skipped() -> None:
 
     import apply as apply_mod  # noqa: PLC0415 - 延迟导入，避免模块级循环依赖
     import entries as entries_mod  # noqa: PLC0415
+    import glossary as glossary_mod  # noqa: PLC0415
     import scan as scan_mod  # noqa: PLC0415
     import translate as translate_mod  # noqa: PLC0415
 
@@ -1326,7 +1340,10 @@ def case_vanilla_key_skipped() -> None:
         work = str(pathlib.Path(tmpdir) / "work")
         scan_mod.run(str(pack), work=work, mcver="1.21.11")  # 词库档位只由 --mcver 定（A.8）
         out_dir = pathlib.Path(scan_mod.out_dir_for(str(pack), work))
+        # T03a：0 行冻结表只在「没有候选」时合法 —— 本用例只关心 classify 的 vanilla
+        # 闸门，所以把候选表一并置空，表示「本图没有专名要冻结」
         (out_dir / "glossary.tsv").write_text("", encoding="utf-8")
+        glossary_mod.write_candidates(out_dir / "glossary.candidates.tsv", [])
         payload = entries_mod.load(out_dir / "entries.json")
 
         def _pick(key: str, extension: str) -> dict:

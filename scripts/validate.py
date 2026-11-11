@@ -999,6 +999,7 @@ def case_validate_glossary_hash_mismatch_aborts() -> None:
         scan.run(str(world), work=work)
         out_dir = pathlib.Path(scan.out_dir_for(str(world), work))
         (out_dir / "glossary.tsv").write_text("", encoding="utf-8")
+        glossary.write_candidates(out_dir / "glossary.candidates.tsv", [])
         try:
             run(str(world), work=work)
         except ValidateError as exc:
@@ -1054,7 +1055,11 @@ def case_validate_writes_rejects_schema() -> None:
 
 
 def _prepare(tmpdir: str, glossary_lines: Sequence[str]) -> Tuple[pathlib.Path, str]:
-    """造 world → scan → 写 `glossary.tsv` → `check`，返回 `(world, work)`。"""
+    """造 world → scan → 写 `glossary.tsv` → `check`，返回 `(world, work)`。
+
+    **T03a 后的夹具口径**：`glossary_lines=[]` 只有在「候选表也为空」时才过得了第 5 道
+    （0 行 + 有候选 ⇒ blocked）。写空表时顺手把候选表置空，表示「本图没有专名要冻结」。
+    """
     import check as check_mod  # noqa: PLC0415 - 自测内复用闸门，避免模块级互导
 
     fx = _fixtures()
@@ -1064,6 +1069,8 @@ def _prepare(tmpdir: str, glossary_lines: Sequence[str]) -> Tuple[pathlib.Path, 
     out_dir = pathlib.Path(scan.out_dir_for(str(world), work))
     body = "\n".join(glossary_lines)
     (out_dir / "glossary.tsv").write_text(body + ("\n" if body else ""), encoding="utf-8")
+    if not glossary_lines:
+        glossary.write_candidates(out_dir / "glossary.candidates.tsv", [])
     check_mod.run(str(world), work=work)
     return world, work
 

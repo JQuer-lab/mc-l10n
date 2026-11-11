@@ -999,19 +999,62 @@ def _top_level_spans(text: str, spans: Sequence[tuple]) -> List[Tuple[int, int]]
 
 
 def _missing_comma(view: str, origin: Sequence[int]) -> List[str]:
-    """8.4 M：`}`/`]` 或某个引号单元后，紧接（仅隔空白）下一个引号单元 / 开括号。"""
+    """8.4 M：`}`/`]` 或某个引号单元后，紧接（仅隔空白）下一个引号单元 / 开括号。
+
+    **括号深度感知（T01）**：闭括号后紧跟 `{`/`[` 并不总是「缺逗号」—— 命令里这三种
+    形态都是合法的，它们分属**命令参数级**而非某个容器内部：
+
+    * `setblock … minecraft:crimson_wall_sign[facing=south]{front_text:{…}}`（方块状态 → NBT）
+    * `data merge entity @e[type=item,limit=1] {block_state:{…}}`（选择器 → NBT）
+    * `tellraw @a[tag=X] ["a","b"]`（选择器 → 组件数组）
+
+    判据：维护 `{` / `[` 的**显式栈**，遇闭括号**先出栈再判** —— 出栈后栈空 ⇒ 该闭括号
+    属命令参数级，后面跟 `{`/`[` 合法，不报；出栈后栈非空（仍在某个容器内）⇒ 才按
+    「同层紧接值」判。类型错配（`[` 配 `}`）不在这里报，交给 `_pairing()` 的 `B` / `K`。
+
+    这条改动**只放宽、不收紧**：所有仍然报出的 `M` 都是改动前就报的（判据是旧判据的
+    子集），因此不会产生任何新增报警。
+
+    已知假阴性（有意不补特例）：顶层双对象缺逗号
+    `tellraw @a {"text":"a"} {"text":"b"}` 不再报 `M` —— 掩码视图上「顶层闭括号」与
+    「参数级闭括号」不可区分（`tellraw @a[…]` 与 `tellraw @a …` 同形），两害相权取
+    漏判：真图 32 条 `syntax_bad` 全是误判，而顶层双对象缺逗号在真图里 0 例。
+    """
     length = len(view)
+    stack: List[str] = []
     for index, char in enumerate(view):
-        if char in "}]" or char in _QUOTED_UNITS:
+        if char in "{[":
+            stack.append(char)
+            continue
+        if char in "}]":
+            if not stack:
+                # 命令参数级的闭括号（`id[state]` / `@e[sel]`）：后面跟 `{`/`[` 合法
+                continue
+            top = stack[-1]
+            if (top == "{" and char == "}") or (top == "[" and char == "]"):
+                stack.pop()
+            else:
+                # 类型错配：不在此报（`_pairing` 已经报了 B / K），也不出栈
+                continue
+            if not stack:
+                # 刚出栈的是**最外层**容器 / 参数级括号 ⇒ 后面跟值不算缺逗号
+                continue
+            cursor = index + 1
+            while cursor < length and view[cursor] in " \t":
+                cursor += 1
+            if cursor >= length:
+                continue
+            if view[cursor] in "{[\"'":
+                return [f"M: 缺逗号（原文位置 {origin[index]} 的 {char!r} 后紧跟值）"]
+            continue
+        if char in _QUOTED_UNITS:
             cursor = index + 1
             while cursor < length and view[cursor] in " \t":
                 cursor += 1
             if cursor >= length:
                 continue
             following = view[cursor]
-            if char in "}]" and following in "{[\"'":
-                return [f"M: 缺逗号（原文位置 {origin[index]} 的 {char!r} 后紧跟值）"]
-            if char in _QUOTED_UNITS and (following in _QUOTED_UNITS or following in "{["):
+            if following in _QUOTED_UNITS or following in "{[":
                 return [f"M: 缺逗号（原文位置 {origin[index]} 的字符串后紧跟 {following!r}）"]
     return []
 
@@ -1677,6 +1720,52 @@ def case_cmd_issue_five_kinds() -> None:
     # 坏例的判定不得被字面量内部干扰：串内的中文 / 括号 / 引号都不算问题
     inner = 'tellraw @a {"text":"中文}「」\'\'"}' 
     assert cmd_issue(inner) == [], f"串内字符不该报问题: {cmd_issue(inner)}"
+
+
+@_case
+def case_cmd_issue_m_is_bracket_depth_aware() -> None:
+    """T01：`M` 判据必须**括号深度感知** —— 命令参数级的闭括号后跟值不算缺逗号。
+
+    真图 17 个 `syntax_bad` 组 / 32 条全部是同一条误判：`id[state]{nbt}`、
+    `@e[sel] {nbt}`、`@a[tag=X] [...]` 这三种合法形态被当成「容器内缺逗号」。
+    它们共同的特征是**闭括号出栈后栈已空**（不在任何容器内部），所以判据要「先出栈再判」。
+    """
+    # 正例（改前全部误报 M）：三种合法形态各一条，外加嵌套 NBT
+    accepted = [
+        "setblock 0 0 0 minecraft:crimson_wall_sign[facing=south]{front_text:{messages:['\"a\"']}}",
+        "setblock 550 192 -888 minecraft:lectern[facing=west,has_book=true]"
+        '{Book:{components:{"minecraft:written_book_content":{title:{raw:"x"}}}}}',
+        'data merge entity @e[type=minecraft:item,limit=1] {block_state:{"Name":"minecraft:stone"}}',
+        'tellraw @a[tag=X] ["a","b"]',
+        "data get entity @e[nbt={a:1b}] Health",
+        'data merge entity @e[scores={genericTimer=10}] {Tags:["a"]}',
+    ]
+    for line in accepted:
+        found = cmd_issue(line)
+        assert not any(item.startswith("M:") for item in found), (
+            f"参数级闭括号后跟值不得报 M: {line!r} -> {found}"
+        )
+        assert found == [], f"这些形态整行必须合法: {line!r} -> {found}"
+
+    # 负例（改前改后都必须报）：容器内真缺逗号 / 引号外中文 / 引号未闭合
+    kept = [
+        ('tellraw @a {"text":"a" "extra":[]}', "M"),   # 容器内两个引号单元紧邻
+        ('tellraw @a ["a" "b"]', "M"),                 # 数组内两个值紧邻
+        ('tellraw @a {text:"a" {text:"b"}}', "M"),     # 容器内缺逗号后紧跟对象
+        ('tellraw @a {"text":"门",}中文', "C"),        # 引号外中文
+        ('tellraw @a {"text":"unclosed}', "Q"),        # 引号未闭合
+    ]
+    for line, kind in kept:
+        found = cmd_issue(line)
+        assert any(item.startswith(f"{kind}:") for item in found), (
+            f"{line!r} 仍须报 {kind} 类问题，实际 {found}"
+        )
+
+    # 已知假阴性（有意不补特例，写进 `_missing_comma` 的 docstring）：
+    # 顶层双对象缺逗号与「参数级闭括号后跟 NBT」在掩码视图上同形，取漏判
+    assert cmd_issue('tellraw @a {"text":"a"} {"text":"b"}') == [], (
+        "顶层双对象缺逗号是有意放行的假阴性（见 _missing_comma）"
+    )
 
 
 @_case

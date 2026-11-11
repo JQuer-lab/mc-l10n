@@ -2392,6 +2392,29 @@ def run(
     max_groups = _max_groups_of(cfg)
 
     frozen = glossary.load_frozen(glossary_path)
+    # ---- 3.5 T03a 二次拦截（R45）：空术语表不许照跑 ----
+    #
+    # `check` 第 5 道已经改成「0 行 + 有候选 ⇒ blocked」，但 `run --only` 走
+    # `gate_checked=True` 会**跳过第 5 道**（3.6：闸门与三哈希已由 run 复验）——
+    # 那是当前唯一的绕过口，只在 check 拦不够。
+    #
+    # 口径与 check 同源（`glossary.load_candidates`）：候选表为空 ⇒ 本图确实没有专名
+    # 要冻结，空表是**唯一可能**的表（= 「没跑」），放行；有候选却交空表 ⇒ 等于把
+    # 「未定稿」伪装成「已冻结」，V4 术语校验与跨条目一致性会全部静默失效（issue 14）。
+    if not frozen:
+        try:
+            candidates = glossary.load_candidates(out_dir / "glossary.candidates.tsv")
+        except glossary.GlossaryError as exc:
+            # 候选表不可读 / 非 UTF-8：这是**输入坏了**，不是「本图没有专名」——
+            # 既不能放行（空表照跑 = R45 违规），也不许把 GlossaryError 原样冒出去
+            # （CLI 只会给 traceback）。统一转成 TranslateError，让人看得懂怎么修。
+            raise TranslateError(str(exc)) from exc
+        if candidates:
+            raise TranslateError(
+                f"冻结术语表 {glossary_path.name} 是 0 行，但候选表里有 {len(candidates)} 条"
+                f"专名待定稿（{out_dir / 'glossary.candidates.tsv'}）：空表照跑会让术语约束"
+                "静默失效（R45）。请给候选表定稿后重跑 check，再翻"
+            )
     rows = sorted(frozen.items())  # 固定顺序 ⇒ 同 glossary_hash 的 system content 逐字节一致
     model = str(cfg["model"])
     prompt_version = str(cfg["prompt_version"])

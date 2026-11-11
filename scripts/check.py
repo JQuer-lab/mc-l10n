@@ -346,7 +346,22 @@ def _gate_rebuild(
 
 
 def _gate_glossary(out_dir: pathlib.Path, bucket: dict, empty_input: bool) -> str:
+    """第 5 道：冻结术语表（5.5 #5 + T03a 三档 / R45）。
+
+    | 情形 | 判定 |
+    | --- | --- |
+    | 文件不存在 | fail（空输入时只记 note，5.5 空输入段） |
+    | 存在但格式坏 | fail（带行号） |
+    | 存在、0 行、候选表**非空** | **fail** —— 0 字节表等于「没建表」，等于把未定稿伪装成已冻结 |
+    | 存在、0 行、候选表不可读 / 非 UTF-8 | **fail** —— 表坏了不等于没有候选（R45 的反面） |
+    | 存在、0 行、候选表也空 | pass —— 本图没有专名要冻结，空表是**唯一可能**的表（唯一例外） |
+
+    为什么 0 行也要拦（issue 4 / R45）：`translate` 只比 `glossary_hash`，空表的哈希
+    也「一致」⇒ 一路放行；于是 `term_violations()` 空表直接 `return []`，V4 与跨条目
+    一致性全部静默失效，人名 243 处一字未译（issue 14）就是这么来的。
+    """
     path = out_dir / "glossary.tsv"
+    candidates_path = out_dir / "glossary.candidates.tsv"
     digest = glossary.frozen_hash(path)
     if not path.is_file():
         if empty_input:
@@ -356,15 +371,41 @@ def _gate_glossary(out_dir: pathlib.Path, bucket: dict, empty_input: bool) -> st
             return digest
         _fail(
             bucket,
-            f"缺少冻结术语表 {path}：候选表见 {out_dir / 'glossary.candidates.tsv'}；"
-            f"建一份（可为空文件）后重跑 check",
+            f"缺少冻结术语表 {path}：候选表见 {candidates_path}；"
+            f"把候选表里的专名定稿后写进 {path.name}（至少 1 条），再重跑 check",
         )
         return digest
     try:
-        glossary.load_frozen(path)
+        frozen = glossary.load_frozen(path)
     except glossary.GlossaryError as exc:
         _fail(bucket, str(exc))
         return digest
+    if not frozen:
+        try:
+            candidates = glossary.load_candidates(candidates_path)
+        except glossary.GlossaryError as exc:
+            # 候选表不可读 / 非 UTF-8 ⇒ 按**闸门缺口**报，不许抛出去变 traceback。
+            # 也不能当成「没有候选」放行 —— 那正好会放过一张本该拦下的 0 行冻结表。
+            _fail(bucket, str(exc))
+            return digest
+        if candidates:
+            preview = "、".join(
+                f"{row['term']}×{row['count']}" for row in candidates[:20]
+            )
+            more = f" 等 {len(candidates)} 条" if len(candidates) > 20 else ""
+            _fail(
+                bucket,
+                f"冻结术语表 {path} 是 0 行，但候选表里有 {len(candidates)} 条专名待定稿："
+                f"{preview}{more}；候选文件 {candidates_path}。"
+                "0 字节表等于「没建表」——空表照跑会让 V4 术语校验与跨条目一致性"
+                "全部静默失效（R45）。请给候选表定稿后写进 glossary.tsv 再重跑 check",
+            )
+            return digest
+        _note(
+            bucket,
+            f"0 行冻结术语表放行：本图没有专名候选（{candidates_path.name} 为空），"
+            "空表是唯一可能的表",
+        )
     _note(bucket, f"glossary_hash = {digest[:12]}…")
     return digest
 
@@ -784,8 +825,26 @@ def _case(fn):
     return fn
 
 
+def _empty_glossary(out_dir: pathlib.Path) -> None:
+    """写「本图没有专名要冻结」的合法初态：0 行冻结表 + 空候选表（第 5 道第三档）。
+
+    自测里绝大多数用例只关心别的闸门，不该被第 5 道挡住；但「0 行表 + 非空候选」
+    按 R45 就是**必须 blocked** 的（T03a）。所以夹具要么给一份真表，要么诚实地表示
+    「没有候选可选」—— 这里是后者。
+    """
+    (out_dir / "glossary.tsv").write_text("", encoding="utf-8")
+    glossary.write_candidates(out_dir / "glossary.candidates.tsv", [])
+
+
 def _prepare(tmpdir: str, glossary_lines: Sequence[str] | None = None) -> Tuple[pathlib.Path, str, pathlib.Path]:
-    """造 world → scan →（可选）建 `glossary.tsv`，返回 `(world, work, out_dir)`。"""
+    """造 world → scan →（可选）建 `glossary.tsv`，返回 `(world, work, out_dir)`。
+
+    **T03a 后的夹具口径**：`glossary_lines=[]`（空表）只有在「候选表也为空」时才合法
+    （第 5 道三档的第三档）。所以这里**写空表时顺手把候选表也置空**，表示「本图没有
+    专名要冻结」；要覆盖「有候选 + 空表 ⇒ blocked」的用例自己写候选表
+    （见 `case_gate_glossary_missing_and_empty`）。
+    `glossary_lines=None` 表示压根不建表（缺失档），此时候选表保持 `scan` 的产物。
+    """
     fx = _fixtures()
     world = fx.make_world(pathlib.Path(tmpdir) / "in")
     work = str(pathlib.Path(tmpdir) / "work")
@@ -794,6 +853,8 @@ def _prepare(tmpdir: str, glossary_lines: Sequence[str] | None = None) -> Tuple[
     if glossary_lines is not None:
         body = "\n".join(glossary_lines)
         (out_dir / "glossary.tsv").write_text(body + ("\n" if body else ""), encoding="utf-8")
+        if not glossary_lines:
+            glossary.write_candidates(out_dir / "glossary.candidates.tsv", [])
     return world, work, out_dir
 
 
@@ -1015,7 +1076,7 @@ def case_gate_rebuild_detects_broken_field_path() -> None:
 
 @_case
 def case_gate_glossary_missing_and_empty() -> None:
-    """⑥ 缺失 ⇒ blocked + 指引；显式空文件 ⇒ pass 且 `glossary_hash` = 空串哈希。"""
+    """⑥ 第 5 道三档（T03a / R45）：缺失 ⇒ blocked；0 行 + 有候选 ⇒ blocked；0 行且无候选 ⇒ pass。"""
     with tempfile.TemporaryDirectory() as tmpdir:
         world, work, out_dir = _prepare(tmpdir, None)
         result = gate(str(world), work=work)
@@ -1024,17 +1085,42 @@ def case_gate_glossary_missing_and_empty() -> None:
         assert "glossary.candidates.tsv" in text, f"必须给候选表路径: {result['checks'][5]['items']}"
         assert "glossary.tsv" in text, "必须给建表指引"
 
+        # ① 显式空文件 + 候选表非空 ⇒ **blocked**（T03a 的核心：空表不许照跑）
+        candidates_path = out_dir / "glossary.candidates.tsv"
+        candidates = glossary.load_candidates(candidates_path)
+        assert candidates, "夹具前提：scan 必须产出非空候选表"
         (out_dir / "glossary.tsv").write_text("", encoding="utf-8")
+        blocked = gate(str(world), work=work)
+        assert blocked["checks"][5]["ok"] is False, "0 字节表 + 有候选必须 blocked"
+        wording = " ".join(blocked["checks"][5]["items"])
+        assert str(candidates_path) in wording, f"必须给候选文件路径: {wording}"
+        assert str(len(candidates)) in wording, f"必须给候选条数 {len(candidates)}: {wording}"
+        assert candidates[0]["term"] in wording, f"必须列出候选：{wording}"
+        assert blocked["gate"] == GATE_BLOCKED, "整体必须 blocked"
+
+        # ② 0 行 + 候选表也空 ⇒ pass（唯一例外：本图没有专名要冻结）
+        glossary.write_candidates(candidates_path, [])
         passed = gate(str(world), work=work)
-        assert passed["checks"][5]["ok"] is True, "显式空文件必须通过"
+        assert passed["checks"][5]["ok"] is True, "无候选时 0 行表必须通过"
         assert passed["hashes"]["glossary_hash"] == glossary.frozen_hash(out_dir / "glossary.tsv")
         assert passed["hashes"]["glossary_hash"] == __import__("hashlib").sha256(b"").hexdigest()
 
-        # 格式坏 ⇒ 带行号
+        # ③ 格式坏 ⇒ 带行号
         (out_dir / "glossary.tsv").write_text("Gate\t大门\nonlyone\n", encoding="utf-8")
         broken = gate(str(world), work=work)
         assert broken["checks"][5]["ok"] is False, "坏行必须 blocked"
         assert "第 2 行" in " ".join(broken["checks"][5]["items"]), "必须带行号"
+
+        # ④ 候选表非 UTF-8（用户 GBK 存盘 / 手改）⇒ **blocked**，不许抛 traceback，
+        #    也不许当成「没有候选」放行 —— 那是 R45 的反面
+        (out_dir / "glossary.tsv").write_text("", encoding="utf-8")
+        candidates_path.write_bytes("修改的棍子\t1\t示例\n".encode("gbk"))
+        encoded = gate(str(world), work=work)
+        assert encoded["checks"][5]["ok"] is False, "非 UTF-8 候选表必须 blocked"
+        encoded_text = " ".join(encoded["checks"][5]["items"])
+        assert "UTF-8" in encoded_text, f"必须点明编码要求: {encoded_text}"
+        assert candidates_path.name in encoded_text, f"必须点名候选表文件: {encoded_text}"
+        assert encoded["gate"] == GATE_BLOCKED, "整体必须 blocked（不是异常）"
 
 
 @_case
@@ -1208,7 +1294,7 @@ def case_gate_does_not_parse_untouched_chunks() -> None:
         work = str(pathlib.Path(tmpdir) / "work")
         scan.run(str(world), work=work)
         out_dir = pathlib.Path(scan.out_dir_for(str(world), work))
-        (out_dir / "glossary.tsv").write_text("", encoding="utf-8")
+        _empty_glossary(out_dir)
 
         # 只有 chunk 0 建了条目
         touched = _touched_chunks(entries.load(out_dir / "entries.json"))
@@ -1396,7 +1482,7 @@ def case_gate_lang_files_roundtrip_pass() -> None:
             }
         )
         assert kinds == ["json", "lang", "properties"], f"三种语言文件都要建条目，实际 {kinds}"
-        (out_dir / "glossary.tsv").write_text("", encoding="utf-8")  # 第 5 道：冻结术语表
+        _empty_glossary(out_dir)  # 第 5 道：冻结术语表（0 行 + 无候选 ⇒ 合法）
 
         result = gate(str(pack), work=work)
         rebuild = result["checks"][4]
@@ -1546,7 +1632,7 @@ def case_p0_session_lock_ignored() -> None:
         work = str(pathlib.Path(tmpdir) / "work")
         scan.run(str(world), work=work)
         out_dir = pathlib.Path(scan.out_dir_for(str(world), work))
-        (out_dir / "glossary.tsv").write_text("", encoding="utf-8")
+        _empty_glossary(out_dir)
         assert gate(str(world), work=work)["gate"] == GATE_PASS, "基线必须 pass"
 
         recorded = fingerprint.load(out_dir)

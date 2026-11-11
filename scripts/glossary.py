@@ -165,7 +165,9 @@ def candidates(entries_of_payload: Iterable[Mapping[str, object]]) -> List[dict]
 
 
 def write_candidates(path: str | pathlib.Path, rows: Sequence[Mapping[str, object]]) -> None:
-    """写 `glossary.candidates.tsv`：三列 `英文<TAB>次数<TAB>示例`，UTF-8 无 BOM。
+    """写 `glossary.candidates.tsv`：三列 `英文<TAB>次数<TAB>示例`，UTF-8（写时不带 BOM）。
+
+    读入端（`load_candidates`）对带不带 BOM 都能吃：BOM 会被剥掉，不算错。
 
     空候选 ⇒ 写零字节文件（不是报错）：空输入也须产出完整产物（5.5）。
     """
@@ -218,6 +220,78 @@ def load_frozen(path: str | pathlib.Path) -> Dict[str, str]:
             raise GlossaryError(f"glossary.tsv 第 {lineno} 行重复登记专名 {source!r}")
         frozen[source] = translated
     return frozen
+
+
+def load_candidates(path: str | pathlib.Path) -> List[dict]:
+    """读 `glossary.candidates.tsv`（三列 `英文<TAB>次数<TAB>示例`），返回候选行清单。
+
+    这是 `scan` 产出的**旁路**候选表（不是冻结表）：这里只回答「有多少条、都是什么」，
+    不做任何定稿判定 —— 它唯一的用途是让 `check` / `translate` 判断「本图到底有没有
+    专名要冻结」。
+
+    **三种失败严格区分**（T03a 的调用方据此决定「放行」还是「拦住」）：
+
+    * 文件不存在（或读的瞬间消失）⇒ 返回 `[]`：没有候选本身就是合法状态，不是错；
+    * 编码不是 UTF-8（用户手改 / GBK 存盘）⇒ 抛 `GlossaryError`；
+    * 其它 `OSError`（权限等）⇒ 抛 `GlossaryError`。
+
+    带 BOM 的 UTF-8（`utf-8-sig` 存盘）**不算失败**：BOM 剥掉后正常读入，首个 term 不会
+    带上 `\ufeff` —— 只有真正解不出来的字节（GBK / Latin-1 等）才走上面第二档。
+
+    后两种**绝不能静默当成空清单**：那会把「表坏了」伪装成「没有候选」，正好放行一张
+    本该被拦下的 0 行冻结表（R45 的反面）。而且调用方（`check` 第 5 道）必须能把它变成
+    blocked 缺口，不能让它冒成 traceback。
+
+    为什么需要它（T03a / R45）：0 字节的冻结表只有在「本图没有候选」时才算「没跑」；
+    有候选却交一张空表，等于把「未定稿」伪装成「已冻结」，翻译阶段就再也没人管专名了。
+    """
+    target = pathlib.Path(path)
+    if not target.is_file():
+        return []
+    try:
+        raw = target.read_bytes()
+    except FileNotFoundError:
+        # `is_file()` 与 `read_bytes()` 之间被删/改名：与「不存在」同语义
+        return []
+    except OSError as exc:
+        raise GlossaryError(
+            f"候选表 {target} 无法读取：{exc}。请检查文件权限后重跑；"
+            "它由 scan 产出，删掉重跑 scan 即可重建"
+        ) from exc
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise GlossaryError(
+            f"候选表 {target} 不是合法的 UTF-8 文本，无法解码"
+            f"（{exc.reason}，字节偏移 {exc.start}）。候选表必须是 UTF-8："
+            "请用 UTF-8 重新保存该文件（或删掉它重跑 scan 让它重新生成）后再重跑"
+        ) from exc
+    # 带 BOM 的 UTF-8（`utf-8-sig` 存盘 / 某些编辑器默认）也接受：剥掉 BOM 再按行切，
+    # 否则首个 term 会变成 `\ufeffJeb`（term 对不上，专名约束静默失效）。
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    rows: List[dict] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        columns = line.split("\t")
+        term = columns[0].strip()
+        if not term:
+            continue
+        count = 0
+        if len(columns) > 1:
+            try:
+                count = int(columns[1].strip())
+            except ValueError:
+                count = 0
+        rows.append(
+            {
+                "term": term,
+                "count": count,
+                "example": columns[2].strip() if len(columns) > 2 else "",
+            }
+        )
+    return rows
 
 
 def frozen_hash(path: str | pathlib.Path) -> str:
@@ -409,7 +483,7 @@ def case_non_todo_entries_ignored() -> None:
 
 @_case
 def case_write_candidates_format() -> None:
-    """三列 `英文<TAB>次数<TAB>示例`，UTF-8 无 BOM；示例内的制表符被压平。"""
+    """三列 `英文<TAB>次数<TAB>示例`，UTF-8（写时不带 BOM）；示例内的制表符被压平。"""
     import tempfile
 
     rows = [
@@ -420,7 +494,7 @@ def case_write_candidates_format() -> None:
         path = pathlib.Path(tmpdir) / "glossary.candidates.tsv"
         write_candidates(path, rows)
         raw = path.read_bytes()
-        assert not raw.startswith(b"\xef\xbb\xbf"), "候选表不得带 BOM"
+        assert not raw.startswith(b"\xef\xbb\xbf"), "写出的候选表不得带 BOM（读入端兼容带 BOM 是另一回事）"
         lines = raw.decode("utf-8").splitlines()
     assert lines == ["Gate\t2\ta b", "Relic\t1\tAncient Relic"], f"三列格式不符: {lines}"
     assert all(len(line.split("\t")) == 3 for line in lines), "每行必须恰好三列"
@@ -444,6 +518,82 @@ def case_empty_and_missing_glossary() -> None:
             assert "缺少冻结术语表" in str(exc), f"报错文案不符: {exc}"
         else:
             raise AssertionError("文件不存在必须抛 GlossaryError")
+
+
+@_case
+def case_load_candidates_reads_three_columns() -> None:
+    """T03a：候选表读成「有多少条、都是什么」；缺失 / 空文件 ⇒ 空清单（不是错误）。"""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = pathlib.Path(tmpdir) / "glossary.candidates.tsv"
+        assert load_candidates(path) == [], "文件不存在必须当空清单"
+
+        path.write_text("", encoding="utf-8")
+        assert load_candidates(path) == [], "零字节候选表必须当空清单"
+
+        write_candidates(
+            path,
+            [
+                {"term": "Modified Stick", "count": 3, "example": "a Modified Stick here"},
+                {"term": "Relic", "count": 1, "example": "Ancient Relic"},
+            ],
+        )
+        rows = load_candidates(path)
+        assert [row["term"] for row in rows] == ["Modified Stick", "Relic"], rows
+        assert [row["count"] for row in rows] == [3, 1], rows
+        assert rows[0]["example"] == "a Modified Stick here", rows[0]
+
+        # 次数列坏掉不算致命（候选表是旁路产物，不该因为一列脏就挡住闸门）
+        path.write_text("Gate\tnot-a-number\tx\n", encoding="utf-8")
+        assert load_candidates(path) == [{"term": "Gate", "count": 0, "example": "x"}]
+
+
+@_case
+def case_load_candidates_rejects_non_utf8() -> None:
+    """非 UTF-8 候选表（GBK 存盘 / 用户手改）⇒ `GlossaryError`，**不许静默当空清单**。
+
+    静默返回 `[]` 是最坏的选项：它会同时 ① 让第 5 道放行一张本该拦下的 0 行冻结表
+    （R45 的反面），② 把「文件坏了」伪装成「本图没有专名」。所以这里必须是抛错，
+    由调用方转成「第 5 道 blocked」/`TranslateError`，而不是冒成 traceback。
+
+    第三段另钉一条正例：带 BOM 的 UTF-8 **合法**（BOM 剥掉即读），与本用例「编码合法性」
+    同一族 —— 所以不另开用例，免得用例数虚涨、主题分散。
+    """
+    import codecs
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = pathlib.Path(tmpdir) / "glossary.candidates.tsv"
+        path.write_bytes("修改的棍子\t1\t示例\n".encode("gbk"))
+        try:
+            load_candidates(path)
+        except GlossaryError as exc:
+            message = str(exc)
+            assert path.name in message, f"报错必须点名文件: {message}"
+            assert "UTF-8" in message, f"报错必须点明编码要求: {message}"
+            assert "重新保存" in message or "重跑 scan" in message, (
+                f"报错必须给可执行出路: {message}"
+            )
+        else:
+            raise AssertionError("非 UTF-8 候选表必须抛 GlossaryError（不得静默当空清单）")
+
+        # 对照：同一份内容用 UTF-8 存盘 ⇒ 正常读入（证明上面拦的是编码，不是内容）
+        path.write_text("修改的棍子\t1\t示例\n", encoding="utf-8")
+        assert load_candidates(path) == [{"term": "修改的棍子", "count": 1, "example": "示例"}]
+
+        # 第三段：带 BOM 的 UTF-8（`utf-8-sig` 存盘 / 某些编辑器默认）⇒ **正常读入**。
+        # BOM 必须剥掉：`str.strip()` 不会去 `\ufeff`（它不是空白字符），留着会让首个 term
+        # 变成 `"\ufeffJeb"` —— 专名对不上原文，V4 术语校验既不报错也不生效，静默失效。
+        # 这条断言就是钉住 `load_candidates` 里那两行 `startswith("\ufeff")`：
+        # 谁删了它、或把 decode 换掉，这里必须红。行为对但无断言，正是本轮踩过的坑。
+        path.write_bytes(codecs.BOM_UTF8 + b"Jeb\t6174\texample\n")
+        rows = load_candidates(path)
+        assert rows[0]["term"] == "Jeb", (
+            f"带 BOM 的 UTF-8 必须剥掉 BOM 再读入（term 不得带 \\ufeff）: {rows!r}"
+        )
+        assert rows[0]["count"] == 6174, f"带 BOM 时候选行计数解析不符: {rows!r}"
+        assert rows[0]["example"] == "example", f"带 BOM 时候选行示例列解析不符: {rows!r}"
 
 
 @_case
