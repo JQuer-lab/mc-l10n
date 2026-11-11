@@ -81,6 +81,11 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 - `write --dry-run`：只在 `translate` 与 `validate` 之后可用。
 - `run --only <uid>`（可重复）：只重放指定条目，会自动扩展到同组的全部槽位；
   只挂在 `run` 上，单独跑某一阶段不接受该开关。
+- `translate --retry-failed`：先把上一轮 `translate_failed` 的条目**整组**退回 `todo`
+  再重翻；与 `--only` 互斥（同时给会直接报错）。适合「接口抖动了一批，想原样再来一次」。
+- `validate --retry-rejected`：把 `rejected` / `capacity_rejected` 退回 `todo`，
+  **只做重置、不进入校验**，随即返回并打印重置条数；下一步要重跑 `translate`，再跑 `validate`。
+  （重置后这些条目是 `todo` 而不是 `translated`，此时跑校验只会得到「0 条候选」的假成功。）
 
 `check` / `translate` / `validate` / `write` / `verify` 允许一个**可选位置参数**
 `<图名_hash>`：产物根下有多个图目录时必须显式给，或用 `--work` 指向单图目录；
@@ -101,9 +106,16 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
   overrides.tsv             人工「不翻」决定（三列：稳定键 / 标记 / 原文），工具永不改写
   rejects.json              条目级与组级拒收记录
   report.md                 面向人工阅读的验收报告与各类清单
+  replay.txt                未完成组清单：一行一个 uid（可直接抄进 run --only）
+  lists/                    报告里超长清单的外置明细（一段一个文件）
   cache.sqlite              按组缓存的译文，用于跳过整组请求
   fingerprint.json          存档指纹：扫描读过的源文件各自的大小 / mtime
 ```
+
+`report.md` 每段只**内联**前 200 条明细（`translate` 的两段各前 20 行），
+其余落到 `lists/<段名>.txt`（`uid` / 状态 / 原文→译文 / 路径，单值截 200 字符）并在
+段尾写明「其余 N 条见 …」。**段头数字仍按全量统计**，截断只影响排版、不影响判定。
+`replay.txt` 与 `lists/` 都是纯派生文件，删掉不影响流程重放，下次跑 `translate` / `verify` 会重建。
 
 `fingerprint.json` 是「扫描后有没有人动过存档」这条检测的依据（`check` 的第 0 道、
 `write` 的前置比对都读它）。它只记 `(size, mtime)`、不读内容，`session.lock` 不登记；
@@ -135,7 +147,11 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
   }
   ```
 
-  只允许这三个键，出现别的键会直接报错；`null` 等同「未填」。
+  只允许这三个键，外加一个可选的 `concurrency`；出现别的键会直接报错；`null` 等同「未填」。
+- **`concurrency`（可选，1–64）**：只想在本机 / 本工作区改并发度时写进 `config.local.json`，
+  例如 `{"api_key": "…", "concurrency": 6}`。它压过 `config.default.json` 的 12；
+  不写就是默认值。写 `0` / `65` / `true` / `"abc"` 会直接报错（**不夹取**）——
+  并发度写错静默跑起来，代价比一次启动失败大得多。
 - **这个文件不随 skill 分发**：复制 / 分享 skill 目录前先删掉或清空它。
 - 这三个键**不会**出现也**不允许**出现在 `config.default.json` 里（那是随 skill 分发的默认文件，
   写进去就等于把密钥发给所有人）；`config.default.json` 里出现它们会直接报错。
@@ -144,6 +160,12 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 - 日志、清单与条目表中也不会出现它们的值（`api_key` 在调试输出里恒为 `***`）。
 - 其余参数（模型、批次大小、超时、重试次数、提示词版本等）改 skill 根目录的
   `config.default.json`，不要改代码。
+- **`max_groups_per_batch`（默认 32）**：一次请求里最多塞多少**组**。
+  它和 `batch_size`（条目数）、`max_chars_per_batch`（字符数）是三个独立上限，先到先切。
+  为什么要单列一条：模型是按**组**回包的，一条告示牌拆 4 条槽位也只算 1 组，
+  所以 `batch_size` 调大后很容易装出 70+ 组，回包会开始漏组 / 退化。
+  `translate` 结束时会统计「退化批」（返回组数不到请求组数一半的批次），
+  出现这种提示就把它往下调（如 16）。
 
 ## 退出码
 

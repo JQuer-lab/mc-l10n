@@ -466,9 +466,15 @@ def _no_cjk_word_count(entry: Mapping[str, object]) -> int | None:
 
 
 def _residual_body(
-    residual: Sequence[Mapping[str, object]], payload: Mapping[str, object]
+    residual: Sequence[Mapping[str, object]],
+    payload: Mapping[str, object],
+    out_dir: pathlib.Path | None = None,
 ) -> List[str]:
-    """B1-1：`report.md` 的「残留英文（需人工确认）」段正文（三个子节）。"""
+    """B1-1：`report.md` 的「残留英文（需人工确认）」段正文（三个子节）。
+
+    P2-4：两个子清单同样受 `INLINE_LIMIT` 约束，超出部分外置成
+    `lists/residual-manual.txt` / `lists/residual-others.txt`。
+    """
     manual = [
         entry for entry in residual if '"text"' in str(entry.get("original") or "")
     ]
@@ -489,9 +495,9 @@ def _residual_body(
         "属**真缺陷**，需人工看。",
         "",
     ]
-    body.extend(_section_body(manual))
+    body.extend(_section_body(manual, out_dir, "residual-manual"))
     body.extend(["", f"### 其余（可能是专名/自造词）（{len(others)}）", ""])
-    body.extend(_section_body(others))
+    body.extend(_section_body(others, out_dir, "residual-others"))
 
     buckets = {"1 词": 0, "2–3 词": 0, "≥4 词": 0}
     for entry in payload["entries"]:  # type: ignore[index]
@@ -1010,28 +1016,98 @@ def _replay_status(
     return ok, lines
 
 
-def _section_body(rows: Sequence[Mapping[str, object]]) -> List[str]:
-    """某一段的正文（无行时写「无」）。"""
+#: P2-4：单段最多**内联**多少条明细；超出的写进 `lists/<slug>.txt`。
+#:
+#: 真图的 `## 已翻` 有 5,000+ 行、`## 该翻未翻` 上千行 —— `report.md` 涨到几 MB，
+#: 编辑器打开就卡，而真正要看的只有「有多少条、头几条长什么样」。前 200 条足够
+#: 判断性质，剩下的外置成 TSV 供 `grep` / Excel 打开。
+INLINE_LIMIT = 200
+
+#: 外置清单里单个字段最多保留多少字符（一行上万字符的原文会让 TSV 没法看）。
+LIST_CELL_LIMIT = 200
+
+
+def _clip(text: str, limit: int = LIST_CELL_LIMIT) -> str:
+    """截断到 `limit` 字符，超出时以省略号收尾。"""
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "…"
+
+
+def _list_line(entry: Mapping[str, object]) -> str:
+    """外置清单的一行：`uid<TAB>status<TAB>原文→译文<TAB>路径`（字段内制表符换成空格）。"""
+    uid = str(entry.get("uid") or "")
+    status = str(entry.get("status") or "")
+    original = _clip(str(entry.get("original") or "")).replace("\t", " ")
+    expected = _clip(str(_expected(entry) or "")).replace("\t", " ")
+    where = _clip(
+        f"{entry.get('source_file')} · {entry.get('field_path')}"
+    ).replace("\t", " ")
+    return f"{uid}\t{status}\t{original}→{expected}\t{where}"
+
+
+def _write_list(
+    out_dir: pathlib.Path, slug: str, rows: Sequence[Mapping[str, object]]
+) -> pathlib.Path:
+    """把超出内联上限的行写进 `out_dir/lists/<slug>.txt`，返回该路径。"""
+    base = pathlib.Path(out_dir) / "lists"
+    base.mkdir(parents=True, exist_ok=True)
+    path = base / f"{slug}.txt"
+    body = "\n".join(_list_line(entry) for entry in rows)
+    path.write_text((body + "\n") if body else "", encoding="utf-8")
+    return path
+
+
+def _section_body(
+    rows: Sequence[Mapping[str, object]],
+    out_dir: pathlib.Path | None = None,
+    slug: str = "",
+) -> List[str]:
+    """某一段的正文（无行时写「无」）。
+
+    P2-4：段内最多内联 `INLINE_LIMIT` 条，其余写进 `out_dir/lists/<slug>.txt`，
+    并在段尾补一行 `- …（其余 N 条见 lists/<slug>.txt）`。
+
+    **数字仍按全量算**：段头 `## 已翻（5321）` 里的 5321 是总数，不是内联条数 ——
+    报告首先要回答「有多少」，明细只是佐证。没给 `out_dir` / `slug` 时（自测与
+    内部调用）也**不静默丢**：退化成一行「其余 N 条未内联」，让人知道被截了。
+    """
     if not rows:
         return ["无"]
     body: List[str] = []
-    for entry in rows:
+    for entry in rows[:INLINE_LIMIT]:
         body.append(
             f"- `{entry.get('uid')}` [{entry.get('status')}] "
             f"{_cell(entry.get('original'))!r} → {_cell(_expected(entry))!r}"
             f"（{entry.get('source_file')} · {entry.get('field_path')}）"
         )
+    rest = list(rows[INLINE_LIMIT:])
+    if not rest:
+        return body
+    if out_dir is not None and slug:
+        path = _write_list(out_dir, slug, rest)
+        body.append(f"- …（其余 {len(rest)} 条见 lists/{path.name}）")
+    else:
+        body.append(f"- …（其余 {len(rest)} 条未内联）")
     return body
 
 
 def merge_section(
-    path: pathlib.Path, title: str, body: Sequence[str], heading: str | None = None
+    path: pathlib.Path,
+    title: str,
+    body: Sequence[str],
+    heading: str | None = None,
+    first: bool = False,
 ) -> None:
     """把 `## <title>` 段替换为 `body`；文件或段不存在则追加（4.6 `report.md` 合并口径）。
 
     `check` / `validate` / `verify` 各自只负责自己那几段，**不得重写**别人的段。
     段头允许带计数后缀（`## 拒收清单（3）`），匹配以 `## <title>` 为前缀，
     替换时用 `heading` 渲染实际段头 —— 这样同段不会被追加两次。
+
+    P2-4 `first=True`：新段插到**第一个 `## ` 之前**（抬头下面），用于「摘要」这类
+    必须第一眼看到的段。旧段已存在时会被**搬**到最前（先删原位再插入），所以连跑两次
+    报告的顺序是收敛的，不会一次前一次后。
     """
     target = pathlib.Path(path)
     existing = target.read_text(encoding="utf-8") if target.is_file() else ""
@@ -1047,12 +1123,36 @@ def merge_section(
 
     block = [rendered, ""]
     block.extend(body)
+
+    if start is not None and first:
+        # 已存在且要求置顶 ⇒ 先把旧块摘掉，按「不存在」重新插入（保证顺序收敛）。
+        end = len(lines)
+        for index in range(start + 1, len(lines)):
+            if lines[index].startswith("## "):
+                end = index
+                break
+        del lines[start:end]
+        start = None
+
     if start is None:
         while lines and not lines[-1].strip():
             lines.pop()
-        if lines:
-            lines.append("")
-        lines.extend(block)
+        if first:
+            index = next(
+                (pos for pos, line in enumerate(lines) if line.startswith("## ")), len(lines)
+            )
+            head = lines[:index]
+            tail = lines[index:]
+            while head and not head[-1].strip():
+                head.pop()
+            merged = head + ([""] if head else []) + block
+            if tail:
+                merged = merged + [""] + tail
+            lines = merged
+        else:
+            if lines:
+                lines.append("")
+            lines.extend(block)
     else:
         end = len(lines)
         for index in range(start + 1, len(lines)):
@@ -1150,6 +1250,12 @@ def run(
         "book_uncovered": 0,
         "book_gaps": len(book_gaps),
     }
+    # P1-1：待翻条目拆两个口径（与 scan / check 共用 `scan.todo_split` 一份实现）。
+    # 「仍英文」那一栏**看不见空槽** —— 它要求 `original` 非空，而空槽正是原文为空
+    # 的那批（告示牌空行、空书名）。不把这两行列出来，报告就会说「剩下的都翻完了」，
+    # 而 `todo` 里其实还挂着几百条翻不出来的空槽。`verify` 一般在 `write` 之后跑，
+    # 那时这两个数多半是 0 —— 0 也是一句实话：状态已全部离开 `todo`。
+    counts["todo_with_text"], counts["todo_empty"] = scan.todo_split(payload["entries"])
     book_rows = _book_rows(payload)
     book_summary = manifest.get("book_translate") or {}
     if isinstance(book_summary, Mapping):
@@ -1187,6 +1293,8 @@ def run(
         "translated",
         "missing",
         "still_english",
+        "todo_with_text",
+        "todo_empty",
         "failed",
         "version_exempt",
         "cleared_slots",
@@ -1210,15 +1318,21 @@ def run(
     # `report.md` 只合并自己这几段：`check` / `validate` 写的段原样保留（4.6）
     report_path = out_dir / "report.md"
     write_header(report_path, lines)
-    merge_section(report_path, "计数", table)
-    for title, rows in (
-        ("已翻", done),
-        ("该翻未翻", missing),
-        ("仍英文", still_english),
-        ("失败态", failed),
+    # P2-4：摘要段**置顶**（`first=True`）。跑完一轮 `run` 之后 `report.md` 里先后有
+    # `check` 的闸门段与 `verify` 的十几段明细，最先要看的是这张计数表与达标结论 ——
+    # 让它沉在几千行明细之后等于没有。
+    merge_section(report_path, "摘要", table, heading="## 摘要（计数）", first=True)
+    for title, rows, slug in (
+        ("已翻", done, "done"),
+        ("该翻未翻", missing, "missing"),
+        ("仍英文", still_english, "still-english"),
+        ("失败态", failed, "failed"),
     ):
         merge_section(
-            report_path, title, _section_body(rows), heading=f"## {title}（{len(rows)}）"
+            report_path,
+            title,
+            _section_body(rows, out_dir, slug),
+            heading=f"## {title}（{len(rows)}）",
         )
 
     still_body: List[str] = [
@@ -1227,9 +1341,9 @@ def run(
         f"共 {len(by_design)} 条：`kept` / `skipped`，按 A.6 的保护规则本就该留英文。",
         "",
     ]
-    still_body.extend(_section_body(by_design))
+    still_body.extend(_section_body(by_design, out_dir, "by-design"))
     still_body.extend(["", "### 该翻未翻（交付缺陷）", "", f"共 {len(still_english)} 条。", ""])
-    still_body.extend(_section_body(still_english))
+    still_body.extend(_section_body(still_english, out_dir, "still-english"))
     merge_section(
         report_path, "仍英文分类", still_body, heading=f"## 仍英文分类（{len(by_design) + len(still_english)}）"
     )
@@ -1238,7 +1352,7 @@ def run(
     merge_section(
         report_path,
         "残留英文（需人工确认）",
-        _residual_body(residual, payload),
+        _residual_body(residual, payload, out_dir),
         heading=f"## 残留英文（需人工确认）（{len(residual)}）",
     )
     # B1-2：低置信单列一段（不派发 / 不写回，等人工确认；与 residual 分账）
@@ -1251,26 +1365,30 @@ def run(
             "再 `run --only` 重放。",
             "",
         ]
-        + _section_body(low_conf),
+        + _section_body(low_conf, out_dir, "low-conf"),
         heading=f"## 低置信（未派发，待人工确认）（{len(low_conf)}）",
     )
 
     merge_section(
         report_path,
         "固定条目",
-        _section_body(fixed),
+        _section_body(fixed, out_dir, "fixed"),
         heading=f"## 固定条目（{len(fixed)}）",
     )
     merge_section(
         report_path,
         "中英混排",
-        _section_body(mixed),
+        _section_body(mixed, out_dir, "mixed"),
         heading=f"## 中英混排（{len(mixed)}）",
     )
     merge_section(
         report_path,
         "命令结构异常",
-        _section_body([entry for entry in payload["entries"] if entry.get("status") == "syntax_bad"])
+        _section_body(
+            [entry for entry in payload["entries"] if entry.get("status") == "syntax_bad"],
+            out_dir,
+            "syntax-bad",
+        )
         + [""]
         + ["（全图现状另见「全图命令体检」段）"],
         heading=f"## 命令结构异常（{failures['syntax_bad']}）",
@@ -1931,6 +2049,106 @@ def case_report_lists_visual_text_assets() -> None:
             if ".png" in str(entry.get("source_file") or "").lower()
             or "visual.zip" in str(entry.get("source_file") or "")
         ], "PNG / visual.zip 不得成为任何条目的来源"
+
+
+@_case
+def case_p2_section_body_truncates_to_lists() -> None:
+    """P2-4：段正文最多内联 `INLINE_LIMIT` 条，其余落 `lists/<slug>.txt`。
+
+    真图的 `## 已翻` 有 5,000+ 行 —— `report.md` 涨到几 MB，编辑器打开就卡，
+    而要看的信息只有「多少条 + 头几条」。外置文件按 TSV 存（`grep` / Excel 都能用），
+    单值截 `LIST_CELL_LIMIT` 字符，防止一条上万字符的原文把文件撑爆。
+    """
+    import tempfile as tempfile_mod
+
+    def _row(index: int, original: str = "Hello") -> dict:
+        return {
+            "uid": f"uid{index:016d}",
+            "status": "translated",
+            "original": original,
+            "translation": ["你好"],
+            "source_file": "data/demo/function/a.mcfunction",
+            "field_path": f"line[{index}]",
+        }
+
+    total = INLINE_LIMIT + 37
+    rows = [_row(index) for index in range(total)]
+    long_row = _row(total, original="A" * (LIST_CELL_LIMIT + 50))
+    rows.append(long_row)
+
+    # ① 不给 out_dir ⇒ 不静默丢，明写「其余 N 条未内联」
+    plain = _section_body(rows)
+    assert len(plain) == INLINE_LIMIT + 1, f"内联条数不符: {len(plain)}"
+    assert plain[-1] == f"- …（其余 {len(rows) - INLINE_LIMIT} 条未内联）", plain[-1]
+
+    # ② 给 out_dir + slug ⇒ 外置文件，段尾指向它
+    with tempfile_mod.TemporaryDirectory() as tmpdir:
+        out_dir = pathlib.Path(tmpdir)
+        body = _section_body(rows, out_dir, "demo")
+        rest = rows[INLINE_LIMIT:]
+        assert body[-1] == f"- …（其余 {len(rest)} 条见 lists/demo.txt）", body[-1]
+        path = out_dir / "lists" / "demo.txt"
+        assert path.is_file(), "外置清单必须落盘"
+        lines = path.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == len(rest), f"外置行数不符: {len(lines)} vs {len(rest)}"
+        cells = lines[0].split("\t")
+        assert len(cells) == 4, f"列数必须是 4（uid/status/原文→译文/路径）: {cells}"
+        assert cells[0] == rows[INLINE_LIMIT]["uid"] and cells[1] == "translated"
+        assert cells[2] == "Hello→你好", f"第三列必须是原文→译文: {cells[2]!r}"
+        assert "·" in cells[3], f"第四列必须带路径: {cells[3]!r}"
+        last = lines[-1].split("\t")
+        clipped, _, tail = last[2].partition("→")
+        assert len(clipped) == LIST_CELL_LIMIT, (
+            f"超长原文必须截到 {LIST_CELL_LIMIT} 字符，实际 {len(clipped)}"
+        )
+        assert clipped.endswith("…"), "截断必须以省略号收尾"
+        assert tail == "你好", f"译文那一半不该被连带截掉: {tail!r}"
+
+    # ③ 不足上限 ⇒ 不产生外置文件、不加尾巴
+    assert len(_section_body(rows[:3])) == 3, "少量行不该被截断"
+    assert _section_body([]) == ["无"], "空段仍写「无」"
+
+
+@_case
+def case_p2_summary_section_goes_first() -> None:
+    """P2-4：`merge_section(..., first=True)` 把段放到第一个 `## ` 之前，且可重复执行。
+
+    一轮 `run` 之后 `report.md` 里先有 `check` 的闸门段、再有 `verify` 的十几段明细；
+    摘要必须**顶到最前**（先看「多少条 / 达没达标」）。旧段已存在时要被**搬**上去 ——
+    否则第一次在前、第二次留在原位，报告顺序会随执行次数漂移。
+    """
+    import tempfile as tempfile_mod
+
+    with tempfile_mod.TemporaryDirectory() as tmpdir:
+        path = pathlib.Path(tmpdir) / "report.md"
+        path.write_text("# mc-l10n 验收报告\n\n- 输入：`x`\n", encoding="utf-8")
+        merge_section(path, "闸门缺口清单", ["- 无"], heading="## 闸门缺口清单（0）")
+        merge_section(path, "已翻", ["- a"], heading="## 已翻（1）")
+        merge_section(path, "摘要", ["| 项 | 数量 |"], heading="## 摘要（计数）", first=True)
+
+        lines = path.read_text(encoding="utf-8").splitlines()
+        heads = [line for line in lines if line.startswith("## ")]
+        assert heads[0] == "## 摘要（计数）", f"摘要必须第一: {heads}"
+        assert lines[0].startswith("# mc-l10n"), "抬头必须还在最前"
+        assert heads == ["## 摘要（计数）", "## 闸门缺口清单（0）", "## 已翻（1）"], heads
+
+        # 再跑一次（旧段已在最前）⇒ 不重复、顺序不变
+        merge_section(path, "摘要", ["| 项 | 数量 |"], heading="## 摘要（计数）", first=True)
+        lines = path.read_text(encoding="utf-8").splitlines()
+        heads = [line for line in lines if line.startswith("## ")]
+        assert heads == ["## 摘要（计数）", "## 闸门缺口清单（0）", "## 已翻（1）"], heads
+        assert path.read_text(encoding="utf-8").count("## 摘要") == 1, "摘要段不得重复"
+
+        # 段已存在但在中间 ⇒ `first=True` 要把它搬到最前（并删掉原位）
+        merge_section(path, "已翻", ["- a"], heading="## 已翻（1）")  # 保持原位
+        merge_section(path, "已翻", ["- a"], heading="## 已翻（1）", first=True)
+        heads = [
+            line
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.startswith("## ")
+        ]
+        assert heads[0] == "## 已翻（1）", f"first=True 必须搬段: {heads}"
+        assert heads.count("## 已翻（1）") == 1, f"搬完不得留副本: {heads}"
 
 
 def selftest() -> None:

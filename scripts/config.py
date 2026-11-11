@@ -5,7 +5,8 @@
 * 配置**两层**，都在 skill 根、都相对 `__file__` 定位（I12，禁止绝对路径）：
   - `config.default.json`：13 个非敏感键，随 skill 分发、全局共用，
     不进产物目录、不随单图目录复制（4.8）；
-  - `config.local.json`（**可选**）：只允许 `api_key` / `base_url` / `proxy` 三键，
+  - `config.local.json`（**可选**）：允许 `api_key` / `base_url` / `proxy` 三键，
+    外加一个调优键 `concurrency`（P2-3：本机并发度常常与全局默认不同），
     由用户自己填密钥与工作区专属端点，**不得随 skill 分发**。
 * **这三键仍不得出现在 `config.default.json` 里** ⇒ `ConfigError`
   （防把密钥配进随 skill 分发的默认文件，4.8 / 7.1）。
@@ -64,9 +65,33 @@ BASE_URL_FIELD = "base_url"
 PROXY_FIELD = "proxy"
 PROXY_MODE_FIELD = "proxy_mode"
 
-#: 第二层配置文件名与它唯一允许的键（D25 / 4.8）。
+#: 并发度键名（D47）。单独提成常量，是因为它同时出现在默认配置 schema、
+#: `OPTIONAL_KEYS`、`load()` 与 `config.local.json` 的允许键里。
+CONCURRENCY_FIELD = "concurrency"
+
+#: 第二层配置文件名与它的**敏感 / 环境相关**三键（D25 / 4.8）。
+#:
+#: 这三键**不得**出现在 `config.default.json` 里 —— 那个判断（`validate()` 与自测）
+#: 就靠这个元组，所以 P2-3 的 `concurrency` **没有**并进来：它本身是默认配置的合法键。
 LOCAL_NAME = "config.local.json"
 LOCAL_KEYS: Tuple[str, ...] = (API_KEY_FIELD, BASE_URL_FIELD, PROXY_FIELD)
+
+#: P2-3：`config.local.json` 额外允许覆盖的**调优**键。
+#:
+#: 场景：全局默认 12 路，但某台机器 / 某个工作区只想跑 6 路（笔记本风扇、共享出口带宽）。
+#: 让它去改随 skill 分发的 `config.default.json` 是不对的（那份是共用的），
+#: 所以放进用户自己填的 local。
+LOCAL_TUNING_KEYS: Tuple[str, ...] = (CONCURRENCY_FIELD,)
+
+#: `config.local.json` **实际**允许的键全集（校验与报错文案都用它）。
+LOCAL_ALLOWED_KEYS: Tuple[str, ...] = LOCAL_KEYS + LOCAL_TUNING_KEYS
+
+#: local 里 `concurrency` 的合法区间。
+#:
+#: 上界 64 不是性能承诺，而是**手滑护栏**：写 `120` / `1200`（多打一个零）时
+#: 静默跑起来会打出 1200 个并发连接，把出口 IP 直接打上熔断，比报一次错糟得多。
+LOCAL_MIN_CONCURRENCY = 1
+LOCAL_MAX_CONCURRENCY = 64
 
 
 class ConfigError(Exception):
@@ -168,7 +193,8 @@ SCHEMA: Dict[str, object] = {
     "max_tokens_oversize": _check_optional_positive_int,
     "batch_size": _check_positive_int,
     "max_chars_per_batch": _check_positive_int,
-    "concurrency": _check_any_int,
+    "max_groups_per_batch": _check_positive_int,
+    CONCURRENCY_FIELD: _check_any_int,
     "timeout": _check_timeout,
     "timeout_oversize": _check_positive_number,
     "retries": _check_non_negative_int,
@@ -179,13 +205,23 @@ SCHEMA: Dict[str, object] = {
 #: 并发度缺省值 / 下限（D47：`<= 0` 一律按 1 处理；缺省与 `config.default.json` 同为 12）。
 DEFAULT_CONCURRENCY = 12
 
+#: P1-4：一批最多几个**组**（`batch_size` 限的是条目数，模型按组回包）。
+#:
+#: 为什么单独有这个上限：一条告示牌组 4 条、`batch_size=300` 能装出 70+ 组，模型回包
+#: 退化成「只回前几组」，`_repair_missing` 再补发 —— 一次请求变成好几次。
+#: 32 是实测的「模型稳定能一次吐完」的量级，也是本字段的兜底缺省值。
+DEFAULT_MAX_GROUPS = 32
+
 #: D47：**可缺省**的调优键 → 缺省取值。
 #:
 #: 分发出去的旧 `config.default.json`（以及别人的 `config.local.json` 里手写的旧副本）
-#: 不会有 `concurrency`；把它写进 `REQUIRED_KEYS` 会让整轮 translate 直接报「缺少必填
-#: 配置键」—— 升级一次 skill 就把现有部署打死，代价不可接受。所以这些键**只校验类型、
-#: 不要求存在**，缺了就补默认值。
-OPTIONAL_KEYS: Dict[str, object] = {"concurrency": DEFAULT_CONCURRENCY}
+#: 不会有 `concurrency` / `max_groups_per_batch`；把它们写进 `REQUIRED_KEYS` 会让整轮
+#: translate 直接报「缺少必填配置键」—— 升级一次 skill 就把现有部署打死，代价不可接受。
+#: 所以这些键**只校验类型、不要求存在**，缺了就补默认值。
+OPTIONAL_KEYS: Dict[str, object] = {
+    CONCURRENCY_FIELD: DEFAULT_CONCURRENCY,
+    "max_groups_per_batch": DEFAULT_MAX_GROUPS,
+}
 
 REQUIRED_KEYS: Tuple[str, ...] = tuple(key for key in SCHEMA if key not in OPTIONAL_KEYS)
 
@@ -243,22 +279,68 @@ def validate(data: Mapping[str, object]) -> None:
             raise ConfigError(f"配置键 {key!r} 形态非法：{reason}")
 
 
-def validate_local(data: object) -> None:
-    """校验 `config.local.json`：**只允许**三键、类型必须是字符串或 `null`（D25）。
+def _check_local_concurrency(value: object) -> str | None:
+    """`config.local.json` 的 `concurrency`：`int` 或纯数字字符串，`1..64`，拒绝 `bool`。
 
-    `null` 等同「未填」——该字段继续往下一层取值；空串对 `proxy` 是「直连」、
-    对其余两键是「未填」。**不与默认文件的 schema 混在一起校验**（7.2 #2）。
+    与默认配置那一份（`_check_any_int` + 夹取）**刻意不同**：这里不夹取、直接报错。
+    默认配置是随 skill 分发的共用文件，`concurrency: 0`（占位 / 手滑）夹成 1 更宽容；
+    local 是本机手写的调优项，写错就该当场说出来 —— 夹取会让「我明明写了 0 却在跑 1」
+    这类问题沉到运行时才暴露。字符串形态（`"6"`）之所以接受，是因为 JSON 里手写数字
+    打成字符串是最常见的笔误，而它含义无歧义。
+    """
+    if value is None:
+        return None  # `null` 等同「未填」⇒ 不覆盖
+    if isinstance(value, bool):
+        return "必须是整数（布尔值不算）"
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not (text.isascii() and text.isdigit()):
+            return "必须是整数或纯数字字符串"
+        number = int(text)
+    else:
+        return "必须是整数或纯数字字符串"
+    if not LOCAL_MIN_CONCURRENCY <= number <= LOCAL_MAX_CONCURRENCY:
+        return f"必须在 {LOCAL_MIN_CONCURRENCY}..{LOCAL_MAX_CONCURRENCY} 之间"
+    return None
+
+
+#: `config.local.json` 的**按 key 分型**校验表（P2-3）。
+#:
+#: 三键仍是「字符串或 `null`」；`concurrency` 单独一套（见 `_check_local_concurrency`）。
+LOCAL_SCHEMA: Dict[str, object] = {
+    API_KEY_FIELD: None,  # None ⇒ 走默认的「字符串或 null」分支
+    BASE_URL_FIELD: None,
+    PROXY_FIELD: None,
+    CONCURRENCY_FIELD: _check_local_concurrency,
+}
+
+
+def validate_local(data: object) -> None:
+    """校验 `config.local.json`：**只允许** `LOCAL_ALLOWED_KEYS`、按 key 分型（D25 / P2-3）。
+
+    三键的 `null` 等同「未填」——该字段继续往下一层取值；空串对 `proxy` 是「直连」、
+    对其余两键是「未填」。`concurrency` 可接受 `int` 或纯数字字符串（`1..64`），
+    `null` 同样等同「未填」。**不与默认文件的 schema 混在一起校验**（7.2 #2）。
+    报错**不回显值**（`concurrency` 不是敏感值，但保持与三键一致的文案口径）。
     """
     if not isinstance(data, dict):
         raise ConfigError(f"{LOCAL_NAME} 根节点必须是 JSON 对象")
     for key, value in data.items():
-        if key not in LOCAL_KEYS:
+        if key not in LOCAL_ALLOWED_KEYS:
             raise ConfigError(
                 f"{LOCAL_NAME} 出现未知配置键 {key!r}"
-                f"（只允许 {' / '.join(LOCAL_KEYS)}，7.2 #2）"
+                f"（只允许 {' / '.join(LOCAL_ALLOWED_KEYS)}，7.2 #2）"
             )
-        if value is not None and not isinstance(value, str):
-            raise ConfigError(f"{LOCAL_NAME} 的 {key!r} 必须是字符串或 null")
+        checker = LOCAL_SCHEMA.get(key)
+        if checker is None:
+            if value is not None and not isinstance(value, str):
+                raise ConfigError(f"{LOCAL_NAME} 的 {key!r} 必须是字符串或 null")
+            continue
+        reason = checker(value)  # type: ignore[operator]
+        if reason is not None:
+            raise ConfigError(f"{LOCAL_NAME} 的 {key!r} 形态非法：{reason}")
 
 
 def _local_str(local: Mapping[str, object], key: str) -> str | None:
@@ -325,6 +407,27 @@ def _resolve_proxy(local: Mapping[str, object]) -> Tuple[str | None, str]:
     return None, PROXY_MODE_SYSTEM
 
 
+def _resolve_concurrency(base: Mapping[str, object], local: Mapping[str, object]) -> int:
+    """并发度：`config.local.json` > `config.default.json` > `DEFAULT_CONCURRENCY`（P2-3）。
+
+    `base` 是**已叠加缺省值**的默认配置。默认文件那一份沿用 D47 的夹取语义
+    （`<= 0` 一律按 1 处理）；local 那一份已在 `validate_local()` 里卡死在 `1..64`，
+    不再夹取（写错就报，见 `_check_local_concurrency`）。
+
+    注意不能写 `base.get(...) or 默认值`：`0` 是假值，会被错当成「没配」而变成 12，
+    而 D47 要的是 `0 ⇒ 1`。
+    """
+    if CONCURRENCY_FIELD in local and local[CONCURRENCY_FIELD] is not None:
+        raw = local[CONCURRENCY_FIELD]
+        # validate_local() 已挡过一遍；这里再归一一次，防止调用方绕过校验直接喂进来。
+        return int(raw.strip()) if isinstance(raw, str) else int(raw)  # type: ignore[arg-type]
+    try:
+        workers = int(base.get(CONCURRENCY_FIELD, DEFAULT_CONCURRENCY))
+    except (TypeError, ValueError):  # pragma: no cover - validate() 已挡住非整数
+        workers = DEFAULT_CONCURRENCY
+    return max(1, workers)
+
+
 def load(path: str | pathlib.Path | None = None, require_key: bool = True) -> Config:
     """读默认配置 → 校验 → 叠加 `config.local.json` → 叠加环境变量，返回脱敏安全的 `Config`。
 
@@ -353,13 +456,8 @@ def load(path: str | pathlib.Path | None = None, require_key: bool = True) -> Co
     # D47：可缺省键补默认值；`concurrency <= 0` 一律按 1 处理（夹取，不报错）。
     for key, default in OPTIONAL_KEYS.items():
         merged.setdefault(key, default)
-    # 注意不能写 `merged.get(...) or 默认值`：`0` 是假值，会被错当成「没配」而变成 12，
-    # 而 D47 要的是 `0 ⇒ 1`。
-    try:
-        workers = int(merged.get("concurrency", DEFAULT_CONCURRENCY))
-    except (TypeError, ValueError):  # pragma: no cover - validate() 已挡住非整数
-        workers = DEFAULT_CONCURRENCY
-    merged["concurrency"] = max(1, workers)
+    # P2-3：`config.local.json` 可以在本机覆盖并发度（缺省 / `null` ⇒ 不覆盖）。
+    merged[CONCURRENCY_FIELD] = _resolve_concurrency(merged, local)
     merged[API_KEY_FIELD] = _resolve_api_key(local, require_key)
     merged[BASE_URL_FIELD] = _resolve_base_url(local)
     proxy, proxy_mode = _resolve_proxy(local)
@@ -491,6 +589,7 @@ def case_default_config_shape() -> None:
         "max_tokens_oversize": 32768,
         "batch_size": 300,
         "max_chars_per_batch": 12000,
+        "max_groups_per_batch": DEFAULT_MAX_GROUPS,
         "concurrency": 12,
         "timeout": [6, 240],
         "timeout_oversize": 600,
@@ -578,6 +677,91 @@ def case_d47_concurrency_default_and_clamp() -> None:
     data["concurrency"] = "8"
     with _patched_env({ENV_API_KEY: SECRET}), tempfile.TemporaryDirectory() as tmpdir:
         _expect_error(lambda: load(_write_config(tmpdir, data)), "concurrency")
+
+
+@_case
+def case_p2_local_concurrency_override() -> None:
+    """P2-3：`config.local.json` 可覆盖并发度，缺省不覆盖，越界 / 类型错必报。
+
+    取值语义：
+      * `int` 与**纯数字字符串**都接受（`"6"` ≡ `6`）—— JSON 里手写数字打成字符串
+        是最常见的笔误，含义无歧义，没必要为此打断一整轮 translate；
+      * `1..64`，越界报 `ConfigError`（**不夹取**：local 是本机手写的调优项，
+        `0` / `1200` 这类写错应当场说出来，而不是静默按 1 / 1200 跑）；
+      * `bool` 明确拒绝（JSON 的 `true` 是 `bool`，而 `bool` 是 `int` 的子类，
+        不加这条 `true` 会静默变成 1 路并发）；
+      * `null` 等同未填 ⇒ 继续往默认配置取。
+    """
+    default_workers = 12
+
+    # ① int / 纯数字字符串都接受，且赢过默认配置
+    for given, expected in ((6, 6), ("6", 6), (" 6 ", 6), (1, 1), (64, 64)):
+        with _patched_env({ENV_API_KEY: SECRET}), _isolated(
+            {CONCURRENCY_FIELD: given}
+        ) as path:
+            config = load(path)
+        assert config[CONCURRENCY_FIELD] == expected, (
+            f"local 的 concurrency={given!r} 应生效为 {expected}，"
+            f"实际 {config[CONCURRENCY_FIELD]!r}"
+        )
+
+    # ② 缺省 / null ⇒ 不覆盖（默认配置里的值照用）
+    with _patched_env({ENV_API_KEY: SECRET}), _isolated({API_KEY_FIELD: SECRET}) as path:
+        assert load(path)[CONCURRENCY_FIELD] == default_workers, (
+            "local 没写 concurrency 时必须用默认配置的 12"
+        )
+    with _patched_env({ENV_API_KEY: SECRET}), _isolated(
+        {CONCURRENCY_FIELD: None}
+    ) as path:
+        assert load(path)[CONCURRENCY_FIELD] == default_workers, (
+            "local 的 concurrency 为 null 时等同未填"
+        )
+
+    # ③ 越界 / 类型错一律报 ConfigError（文案不回显值）
+    for bad in (0, 65, -1, 1200, True, False, "abc", "", "6.0", "-6", [6], {}):
+        with _patched_env({ENV_API_KEY: SECRET}), _isolated(
+            {CONCURRENCY_FIELD: bad}
+        ) as path:
+            message = _expect_error(lambda: load(path), CONCURRENCY_FIELD, LOCAL_NAME)
+        assert repr(bad) not in message, (
+            f"报错不得回显原始值（{bad!r}）: {message!r}"
+        )
+
+
+@_case
+def case_p1_max_groups_per_batch_default() -> None:
+    """P1-4：`max_groups_per_batch` 可缺省（旧配置 ⇒ 32），出现时必须是正整数。
+
+    为什么是「正整数、不夹取」：它是**上界**，`0` 在语义上等于「不限」，
+    而这里的 `0` 只可能来自手滑；静默变成「不限」会把一批塞回 70+ 组 ——
+    正是这个字段要修的那个问题。宁可启动时报一次。
+    """
+    with _patched_env({ENV_API_KEY: SECRET}), _isolated() as path:
+        assert load(path)["max_groups_per_batch"] == DEFAULT_MAX_GROUPS, "缺省应为 32"
+
+    # 旧分发副本（没有这个键）照常加载
+    data = _default_config_data()
+    del data["max_groups_per_batch"]
+    with _patched_env({ENV_API_KEY: SECRET}), tempfile.TemporaryDirectory() as tmpdir:
+        assert load(_write_config(tmpdir, data))["max_groups_per_batch"] == DEFAULT_MAX_GROUPS, (
+            "旧配置缺 max_groups_per_batch 时必须补默认值，不得报错"
+        )
+
+    for good in (1, 8, 64):
+        data = _default_config_data()
+        data["max_groups_per_batch"] = good
+        with _patched_env({ENV_API_KEY: SECRET}), tempfile.TemporaryDirectory() as tmpdir:
+            assert load(_write_config(tmpdir, data))["max_groups_per_batch"] == good, (
+                f"正整数应原样读入: {good}"
+            )
+
+    for bad in (0, -1, "32", True, False, 1.5, None, [32]):
+        data = _default_config_data()
+        data["max_groups_per_batch"] = bad
+        with _patched_env({ENV_API_KEY: SECRET}), tempfile.TemporaryDirectory() as tmpdir:
+            _expect_error(
+                lambda: load(_write_config(tmpdir, data)), "max_groups_per_batch"
+            )
 
 
 @_case

@@ -1,6 +1,8 @@
 """结构化计数（规格 4.7 / 3.3 / 3.6）。
 
-* 计数口径键为 4.7 的固定 14 项，键白名单外的 key 直接报错（防拼写错误）。
+* 计数口径键为 4.7 的固定 14 项，**外加 P1-1 拆出的两个待翻子口径**
+  （`todo_with_text` / `todo_empty`，共 16 项，详见 `COUNT_KEYS` 的注释）；
+  键白名单外的 key 直接报错（防拼写错误）。
 * `to_dict()` 按阶段名分组，结构稳定：六个阶段恒定存在，键按白名单顺序输出，
   只列非零项；同一状态连续调用两次结果完全相同。
 * `--only` 重放只记本次增量、不重复累加全量（3.6）：`bump()` 同时累加总量与
@@ -16,9 +18,16 @@ import sys
 from typing import Dict, List
 
 #: 4.7 规定的计数口径键（顺序即输出顺序）。
+#:
+#: P1-1 增补 `todo_with_text` / `todo_empty`：紧随 `todo` 之后，
+#: 语义是同一批 `todo` 条目的两个子集 —— 「有原文可翻」与「空槽（翻不出来）」。
+#: 只用一个 `todo` 数会让「还剩多少要真花钱」虚高（真图里空槽可达上千条）。
+#: 这两个键**不进** `manifest.counts`（4.6 的三键形态不动），只进 `stats.json`。
 COUNT_KEYS = (
     "entries",
     "todo",
+    "todo_with_text",
+    "todo_empty",
     "accepted",
     "rejected",
     "unsupported",
@@ -36,13 +45,15 @@ COUNT_KEYS = (
 #: 六阶段名（0.3：实现状态一律登记为阶段名）。
 PHASES = ("scan", "check", "translate", "validate", "write", "verify")
 
-#: 4.7 十四个计数键的**产出方**（M6 对账表：每个键至少有一个阶段写它，不得有死键）。
+#: 计数键的**产出方**（M6 对账表：每个键至少有一个阶段写它，不得有死键）。
 #: 同一键可被多个阶段写（如 `entries` 四个阶段都记），互不覆盖 —— 它们是各自阶段分组
 #: 里的独立数字。本表是「谁负责写」的登记，不作为运行时校验（运行时校验只会让一次
 #: 无关的改动炸掉整条流水线）。
 COUNT_PRODUCERS: Dict[str, tuple] = {
     "entries": ("scan", "check", "validate", "verify"),
     "todo": ("scan", "check", "verify"),
+    "todo_with_text": ("scan", "check"),
+    "todo_empty": ("scan", "check"),
     "accepted": ("validate",),
     "rejected": ("validate",),
     "unsupported": ("scan", "check", "verify"),
@@ -140,9 +151,12 @@ def _case(fn):
 
 @_case
 def case_count_keys_match_spec() -> None:
+    """4.7 的 14 项 + P1-1 的 2 项待翻子口径，顺序即输出顺序。"""
     expected = (
         "entries",
         "todo",
+        "todo_with_text",
+        "todo_empty",
         "accepted",
         "rejected",
         "unsupported",
@@ -156,8 +170,28 @@ def case_count_keys_match_spec() -> None:
         "file_failed",
         "scan_failed",
     )
-    assert COUNT_KEYS == expected, f"计数键与 4.7 不一致: {COUNT_KEYS}"
+    assert COUNT_KEYS == expected, f"计数键与 4.7（含 P1-1 增补）不一致: {COUNT_KEYS}"
+    assert len(COUNT_KEYS) == 16, f"应为 16 键（14 + 2），实际 {len(COUNT_KEYS)}"
     assert PHASES == ("scan", "check", "translate", "validate", "write", "verify"), "阶段名不符"
+
+
+@_case
+def case_todo_split_keys_follow_todo() -> None:
+    """P1-1：两个待翻子口径必须**紧跟** `todo`，且都有人写（无死键）。"""
+    index = COUNT_KEYS.index("todo")
+    assert COUNT_KEYS[index + 1 : index + 3] == ("todo_with_text", "todo_empty"), (
+        f"两个拆口径必须紧随 todo，实际 {COUNT_KEYS}"
+    )
+    for key in ("todo_with_text", "todo_empty"):
+        assert COUNT_PRODUCERS.get(key), f"{key} 没有产出方（死键）"
+    # 顺序稳定：`to_dict()` 按白名单顺序输出
+    stats = Stats()
+    stats.set("scan", "todo_empty", 3)
+    stats.set("scan", "todo", 5)
+    stats.set("scan", "todo_with_text", 2)
+    assert list(stats.to_dict()["scan"]) == ["todo", "todo_with_text", "todo_empty"], (
+        f"scan 分组键顺序错误: {stats.to_dict()['scan']}"
+    )
 
 
 @_case

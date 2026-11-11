@@ -1034,6 +1034,34 @@ def prepare_replay(payload: dict, uids: Sequence[str]) -> dict:
     }
 
 
+def reset_statuses(payload: dict, statuses: Iterable[str]) -> dict:
+    """P2-2：按**状态**收集条目，再整组重置回各自起始阶段（`--retry-failed` 用）。
+
+    与 `prepare_replay()` 的唯一区别是**集合怎么来**：那个按 `uid` 清单，这个按状态扫。
+    收集完就交给 `prepare_replay()`，因此「同组扩展 / 起始阶段判定 / `validate_schema`
+    自检」一个字都不另写 —— 两条入口的重置语义必须逐字节相同，否则「重试失败条目」
+    会走出一条和 `--only` 不一样的路，这种分叉最难查。
+
+    空集合**不抛**（返回全零结构）：`--retry-failed` 遇到「上一轮全成功」是正常结果，
+    不是用法错误。返回结构与 `prepare_replay()` 一致，另加 `translate_set`。
+    """
+    wanted = {str(item) for item in statuses}
+    uids = [
+        str(entry["uid"])
+        for entry in payload["entries"]
+        if str(entry.get("status")) in wanted
+    ]
+    if not uids:
+        return {
+            "uids": [],
+            "groups": 0,
+            "start": "",
+            "expanded": [],
+            "translate_set": [],
+        }
+    return prepare_replay(payload, uids)
+
+
 def drop_rejects(path: str | pathlib.Path, uids: Iterable[str]) -> int:
     """3.6：移除 `rejects.json` 里属于被重放 uid 的旧记录（其余行原样保留）。
 
@@ -2132,6 +2160,63 @@ def case_drop_rejects_by_uid() -> None:
         assert drop_rejects(path, ["u3"]) == 1, "组级汇总行按交集整行移除"
         assert [row["uid"] for row in load_rejects(path)] == ["u9"], "只剩无关行"
         assert drop_rejects(path, ["nobody"]) == 0, "没命中就一行都不动"
+
+
+@_case
+def case_p2_reset_statuses_by_state() -> None:
+    """P2-2：按**状态**整组重置（`--retry-failed` / `--retry-rejected` 的唯一入口）。
+
+    钉住三件事：
+
+    * 只挑指定状态，且**自动扩到同组**（组内已 accepted 的兄弟一起回 `todo` 起点，
+      否则半组待翻、半组已接受，`write` 侧会写出不一致的文件）；
+    * 空集合**不抛**，返回全零结构（「上一轮全成功」是正常结果，不是用法错误）；
+    * 重置语义与 `prepare_replay()` **逐字段相同**（它就是同一份实现）。
+    """
+    group = make_group_id("single", source_file="w/r.0.0.mca", stable_key=["a"], slot=0)
+    other = make_group_id("single", source_file="w/r.0.0.mca", stable_key=["b"], slot=0)
+    rows = [
+        _sign_entry(0, "Alpha", group_id=group, status="translate_failed", why="translate:api"),
+        _sign_entry(1, "Beta", group_id=group, translation=["乙"], status="accepted"),
+        _sign_entry(2, "Gamma", group_id=other, translation=["丙"], status="written"),
+    ]
+    payload = _payload(rows)
+    plan = reset_statuses(payload, ("translate_failed",))
+    entries_list = payload["entries"]
+    assert plan["uids"] == [str(entries_list[0]["uid"])], f"只该命中那一条: {plan['uids']}"
+    assert plan["groups"] == 1, "只该命中一组"
+    assert plan["start"] == "translate", f"translate_failed 必须从 translate 起: {plan['start']}"
+    assert entries_list[0]["status"] == "todo", "失败条目必须回 todo"
+    assert entries_list[0]["why"] is None and entries_list[0]["translation"] is None, (
+        "重置必须清 why 与 translation"
+    )
+    assert entries_list[1]["status"] == "accepted", "同组兄弟条目回 accepted（不重调 API）"
+    assert entries_list[2]["status"] == "written", "不同组的条目一个字都不该动"
+
+    # 空集合：不抛、返回全零结构
+    empty = reset_statuses(payload, ("capacity_rejected",))
+    assert empty == {
+        "uids": [],
+        "groups": 0,
+        "start": "",
+        "expanded": [],
+        "translate_set": [],
+    }, f"空集合必须返回全零结构: {empty}"
+
+    # 一次给多个状态
+    payload2 = _payload(
+        [
+            _sign_entry(0, "Delta", status="rejected", why="V1"),
+            _sign_entry(1, "Epsilon", status="capacity_rejected", why="CHUNK_SECTORS"),
+            _sign_entry(2, "Zeta", status="todo"),
+        ]
+    )
+    plan2 = reset_statuses(payload2, ("rejected", "capacity_rejected"))
+    assert len(plan2["uids"]) == 2, f"两个状态都该命中: {plan2['uids']}"
+    assert all(
+        entry["status"] == "todo" for entry in payload2["entries"][:2]
+    ), "两条都必须回 todo"
+    assert payload2["entries"][2]["status"] == "todo", "todo 条目本就在起点，不受影响"
 
 
 def selftest() -> None:

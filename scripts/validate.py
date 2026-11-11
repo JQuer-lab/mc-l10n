@@ -282,8 +282,70 @@ def _cross_term_failures(
     return failures
 
 
-def run(root: str, work: str = scan.DEFAULT_WORK) -> dict:
-    """执行 `validate`；返回 `{"ok", "out_dir", "counts", "messages"}`。"""
+#: P2-2 `--retry-rejected` 要重置的状态集合。
+#:
+#: `capacity_rejected` 一并重置：它是 `write` 阶段的「译文比原文字节更长、写不下」，
+#: 上一轮之所以在 `write` 就被挡住，往往是因为译文被 V3 放宽过一次；重翻（translate）
+#: 会有新的译文，两条状态一起退回 `todo` 才是「重来一遍」。这也是 3.6 的重放分态表
+#: 里两条同归「起始 `translate`」的原因。
+RETRY_REJECTED_STATUSES: tuple = ("rejected", "capacity_rejected")
+
+
+def _retry_rejected(payload: dict, out_dir: pathlib.Path, entries_path: pathlib.Path,
+                    messages: List[str]) -> dict:
+    """P2-2：把 `rejected` / `capacity_rejected` 整组退回 `todo`，返回该阶段的 result。
+
+    **重置完就返回，不进入校验**（这是 `--retry-rejected` 的全部工作）：
+
+    * 这些条目重置后是 `todo`（`translation` 已清空），而 `validate` 的候选集合是
+      `status == "translated"` —— 现在跑校验只会得到「0 条候选、0 条拒收」，
+      一个看似成功、实际什么也没检查的结果，比明确说「请在 translate 之后再跑」
+      更容易误导；
+    * 重置的真正目的是**重新翻一遍**，所以返回的 `ok=True` 只表示「重置成功」，
+      消息里明确写出下一步该跑什么。
+
+    复用 `entries.reset_statuses()`（→ `prepare_replay`）⇒ 与 `--only` 同一套重置逻辑。
+    """
+    counts = {"entries": 0, "accepted": 0, "rejected": 0, "warnings": 0, "reset": 0}
+    try:
+        reset = entries.reset_statuses(payload, RETRY_REJECTED_STATUSES)
+    except entries.EntriesError as exc:
+        raise ValidateError(f"重置拒收条目失败: {exc}") from exc
+    counts["reset"] = len(reset["uids"])
+    if not reset["uids"]:
+        messages.append(
+            "没有 rejected / capacity_rejected 条目可重置（--retry-rejected 为空操作）"
+        )
+        return {
+            "ok": True,
+            "out_dir": str(out_dir),
+            "counts": counts,
+            "messages": messages,
+        }
+    entries.save(entries_path, payload)
+    dropped = entries.drop_rejects(out_dir / "rejects.json", reset["expanded"])
+    messages.append(
+        f"已重置 {len(reset['uids'])} 条 rejected / capacity_rejected → todo"
+        f"（{reset['groups']} 组，下一步请重跑 translate）"
+    )
+    if dropped:
+        messages.append(f"同时清掉 rejects.json 里属于这些组的旧记录 {dropped} 行")
+    return {
+        "ok": True,
+        "out_dir": str(out_dir),
+        "counts": counts,
+        "messages": messages,
+    }
+
+
+def run(
+    root: str, work: str = scan.DEFAULT_WORK, retry_rejected: bool = False
+) -> dict:
+    """执行 `validate`；返回 `{"ok", "out_dir", "counts", "messages"}`。
+
+    `retry_rejected`（P2-2）：只做「把 `rejected` / `capacity_rejected` 退回 `todo`」
+    这一件事，然后返回（不进入校验，理由见 `_retry_rejected`）。
+    """
     messages: List[str] = []
     out_dir = scan.out_dir_for(root, work)
     entries_path = out_dir / "entries.json"
@@ -293,6 +355,9 @@ def run(root: str, work: str = scan.DEFAULT_WORK) -> dict:
         payload = entries.load(entries_path)
     except entries.EntriesError as exc:
         raise ValidateError(f"entries.json 不可用: {exc}") from exc
+
+    if retry_rejected:
+        return _retry_rejected(payload, out_dir, entries_path, messages)
 
     glossary_path = out_dir / "glossary.tsv"
     manifest = _read_manifest(out_dir)
@@ -1001,6 +1066,77 @@ def _prepare(tmpdir: str, glossary_lines: Sequence[str]) -> Tuple[pathlib.Path, 
     (out_dir / "glossary.tsv").write_text(body + ("\n" if body else ""), encoding="utf-8")
     check_mod.run(str(world), work=work)
     return world, work
+
+
+@_case
+def case_p2_retry_rejected_resets_to_todo() -> None:
+    """P2-2：`--retry-rejected` 把 `rejected` / `capacity_rejected` 整组退回 `todo`。
+
+    只做重置、**不进入校验**（重置完的条目是 `todo`，而 `validate` 的候选集合是
+    `translated` —— 现在跑校验只会得到「0 条候选、0 条拒收」这种假成功）。
+
+    同时钉住 `rejects.json` 的清理：这些条目要重翻一遍，留着上一轮的行只会误导
+    （3.6 的重放语义：被重置的条目对应的旧记录必须移除）。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work = _prepare(tmpdir, glossary_lines=[])
+        out_dir = pathlib.Path(scan.out_dir_for(str(world), work))
+        payload = entries.load(out_dir / "entries.json")
+        rows = payload["entries"]
+        assert len(rows) >= 2, f"夹具至少要两条: {len(rows)}"
+        # 造出两条拒收态（一条 validate 的 rejected、一条 write 的 capacity_rejected）
+        rows[0]["status"] = "rejected"
+        rows[0]["why"] = "V1"
+        rows[0]["translation"] = ["随便一段中文"]
+        rows[1]["status"] = "capacity_rejected"
+        rows[1]["why"] = "CHUNK_SECTORS"
+        entries.save(out_dir / "entries.json", payload)
+        entries.write_stage_rejects(
+            out_dir / "rejects.json",
+            [
+                {"uid": str(rows[0]["uid"]), "rule": "V1", "reason": "x", "stage": "validate"},
+                {
+                    "uid": str(rows[1]["uid"]),
+                    "rule": "CHUNK_SECTORS",
+                    "reason": "y",
+                    "stage": "write",
+                },
+            ],
+            "validate",
+        )
+
+        result = run(str(world), work=work, retry_rejected=True)
+        assert result["ok"] is True, f"重置本身必须算成功: {result['messages']}"
+        assert result["counts"]["reset"] == 2, f"重置条数不符: {result['counts']}"
+        assert any("已重置 2 条 rejected / capacity_rejected → todo" in m for m in result["messages"]), (
+            f"必须报出重置条数并指出下一步: {result['messages']}"
+        )
+        assert any("translate" in m for m in result["messages"]), (
+            f"必须告诉用户下一步要重跑 translate: {result['messages']}"
+        )
+
+        reloaded = entries.load(out_dir / "entries.json")
+        for row in reloaded["entries"][:2]:
+            assert row["status"] == "todo", f"重置后必须是 todo: {row['status']}"
+            assert row["why"] is None and row["translation"] is None, (
+                "重置必须清 why 与 translation（否则会把旧译文再写一遍）"
+            )
+        assert entries.load_rejects(out_dir / "rejects.json") == [], (
+            "被重置条目的旧 rejects 行必须清掉"
+        )
+        # 没有进入校验：stats / manifest 的阶段不该被推进
+        manifest = _read_manifest(out_dir)
+        assert manifest.get("stage") != STAGE_VALIDATED, (
+            f"--retry-rejected 不得把阶段推进成 validated: {manifest.get('stage')}"
+        )
+
+        # 再跑一次：已经没有可重置的条目 ⇒ 空操作，仍 ok=True 且说明白
+        again = run(str(world), work=work, retry_rejected=True)
+        assert again["ok"] is True
+        assert again["counts"]["reset"] == 0
+        assert any("没有 rejected / capacity_rejected 条目可重置" in m for m in again["messages"]), (
+            f"空操作必须说明: {again['messages']}"
+        )
 
 
 def selftest() -> None:

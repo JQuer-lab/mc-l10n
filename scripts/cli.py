@@ -136,6 +136,24 @@ def build_parser() -> argparse.ArgumentParser:
                 action="store_true",
                 help="执行到 apply_one 为止，一个字节不落盘",
             )
+        if name == "translate":
+            stage.add_argument(
+                "--retry-failed",
+                action="store_true",
+                help=(
+                    "先把上一轮 translate_failed 的条目整组退回 todo 再重翻"
+                    "（与 --only 互斥；--only 只挂 run）"
+                ),
+            )
+        if name == "validate":
+            stage.add_argument(
+                "--retry-rejected",
+                action="store_true",
+                help=(
+                    "把 rejected / capacity_rejected 退回 todo（只做重置，"
+                    "随后请重跑 translate，再跑 validate）"
+                ),
+            )
 
     return parser
 
@@ -202,7 +220,7 @@ def _run_scan(args: argparse.Namespace) -> int:
     for message in result["messages"]:
         print(f"提示: {message}")
     print(
-        f"scan 完成：条目 {counts['entries']} / todo {counts['todo']}"
+        f"scan 完成：条目 {counts['entries']} / {_todo_summary(counts)}"
         f" / unsupported {counts['unsupported']} / scan_failed {counts['scan_failed']}"
         f" → {result['out_dir']}"
     )
@@ -264,23 +282,35 @@ def _run_check(args: argparse.Namespace) -> int:
     counts = result["counts"]
     print(
         f"check 完成：gate={'pass' if result['ok'] else 'blocked'}"
-        f" / 条目 {counts['entries']} / todo {counts['todo']}"
+        f" / 条目 {counts['entries']} / {_todo_summary(counts)}"
         f" / 缺口 {len(result['gaps'])} 道 → {result['out_dir']}"
     )
     return EXIT_OK if result["ok"] else EXIT_GATE_FAILED
 
 
 def _run_validate(args: argparse.Namespace) -> int:
-    """`validate` 的真实实现：V1–V4 + 整组 / 跨条目扫描。"""
+    """`validate` 的真实实现：V1–V4 + 整组 / 跨条目扫描。
+
+    `--retry-rejected`（P2-2）：只把 `rejected` / `capacity_rejected` 退回 `todo`，
+    随即返回（不进入校验）；摘要行会说明「重置了几条」，下一步要重跑 `translate`。
+    """
     try:
         root, work = _stage_work(args)
-        result = validate_mod.run(root, work=work)
+        result = validate_mod.run(
+            root, work=work, retry_rejected=bool(getattr(args, "retry_rejected", False))
+        )
     except (CliError, validate_mod.ValidateError, apply.ApplyError) as exc:
         print(f"validate 失败: {exc}", file=sys.stderr)
         return EXIT_USAGE
     for message in result["messages"]:
         print(f"提示: {message}")
     counts = result["counts"]
+    if getattr(args, "retry_rejected", False):
+        print(
+            f"validate --retry-rejected 完成：重置 {counts.get('reset', 0)} 条 → todo"
+            f"（下一步请重跑 translate）→ {result['out_dir']}"
+        )
+        return EXIT_OK
     print(
         f"validate 完成：{counts['entries']} 条 → accepted {counts['accepted']}"
         f" / rejected {counts['rejected']} / 告警 {counts['warnings']} → {result['out_dir']}"
@@ -296,7 +326,13 @@ def _run_translate(args: argparse.Namespace) -> int:
     """
     try:
         root, work = _stage_work(args)
-        result = translate_mod.run(root, work=work)
+        result = translate_mod.run(
+            root,
+            work=work,
+            # P2-1：只有命令行给了 `progress` —— 逐批进度走 stderr，`run` 编排不打开。
+            progress=True,
+            retry_failed=bool(getattr(args, "retry_failed", False)),
+        )
     except (CliError, apply.ApplyError) as exc:
         print(f"translate 失败: {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -353,6 +389,21 @@ def _fmt_counts(counts: dict) -> str:
     )
     parts = [f"{name} {counts[name]}" for name in order if name in counts]
     return " / ".join(parts) if parts else "（无计数）"
+
+
+def _todo_summary(counts: dict) -> str:
+    """P1-1：待翻的两个口径写进摘要行。
+
+    `todo 38（空槽 6，合计 44）` —— 只有前面那个数是「要花钱调模型翻的」，
+    后面那句说明剩下的是游戏留下的空槽（翻不出来也不必翻）。缺键时退化成
+    只报 `todo N`，保证老产物 / 手工构造的 dict 也能打印。
+    """
+    total = int(counts.get("todo") or 0)
+    if "todo_with_text" not in counts and "todo_empty" not in counts:
+        return f"todo {total}"
+    with_text = int(counts.get("todo_with_text") or 0)
+    empty = int(counts.get("todo_empty") or 0)
+    return f"todo {with_text}（空槽 {empty}，合计 {total}）"
 
 
 def _emit(result: dict) -> None:
@@ -414,7 +465,7 @@ def _replay_gate(root: str, work: str) -> dict:
 def _stage_scan(root: str, work: str, mcver: str | None) -> dict:
     result = scan.run(root, work=work, mcver=mcver)
     _say(
-        f"scan 完成：条目 {result['counts']['entries']} / todo {result['counts']['todo']}"
+        f"scan 完成：条目 {result['counts']['entries']} / {_todo_summary(result['counts'])}"
         f" / unsupported {result['counts']['unsupported']}"
         f" / scan_failed {result['counts']['scan_failed']} → {result['out_dir']}"
     )
@@ -426,7 +477,7 @@ def _stage_check(root: str, work: str) -> dict:
     result = check_mod.run(root, work=work)
     _say(
         f"check 完成：gate={'pass' if result['ok'] else 'blocked'}"
-        f" / 条目 {result['counts']['entries']} / todo {result['counts']['todo']}"
+        f" / 条目 {result['counts']['entries']} / {_todo_summary(result['counts'])}"
         f" / 缺口 {len(result['gaps'])} 道 → {result['out_dir']}"
     )
     _emit(result)
@@ -441,7 +492,7 @@ def _stage_check(root: str, work: str) -> dict:
 
 def _stage_translate(root: str, work: str, only: Sequence[str] | None, gate_checked: bool) -> dict:
     result = translate_mod.run(
-        root, work=work, only=only, gate_checked=gate_checked
+        root, work=work, only=only, gate_checked=gate_checked, progress=True
     )
     counts = result["counts"]
     _say(

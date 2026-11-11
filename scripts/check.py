@@ -496,6 +496,8 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     manifest = _read_manifest(out_dir)
     row_list = list(payload["entries"])  # type: ignore[index]
     todo = sum(1 for entry in row_list if entry.get("status") == "todo")
+    # P1-1：`todo` 混着「有原文」与「空槽」两类，口径与 `scan` 共用一份实现。
+    todo_with_text, todo_empty = scan.todo_split(row_list)
     empty_input = not row_list or todo == 0
 
     checks: List[dict] = []
@@ -592,6 +594,8 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
         "counts": {
             "entries": len(row_list),
             "todo": todo,
+            "todo_with_text": todo_with_text,
+            "todo_empty": todo_empty,
             "groups": len(_groups_of(payload)),
         },
         "hashes": {
@@ -686,10 +690,15 @@ def run(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     counts = {
         "entries": result["counts"]["entries"],
         "todo": result["counts"]["todo"],
+        "todo_with_text": result["counts"]["todo_with_text"],
+        "todo_empty": result["counts"]["todo_empty"],
     }
     counter = stats_mod.Stats()
     counter.set("check", "entries", counts["entries"])
     counter.set("check", "todo", counts["todo"])
+    # P1-1：与 `scan` 同一份拆口径（`stats.COUNT_KEYS` 里的两个新键）
+    counter.set("check", "todo_with_text", counts["todo_with_text"])
+    counter.set("check", "todo_empty", counts["todo_empty"])
     counter.set("check", "unsupported", 0)
     counter.set("check", "scan_failed", 0)
     stats_payload = counter.to_dict()
@@ -1571,6 +1580,33 @@ def case_p0_untracked_file_ignored() -> None:
         assert "region/r.9.9.mca" not in known, "扫描时并不存在，本就不该被登记"
         report = fingerprint.compare(str(world), recorded)
         assert report["missing"] == [] and report["changed"] == [], "逐条比对也必须干净"
+
+
+@_case
+def case_p1_todo_split_in_check_stats() -> None:
+    """P1-1：`check` 也记待翻的两个口径，且**不改** `manifest.counts` 的三键形态。
+
+    两个子集之和恒等于 `todo`（这条不变量比逐值断言更耐改夹具）。
+    `stats.json` 按模块既有约定只列非零项，所以空槽为 0 时那个键不出现 —— 这是
+    4.7 的输出形态，不是漏写。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir = _prepare(tmpdir, [])
+        result = run(str(world), work=work)
+        stats_payload = json.loads((out_dir / "stats.json").read_text(encoding="utf-8"))
+        manifest = _manifest_of(out_dir)
+
+    counts = result["counts"]
+    assert counts["todo_with_text"] + counts["todo_empty"] == counts["todo"], (
+        f"run() 的 counts 拆口径之和必须等于 todo: {counts}"
+    )
+    group = stats_payload["check"]
+    assert group.get("todo_with_text", 0) + group.get("todo_empty", 0) == group.get("todo", 0), (
+        f"stats.check 的拆口径之和必须等于 todo: {group}"
+    )
+    assert set(manifest["counts"]) == {"entries", "todo", "unsupported"}, (
+        f"P1-1 不得扩 manifest.counts（4.6 三键）: {sorted(manifest['counts'])}"
+    )
 
 
 def selftest() -> None:

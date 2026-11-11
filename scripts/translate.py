@@ -27,11 +27,13 @@ from __future__ import annotations
 import collections
 import concurrent.futures
 import datetime
+import http.client
 import json
 import pathlib
 import re
 import sqlite3
 import sys
+import time
 import urllib.error
 import urllib.request
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -87,6 +89,21 @@ CACHE_FILE = "cache.sqlite"
 
 #: 7.4 熔断阈值：连续两批「成功组数为 0」即停。
 CIRCUIT_LIMIT = 2
+
+#: P1-5：网络型零成功**不熔断**，最多降并发这么多次（第 3 次仍零才熔断）。
+#:
+#: 依据（真图现场）：一次出口抖动 / 代理重置会让连续两三批全零，而端点本身是好的 ——
+#: 12 路并发砸同一个出口只会让抖动更久。降并发能真正换来恢复，熔断则把整轮停掉、
+#: 后面几百批白等人工重跑。`2` 是「降两次（12→6→3）仍不通 ⇒ 判断为端点/凭据问题」。
+MAX_CONCURRENCY_DEGRADATIONS = 2
+
+#: P1-6：`entries.json` 落盘节流阈值 —— 满这么多**脏批**，或距上次落盘超过这么多秒。
+#:
+#: 为什么可以节流：`cache.sqlite` 是**每批提交**的（`_cache_store` 里 commit），
+#: 所以哪怕进程被 kill 掉、`entries.json` 落后最多 30 秒，重跑时这些组会全部命中缓存、
+#: **零 API 成本**，只是白跑一遍本地解析。丢的只是 `status`，不是钱。
+SAVE_EVERY_BATCHES = 10
+SAVE_INTERVAL = 30.0
 
 #: 提示词版本；只用于组成缓存键（`entries.cache_key` 会把它算进去）。
 #: **不与 `config.prompt_version` 强校验**（D-5）：改配置后旧缓存自然不命中即自动失效。
@@ -436,7 +453,10 @@ def _split_group(
 
 
 def plan_batches(
-    groups: Sequence[Mapping[str, object]], batch_size: int, max_chars: int
+    groups: Sequence[Mapping[str, object]],
+    batch_size: int,
+    max_chars: int,
+    max_groups: Optional[int] = None,
 ) -> List[dict]:
     """按 7.4 的双约束切批，返回 `[{"groups": [...], "oversize": bool}, ...]`。
 
@@ -455,6 +475,11 @@ def plan_batches(
     装箱时另有一条硬约束（D47）：**同一个 `group_id` 的两片绝不同批** —— 响应是按
     `group_id` 归档的（`by_id.setdefault`），同批出现两个同 id 的组会让第二片永远
     对不上而被判 `translate:shape`。
+
+    P1-4 `max_groups`：**一批最多几个组**。`batch_size` 限的是「条目数」，模型按
+    **组**回包 —— 一条告示牌组只有 4 条、但仍是 1 组，于是 `batch_size=300` 能装出
+    70+ 组的批，模型回包退化成「只回前几组」，`_repair_missing` 再补发，一次请求变成
+    好几次。`None` 或 `<= 0` 表示不限（老调用方 / 老配置零影响）。
     """
     # 第一步：把「可切且切得动」的超限组摊成若干片，和普通组一起进同一轮装箱 ——
     # 这样 25k 字成书切出来的 5 片能跟别的小组拼批，而不是各占一个批。
@@ -478,6 +503,9 @@ def plan_batches(
     current_count = 0
     current_chars = 0
     current_ids: set = set()
+    # `None` / `<= 0` ⇒ 不限；否则一批最多这么多个组（装箱侧用 `>=` 提前 flush，
+    # 保证「装出来的批**不超过**上限」而不是「超了才切」）。
+    group_cap = int(max_groups) if max_groups is not None else 0
 
     def flush() -> None:
         nonlocal current, current_count, current_chars, current_ids
@@ -497,7 +525,8 @@ def plan_batches(
             continue
         group_id = str(group.get("group_id") or "")
         if current and (
-            current_count + count > batch_size
+            (group_cap > 0 and len(current) >= group_cap)
+            or current_count + count > batch_size
             or current_chars + chars > max_chars
             or group_id in current_ids
         ):
@@ -655,6 +684,52 @@ def _workers_of(cfg: Mapping[str, object]) -> int:
     return max(1, workers)
 
 
+def _max_groups_of(cfg: Mapping[str, object]) -> int:
+    """P1-4：一批最多几个组 = `config["max_groups_per_batch"]`；`0` / 取不到 ⇒ 用兜底常量。
+
+    `config.load()` 已补齐该键并保证是正整数；这里再兜一次是为了让直接构造 `cfg`
+    的调用方（自测 / 冒烟脚本）也安全。**不做 `or` 链**：`0` 在这里的语义是
+    「没配」，而不是合法上限（合法下限是 1）。
+    """
+    value = cfg.get("max_groups_per_batch", config.DEFAULT_MAX_GROUPS)
+    try:
+        limit = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        limit = config.DEFAULT_MAX_GROUPS
+    return limit if limit > 0 else config.DEFAULT_MAX_GROUPS
+
+
+def _progress_line(
+    index: int,
+    total: int,
+    *,
+    groups: int,
+    success: int,
+    outcome: Mapping[str, object],
+    batch_seconds: float,
+    elapsed: float,
+) -> None:
+    """P2-1：往 **stderr** 打一行批进度（`flush=True`，不等缓冲区攒满）。
+
+    形态：`[12/91] 3.2s 32组 成功30/失败2 累计38.4s`，失败批在行尾补首条 `why`
+    （截 60 字符）—— 一眼能看出是「模型只回了一半」还是「端点 429」。
+
+    为什么是 stderr 而不是 stdout：进度是**给人看的临时信息**，而 stdout 上那一行
+    「translate：组 … / 译文 …」是给脚本和验收对照的固定摘要，两者混在一起会让
+    「把输出 grep 一下」变得不可靠。`2>/dev/null` 关掉进度也是最自然的需求。
+    `flush=True`：重定向到文件时若走缓冲，进度就失去意义（真图一轮十几分钟）。
+    """
+    failures = outcome.get("failures") or []
+    line = (
+        f"[{index}/{total}] {batch_seconds:.1f}s {groups}组 "
+        f"成功{success}/失败{len(failures)} 累计{elapsed:.1f}s"
+    )
+    if failures:
+        why = str(failures[0].get("why") or "")  # type: ignore[union-attr]
+        line += f" · {why[:60]}"
+    print(line, file=sys.stderr, flush=True)
+
+
 def _is_number(value: object) -> bool:
     """`int` / `float` 且不是 `bool`（与 `config._is_number` 同口径，此处独立一份不入循环依赖）。"""
     return isinstance(value, (int, float)) and not isinstance(value, bool)
@@ -708,11 +783,39 @@ def http_transport(cfg: Mapping[str, object]) -> Callable[[dict, float], dict]:
     return send
 
 
+#: P1-5：**快速型**网络错误 —— 立刻失败、但重试就有明显胜算的那几种。
+#:
+#: 出口抖动 / 代理掐连接 / 服务端提前关连接都属于这一类：换一条连接往往就好了，
+#: 而它们的失败是**瞬间**的（不像超时要等到读超时上限），所以多给两次尝试很便宜。
+#: **超时不在其中**（`TimeoutError` / `socket.timeout` 都是 `OSError` 但不在本表里，
+#: `URLError(reason=超时)` 也不匹配）：超时已经等过一次完整读超时上限，
+#: 再重试只是把「一批 240 秒」变成「三批 720 秒」，最后还是要失败 —— 直接失败更快。
+_NET_ERRORS: Tuple[type, ...] = (
+    ConnectionResetError,
+    ConnectionAbortedError,
+    BrokenPipeError,
+)
+
+
+def _is_network_error(exc: BaseException) -> bool:
+    """P1-5：是否属于「快速型网络错误」（重置 / 中止 / 断管 / 半截响应）。"""
+    if isinstance(exc, _NET_ERRORS):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, _NET_ERRORS):
+        return True
+    # `http.client.IncompleteRead` 是「声明了这么长、实际只收到一半」—— 服务端 / 中间设备
+    # 掐断连接的典型表现，与 BrokenPipe 同类。
+    return isinstance(exc, http.client.IncompleteRead)
+
+
 def _retryable(exc: Exception) -> bool:
-    """只对 HTTP 429 与 5xx 重试；其它 4xx / 网络异常立即失败（7.4）。"""
+    """可重试的异常：HTTP 429 / 5xx，以及 P1-5 的快速型网络错误。
+
+    其它 4xx（鉴权 / 参数错）立即失败 —— 重试只会重复收费。
+    """
     if isinstance(exc, HttpStatusError):
         return exc.status == 429 or 500 <= exc.status < 600
-    return False
+    return _is_network_error(exc)
 
 
 def _send(
@@ -721,16 +824,34 @@ def _send(
     timeout: float,
     retries: int,
 ) -> dict:
-    """发一次请求，按 7.4 对 429 / 5xx 退避重试，最多 `retries` 次额外尝试。"""
-    attempt = 0
+    """发一次请求，按 7.4 对 429 / 5xx 退避重试，最多 `retries` 次额外尝试。
+
+    P1-5：**网络类另给 `retries + 2` 的额度**。原因是这两类失败的「胜率」和代价都不同：
+
+    * 429 / 5xx 是端点明确说「等会儿再来」，按配置的 `retries` 走；
+    * 连接被掐断是**本地出口 / 中间设备**的问题，端点无辜，且失败是瞬时的 ——
+      真图现场里 `retries=2` 撞上连续三次重置就整批失败，加两次几乎不花时间。
+
+    两份额度**分开计数**：一次网络抖动不该吃掉 429 的重试预算，反之亦然。
+    """
+    http_attempt = 0
+    net_attempt = 0
+    http_limit = max(0, int(retries))
+    net_limit = http_limit + 2
     while True:
         try:
             return transport(dict(body), timeout)
         except Exception as exc:  # noqa: BLE001 - 分类后决定重试或抛出
-            if not _retryable(exc) or attempt >= max(0, int(retries)):
+            if _is_network_error(exc):
+                if net_attempt >= net_limit:
+                    raise
+                _sleep(_backoff(net_attempt))
+                net_attempt += 1
+                continue
+            if not _retryable(exc) or http_attempt >= http_limit:
                 raise
-            _sleep(_backoff(attempt))
-            attempt += 1
+            _sleep(_backoff(http_attempt))
+            http_attempt += 1
 
 
 # --------------------------------------------------------------------------
@@ -1236,12 +1357,16 @@ def _missing_groups(
     return missing
 
 
-def _repair_batch_limits(cfg: Mapping[str, object]) -> Tuple[int, int]:
-    """补发切批用的 `(batch_size, max_chars)`，与主链取同一份配置、同一套缺省兜底。
+def _repair_batch_limits(cfg: Mapping[str, object]) -> Tuple[int, int, int]:
+    """补发切批用的 `(batch_size, max_chars, max_groups)`，与主链取同一份配置、同一套兜底。
 
-    `cfg` 是 `config.load()` 的映射，键名是 `batch_size` / `max_chars_per_batch`（不是
-    `max_chars`）。任何一项取不到或非法 ⇒ 退化成「一组一批、无字符上限」，只会多发请求，
-    不会把组拆坏（`plan_batches` 本来就整组不拆）。
+    `cfg` 是 `config.load()` 的映射，键名是 `batch_size` / `max_chars_per_batch` /
+    `max_groups_per_batch`（不是 `max_chars`）。任何一项取不到或非法 ⇒ 退化成
+    「一组一批、无字符上限 / 无组数上限」，只会多发请求，不会把组拆坏
+    （`plan_batches` 本来就整组不拆）。
+
+    P1-4：第三个值是**每批最多几个组**。补发必须与主链用同一个上限 —— 补发正是为了
+    治「模型只回前几组」，若补发批次还是塞进几十个组，同一件事会再发生一遍。
     """
     try:
         batch_size = int(cfg.get("batch_size") or 0)  # type: ignore[arg-type]
@@ -1251,7 +1376,17 @@ def _repair_batch_limits(cfg: Mapping[str, object]) -> Tuple[int, int]:
         max_chars = int(cfg.get("max_chars_per_batch") or 0)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         max_chars = 0
-    return (batch_size if batch_size > 0 else 1, max_chars if max_chars > 0 else 10**9)
+    try:
+        max_groups = int(
+            cfg.get("max_groups_per_batch") or config.DEFAULT_MAX_GROUPS  # type: ignore[arg-type]
+        )
+    except (TypeError, ValueError):
+        max_groups = config.DEFAULT_MAX_GROUPS
+    return (
+        batch_size if batch_size > 0 else 1,
+        max_chars if max_chars > 0 else 10**9,
+        max_groups if max_groups > 0 else 0,
+    )
 
 
 def _repair_missing(
@@ -1297,7 +1432,7 @@ def _repair_missing(
 
     limit = max(0, int(cap))
     rounds = max(1, int(REPAIR_ROUNDS))
-    batch_size, max_chars = _repair_batch_limits(cfg)
+    batch_size, max_chars, max_groups = _repair_batch_limits(cfg)
     dropped: set = set()
     requests = 0
     repaired = 0
@@ -1313,7 +1448,7 @@ def _repair_missing(
         budget = limit - requests
         if not still or budget <= 0:
             break
-        planned = plan_batches(still, batch_size, max_chars)
+        planned = plan_batches(still, batch_size, max_chars, max_groups)
         if len(planned) > budget:
             for batch in planned[budget:]:
                 dropped.update(str(group["group_id"]) for group in batch["groups"])
@@ -1626,9 +1761,23 @@ REPORT_COMPLETE_STATUSES: Tuple[str, ...] = ("translated", "accepted", "written"
 #: 组的条目里只要有一个在这两个状态里 ⇒ 该组进「未完成组（供 --only）」（D28）。
 REPORT_INCOMPLETE_STATUSES: Tuple[str, ...] = (STATUS_TODO, STATUS_FAILED)
 
+#: P2-4：`report.md` 里「未完成组（供 --only）」最多内联多少行。
+#:
+#: 这段是**操作清单**，人只会抄头几条去跑 `--only`；真图残留上千组时，
+#: 把 1,000 行糊在 `report.md` 里既打不开也用不上。其余进 `replay.txt`（一行一个 uid，
+#: 可直接 `cut`/抄给 `--only`）。
+INLINE_FAILED_GROUPS = 20
+#: P2-4：`report.md` 里「已完成组」最多内联多少行（其余进 `lists/done-groups.txt`）。
+INLINE_DONE_GROUPS = 20
 
-def _report_sections(payload: Mapping[str, object]) -> Tuple[List[str], List[str]]:
-    """从 `entries.json` 的**全量状态**推导 `report.md` 两段清单（D28 / 7.4 / 4.7）。
+#: P2-4：外置清单元数据文件名（都落在产物目录里，属旁路文件，删掉不影响重放）。
+REPLAY_FILE = "replay.txt"
+
+
+def _report_sections(
+    payload: Mapping[str, object], out_dir: pathlib.Path | None = None
+) -> Tuple[List[str], List[str]]:
+    """从 `entries.json` 的**全量状态**推导 `report.md` 两段清单（D28 / 7.4 / 4.7 / P2-4）。
 
     这两段的用途是「**供后续 `--only` 使用的操作清单**」，因此必须反映**整体状态**，
     而不是「本次调用处理了谁」。用 `done` / `failed` 累加器会把上一轮已完成的组写成
@@ -1643,6 +1792,15 @@ def _report_sections(payload: Mapping[str, object]) -> Tuple[List[str], List[str
 
     因为结果是状态的纯函数，`merge_section` 的「整段替换」语义反而安全了：重跑几次
     段内容都一样，不会重复也不会丢。
+
+    P2-4：给定 `out_dir` 时**另落两份外置清单**（真图里这两段各上千行）：
+
+      * `replay.txt` —— 一行一个未完成 uid（`uid<TAB>group_id<TAB>原因`），可直接抄
+        给 `--only`；
+      * `lists/done-groups.txt` —— 一行一个已完成组（`group_id<TAB>条目数`）。
+
+    返回值仍是**全量**行（段头的计数与「其余 N 组」都按全量算），截断只发生在
+    `_write_report()` 的渲染侧。
     """
     order: List[str] = []
     grouped: Dict[str, List[Mapping[str, object]]] = {}
@@ -1655,11 +1813,14 @@ def _report_sections(payload: Mapping[str, object]) -> Tuple[List[str], List[str
 
     done_rows: List[str] = []
     failed_rows: List[str] = []
+    replay_lines: List[str] = []
+    done_lines: List[str] = []
     for group_id in order:
         members = grouped[group_id]
         statuses = [str(member.get("status")) for member in members]
         if all(status in REPORT_COMPLETE_STATUSES for status in statuses):
             done_rows.append(f"- `{group_id}` · {len(members)} 条")
+            done_lines.append(f"{group_id}\t{len(members)}")
             continue
         pending = [
             member
@@ -1671,7 +1832,37 @@ def _report_sections(payload: Mapping[str, object]) -> Tuple[List[str], List[str
         uids = [str(member.get("uid")) for member in pending]
         why = str(pending[0].get("why") or STATUS_TODO)
         failed_rows.append(f"- `{group_id}` · uid: {', '.join(uids)} · 原因: {why}")
+        for uid in uids:
+            replay_lines.append(f"{uid}\t{group_id}\t{why}")
+
+    if out_dir is not None:
+        _write_aux_lists(pathlib.Path(out_dir), replay_lines, done_lines)
     return done_rows, failed_rows
+
+
+def _write_aux_lists(
+    out_dir: pathlib.Path, replay_lines: Sequence[str], done_lines: Sequence[str]
+) -> None:
+    """P2-4：落 `replay.txt` 与 `lists/done-groups.txt`（纯派生文件，写失败不影响主流程）。
+
+    这两份是**旁路文件**：删掉不影响任何重放（`entries.json` 才是事实源），
+    所以写失败只跳过 —— 报告瘦身不该把一个已经跑完的 translate 弄成异常退出。
+    """
+    header = [
+        "# 未完成组清单（供 `--only` 重放）：一行一个未完成条目",
+        "# 列：uid<TAB>group_id<TAB>原因（todo 且无 why 时写 todo）",
+        "# 用法：mc-l10n run <路径> --only <uid>（可重复；同组条目会自动一起重置，4.3）",
+    ]
+    body = "\n".join(list(header) + list(replay_lines))
+    try:
+        (out_dir / REPLAY_FILE).write_text((body + "\n") if replay_lines else "\n".join(header) + "\n",
+                                          encoding="utf-8")
+        lists_dir = out_dir / "lists"
+        lists_dir.mkdir(parents=True, exist_ok=True)
+        done_body = "\n".join(["# 已完成组（重发可跳过）：列 = group_id<TAB>条目数"] + list(done_lines))
+        (lists_dir / "done-groups.txt").write_text(done_body + "\n", encoding="utf-8")
+    except OSError:  # pragma: no cover - 磁盘只读等环境问题，不该打断已完成的 translate
+        return
 
 
 def _write_report(
@@ -1686,13 +1877,27 @@ def _write_report(
 
     `circuit_line` 非空时追加到「未完成组」段末：熔断是整轮事件，`messages` 里那句
     只有终端看得到，报告文件里也必须留结构化落点（P1#3）。
+
+    P2-4：两段正文只留前 `INLINE_DONE_GROUPS` / `INLINE_FAILED_GROUPS` 行，
+    其余指向外置清单（`lists/done-groups.txt` / `replay.txt`）。**段头的数字与
+    「其余 N 组」都按全量算** —— 报告首先要回答「还剩多少」，明细只是佐证。
     """
     report_path = out_dir / "report.md"
     if not report_path.is_file():
         report_path.write_text("# mc-l10n 验收报告\n", encoding="utf-8")
-    done_rows, failed_rows = _report_sections(payload)
-    done_body = done_rows or ["（无）"]
-    failed_body = failed_rows or ["（无）"]
+    done_rows, failed_rows = _report_sections(payload, out_dir)
+
+    done_body = list(done_rows[:INLINE_DONE_GROUPS]) or ["（无）"]
+    rest_done = len(done_rows) - INLINE_DONE_GROUPS
+    if rest_done > 0:
+        done_body.append(f"- 其余 {rest_done} 组见 lists/done-groups.txt")
+
+    failed_body = list(failed_rows[:INLINE_FAILED_GROUPS]) or ["（无）"]
+    rest_failed = len(failed_rows) - INLINE_FAILED_GROUPS
+    if rest_failed > 0:
+        failed_body.append(
+            f"- 其余 {rest_failed} 组见 replay.txt（可直接抄 uid 跑 --only）"
+        )
     if circuit_line:
         failed_body.append(f"- {circuit_line}")
     report.merge_section(report_path, "已完成组（重发可跳过）", done_body)
@@ -1708,7 +1913,12 @@ def _new_outcome(index: int) -> dict:
     * `placements`：`[{"group", "texts"}]`，成功组与它的 `uid → 译文`；
     * `re_emit`：本批是否触发过「硬超宽重出」（0/1，落盘时加到 `counts["re_emit"]`）；
     * `skips`：`component_pages` 之类的跳过计数（**每批一份**，避免多线程抢写同一 dict）；
-    * `hard_uids`：重出后仍超宽的 uid 集合（落盘时用来决定要不要报那一行）。
+    * `hard_uids`：重出后仍超宽的 uid 集合（落盘时用来决定要不要报那一行）；
+    * `requested` / `returned`（P1-4）：本批**请求了几组**、**首轮回了几组**。
+      `returned` 初值 `None` 表示「没走到解析这一步」（请求就挂了），不计入退化统计 ——
+      那种批属于失败，不属于「模型退化」；
+    * `net_only`（P1-5）：本批是不是**纯网络失败**（请求抛的是快速型网络错误）。
+      纯网络零成功不熔断、只降并发，见 `run()` 的主循环。
     """
     return {
         "index": index,
@@ -1718,6 +1928,9 @@ def _new_outcome(index: int) -> dict:
         "re_emit": 0,
         "skips": {},
         "hard_uids": set(),
+        "requested": 0,
+        "returned": None,
+        "net_only": False,
     }
 
 
@@ -1751,6 +1964,8 @@ def _fetch_batch(
     """
     effective = timeout_oversize if oversize else timeout
     outcome = _new_outcome(index)
+    # P1-4：本批请求了几组 —— 与「首轮回了几组」配对，用来统计模型退化。
+    outcome["requested"] = len(pending)
     messages: List[str] = outcome["messages"]
     #: 本批的跳过计数（**每批一份**：共享一个 dict 会让 8 个线程互相踩）。
     skips: Dict[str, int] = outcome["skips"]
@@ -1771,6 +1986,8 @@ def _fetch_batch(
     try:
         response = _send(sender, body, effective, retries)
     except Exception as exc:  # noqa: BLE001 - API 失败只落状态，不中止整个 run
+        # P1-5：标记「纯网络失败」—— 主循环据此决定「降并发」还是「熔断」。
+        outcome["net_only"] = _is_network_error(exc)
         messages.append(f"第 {index} 批请求失败：{exc}")
         for group in pending:
             if oversize:
@@ -1824,6 +2041,11 @@ def _fetch_batch(
         return outcome
 
     # D36：缺组补发（三重校验之前）。`effective` 与主请求同一读超时（D26）。
+    #
+    # P1-4：`returned` 取**首轮**回了几组（补发前）—— 它衡量的是「模型这一批退化了
+    # 多少」，补发之后的组数已经被工具救回来了，拿它算退化会把问题掩盖掉。
+    parsed_groups = parsed.get("groups") if isinstance(parsed, dict) else None  # type: ignore[union-attr]
+    outcome["returned"] = len(parsed_groups) if isinstance(parsed_groups, list) else 0
     parsed = _repair_missing(
         sender,
         pending,
@@ -2043,11 +2265,13 @@ def run(
     *,
     transport: Optional[Callable[[dict, float], dict]] = None,
     gate_checked: bool = False,
+    progress: bool = False,
+    retry_failed: bool = False,
 ) -> dict:
     """执行 `translate`；返回 `{"ok", "out_dir", "counts", "messages"}`。
 
-    前置检查顺序固定（任一不过直接抛，不捕获）：产物目录 → `check.gate` →
-    `glossary_hash` 比对 → `config.load(require_key=True)`。
+    前置检查顺序固定（任一不过直接抛，不捕获）：产物目录 → `--retry-failed` 重置 →
+    `check.gate` → `glossary_hash` 比对 → `config.load(require_key=True)`。
 
     `gate_checked`（3.6 `--only` 重放分支）：调用方（`run` 编排）已按 3.6 复验过
     `gate == pass` 与三哈希未变，**跳过第 2 步重跑闸门**。必须跳过而不能「重跑后容忍」：
@@ -2055,8 +2279,18 @@ def run(
     重放路径上这个报错是假阳性（`check.gate` 的 docstring 已写明该前提）。
     第 3 步（`glossary_hash` 比对）仍照跑，它是防「术语表在重放中途被改」的独立护栏。
 
-    落盘节奏（7.4）：**每批结束后保存一次** `entries.json` —— 进程被外部终止时
-    「可中断与恢复」依赖已回填条目，不能留到最后一次写。
+    `progress`（P2-1）：每批往 **stderr** 打一行 `[12/91] 3.2s 32组 成功30/失败2 累计38.4s`。
+    CLI 打开；`run` 编排关闭（它已经有阶段级摘要，逐批行会淹掉）。走 stderr 是刻意的：
+    进度是给人看的、可被 `2>/dev/null` 关掉，不污染 `stdout` 的摘要与退出码判据。
+
+    `retry_failed`（P2-2）：**把上一轮 `translate_failed` 的条目整组退回 `todo`** 再重翻。
+    与 `--only` 互斥（一个是「按状态整批重置」，一个是「按 uid 重放」，混在一起语义不清）。
+    重置走 `entries.reset_statuses()` → `prepare_replay()`，与 `--only` 是同一份逻辑。
+
+    落盘节奏（7.4 / P1-6）：**节流保存** `entries.json` —— 满 `SAVE_EVERY_BATCHES` 个脏批
+    或距上次落盘 `SAVE_INTERVAL` 秒才写一次，末尾 / 熔断 / 异常路径一律强写。
+    崩溃窗口 ≤ `SAVE_INTERVAL` 秒，丢的是 `status`（`cache.sqlite` 每批已提交，
+    重跑零 API 成本），换掉的是「每批一次全量 `entries.json` 序列化 + 落盘」。
     """
     messages: List[str] = []
 
@@ -2069,6 +2303,33 @@ def run(
         payload = entries.load(entries_path)
     except entries.EntriesError as exc:
         raise TranslateError(f"entries.json 不可用: {exc}") from exc
+
+    # ---- 1.5 P2-2 `--retry-failed`：把上一轮失败的条目整组退回 todo
+    #
+    # 为什么放在闸门之前：闸门第 4 道是「按组重建往返」自检，它按**当前** entries 跑；
+    # 重置会改 status 与 translation，所以必须先把重置落盘，闸门才检查的是将要发送的
+    # 那份内容。放在 `glossary_hash` 之前也无害（那个检查只读 glossary.tsv）。
+    #
+    # 复用 `entries.reset_statuses()` ⇒ 与 `--only` 完全同一套重置规则（整组扩展、
+    # 起始阶段判定、`validate_schema` 自检），不另写一份。
+    if retry_failed:
+        if only:
+            raise TranslateError(
+                "--retry-failed 与 --only 互斥：前者按状态整批重置失败条目，"
+                "后者按 uid 重放指定条目（3.6）；要重放指定条目就别带 --retry-failed"
+            )
+        try:
+            reset = entries.reset_statuses(payload, (STATUS_FAILED,))
+        except entries.EntriesError as exc:
+            raise TranslateError(f"重置 translate_failed 失败: {exc}") from exc
+        if reset["uids"]:
+            entries.save(entries_path, payload)
+            dropped = entries.drop_rejects(out_dir / "rejects.json", reset["expanded"])
+            messages.append(f"已重置 {len(reset['uids'])} 条 translate_failed → todo")
+            if dropped:
+                messages.append(f"同时清掉 rejects.json 里属于这些组的旧记录 {dropped} 行")
+        else:
+            messages.append("没有 translate_failed 条目可重置（--retry-failed 为空操作）")
 
     # ---- 2. 闸门（纯只读，不改任何文件）；重放路径已由调用方复验
     if not gate_checked:
@@ -2127,6 +2388,8 @@ def run(
     # ---- 切批阈值（去重与切批都要用，先取出来）
     batch_size = int(cfg["batch_size"])
     max_chars = int(cfg["max_chars_per_batch"])
+    # P1-4：第三道约束 —— 一批最多几个组（`batch_size` 限条目数，模型按组回包）。
+    max_groups = _max_groups_of(cfg)
 
     frozen = glossary.load_frozen(glossary_path)
     rows = sorted(frozen.items())  # 固定顺序 ⇒ 同 glossary_hash 的 system content 逐字节一致
@@ -2205,7 +2468,7 @@ def run(
         )
 
     # ---- 切批：**只拿 primary 组**（别名组一个都不进批，也就不占请求）
-    batches = plan_batches(primaries, batch_size, max_chars)
+    batches = plan_batches(primaries, batch_size, max_chars, max_groups)
     counts["batches"] = len(batches)
 
     # D47：缓存打标**在切批之后**补做 —— 被切开的片各有自己的 `entries`，缓存键必须按片
@@ -2219,8 +2482,31 @@ def run(
             group["cache_key"] = key
             group["cached_texts"] = _cache_lookup(connection, key, group["entries"])  # type: ignore[arg-type]
 
-    def _save() -> None:
+    # ---- P1-6 落盘节流
+    #
+    # 老实现是「每批结束保存一次 `entries.json`」。真图 91 批 × 约 7,900 条 ⇒ 91 次
+    # 全量序列化 + 落盘（每次几十毫秒到上百毫秒），纯属自己拖自己；本轮还把批数从
+    # 53 抬到 91（P1-4 的组数上限），再按批落盘等于把提速又吃掉。
+    #
+    # 节流后崩溃窗口 ≤ `SAVE_INTERVAL` 秒，丢的只是 `status`：
+    #   * `cache.sqlite` 是**每批 commit** 的（`_cache_store`）⇒ 译文不丢；
+    #   * 重跑时这些组全部命中缓存 ⇒ **零 API 成本**，只白跑一遍本地解析。
+    # 所以「脏批 ≥ SAVE_EVERY_BATCHES 或距上次 ≥ SAVE_INTERVAL」才写，其余情况只在
+    # 内存里改；末尾 / 熔断 / 异常路径一律 `force=True` 强写（见 `finally`）。
+    saved_at = [time.monotonic()]
+    dirty_batches = [0]
+
+    def _save(force: bool = False) -> None:
+        if not force:
+            dirty_batches[0] += 1
+            due = dirty_batches[0] >= SAVE_EVERY_BATCHES or (
+                time.monotonic() - saved_at[0]
+            ) >= SAVE_INTERVAL
+            if not due:
+                return
         entries.save(entries_path, payload)
+        saved_at[0] = time.monotonic()
+        dirty_batches[0] = 0
 
     def _is_cached(group: Mapping[str, object]) -> bool:
         return group.get("cached_texts") is not None
@@ -2362,9 +2648,22 @@ def run(
     circuit = False
     circuit_at = 0
     zero_streak = 0
+    # P1-5：网络型零成功累计降并发的次数（上限 `MAX_CONCURRENCY_DEGRADATIONS`）。
+    degradations = 0
+    # P1-4：退化批计数 —— 首轮回包组数不到请求一半的批。它不参与成败判定，
+    # 只作为末尾一行提示：连续出现说明 `max_groups_per_batch` 还可以再小。
+    degraded_batches = 0
     # D47：并发度从 `config["concurrency"]` 来（`<= 0` 已由 config 夹成 1）。
     workers = _workers_of(cfg)
+    # P1-5：线程池按初始 `workers` 建（缩池不安全），实际在飞数量由 `current_workers`
+    # 控制 —— 降并发只是「不再续杯」，已发出的批照常收尾，结果一条都不少。
+    current_workers = workers
     messages.append(f"并发发送：{workers} 路，{len(batches)} 批")
+
+    # P2-1 进度基准：`batch_started` 是本批开始时刻（进度行里的 `3.2s`），
+    # `loop_started` 是整轮起点（进度行里的 `累计38.4s`）。
+    loop_started = time.monotonic()
+    batch_started = loop_started
 
     #: `index → 该批待发的组`，供 worker 异常兜底时把「这一批没落盘」变成明确的失败。
     plan_batches_index: Dict[int, List[Mapping[str, object]]] = {}
@@ -2417,66 +2716,114 @@ def run(
                 )
             return outcome
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        inflight: "collections.deque" = collections.deque()
-        upcoming = iter(enumerate(batches, start=1))
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            inflight: "collections.deque" = collections.deque()
+            upcoming = iter(enumerate(batches, start=1))
 
-        def pump() -> bool:
-            """塞下一个批；没有更多批时返回 False。"""
-            item = next(upcoming, None)
-            if item is None:
-                return False
-            index, batch = item
-            prepared = _submit(pool, index, batch)
-            plan_batches_index[index] = prepared[2]
-            inflight.append(prepared)
-            return True
+            def pump() -> bool:
+                """塞下一个批；没有更多批时返回 False。"""
+                item = next(upcoming, None)
+                if item is None:
+                    return False
+                index, batch = item
+                prepared = _submit(pool, index, batch)
+                plan_batches_index[index] = prepared[2]
+                inflight.append(prepared)
+                return True
 
-        while len(inflight) < workers and pump():
-            pass
-        while inflight:
-            index, batch, pending, future = inflight.popleft()
-            outcome = _outcome_of(future, index)
-            success = 0
+            while len(inflight) < current_workers and pump():
+                pass
+            while inflight:
+                batch_started = time.monotonic()
+                index, batch, pending, future = inflight.popleft()
+                outcome = _outcome_of(future, index)
+                success = 0
 
-            # ① 缓存命中先整组回填（仍在主线程、按批序）
-            for group in batch["groups"]:
-                if _is_cached(group):
-                    _land_cached(group)
-                    counts["cache_hit_groups"] += 1
-                    # D48：DB 命中的 primary 也要把译文抄给同键别名组
-                    _land_aliases(group, group["cached_texts"])  # type: ignore[arg-type]
-                    success += 1
+                # ① 缓存命中先整组回填（仍在主线程、按批序）
+                for group in batch["groups"]:
+                    if _is_cached(group):
+                        _land_cached(group)
+                        counts["cache_hit_groups"] += 1
+                        # D48：DB 命中的 primary 也要把译文抄给同键别名组
+                        _land_aliases(group, group["cached_texts"])  # type: ignore[arg-type]
+                        success += 1
 
-            # ② 网络判定落盘（**按提交顺序**，与串行执行逐字节相同）
-            if pending:
-                success += _land_batch(
-                    outcome,
-                    connection=connection,
-                    counts=counts,
-                    messages=messages,
-                    reject_rows=rejects,
-                    failed_uids=failed_uids,
-                    skips=skips,
-                    cfg=cfg,
-                    glossary_hash=digest,
-                    land_aliases=_land_aliases,
-                )
+                # ② 网络判定落盘（**按提交顺序**，与串行执行逐字节相同）
+                if pending:
+                    success += _land_batch(
+                        outcome,
+                        connection=connection,
+                        counts=counts,
+                        messages=messages,
+                        reject_rows=rejects,
+                        failed_uids=failed_uids,
+                        skips=skips,
+                        cfg=cfg,
+                        glossary_hash=digest,
+                        land_aliases=_land_aliases,
+                    )
 
-            _save()
-            if success:
-                zero_streak = 0
-            else:
-                zero_streak += 1
-                if zero_streak >= CIRCUIT_LIMIT:
-                    # P1：熔断只做三件事 —— 置标记、记批次、跳出。
-                    # **不改判任何组、不删任何已写的 rejects 汇总行**：零成功批里的组各自保留
-                    # 它自己那条具体 `why`（shape / truncated / api / placeholder），比笼统的
-                    # `translate:circuit` 更可行动；已落盘的 RESP_TRUNCATED / RESP_SHAPE 行一条不少。
-                    circuit = True
-                    circuit_at = index
-                    break
-            pump()
+                _save()  # P1-6：节流；真正落盘由脏批数 / 时间间隔决定
+
+                # P1-4 退化批：首轮回包组数不到请求一半（`returned` 为 None 表示没走到
+                # 解析，那属于失败而不是退化，不计）。
+                requested = int(outcome.get("requested") or 0)
+                returned = outcome.get("returned")
+                if requested >= 2 and isinstance(returned, int) and returned * 2 < requested:
+                    degraded_batches += 1
+
+                # P2-1 逐批进度（stderr，可被 `2>/dev/null` 关掉）
+                if progress:
+                    _progress_line(
+                        index,
+                        len(batches),
+                        groups=len(batch["groups"]),
+                        success=success,
+                        outcome=outcome,
+                        batch_seconds=time.monotonic() - batch_started,
+                        elapsed=time.monotonic() - loop_started,
+                    )
+
+                if success:
+                    zero_streak = 0
+                else:
+                    zero_streak += 1
+                    if zero_streak >= CIRCUIT_LIMIT:
+                        # P1-5：**纯网络**零成功先降并发，不熔断。
+                        #
+                        # 现场：出口抖动 / 代理掐连接会让连续 2~3 批全零，而端点本身是好的。
+                        # 12 路并发同时砸同一个出口只会让抖动更久；降到 6 / 3 路往往立刻恢复。
+                        # 熔断的代价是「整轮停掉 + 人工重跑」，对一次网络抖动来说过重。
+                        #
+                        # 降几次仍零 ⇒ 判定为端点 / 凭据问题，第 3 次照旧熔断（不无限重试）。
+                        net_only = bool(outcome.get("net_only"))
+                        if net_only and degradations < MAX_CONCURRENCY_DEGRADATIONS:
+                            previous = current_workers
+                            current_workers = max(1, current_workers // 2)
+                            degradations += 1
+                            zero_streak = 0
+                            messages.append(
+                                f"第 {index} 批网络重置，并发 {previous}→{current_workers}"
+                            )
+                        else:
+                            # P1：熔断只做三件事 —— 置标记、记批次、跳出。
+                            # **不改判任何组、不删任何已写的 rejects 汇总行**：零成功批里的组
+                            # 各自保留它自己那条具体 `why`（shape / truncated / api / placeholder），
+                            # 比笼统的 `translate:circuit` 更可行动；已落盘的
+                            # RESP_TRUNCATED / RESP_SHAPE 行一条不少。
+                            circuit = True
+                            circuit_at = index
+                            break
+                if len(inflight) < current_workers:
+                    pump()
+    finally:
+        # P1-6：**任何**退出路径（正常结束 / 熔断 break / 异常）都把内存里的最后状态写下去。
+        # 正常路径下这一写之后 `counts["translate_failed"]` 还会变，末尾还有一次强写。
+        _save(force=True)
+        # 连接也必须在这里关：主循环抛异常时若漏掉，Windows 上 `cache.sqlite` 会一直被占，
+        # 后续删产物目录 / 临时目录直接报「另一个程序正在使用此文件」—— 把真正的异常盖掉。
+        connection.close()
 
     circuit_line: Optional[str] = None
     if circuit:
@@ -2494,10 +2841,10 @@ def run(
         )
         messages.append(circuit_line)
 
-    connection.close()
+    # 连接已在上面 `finally` 里关闭（异常路径也要关，见那里的注释）。
     counts["translate_failed"] = len(failed_uids)
 
-    _save()
+    _save(force=True)  # 末尾强写：`_save()` 的节流不能把最终状态留在内存里
     _write_stats(out_dir, counts)
     # D29：**无条件**调用 —— 本次没失败就传空 rows，等于清掉上一轮遗留的 translate 行
     #（「失败后重试成功也不清旧行」正是 D29 要修的缺陷之一）。
@@ -2513,6 +2860,15 @@ def run(
         messages.append(
             f"成书组件页跳过行数判据 {skips['component_pages']} 条"
             "（渲染文本需解析组件，见 P1③）"
+        )
+
+    # P1-4：退化批只在**真发生过**时说出来。它是「模型这一批没吃完」的观测值，
+    # 不是错误：`_repair_missing` 已经把缺的组补回来了，交付质量不受影响。连续出现
+    # 才说明 `max_groups_per_batch` 可以再调小（当前上限一并报出来，方便直接改配置）。
+    if degraded_batches:
+        limit_text = str(max_groups) if max_groups > 0 else "不限"
+        messages.append(
+            f"退化批 {degraded_batches}（返回组数 < 请求一半），当前上限 {limit_text}"
         )
 
     messages.append(

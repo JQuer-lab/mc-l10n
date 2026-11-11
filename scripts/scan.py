@@ -441,11 +441,44 @@ def _apply_group_collisions(payload: dict, scan_failures: List[dict]) -> int:
     return len(collisions)
 
 
+def todo_split(items: Sequence[Mapping[str, object]]) -> Tuple[int, int]:
+    """P1-1：待翻条目拆两个口径 —— 返回 `(有原文可翻, 空槽)`。
+
+    `todo` 这一个数混着两类完全不同的东西：
+
+    * **有原文**：真正要花钱调模型去翻的；
+    * **空槽**（`original` 去掉空白后为空）：游戏留下的占位 —— 告示牌空行、
+      空书名、空行 lore，`classify` 会把它们保持 `todo`/`face:empty-slot`，
+      而 API 对这种条目也翻不出任何东西。
+
+    只看 `todo` 会把它算进「还剩多少要花钱」，真图里这类条目成百上千，
+    于是「还剩 1,200 条待翻」看着吓人、实际只有 300 条要发请求。
+    两个口径都由 `scan` / `check` 一起写进 `stats.json`，`manifest.counts`
+    仍是原来的三键（4.6 的形态不扩）。
+    """
+    total = 0
+    empty = 0
+    for entry in items:
+        if str(entry.get("status") or "") != "todo":
+            continue
+        total += 1
+        if not str(entry.get("original") or "").strip():
+            empty += 1
+    return total - empty, empty
+
+
 def _counts_of(payload: Mapping[str, object]) -> Dict[str, int]:
-    """按状态统计（4.6 `counts` 与 CLI 摘要共用）。"""
+    """按状态统计（4.6 `counts` 与 CLI 摘要共用）。
+
+    P1-1：除按状态分桶外，另给 `todo` 拆两个派生口径（`todo_with_text` /
+    `todo_empty`，见 `todo_split`）。它们**不是**状态名，只是同一批 `todo`
+    条目的两个子集大小，因此不进 `manifest.counts`。
+    """
     tally: Dict[str, int] = {
         "entries": 0,
         "todo": 0,
+        "todo_with_text": 0,
+        "todo_empty": 0,
         "unsupported": 0,
         "kept": 0,
         "skipped": 0,
@@ -455,6 +488,11 @@ def _counts_of(payload: Mapping[str, object]) -> Dict[str, int]:
         tally["entries"] += 1
         status = str(entry.get("status") or "")
         tally[status] = tally.get(status, 0) + 1
+        if status == "todo":
+            if str(entry.get("original") or "").strip():
+                tally["todo_with_text"] += 1
+            else:
+                tally["todo_empty"] += 1
     return tally
 
 
@@ -683,6 +721,9 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
     counter = stats_mod.Stats()
     counter.set("scan", "entries", counts["entries"])
     counter.set("scan", "todo", counts["todo"])
+    # P1-1：`todo` 拆两个口径（4.7 的键表已随之扩到 16 项，见 `stats.COUNT_KEYS`）
+    counter.set("scan", "todo_with_text", counts["todo_with_text"])
+    counter.set("scan", "todo_empty", counts["todo_empty"])
     counter.set("scan", "unsupported", counts["unsupported"])
     counter.set("scan", "protected_skipped", counts["skipped"])
     counter.set("scan", "version_exempt", len(version_exempt))
@@ -1074,6 +1115,53 @@ def case_manifest_key_set() -> None:
     assert set(manifest["counts"]) == {"entries", "todo", "unsupported"}, "counts 只允许三键"
     assert set(manifest["registry_coverage"]) == {"registered", "missing"}, "覆盖键不符"
     assert isinstance(manifest["protect"], list) and isinstance(manifest["census"], dict)
+
+
+@_case
+def case_p1_todo_split_two_buckets() -> None:
+    """P1-1：`todo` 拆「有原文」/「空槽」两个口径，且 `manifest.counts` 仍只三键。
+
+    口径钉在纯函数层（`todo_split` / `_counts_of`），不依赖夹具里恰好有空槽 ——
+    真图里空槽成百上千，但测试夹具是手写的，硬塞一个空告示牌反而会连带别的用例。
+    端到端只钉**不变量**：`stats.scan` 的两个子集之和 == `todo`（`stats.json` 按
+    模块既有约定「只列非零项」，所以某一侧为 0 时那个键不出现，这是 4.7 输出形态，
+    不是漏写）。
+    """
+    fx = _fixtures()
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world = fx.make_world(pathlib.Path(tmpdir) / "src")
+        result = run(str(world), work=str(pathlib.Path(tmpdir) / "work"))
+        out_dir = pathlib.Path(result["out_dir"])
+        stats_payload = json.loads((out_dir / "stats.json").read_text("utf-8"))
+        manifest = json.loads((out_dir / "manifest.json").read_text("utf-8"))
+
+    group = stats_payload["scan"]
+    assert group.get("todo_with_text", 0) + group.get("todo_empty", 0) == group.get("todo", 0), (
+        f"两个待翻子口径之和必须等于 todo: {group}"
+    )
+    assert set(manifest["counts"]) == {"entries", "todo", "unsupported"}, (
+        "P1-1 不得扩 manifest.counts（4.6 的三键形态不动）"
+    )
+    counts = result["counts"]
+    assert counts["todo_with_text"] + counts["todo_empty"] == counts["todo"], (
+        f"run() 返回的 counts 也要一致: {counts}"
+    )
+
+    # 纯函数口径：只有空槽算空槽，`written` 不参与
+    items = [
+        {"status": "todo", "original": "Hello"},
+        {"status": "todo", "original": "   "},
+        {"status": "todo", "original": ""},
+        {"status": "todo", "original": None},
+        {"status": "written", "original": ""},
+    ]
+    assert todo_split(items) == (1, 3), f"todo_split 口径错误: {todo_split(items)}"
+    tally = _counts_of({"entries": items})
+    assert (tally["todo"], tally["todo_with_text"], tally["todo_empty"]) == (4, 1, 3), (
+        f"_counts_of 的两个派生口径错误: {tally}"
+    )
 
 
 def selftest() -> None:
