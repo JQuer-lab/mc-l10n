@@ -9,7 +9,10 @@
 * `load_overrides()` 只读 `overrides.tsv`，**永不改写**该文件（4.7 / 8.6）；
   文件不存在或显式空文件均视为空，不阻断首次 `scan`。
 * 判定优先级（4.4 / A.6 / A.7）：人工 override → 保护集 → `scope_exempt` →
-  `scope:vanilla`（D30 原版闸门）→ `exempt` → `keep_shape` → `auto_skip` → `dispatchable`。
+  `scope:vanilla`（D30 原版闸门）→ `exempt` → 边框 → 选择器耦合 → 固定槽 →
+  `idle_shape()` 的 (a) 档（键位确认的内部 ID / `LastOutput` / 形状；2026-11-11
+  用户裁决后缩写品牌档废除）→ `auto_skip` →
+  `dispatchable`。
 * `is_face_entry()` 的组类型判据在 `entries` 模块（唯一实现），本模块只使用它。
 
 `overrides.tsv` 对齐方式（4.7 / 8.6 / D17）：第一列为 `stable_key` 的**序列化文本**，
@@ -119,10 +122,18 @@ WHY_CODES: frozenset = frozenset(
         "debug:head-id",
         "debug:camera-entity",
         "debug:objective-ident",
+        # T02：`LastOutput` 键位（R8 明列不得翻）。与 `scope:level-dat` / `scope:vanilla`
+        # 同属「键位豁免」，故沿用 `scope:` 前缀，状态为 `skipped`。
+        "scope:lastoutput",
+        # T02：空转写回的 `why`（译文与原文逐字相同、源文件零字节变更）。
+        # 语义是「这条写回没有改变任何字节」，不是失败原因，故不进五类失败态。
+        "NOOP_SAME_BYTES",
         "V1",
         "V2",
         "V3",
         "V4",
+        # T02：译文与原文逐字相同（空转）。`idle_shape` 判 (b) 拒收 / (c) 待人工。
+        "V5",
         # H1_LINE 是**旧产物兼容码**（T01 之前 `syntax_bad` 只有这一个原因码）。
         # T01 起按「原行基线差分」分三档（见 `apply._rebuild_lines`）：
         #   * `H1_LINE_BAD_TRANSLATION` —— 单点修补定位到真凶槽：译文自己把结构弄坏了
@@ -295,20 +306,45 @@ _INTERNAL_ID_SUFFIXES: tuple = (
     "CriteriaName",  # `Objectives[i].CriteriaName`（计分判据，内部 ID）
     "Recipes",  # 村民交易配方键
 )
+#: T02 A①：锁的**组件名**键位（`block_entities[i].lock.components.minecraft:custom_name`）。
+#: 真图 800 条引号 ID 全在这里（issue 13 的实测），它是数据标识符而非玩家可见文案。
+_LOCK_COMPONENT_SLOT = "lock.components.minecraft:custom_name"
 #: `Name` 单独处理：只有这三个父结构里的 `Name` 是内部 ID（队伍 / 目标 / 分数持有者）。
 _INTERNAL_NAME_PARENTS: tuple = ("Teams[", "Objectives[", "PlayerScores[")
 #: 全大写 + 下划线形态：至少一个下划线、长度 ≥ 6、不含空格（P2-A 二次确认）。
 _UPPER_ID = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$")
 #: snake_case 形态：至少一个下划线、长度 ≥ 6、全小写。
 _LOWER_ID = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$")
+#: T02：lowerCamel（`genericTimer`）/ UpperCamel（`LockedCantOpenJustForDecoYesYes`）。
+#: 两者都要求**至少一次大小写切换**，因此 `gate` / `Magnus` 这种单词不会被误判成 ID；
+#: UpperCamel 还要求第一个词根含小写字母 —— 否则 `KILLALLMONSTERS` 这种「有意的全大写
+#: 标题」会被当成驼峰（P2-A 用例明令它必须不算内部 ID）。
+_LOWER_CAMEL = re.compile(r"^[a-z][a-z0-9]*(?:[A-Z][a-z0-9]*)+$")
+_UPPER_CAMEL = re.compile(r"^[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)+$")
+#: T02：**带引号**的内部 ID（`"okimnotgonnamakethesamejoke..."`）。引号是数据标识符的
+#: 强证据 —— 玩家可见文案的原文不会自带一对引号；真图 800 条全部落在
+#: `lock.components.minecraft:custom_name` 上（见 T02 A①）。
+_QUOTED_ID = re.compile(r'^"[A-Za-z0-9_]{8,}"$')
+#: T02：锁组件键位上的**宽松引号串**。真图除 800 条严格形态外还有 8 条引号串内含
+#: 撇号（`…"you're dumb…"…`），`_QUOTED_ID` 吃不下 —— 但它们仍在
+#: `lock.components.minecraft:custom_name` 上，那是**锁的组件名**，整串引起来本身就是
+#: 数据形态，故在「键位命中」的前提下放宽内部字符集。只在此键位生效，别处不认。
+_QUOTED_LOOSE = re.compile(r'^"[^"\n]{8,}"$')
 #: 判这些形态时要求的最短长度（短串如 `a_b` 更可能是人话缩写）。
 _INTERNAL_ID_MIN_LEN = 6
 
 
 def _is_internal_id_slot(path: str) -> bool:
-    """P2-A：该路径是否落在「内部 ID 键位」上（判据只此一份）。"""
+    """P2-A / T02：该路径是否落在「内部 ID 键位」上（判据只此一份）。
+
+    T02 A① 把 `lock.components.minecraft:custom_name` 加进键位表：真图 800 条引号 ID
+    与 `LockedCantOpenJustForDecoYesYes` 都在这个键上（`block_entities[i].lock.components…`），
+    它是**锁的组件名**，不是玩家可见文案。
+    """
     if not path:
         return False
+    if _LOCK_COMPONENT_SLOT in path:
+        return True
     leaf = path.rsplit(".", 1)[-1] if "." in path else path
     leaf = re.sub(r"\[\d+\]$", "", leaf)
     if leaf in _INTERNAL_ID_SUFFIXES:
@@ -319,22 +355,35 @@ def _is_internal_id_slot(path: str) -> bool:
 
 
 def internal_id_shape(text: str, path: str) -> bool:
-    """P2-A：该串是否是**键位 + 形态双重确认**的内部标识符。
+    """P2-A / T02：该串是否是**键位 + 形态双重确认**的内部标识符。
 
     两道都要过：
 
-    * **键位**：路径落在 `_INTERNAL_ID_SLOTS`（计分判据 / 队伍与目标名 / 分数持有者）；
-    * **形态**：全大写下划线（`KILL_ALL_MONSTERS`）或 snake_case（`kill_all_monsters`），
-      至少一个下划线、长度 ≥ 6、不含空格。
+    * **键位**：路径落在 `_is_internal_id_slot()`（计分判据 / 队伍与目标名 / 分数持有者 /
+      T02 新增的 `lock.components.minecraft:custom_name`）；
+    * **形态**：全大写下划线（`KILL_ALL_MONSTERS`）、snake_case（`kill_all_monsters`），
+      或 T02 新增的 lowerCamel（`genericTimer`）/ UpperCamel（`LockedCantOpen…`）/
+      带引号 ID（`"…"`）；前两种至少一个下划线、长度 ≥ 6、不含空格。
 
     不满足键位的一律 `False` —— 这是「不保护 `ISKERSIDE_EXPELLED`」的唯一保障。
     """
     value = (text or "").strip()
-    if len(value) < _INTERNAL_ID_MIN_LEN or " " in value:
+    if not value:
         return False
     if not _is_internal_id_slot(path):
         return False
-    return _UPPER_ID.fullmatch(value) is not None or _LOWER_ID.fullmatch(value) is not None
+    if _QUOTED_ID.fullmatch(value) is not None:
+        return True
+    if _LOCK_COMPONENT_SLOT in path and _QUOTED_LOOSE.fullmatch(value) is not None:
+        return True
+    if len(value) < _INTERNAL_ID_MIN_LEN or " " in value:
+        return False
+    return (
+        _UPPER_ID.fullmatch(value) is not None
+        or _LOWER_ID.fullmatch(value) is not None
+        or _LOWER_CAMEL.fullmatch(value) is not None
+        or _UPPER_CAMEL.fullmatch(value) is not None
+    )
 
 
 def keep_shape(text: str) -> bool:
@@ -396,6 +445,118 @@ def fixed_slot_why(text: str) -> str:
     if _QUERY.search(s):
         return registry.EXEMPT_KEYS["runtime_query"]["why"]
     return "skip:nontext"
+
+
+# --------------------------------------------------------------------------
+# T02：空转分层（issue 13）
+# --------------------------------------------------------------------------
+
+#: 三档裁决值（`idle_shape()` 的唯一出口）。
+IDLE_KEPT = "kept"  # (a) 合法保留 —— 本来就是英文 / 数据标识符
+IDLE_REJECT = "reject"  # (b) 该翻未翻 —— 译文==原文说明这句话没被翻
+IDLE_PENDING = "idle_pending"  # (c) 拿不准 —— 待人工裁决
+
+
+def _loc_type_of(entry: Mapping[str, object]) -> str:
+    """`entry.loc.type`（缺 `loc` / 非对象时返回空串）。`idle_shape` 的 `LastOutput`
+    键位规则要用它区分「NBT 路径下的落点」与别处同名子串。"""
+    loc = entry.get("loc")
+    if isinstance(loc, Mapping):
+        return str(loc.get("type") or "")
+    return ""
+
+#: `LastOutput` 键位（R8 明列不得翻）：真图 129 条驼峰全在
+#: `LastOutput.extra[].with[].with[].text`。判据是**键位**而不是形态 —— R8 说的是
+#: 「这个键不该翻」，与文本长什么样无关。
+_LASTOUTPUT_KEY = "LastOutput"
+
+#: T02：(a)④ R43「2–5 字母全大写缩写/品牌保留」**已于 2026-11-11 经用户裁决废除** ——
+#: 用户选择「全部该翻」：`EMU`×9 / `TNT`×1 / `EPA`×2 一并落 (b)（全大写规则）或 (c)。
+#: 判据本体（原 `_BRAND_ABBR = ^[A-Z]{2,5}$`）随之删除；若后续出现误翻，
+#: 走 `overrides.tsv` 人工固定（既有机制，不需判据兜底）。
+#: (b)① 方括号 UI 文案（`[CLICK HERE]` / `[RESET TO START]`）：真图 383 条。
+_BRACKET_UI = re.compile(r"^\s*\[[^\]\n]{1,60}\]\s*$")
+#: (b)② 全大写短语（`METALLIC CROWBAR` / `MANIPULATOR` / `NA NA NA`）。
+_UPPER_PHRASE = re.compile(r"^[A-Z][A-Z0-9 _'&.\-]{2,}$")
+#: (b)③ 单 / 双词人名（`Guard Distractor` / `Bill` / `Magnus`）。
+_PERSON_ONE = re.compile(r"^[A-Z][a-z]+$")
+_PERSON_TWO = re.compile(r"^[A-Z][a-z]+ [A-Z][a-z]+$")
+#: 「有 ASCII 词」的判据（(c) 的门槛）：≥2 个连续字母才算词。
+_ASCII_WORD = re.compile(r"[A-Za-z]{2,}")
+
+
+def idle_shape(
+    text: str, path: str = "", loc_type: str | None = None
+) -> Tuple[str, str]:
+    """T02：把「译文==原文」的空转条目按形状分三档 —— **唯一入口**。
+
+    返回 `(verdict, why)`，`verdict ∈ {IDLE_KEPT, IDLE_REJECT, IDLE_PENDING}`：
+
+    * **(a) `kept`** —— 合法保留（本来就该是英文）。三类：
+      ① 内部 ID（**键位 + 形态双重确认**，形态集含 `_LOWER_CAMEL` / `_UPPER_CAMEL` /
+      `_QUOTED_ID` / `_QUOTED_LOOSE`，键位表见 `_is_internal_id_slot()`）；
+      ② `LastOutput` 键位（`loc.type == "nbt_path"`，R8）；③ 纯符号 / 无词 /
+      `keep_shape`（人名缩写签名、URL）/ 固定槽（`translate:` / 运行时查询 / 已有中文）。
+    * **(b) `reject`** —— 该翻未翻：方括号 UI、全大写短语（含 2–5 字母缩写，
+      2026-11-11 用户裁决「全部该翻」）、单 / 双词人名。
+    * **(c) `idle_pending`** —— 其余（有 ASCII 词、无 CJK、不命中 (a)(b)）⇒ 待人工裁决。
+      **含无键位的驼峰 / 引号串**（2026-11-11 用户裁决：形态豁免限键位 ——
+      驼峰 / 引号只有落在机制键位上才保留，无键位同形状串落 (c)）。
+
+    **顺序铁律：先 (a) 再 (b)**。R41（不得仅告警）与 R43（保留类）会打架 ——
+    键位命中的串（如 800 条引号 ID）既是「全大写/形态相近」又是保留类，必须先判 (a)；
+    反过来先判 (b) 就会把内部 ID 判成「该翻未翻」，进而让 V5 把一批**合法保留**的条目拒收。
+    （(a)④ 缩写品牌档废除后，`EMU` 这类 2–5 字母串按裁决落 (b)——它是文案不是 ID。）
+
+    `loc_type`：R8 键位豁免**必须** `loc.type == "nbt_path"`（施工单与验收口径都是
+    「键位 + 载体」双确认）。三个生产调用点（`classify()` / `validate._v5()` /
+    `report._idle_tiers()`）都传真实 `entry.loc.type`；只有独立探针的纯形状模式才
+    允许不传 —— 不传时该条规则**不命中**（宁漏勿滥：把非 NBT 载体整键跳过才是事故）。
+    这是施工单签名 `idle_shape(text, path)` 的向后兼容扩展。
+    """
+    value = (text or "").strip()
+    raw = text or ""
+    if not value:
+        # 空原文（空槽）没有「翻没翻」可言：沿用 A.7 的既有归因 —— 空串 `skip:empty`，
+        # 纯空白 `skip:nontext`（与 `_failure_why()` 同一口径）。
+        return IDLE_KEPT, ("skip:empty" if raw == "" else "skip:nontext")
+
+    # ---- (a) 合法保留 ----------------------------------------------------
+    # ② 键位规则排在形态判据之前：`LastOutput` 下的驼峰（真图 129 条）既符合「内部 ID 形态」
+    # 又符合「R8 键位豁免」，两条都落 (a)，但归因必须精确到键位 —— 报告与计数按 `why` 分列，
+    # 记成 `shape:id` 就看不出「这批是 R8 说不得翻的」。
+    if _LASTOUTPUT_KEY in (path or "") and loc_type == "nbt_path":
+        return IDLE_KEPT, "scope:lastoutput"
+    if internal_id_shape(value, path):
+        return IDLE_KEPT, "shape:id"
+    # 2026-11-11 用户裁决（形态豁免限键位）：**不再**给 quoted / lowerCamel / upperCamel
+    # 提供无键位的「形态独立豁免」。原来这里有一个裸形态块，把无键位同形状串也保下来 ——
+    # 现在收紧为「键位 + 形态双重确认」（即 `internal_id_shape()` 一道）：真图 800 条引号
+    # 全在 `lock.components.minecraft:custom_name`、177 条驼峰全在 `LastOutput`+`nbt_path`，
+    # 收紧应零变档；无键位的同形状串落 (c) 待人工 —— 不限定键位就不保护。
+    if is_decoration(raw):
+        return IDLE_KEPT, "protect:border"
+    if is_fixed_slot(raw):
+        return IDLE_KEPT, fixed_slot_why(raw)
+    if keep_shape(raw):
+        return IDLE_KEPT, "shape"
+    if _ASCII_WORD.search(value) is None and _LETTERS_OTHER.search(value) is None:
+        # 纯符号 / 数字 / 单字母（`X        X`）：没有词可翻。
+        return IDLE_KEPT, "skip:nontext"
+
+    # ---- (b) 该翻未翻 ----------------------------------------------------
+    if _BRACKET_UI.fullmatch(value):
+        return IDLE_REJECT, "V5"
+    if _UPPER_PHRASE.fullmatch(value):
+        # 全大写牌面词该翻（`METALLIC CROWBAR` / `MANIPULATOR` / `NA NA NA`）。
+        # 2026-11-11 用户裁决「2–5 字母全大写全部该翻」后，`TIME` / `BLKKK` /
+        # `EMU` / `TNT` / `EPA` 也落在这里（原来 (a)④ 先拦，现档已废除）。
+        return IDLE_REJECT, "V5"
+    if _PERSON_TWO.fullmatch(value) or _PERSON_ONE.fullmatch(value):
+        return IDLE_REJECT, "V5"
+
+    # ---- (c) 待人工裁决 --------------------------------------------------
+    return IDLE_PENDING, "V5"
 
 
 #: D30：只有拿到原版对照的两种扩展名才进闸门。`.properties` 是 1.13 前的旧格式，
@@ -602,13 +763,17 @@ def classify(
         status, why = "kept", "coupled"
     elif is_fixed_slot(text):
         status, why = "skipped", fixed_slot_why(text)
-    elif internal_id_shape(text, str(path)):
-        # P2-A：键位 + 形态双重确认的内部 ID（`KILL_ALL_MONSTERS` / `kill_all_monsters`
-        # 落在计分判据 / 队伍名位上）。翻掉会让命令按名匹配失败 ⇒ 保原样。
-        # 必须先过键位，所以 `ISKERSIDE_EXPELLED` 这类玩家可见标题不会走进来。
-        status, why = "kept", "shape:id"
-    elif keep_shape(text):
-        status, why = "kept", "shape"
+    elif (idle := idle_shape(text, str(path), _loc_type_of(entry)))[0] == IDLE_KEPT:
+        # P2-A / T02：合法保留。`idle_shape()` 是空转三档的**唯一入口**，这里只消费它的
+        # (a) 档 —— (b)/(c) 档照常往下走 `auto_skip` / `dispatchable`（它们本来就该翻）。
+        #
+        # **结构保证（R7/R8）**：(a) 档在 classify 阶段就变 `kept`，永远到不了 V5 ⇒
+        # 800 条引号 ID + 129 条驼峰不可能被「空转判据」误杀。
+        # `scope:lastoutput` 例外：它是键位豁免，按既有 `scope:*` 口径落 `skipped`。
+        # `skip:*` / `exempt:*` / `scope:*` 三个前缀同理 —— 沿用 4.4 对「跳过」的分档，
+        # 只有 `shape` / `shape:id` / `protect:border` 才是 `kept`（合法保留）。
+        skipped_why = idle[1].startswith(("skip:", "exempt:", "scope:"))
+        status, why = ("skipped" if skipped_why else "kept"), idle[1]
     else:
         code = auto_skip(text, str(path))
         if code is not None:
@@ -1138,6 +1303,10 @@ def case_why_codes_closed() -> None:
         "debug:head-id",
         "debug:camera-entity",
         "debug:objective-ident",
+        # T02：`LastOutput` 键位 + 空转三档的两个原因码
+        "scope:lastoutput",
+        "NOOP_SAME_BYTES",
+        "V5",
         "V1",
         "V2",
         "V3",
@@ -1522,6 +1691,135 @@ def case_p2a_internal_id_guard_needs_slot() -> None:
     assert classify(real, {}) == ("todo", None), (
         f"真图 ISKERSIDE EXPELLED! 必须仍是 todo: {classify(real, {})}"
     )
+
+
+@_case
+def case_t02_idle_shape_three_tiers() -> None:
+    """T02 A：`idle_shape()` 三档 + 验收五条夹具必须**各自落档**。
+
+    五条夹具按 2026-11-11 用户裁决后的口径（`kept` / `kept` / `reject` / `reject` /
+    `reject`）：`LockedCantOpenJustForDecoYesYes`（UpperCamel 内部 ID，锁组件键位）、
+    `genericTimer`（`LastOutput` 键位的 lowerCamel）、`[CLICK HERE]`（方括号 UI）、
+    `METALLIC CROWBAR`（全大写牌面词）、`EMU`（2–5 全大写缩写 —— 用户裁决
+    「全部该翻」，原 (a)④ 缩写品牌豁免废除）。
+    """
+    lock_path = "block_entities[0].lock.components.minecraft:custom_name"
+    last_output = "block_entities[1].LastOutput.extra[].with[].with[].text"
+    sign_path = "block_entities[0].front_text.messages[0]"
+
+    # ---- (a) 合法保留 ----
+    assert idle_shape("LockedCantOpenJustForDecoYesYes", lock_path) == (IDLE_KEPT, "shape:id")
+    assert idle_shape("LockedCantOpenJustForDecoYesYes", "") == (IDLE_PENDING, "V5"), (
+        "2026-11-11 用户裁决：形态豁免限键位 —— 无键位的驼峰落 (c) 待人工，"
+        "把「不限定键位就不保护」钉死，防止将来被无声放松"
+    )
+    # 夹具条目配 LastOutput 类键位（loc.type=nbt_path + LastOutput 形路径）⇒ kept
+    assert idle_shape("genericTimer", last_output, "nbt_path") == (IDLE_KEPT, "scope:lastoutput")
+    assert idle_shape("genericTimer", last_output) == (IDLE_PENDING, "V5"), (
+        "不传 loc_type 时 R8 键位豁免不命中（QA 复核修正：必须 loc.type==nbt_path）——"
+        "键位 + 形态双确认缺了形态键位这道 ⇒ 落 (c)，归因与档位都要变"
+    )
+    assert idle_shape("genericTimer", last_output, "lang_key") == (IDLE_PENDING, "V5"), (
+        "loc.type 不是 nbt_path ⇒ 不套 R8 键位豁免（2026-11-11 裁决后无键位驼峰落 (c)）"
+    )
+    assert idle_shape("genericTimer", "block_entities[0].front_text.messages[0]") == (
+        IDLE_PENDING,
+        "V5",
+    ), "同一个驼峰词离开 LastOutput 位后**不再**按形态保留 —— 无键位就不保护"
+    assert idle_shape("Welcome to the gate", last_output, "nbt_path") == (
+        IDLE_KEPT,
+        "scope:lastoutput",
+    ), "非驼峰文本落在 LastOutput 位上同样按 R8 键位豁免（这是键位规则独立存在的意义）"
+    assert idle_shape("Welcome to the gate", last_output, "lang_key")[0] == IDLE_PENDING, (
+        "loc.type 不是 nbt_path ⇒ 不套 R8 键位豁免（QA 复核修正后的双确认口径）"
+    )
+    # 2026-11-11 用户裁决：2–5 全大写全部该翻，原 (a)④ 缩写品牌豁免废除 ⇒ EMU 落 (b)
+    assert idle_shape("EMU", sign_path) == (IDLE_REJECT, "V5"), (
+        "EMU 落 (b)：全大写规则该翻（用户裁决「全部该翻」）"
+    )
+    assert idle_shape("EMU", sign_path)[0] == IDLE_REJECT, (
+        "2026-11-11 用户裁决：EMU / TNT / EPA 等 2–5 字母全大写一并该翻，"
+        "若后续误翻走 overrides.tsv 人工固定（既有机制）"
+    )
+    assert idle_shape('"okimnotgonnamakethesamejokeforthetrillionthok"', lock_path) == (
+        IDLE_KEPT,
+        "shape:id",
+    ), "真图 800 条引号 ID"
+    assert idle_shape('"okimnotgonnamakethesamejokeforthetrillionthok"', "")[0] == (
+        IDLE_PENDING
+    ), "2026-11-11 用户裁决：无键位的引号串同样落 (c)（形态豁免限键位）"
+    # 真图另有 8 条引号串内含撇号（`…"you're dumb…"…`），`_QUOTED_ID` 吃不下 ——
+    # 但键位在锁组件上 ⇒ 宽松引号形态仍按合法保留（锁组件名不是玩家可见文案）
+    assert idle_shape('"likealockyesthisisthefirstthingimlikedoingtodayyou\'redumbsoyeah"', lock_path) == (
+        IDLE_KEPT,
+        "shape:id",
+    )
+    assert idle_shape('"likealockyesthisisthefirstthingimlikedoingtodayyou\'redumbsoyeah"', "")[0] == (
+        IDLE_PENDING
+    ), "宽松引号形态**只在锁组件键位**生效，别处仍待人工（不给误杀留口子，也不乱保）"
+    assert idle_shape("----====----", sign_path) == (IDLE_KEPT, "protect:border")
+    assert idle_shape("see https://example.com/x", sign_path) == (IDLE_KEPT, "shape")
+    assert idle_shape("translate:item.example.name", sign_path) == (
+        IDLE_KEPT,
+        "exempt:translate",
+    )
+    assert idle_shape("X                X", sign_path) == (IDLE_KEPT, "skip:nontext"), (
+        "没有 ASCII 词（单字母 / 符号 / 数字）⇒ 无词可翻"
+    )
+    assert idle_shape("", sign_path) == (IDLE_KEPT, "skip:empty")
+    assert idle_shape("   ", sign_path) == (IDLE_KEPT, "skip:nontext")
+    assert idle_shape("门已封上", sign_path) == (IDLE_KEPT, "skip:nontext"), (
+        "已有中文不是空转"
+    )
+
+    # ---- (b) 该翻未翻 ----
+    assert idle_shape("[CLICK HERE]", sign_path) == (IDLE_REJECT, "V5")
+    assert idle_shape(" [RESET TO START] ", sign_path) == (IDLE_REJECT, "V5")
+    assert idle_shape("[YOU CANNOT ATTACK WITH THIS]", sign_path) == (IDLE_REJECT, "V5")
+    assert idle_shape("METALLIC CROWBAR", sign_path) == (IDLE_REJECT, "V5")
+    assert idle_shape("MANIPULATOR", sign_path) == (IDLE_REJECT, "V5"), (
+        "长全大写词一直是 (b)（原品牌区间挡不住它，现在 (a)④ 也没了）⇒ 该翻"
+    )
+    assert idle_shape("Guard Distractor", sign_path) == (IDLE_REJECT, "V5")
+    assert idle_shape(" Bill", sign_path) == (IDLE_REJECT, "V5")
+    assert idle_shape("Magnus", sign_path) == (IDLE_REJECT, "V5")
+
+    # ---- (c) 待人工裁决 ----
+    assert idle_shape("Mary The Receptionist", sign_path) == (IDLE_PENDING, "V5")
+    assert idle_shape("Welcome to the gate", sign_path) == (IDLE_PENDING, "V5")
+
+    # ---- 与 classify 的接线：只有 (a) 档变 kept，(b)/(c) 照常派发 ----
+    assert classify(_sign_entry(0, "[CLICK HERE]")) == ("todo", None), (
+        "(b) 档该翻 ⇒ 仍进翻译队列"
+    )
+    assert classify(_sign_entry(0, "Mary The Receptionist")) == ("todo", None)
+    # 2026-11-11 用户裁决：EMU 落 (b) ⇒ 该翻，进翻译队列
+    assert classify(_sign_entry(0, "EMU")) == ("todo", None)
+    assert classify(_sign_entry(0, "LockedCantOpenJustForDecoYesYes")) == (
+        "todo",
+        None,
+    ), "无键位的驼峰落 (c) ⇒ 不再在 classify 阶段 kept，照常进翻译队列（真图驼峰都在 R8 键位上，不受影响）"
+
+
+@_case
+def case_t02_lastoutput_slot_needs_nbt_path() -> None:
+    """T02 A②：`LastOutput` 键位规则要 `loc.type == "nbt_path"`，且只认 `skipped` 状态。
+
+    真图 129 条驼峰全在 `block_entities[i].LastOutput.extra[].with[].with[].text`
+    （R8 明列不得翻）。这里把「键位 + loc.type」两道都钉住：缺一道就不豁免
+    —— 文本无其他 (a) 依据时落 (c)（2026-11-11 裁决：形态豁免限键位）。
+    """
+    path = "block_entities[1].LastOutput.extra[0].with[0].with[0].text"
+    assert idle_shape("Welcome to the gate", path, "nbt_path") == (IDLE_KEPT, "scope:lastoutput")
+    assert idle_shape("Welcome to the gate", path, "lang_key")[0] == IDLE_PENDING, (
+        "loc.type 不是 nbt_path ⇒ 不套 R8 的键位豁免"
+    )
+    entry = _sign_entry(0, "Welcome to the gate", field_path=path)
+    entry["loc"] = {"type": "nbt_path", "carrier": "text"}
+    assert classify(entry) == ("skipped", "scope:lastoutput"), (
+        f"`scope:*` 属键位豁免 ⇒ skipped（不是 kept）: {classify(entry)}"
+    )
+    assert "scope:lastoutput" in WHY_CODES, "原因码必须在封闭枚举内"
 
 
 def selftest() -> None:

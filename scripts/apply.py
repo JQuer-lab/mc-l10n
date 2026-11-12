@@ -83,6 +83,10 @@ H1_WHY_BAD_TRANSLATION = "H1_LINE_BAD_TRANSLATION"
 H1_WHY_UNLOCALIZED = "H1_LINE_UNLOCALIZED"
 H1_WHY_MISJUDGE = "H1_CHECKER_MISJUDGE"
 
+#: T02（issue 13）：`equal` 条目的 `why` —— 「译文与原文逐字相同，源文件零字节变更」。
+#: 与 `classify.WHY_CODES` 同名同义（那边登记了同一个串，写 `why` 前要过封闭枚举校验）。
+NOOP_SAME_BYTES = "NOOP_SAME_BYTES"
+
 #: 8.6 文件级失败原因码（4.4 `FILE_FAILURE_CODES` 的写回分支）。
 REASON_FS_WRITE = "FS_WRITE"
 #: 8.1：zip 容器三条校验不过的原因码（4.7「失败文件清单」）。
@@ -2133,9 +2137,16 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         for plan in plans:
             if plan["source_file"] not in reached:
                 continue
-            for item in plan["applied"] + plan["equal"]:
+            # T02（issue 13）：`applied` 与 `equal` **分状态** ——
+            # `equal` 是「译文与原文逐字相同 / 源里本来就是它」，一个字节都没变；
+            # 以前两者共用 `written`，于是 6,673 条空转被算成「已翻」，
+            # `stats.write.written` 这个覆盖率轴虚高 +48%。
+            for item in plan["applied"]:
                 item["entry"]["status"] = "written"
                 item["entry"]["why"] = None
+            for item in plan["equal"]:
+                item["entry"]["status"] = "written_noop"
+                item["entry"]["why"] = NOOP_SAME_BYTES
             for item in plan["verdicts"]:
                 if item["kind"] == "mismatch":
                     item["entry"]["status"] = "ref_mismatch"
@@ -2200,6 +2211,10 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         stats_payload = _load_stats(out_dir / "stats.json")
         counter = stats_mod.Stats()
         counter.set("write", "written", counts["written"])
+        # T02：`accepted_noop` 以前只算进返回值的 counts、**没落盘**（`stats.write` 只有
+        # `written`），报告于是分不清「真写回了」与「零字节空转」。补上这一键，
+        # `stats.write` 才是「written + accepted_noop」的两栏口径。
+        counter.set("write", "accepted_noop", counts["accepted_noop"])
         counter.set("write", "ref_mismatch", counts["ref_mismatch"])
         counter.set("write", "syntax_bad", counts["syntax_bad"])
         counter.set("write", "capacity_rejected", counts["capacity_rejected"])
@@ -2310,6 +2325,50 @@ def _tree_digest(root: pathlib.Path) -> Dict[str, str]:
         for item in sorted(root.rglob("*"))
         if item.is_file()
     }
+
+
+@_case
+def case_t02_written_noop_split_and_counted() -> None:
+    """T02 C：`equal` ⇒ `written_noop`（`why=NOOP_SAME_BYTES`），并与 `written` 分账落盘。
+
+    真图 6,673 条「译文==原文」以前和真写回共用 `written`，于是覆盖率虚高 +48%
+    （issue 13）。本用例把三件事钉住：① 状态不再冒充 `written`；② `counts` 两栏分开；
+    ③ `stats.write.accepted_noop` 真的落盘（以前算了不写）。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work = _prepare(tmpdir)
+        out_dir, payload = _scan_and_load(world, work)
+        picks = _nbt_picks(payload)[:2]
+        assert len(picks) == 2, f"夹具里应有两条 todo nbt_path: {len(picks)}"
+        # 一条原样返回（零字节空转），一条真翻（真实字节变更）
+        _accept(payload, picks[:1], picks[0]["original"])
+        _accept(payload, picks[1:2], "中文丙")
+        _save(out_dir, payload)
+
+        region_path = world / "region" / "r.0.0.mca"
+        digest_before = _digest(region_path)
+        result = run(str(world), work=work)
+        assert result["ok"] is True, result["messages"]
+        assert result["counts"]["written"] == 1, f"只有真翻的那条算 written: {result['counts']}"
+        assert result["counts"]["accepted_noop"] == 1, f"空转单独计数: {result['counts']}"
+
+        after = _reload(out_dir)
+        noop = _by_uid(after, picks[0]["uid"])
+        real = _by_uid(after, picks[1]["uid"])
+        assert noop["status"] == "written_noop", f"空转状态: {noop['status']}"
+        assert noop["why"] == NOOP_SAME_BYTES, noop["why"]
+        assert real["status"] == "written", f"真写回状态: {real['status']}"
+        assert real["why"] is None, real["why"]
+        assert _digest(region_path) != digest_before, "真翻的那条必须产生字节变更"
+
+        stats_payload = json.loads((out_dir / "stats.json").read_text(encoding="utf-8"))
+        group = stats_payload["write"]
+        assert group["written"] == 1, f"stats.write.written 只算真写回: {group}"
+        assert group["accepted_noop"] == 1, f"stats.write.accepted_noop 必须落盘: {group}"
+
+        # 新状态不得进重放白名单（否则 `run --only` 会重写已 noop 的条目）
+        assert "written_noop" not in entries.REPLAY_STATUSES, "written_noop 不得进重放集合"
+        assert "idle_pending" not in entries.REPLAY_STATUSES, "idle_pending 不得进重放集合"
 
 
 def _prepare(tmpdir: str, second_chunk: bool = False) -> Tuple[pathlib.Path, str]:
@@ -2444,7 +2503,19 @@ def case_write_is_idempotent() -> None:
         assert second["counts"]["ref_mismatch"] == 0, f"0 条 ref_mismatch: {second['counts']}"
         final = _reload(out_dir)
         for entry in picks:
-            assert _by_uid(final, entry["uid"])["status"] == "written", "已正确写入的条目仍是 written"
+            # T02：第二次写一个字节都没改（译文已在源里）⇒ `written_noop`。
+            # 断言点从「written」改成更精确的「written_noop」（加严：空转不再冒充已翻）。
+            now = _by_uid(final, entry["uid"])
+            assert now["status"] == "written_noop", (
+                f"已正确写入的条目二次写必须 written_noop: {now['status']}"
+            )
+            assert now["why"] == NOOP_SAME_BYTES, now["why"]
+        assert second["counts"]["accepted_noop"] == 2, second["counts"]
+        assert second["counts"]["written"] == 0, second["counts"]
+        stats_payload = json.loads((out_dir / "stats.json").read_text(encoding="utf-8"))
+        assert "accepted_noop" in stats_payload["write"], (
+            f"`stats.write.accepted_noop` 必须落盘（T02 C）: {stats_payload['write']}"
+        )
 
 
 @_case
@@ -2479,7 +2550,10 @@ def case_write_face_clears_null_slot() -> None:
         again = run(str(world), work=work)
         assert again["counts"]["ref_mismatch"] == 0, f"二次写不得 ref_mismatch: {again['counts']}"
         assert _digest(region_path) == digest, "二次写不得改动文件"
-        assert _by_uid(_reload(out_dir), target["uid"])["status"] == "written", "仍是 written"
+        # T02：二次写时源里已是空串 ⇒ 零字节变更 ⇒ `written_noop`（断言更精确，不是放松）
+        assert _by_uid(_reload(out_dir), target["uid"])["status"] == "written_noop", (
+            "二次写零字节变更必须是 written_noop"
+        )
         assert _value_in_chunk(region_path, 0, target["field_path"]) == "", "槽仍是空串"
 
 

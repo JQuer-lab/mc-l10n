@@ -46,6 +46,12 @@ import layout
 HASH_LEN = 16
 
 #: 4.4 的 `status` 封闭枚举。
+#:
+#: T02 增补两个（issue 13）：
+#: * `written_noop` —— 写回层**内容未变**（译文与原文逐字相同，源文件零字节变更）。
+#:   与 `written`（真实字节变更）分账，`stats.write.written` 才是干净的覆盖率轴。
+#: * `idle_pending` —— 空转里 (c) 档「待人工裁决」。**不是失败态**：不进五类失败计数、
+#:   不进 `FAILED_STATUSES`，只作为 R35 那个独立验收门的输入。
 STATUSES: tuple = (
     "todo",
     "translated",
@@ -59,6 +65,8 @@ STATUSES: tuple = (
     "syntax_bad",
     "capacity_rejected",
     "written",
+    "written_noop",
+    "idle_pending",
     "version_exempt",
 )
 
@@ -81,6 +89,9 @@ GROUP_TYPES: tuple = ("face", "book", "line", "single")
 #: 对 `todo` 的重置（清 `translation` / `why` → `todo`）是**等价 no-op**，不改状态机。
 REPLAY_FROM_TRANSLATE: tuple = ("rejected", "capacity_rejected", "translate_failed", "todo")
 REPLAY_FROM_WRITE: tuple = ("syntax_bad",)
+#: T02：**故意不收录** `written_noop` / `idle_pending` ——
+#: 它们已经走完 `write`（源文件零字节变更），进重放集合会让 `run --only` 重写已 noop 的条目。
+#: 要重翻这些条目请走下一阶段的 `--retry-rejected` 口径（把状态退回 `todo`），不要塞进这里。
 REPLAY_STATUSES: tuple = REPLAY_FROM_TRANSLATE + REPLAY_FROM_WRITE
 
 #: 4.2 的字段顺序；`save()` 按此顺序输出，便于人工比对。

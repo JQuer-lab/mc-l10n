@@ -381,6 +381,8 @@ def _fmt_counts(counts: dict) -> str:
         "accepted",
         "rejected",
         "written",
+        # T02：写回层的两个轴分开显示（`written` = 真实字节变更，`accepted_noop` = 空转）
+        "accepted_noop",
         "translate_failed",
         "missing",
         "still_english",

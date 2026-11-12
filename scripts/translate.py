@@ -315,13 +315,26 @@ def _is_face_group(group: Mapping[str, object]) -> bool:
 
 
 def _hints_of(entry: Mapping[str, object]) -> dict:
-    """`hints` = `width` + `context`，再按 `layout.LIMITS` 补 `limit` / `lines` / `enforce`。
+    """`hints` = `width` + `context`（+ 本条的 `terms`），再按 `layout.LIMITS` 补
+    `limit` / `lines` / `enforce`。
 
     数字只从 `layout.LIMITS` 取（I8）：`width == "none"` 时只发 `width` + `context`。
+
+    T03b（issue 4 的尾巴）：`hints.terms` 以前**从不进请求体** —— `entries.hints` 里
+    存着它、`entries.validate_schema` 也校验它，但请求体里没有，于是「术语表之外的
+    本图专名」对模型完全不可见（人名一字未译的根因之一）。
+    这里只做**搬运**：`terms` 为空时一个键都不加（保持既有请求体逐字节不变，
+    `width=none` 的用例还断言着 `{"width","context"}` 恰好两个键）；非空时原序发出。
+    不改 `entries.hints` 的 schema、不动 `cache_key` 字段集。
     """
     hints = entry.get("hints") or {}
     width_key = str(hints.get("width") or "none")
     payload = {"width": width_key, "context": str(hints.get("context") or "")}
+    terms = hints.get("terms")
+    if isinstance(terms, (list, tuple)):
+        picked = [str(term) for term in terms if str(term).strip()]
+        if picked:
+            payload["terms"] = picked
     if width_key in layout.LIMITS:
         # P1-C：`hints.width_px` 是**逐实例**的像素行宽（`text_display` 的 `line_width`），
         # 有它就以它为准；没有就用档位默认值。数字来源仍只有 `layout` 一份（I8）。
@@ -1756,8 +1769,12 @@ def _write_stats(out_dir: pathlib.Path, counts: Mapping[str, int]) -> None:
     _write_json(out_dir / "stats.json", previous)
 
 
-#: 组的全部条目都在这三个状态里 ⇒ 该组进「已完成组（重发可跳过）」（D28）。
-REPORT_COMPLETE_STATUSES: Tuple[str, ...] = ("translated", "accepted", "written")
+#: 组的全部条目都在这几个状态里 ⇒ 该组进「已完成组（重发可跳过）」（D28）。
+#:
+#: T02：补 `written_noop` —— 零字节空转也是**做完**了（写回层已处理、没有再写的必要）；
+#: 漏掉它会让这类组既不进「已完成」也不进「未完成」，在报告里凭空消失。
+#: `idle_pending` **故意不收**：它是「待人工裁决」，进「已完成」等于默认接受没翻。
+REPORT_COMPLETE_STATUSES: Tuple[str, ...] = ("translated", "accepted", "written", "written_noop")
 #: 组的条目里只要有一个在这两个状态里 ⇒ 该组进「未完成组（供 --only）」（D28）。
 REPORT_INCOMPLETE_STATUSES: Tuple[str, ...] = (STATUS_TODO, STATUS_FAILED)
 
@@ -3208,6 +3225,56 @@ def case_build_body_shape() -> None:
     text = json.dumps(body, ensure_ascii=False)
     assert "sk-" not in text, "请求体不得出现任何密钥"
     assert "Bearer" not in text, "请求体不得出现 Authorization"
+
+
+@_case
+def case_t03b_hints_terms_reach_body() -> None:
+    """T03b（issue 4 的尾巴）：`hints.terms` 必须真的进请求体。
+
+    `entry.hints.terms` 一直存在（schema 里就有、`entries.validate_schema` 也在校验），
+    但 `_hints_of()` 只发 `width/context/limit/lines/enforce` ⇒ 「本图专名」对模型不可见，
+    这是人名一字未译（issue 14）的直接原因之一。
+
+    三条断言：① 有 terms ⇒ payload 里出现该词条；② 无 terms ⇒ payload 逐字节不变
+    （不得凭空多一个空数组，否则既有多组缓存键/请求体对不上）；③ 走的是 `build_body`
+    的公开路径，不是内部函数 —— 这段代码是模型唯一能看见的地方。
+    """
+    rows = [
+        _row("u0", "g", 0, "Guard Distractor is here", width="none"),
+        _row("u1", "g", 1, "Talk to the Shopkeeper", width="none"),
+    ]
+    rows[0]["hints"] = {"segments": 1, "width": "none", "terms": ["Guard Distractor"], "context": ""}
+    rows[1]["hints"] = {"segments": 1, "width": "none", "terms": [], "context": ""}
+    body = build_body(
+        {"groups": [{"group_id": "g", "entries": rows}], "oversize": False},
+        _cfg(),
+        [],
+    )
+    items = json.loads(body["messages"][1]["content"])["groups"][0]["items"]
+    first = next(item for item in items if item["uid"] == "u0")
+    second = next(item for item in items if item["uid"] == "u1")
+    assert first["hints"].get("terms") == ["Guard Distractor"], (
+        f"hints.terms 必须进请求体: {first['hints']}"
+    )
+    assert "terms" not in second["hints"], (
+        f"terms 为空时不得凭空发一个空数组（既有请求体必须逐字节不变）: {second['hints']}"
+    )
+    # 请求体里真的能搜到该词条（不是只改了中间对象）
+    raw = json.dumps(body, ensure_ascii=False)
+    assert "Guard Distractor" in raw, "术语必须出现在序列化后的请求体里"
+    # `hints` 的既有四个键一个不少（schema 不动）
+    assert set(first["hints"]) == {"width", "context", "terms"}, first["hints"]
+    # `cache_key` 字段集不动：同一组两次算键必须一致（terms 不参与缓存键）
+    key_args = ("v1", "m", "h")
+    assert entries.group_cache_key(rows, *key_args) == entries.group_cache_key(
+        [dict(row, hints=dict(row["hints"])) for row in rows], *key_args
+    ), "hints.terms 不得影响 cache_key"
+    without_terms = [
+        dict(row, hints=dict(row["hints"], terms=[])) for row in rows
+    ]
+    assert entries.group_cache_key(without_terms, *key_args) == entries.group_cache_key(
+        rows, *key_args
+    ), "cache_key 不得把 hints.terms 算进去（否则一改术语就 100% 缓存失效）"
 
 
 @_case

@@ -27,6 +27,7 @@ from typing import Dict, List, Mapping, Sequence, Tuple
 
 import apply
 import book
+import classify
 import cmdkit
 import detect
 import entries
@@ -57,12 +58,17 @@ _ASCII_WORD = re.compile(r"[A-Za-z][A-Za-z'\-]+")
 #: **非空白字符序列**。这也正是玩家实际能看到的字。
 _WHITESPACE = re.compile(r"\s+")
 
-#: 残留英文的门限：≥3 个 ASCII 单词才算「像没翻」（1–2 词多为专名 / 自造词，单列统计）。
-RESIDUAL_MIN_WORDS = 3
+#: 残留英文的门限：≥1 个 ASCII 单词即算「像没翻」。
+#:
+#: T02 E（issue 13）：**3 → 1**。3 词门限把 `Iskerside` / `Welcome to` / `[CLICK HERE]`
+#: 这类 1–2 词的残留全放过去了 —— 而真图 2,717 条空转里绝大多数正是 1–2 词（人名、牌面词、
+#: 方括号 UI）。「1–2 词多为专名」这个假设在**译文==原文**的前提下不成立：原样返回的英文
+#: 无论几个词都是没翻。分档看词数由 `_no_cjk_word_count()` 的统计表负责，不需要靠门限。
+RESIDUAL_MIN_WORDS = 1
 
-#: B1-1 门禁开关：默认**只告警不拦**（人名 / 专名会大量落进 residual，默认拦会把流水线卡死）。
-#: 置 True 时 `residual > 0` 会让全量段判「不达标」。
-RESIDUAL_BLOCKS = False
+#: B1-1 / T02 E 门禁开关：**True**（R41 明令「不得仅告警」）。
+#: 置 False 会退回「只列不拦」，等于默认接受「翻了但仍是英文」。
+RESIDUAL_BLOCKS = True
 
 
 def _collect_component_text(node: object, out: List[str]) -> None:
@@ -112,15 +118,32 @@ def _payload_text(raw: str) -> str:
     return joined if joined else ""
 
 
+def _looks_english(text: str) -> bool:
+    """单串判据：不含 URL / `"translate"` 字面量 / CJK，且 ASCII 词数 ≥ 门限。"""
+    if not text.strip():
+        return False
+    if _URL_IN_TEXT.search(text):
+        return False
+    if '"translate"' in text:
+        return False
+    if _CJK.search(text):
+        return False
+    return len(_ASCII_WORD.findall(_payload_text(text))) >= RESIDUAL_MIN_WORDS
+
+
 def _residual_text(entry: Mapping[str, object]) -> str | None:
     """B1-1：若该条的译文「看着还是英文」则返回判据用的文本，否则 `None`。
 
     判据（全部满足）：`translation` 是非空 list 且 `translation[0]` 是 `str`；
-    剥掉方括号说话人前缀后，不含 URL、不含 `"translate"` 组件字面量、不含 CJK、
-    且**文本载荷**的 ASCII 单词数 ≥ `RESIDUAL_MIN_WORDS`。
+    不含 URL、不含 `"translate"` 组件字面量、不含 CJK，且**文本载荷**的 ASCII 单词数
+    ≥ `RESIDUAL_MIN_WORDS`。
 
-    B2：词数按 `_payload_text()` 取到的文本载荷统计（JSON 组件的键名不计词）；
-    四条排除仍作用在原始字符串上，口径不变。
+    B2：词数按 `_payload_text()` 取到的文本载荷统计（JSON 组件的键名不计词）。
+
+    T02 E（issue 13）：**不再只判剥前缀后的串**。原来先剥 `[说话人]` 再判，
+    于是 `[Caretakerio] Hello` 剥完只剩 1 个词、被 3 词门限放走 —— 说话人名字本身
+    恰恰是**最该译却没译**的那部分（issue 14）。现在改成「剥前剥后各判一次，
+    任一判成英文就入列」：前缀里若还留着 `Caretakerio`，剥前的判据会把它抓住。
     """
     translation = entry.get("translation")
     if not isinstance(translation, list) or not translation:
@@ -128,18 +151,13 @@ def _residual_text(entry: Mapping[str, object]) -> str | None:
     head = translation[0]
     if not isinstance(head, str):
         return None
-    text = _SPEAKER_PREFIX.sub("", head)
-    if not text.strip():
+    stripped = _SPEAKER_PREFIX.sub("", head)
+    if not stripped.strip():
         return None
-    if _URL_IN_TEXT.search(text):
-        return None
-    if '"translate"' in text:
-        return None
-    if _CJK.search(text):
-        return None
-    if len(_ASCII_WORD.findall(_payload_text(text))) < RESIDUAL_MIN_WORDS:
-        return None
-    return text
+    for text in (head, stripped):
+        if _looks_english(text):
+            return text
+    return None
 
 
 def _verify_entries(
@@ -160,6 +178,13 @@ def _verify_entries(
         if _residual_text(entry) is not None:
             residual.append(entry)
         if isinstance(translation, list) and translation:
+            # R38（QA 复核修正）：`translation[0] == original` 的**零字节空转**不得进
+            # 「已翻」—— 源里没动过、译文就是原文，「比对通过」是同义反复。它们的明细
+            # 一律由「空转」段（`_idle_body`）承载，这里只做剔除，不另开明细。
+            # 判据与 `_idle_tiers()` / `_write_axes()` **共用同一谓词** `_is_noop_entry`
+            # （I8：两处各写一份，口径迟早再漂）。
+            if _is_noop_entry(entry):
+                continue
             if _loc_type(entry) not in apply.SUPPORTED_LOCS:
                 unverified.append(entry)
                 continue
@@ -836,6 +861,144 @@ def _count_status(payload: Mapping[str, object], status: str) -> int:
     )
 
 
+# --------------------------------------------------------------------------
+# T02 D：写回三轴（定案口径，不得混）
+# --------------------------------------------------------------------------
+
+
+def _is_noop_entry(entry: Mapping[str, object]) -> bool:
+    """T02：该条是否「零字节空转」—— `translation[0]` 与 `original` 逐字相同。
+
+    这是**报告侧**的兜底判据（旧产物没有 `write.accepted_noop` 时用它现算）；
+    正常路径直接读 `status == "written_noop"`（写回侧已判过，I8 不重复判）。
+    """
+    translation = entry.get("translation")
+    if not isinstance(translation, list) or not translation:
+        return False
+    return translation[0] == str(entry.get("original") or "")
+
+
+def _read_stats_group(out_dir: pathlib.Path, phase: str) -> Mapping[str, object]:
+    """读 `stats.json` 的某阶段分组（读不到按空对象，不猜）。"""
+    path = pathlib.Path(out_dir) / "stats.json"
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, Mapping):
+        return {}
+    group = payload.get(phase)
+    return group if isinstance(group, Mapping) else {}
+
+
+def _int_of(value: object) -> int:
+    """把 stats 里的值读成 int（非法按 0）。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return value
+
+
+def _write_axes(out_dir: pathlib.Path, payload: Mapping[str, object]) -> dict:
+    """T02 D 的三轴取数 —— **唯一实现**，报告抬头与摘要表都从这里读。
+
+    | 轴 | 取数 | 语义 |
+    | --- | --- | --- |
+    | verify 轴 | `status == "written"` 的条数 | 验收观测值：含历史累计与空转，**不是**覆盖率 |
+    | write 轴 | `stats.write.written` | 本轮真实字节变更条数 = 唯一干净的覆盖率轴 |
+    | 空转 | `stats.write.accepted_noop` | 译文与原文逐字相同、源文件零字节变更 |
+
+    旧产物（T02 之前的 `write`）没有 `accepted_noop` 这一键，且 `write.written` 只是
+    **最后一轮增量**（真图那轮只写了 349 条，而累计 20,504）—— 直接拿来当覆盖率轴会
+    读到 349，比不报还误导。所以缺键时按 `entries.json` 现算累计口径，并置
+    `source = "entries"` 让报告**明写**来源，不假装那是 `stats` 的数。
+    """
+    rows = list(payload["entries"])  # type: ignore[index]
+    verify_written = sum(1 for entry in rows if str(entry.get("status") or "") == "written")
+    written_rows = [
+        entry
+        for entry in rows
+        if str(entry.get("status") or "") in ("written", "written_noop")
+    ]
+    derived_noop = sum(1 for entry in written_rows if _is_noop_entry(entry))
+    derived_written = len(written_rows) - derived_noop
+
+    group = _read_stats_group(out_dir, "write")
+    stats_noop = group.get("accepted_noop")
+    if isinstance(stats_noop, int) and not isinstance(stats_noop, bool):
+        return {
+            "verify": verify_written,
+            "write": _int_of(group.get("written")),
+            "noop": stats_noop,
+            "source": "stats",
+            "cumulative": len(written_rows),
+        }
+    return {
+        "verify": verify_written,
+        "write": derived_written,
+        "noop": derived_noop,
+        "source": "entries",
+        "cumulative": len(written_rows),
+    }
+
+
+def _idle_tiers(payload: Mapping[str, object]) -> dict:
+    """T02：把「零字节空转」按 `classify.idle_shape()` 重新分层（各档条数 + 待人工明细）。
+
+    只对**空转条目**跑（真图 6,673 条，秒级），不碰其余 16 万条。
+    `reject` / `idle_pending` 两档是「该翻未翻」的输入（R35 独立验收门）。
+    """
+    tally = {classify.IDLE_KEPT: 0, classify.IDLE_REJECT: 0, classify.IDLE_PENDING: 0}
+    pending_rows: List[dict] = []
+    for entry in payload["entries"]:  # type: ignore[index]
+        status = str(entry.get("status") or "")
+        if status not in ("written", "written_noop"):
+            continue
+        if not _is_noop_entry(entry):
+            continue
+        loc = entry.get("loc")
+        loc_type = str(loc.get("type") or "") if isinstance(loc, Mapping) else ""
+        verdict, _why = classify.idle_shape(
+            str(entry.get("original") or ""), str(entry.get("field_path") or ""), loc_type
+        )
+        tally[verdict] = tally.get(verdict, 0) + 1
+        if verdict == classify.IDLE_PENDING:
+            pending_rows.append(entry)
+    return {
+        "kept": tally[classify.IDLE_KEPT],
+        "reject": tally[classify.IDLE_REJECT],
+        "idle_pending": tally[classify.IDLE_PENDING],
+        "noop_total": sum(tally.values()),
+        "pending_rows": pending_rows,
+    }
+
+
+def _idle_body(payload: Mapping[str, object], tiers: Mapping[str, object],
+               out_dir: pathlib.Path) -> List[str]:
+    """T02 D：`report.md` 的「空转」独立段（明细走这一段，不再混进「已翻」）。"""
+    body: List[str] = [
+        "判据：`translation[0] == original`（译文与原文逐字相同）⇒ 源文件零字节变更，"
+        "`status = written_noop`、`why = NOOP_SAME_BYTES`。**它们不是「已翻」**。",
+        "",
+        f"| 形状分档（`classify.idle_shape`） | 条数 | 处置 |",
+        "| --- | --- | --- |",
+        f"| (a) 合法保留（内部 ID / `LastOutput` / 符号 / 品牌缩写） | {tiers['kept']} | 不算缺陷（R7/R8/R43） |",
+        f"| (b) 该翻未翻（方括号 UI / 全大写牌面词 / 人名） | {tiers['reject']} | 计入 R35 验收门 |",
+        f"| (c) 待人工裁决（自由文本） | {tiers['idle_pending']} | 计入 R35 验收门，逐条列在下面 |",
+        f"| 合计 | {tiers['noop_total']} | |",
+        "",
+        "「(a) 合法保留」这一档在 `classify` 阶段就已经是 `kept`，**永远到不了** V5 —— "
+        "这是 800 条引号 ID 与 129 条驼峰不被误杀的结构性保证。",
+        "",
+        f"### (c) 待人工裁决（{tiers['idle_pending']}）",
+        "",
+    ]
+    body.extend(_section_body(list(tiers["pending_rows"]), out_dir, "idle-pending"))
+    return body
+
+
+
 def _command_health(root: str) -> List[dict]:
     """6.6「全图命令体检（E11，只读）」：对**全部命令文件与 NBT 命令槽**跑一次 `cmd_issue`。
 
@@ -1067,7 +1230,11 @@ def _replay_status(
         lines.append(f"- 集合内 {name} = {value}")
         ok = ok and value == 0
     not_written = [
-        str(entry["uid"]) for entry in inside if str(entry.get("status")) != "written"
+        str(entry["uid"])
+        for entry in inside
+        # T02：`written_noop` 也算「已写回」—— 重放一条译文==原文的条目，写回层零字节
+        # 变更，但它确实走完了流程；把它算成「未完成」会让重放段永远不达标。
+        if str(entry.get("status")) not in ("written", "written_noop")
     ]
     lines.append(f"- 集合内非 `written` 条目：{len(not_written)} 条")
     ok = ok and not not_written
@@ -1327,6 +1494,20 @@ def run(
     # 而 `todo` 里其实还挂着几百条翻不出来的空槽。`verify` 一般在 `write` 之后跑，
     # 那时这两个数多半是 0 —— 0 也是一句实话：状态已全部离开 `todo`。
     counts["todo_with_text"], counts["todo_empty"] = scan.todo_split(payload["entries"])
+    # T02 D：写回三轴 + 空转分层 + R35 独立验收门（只作门，不是栏目）
+    axes = _write_axes(out_dir, payload)
+    tiers = _idle_tiers(payload)
+    counts["write_axis"] = axes["write"]
+    counts["noop"] = axes["noop"]
+    counts["idle_pending"] = _count_status(payload, "idle_pending")
+    # 「该翻未翻」= 已派发却没译出来（`still_english`）+ 空转里非 (a) 档 + 待人工裁决。
+    # `todo_with_text` 里 `conf == "low"` 的那部分不算 —— 它们按 B1-2 的设计就是
+    # 「不派发、单列待人工」（见「低置信」段），把它计进 R35 门会让「低置信」这个既有
+    # 分档失去意义。这个差额在下面单独显示，不藏。
+    counts["noop_should_translate"] = int(tiers["reject"]) + int(tiers["idle_pending"])
+    counts["should_translate"] = (
+        counts["still_english"] + counts["noop_should_translate"] + counts["idle_pending"]
+    )
     book_rows = _book_rows(payload)
     book_summary = manifest.get("book_translate") or {}
     if isinstance(book_summary, Mapping):
@@ -1353,6 +1534,24 @@ def run(
         f"- 版本：{manifest.get('mc_version')} / {manifest.get('mc_band')}"
         f"（{manifest.get('version_source')}；词库档位 {manifest.get('snapshot_tier')}）",
         f"- 阶段：{STAGE_VERIFIED}",
+        # T02 D：三轴并列写进抬头 —— 以前抬头只有一个「已翻（20,504）」，那是 verify 轴的
+        # 观测值（含空转），被当成覆盖率读就会虚高一大截。三行都在，且各自注明轴名。
+        "- 写回口径（**三轴并列，不得互相顶替**）：",
+        f"  - verify 轴 `stats.verify.written` = {axes['verify']:,}"
+        "（`entries.json` 里 `status=written` 的条数：含历史累计与空转，**不是**覆盖率；"
+        f"逐条在源里比对通过的另有 {len(done):,} 条，见「已翻」段）",
+        f"  - write 轴 `write.written` = {axes['write']:,}"
+        f"（真实字节变更条数 = **唯一干净的覆盖率轴**；取自 `stats.write.written`"
+        + ("）" if axes["source"] == "stats"
+           else "，本产物 `stats.json` 缺 `accepted_noop` 键 ⇒ 由 `entries.json` 现算）"),
+        f"  - 空转 `write.accepted_noop` = {axes['noop']:,}"
+        "（译文与原文逐字相同、源文件零字节变更 ⇒ `status=written_noop`）",
+        f"- 该翻未翻（**R35 独立验收门，不是栏目**）= {counts['should_translate']:,}"
+        f"（空转非 (a) 档 {counts['noop_should_translate']:,}"
+        f" + `idle_pending` {counts['idle_pending']:,}"
+        f" + 已派发未翻 {counts['still_english']:,}；"
+        f"`todo_with_text` {counts['todo_with_text']:,} 里另有 `conf=low`"
+        f" {counts['low_conf']:,} 条按 B1-2 单列待人工，不计入本门）",
     ]
 
     table: List[str] = [
@@ -1379,6 +1578,15 @@ def run(
         "book_gaps",
     ):
         table.append(f"| {name} | {counts[name]} |")
+    # T02 D：三轴的机器可读版本（抬头是给人看的，这几个是给对账脚本看的）
+    table.append(f"| write_axis_written | {counts['write_axis']} |")
+    table.append(f"| write_axis_noop | {counts['noop']} |")
+    table.append(f"| verify_axis_written | {axes['verify']} |")
+    table.append(f"| idle_pending | {counts['idle_pending']} |")
+    table.append(f"| should_translate | {counts['should_translate']} |")
+    table.append(f"| noop_idle_kept | {tiers['kept']} |")
+    table.append(f"| noop_idle_reject | {tiers['reject']} |")
+    table.append(f"| noop_idle_pending | {tiers['idle_pending']} |")
     for name in FIVE_FAILURES:
         table.append(f"| {name} | {failures[name]} |")
     # D30：单列一行，不新增 stats 计数键（进 protected_skipped，4.7 不动）
@@ -1399,12 +1607,34 @@ def run(
         ("仍英文", still_english, "still-english"),
         ("失败态", failed, "failed"),
     ):
+        # T02 D：`已翻` 的段头**必须点明它是什么**。以前就是一个孤立的「已翻（20,561）」，
+        # 读者会当成「翻了多少条」；它其实是「译文在**当前源文件**里逐条比对通过」的条数
+        # —— 与 `stats.verify.written`（状态计数）和 `stats.write.written`（字节变更）
+        # 都不是同一个口径，所以三个数必须各自带名字（这就是 issue 10 的教训）。
+        heading = (
+            f"## 已翻（源内比对通过，{len(rows)}）"
+            if title == "已翻"
+            else f"## {title}（{len(rows)}）"
+        )
         merge_section(
             report_path,
             title,
             _section_body(rows, out_dir, slug),
-            heading=f"## {title}（{len(rows)}）",
+            heading=heading,
         )
+
+    # T02 D / E：空转独立成段（明细走这里；它既不进「已翻」也不算「仍英文」）
+    merge_section(
+        report_path,
+        # 段名**不含括号**（`merge_section` 的匹配规则见「书本」段的注释）
+        "空转",
+        _idle_body(payload, tiers, out_dir),
+        heading=(
+            f"## 空转（译文==原文）（{tiers['noop_total']}）"
+            f"：合法保留 {tiers['kept']} / 该翻未翻 {tiers['reject']}"
+            f" / 待人工 {tiers['idle_pending']}"
+        ),
+    )
 
     still_body: List[str] = [
         "### 本来不该翻（正确结果）",
@@ -1551,7 +1781,18 @@ def run(
         ),
     )
 
-    full_ok, full_body = _full_status(counts, failures, not payload["entries"])    # B1-1：残留英文默认只告警；`RESIDUAL_BLOCKS = True` 时才计入不达标
+    full_ok, full_body = _full_status(counts, failures, not payload["entries"])
+    # T02 D：R35 的独立验收门接进全量段（「该翻未翻」= 0 才算达标）。
+    # `_full_status()` 的最后一行是「判定：…」，先把这行取出来，等下面的新判据
+    # 都并完、`ok` 定了再放回去 —— 否则判定行会出现在依据之前（读起来是倒的）。
+    judgement_line = full_body.pop() if full_body and full_body[-1].startswith("- 判定：") else ""
+    full_body.append(
+        f"- 该翻未翻（R35 门）= {counts['should_translate']}（空转非 (a) 档"
+        f" {counts['noop_should_translate']} + idle_pending {counts['idle_pending']}"
+        f" + 已派发未翻 {counts['still_english']}）"
+    )
+    full_ok = full_ok and counts["should_translate"] == 0
+    # B1-1 / T02 E：残留英文**计入不达标**（`RESIDUAL_BLOCKS = True`，R41 不得仅告警）
     if residual:
         if RESIDUAL_BLOCKS:
             full_ok = False
@@ -1562,6 +1803,10 @@ def run(
             full_body.append(
                 f"- residual = {len(residual)}（仅告警：RESIDUAL_BLOCKS=False，不计入不达标）"
             )
+    if judgement_line:
+        full_body.append(
+            f"- 判定：{'达标' if full_ok else '不达标'}（统计范围＝全量 `entries.json`）"
+        )
     if low_conf:
         full_body.append(
             f"- 低置信 = {len(low_conf)}（不派发 / 不写回，单列待人工确认，不计入本段）"
@@ -1910,8 +2155,10 @@ def case_report_six_sections_and_two_status() -> None:
         # 键上的文本组件 JSON ⇒ 新增 1 条 `conf=low` 条目（`status=todo`，不派发不写回），
         # 故 entries 19 → 20；`written` 仍是 9（low 不写）。
         assert group["entries"] == 20, f"verify 观测到的 entries 应为 20: {group}"
-        # 4 条 `skipped`：`level.dat` 的 2 条 `scope:level-dat` + 语言文件的 2 条 `scope:vanilla`
-        assert group["protected_skipped"] == 4, f"verify 观测到的 skipped 应为 4: {group}"
+        # 5 条 `skipped`：`level.dat` 的 2 条 `scope:level-dat` + 语言文件的 2 条
+        # `scope:vanilla` + T02 新增的 1 条 `scope:lastoutput`
+        # （夹具 `block_entities[1].LastOutput` 挂着文本组件 JSON，R8 明列不得翻）。
+        assert group["protected_skipped"] == 5, f"verify 观测到的 skipped 应为 5: {group}"
         assert result["ok"] is True, f"应通过: {result['counts']}"
 
 
@@ -1959,15 +2206,22 @@ def case_b2_component_keys_not_counted() -> None:
 
 @_case
 def case_b1_residual_text_rules() -> None:
-    """B1-1：`_residual_text()` 的六条排除与 ≥3 词门限逐条钉死。"""
+    """B1-1 + T02 E：`_residual_text()` 的排除项与**≥1 词**门限逐条钉死。
+
+    T02 E 把门限从 3 词降到 1 词、并去掉「只判剥前缀后」的自伤 —— 两条都是**加严**：
+    原样返回的英文不论几个词都是没翻，说话人前缀里的人名同样该译。
+    """
     def entry_of(text: str) -> dict:
         return {"uid": "u" * 16, "status": "accepted", "original": "x", "translation": [text]}
 
     assert _residual_text(entry_of("The gate is sealed")) == "The gate is sealed", (
         "4 词纯英文必须判残留"
     )
-    assert _residual_text(entry_of("Iskerside is gone")) is not None, "3 词必须判残留（门限含 3）"
-    assert _residual_text(entry_of("Welcome to")) is None, "2 词不足门限（多为专名/自造词）"
+    assert _residual_text(entry_of("Iskerside is gone")) is not None, "3 词必须判残留"
+    assert _residual_text(entry_of("Welcome to")) is not None, (
+        "T02 E：2 词同样判残留（门限 3 → 1；原样返回的 2 词也是没翻）"
+    )
+    assert _residual_text(entry_of("Magnus")) is not None, "T02 E：1 词也算残留"
     assert _residual_text(entry_of("门已封上")) is None, "含中文不算残留"
     assert _residual_text(entry_of("the gate is 门")) is None, "中英混排不算残留（另一类判据）"
     assert _residual_text(entry_of("see https://example.com for the gate")) is None, (
@@ -1976,8 +2230,12 @@ def case_b1_residual_text_rules() -> None:
     assert _residual_text(entry_of('{"translate":"block.minecraft.stone"}')) is None, (
         "含 translate 组件字面量不算残留"
     )
-    assert _residual_text(entry_of("[Caretakerio] Hello")) is None, (
-        "剥掉说话人前缀后不足 3 词 ⇒ 不算残留"
+    # T02 E：剥前剥后**都**判，任一不过即入列 —— 说话人名字是最该译的部分（issue 14）
+    assert _residual_text(entry_of("[Caretakerio] Hello")) is not None, (
+        "T02 E：剥前判据抓住前缀里的英文人名 ⇒ 必须入列"
+    )
+    assert _residual_text(entry_of("[管理员] 你好")) is None, (
+        "前缀与正文都已中文 ⇒ 不入列（剥前缀仍需保留：`[管理员] Hello` 仍会入列）"
     )
     assert _residual_text(entry_of("[Caretakerio] The gate is sealed")) is not None, (
         "剥前缀只影响判据文本，正文 4 词照样判残留"
@@ -1985,8 +2243,9 @@ def case_b1_residual_text_rules() -> None:
     assert _residual_text(entry_of("")) is None, "空译文不算残留"
     assert _residual_text({"uid": "u", "translation": None}) is None, "无译文不算残留"
     assert _residual_text({"uid": "u", "translation": [None]}) is None, "null 元素不算残留"
-    assert RESIDUAL_BLOCKS is False, "门禁开关默认必须关（只告警不拦）"
-    # 全图统计口径：不排 URL / 不设 ≥3 门限，只要求「有译文 && 无 CJK && ≥1 个 ASCII 词」
+    assert RESIDUAL_BLOCKS is True, "T02 E：R41 明令不得仅告警 ⇒ 门禁默认开启"
+    assert RESIDUAL_MIN_WORDS == 1, "T02 E：门限必须是 1"
+    # 全图统计口径：不排 URL / 不设门限，只要求「有译文 && 无 CJK && ≥1 个 ASCII 词」
     assert _no_cjk_word_count(entry_of("Welcome to")) == 2, "2 词也必须进统计表"
     assert _no_cjk_word_count(entry_of("see https://example.com")) is not None, (
         "统计表不排 URL（只有 residual 排）"
@@ -2027,7 +2286,11 @@ def case_b1_residual_and_low_conf_sections() -> None:
         assert result["counts"]["residual"] == 1, f"残留应为 1: {result['counts']}"
         assert result["counts"]["missing"] == 0, f"残留不算「该翻未翻」: {result['counts']}"
         assert result["counts"]["still_english"] == 0, f"不得留 todo: {result['counts']}"
-        assert result["ok"] is True, "RESIDUAL_BLOCKS=False 时残留只告警、不拦"
+        # T02 E：`RESIDUAL_BLOCKS = True`（R41 不得仅告警）⇒ 残留 1 条就必须判不达标。
+        # 旧断言是 `ok is True`（"只告警不拦"），随 E 段口径改成「拦」—— 这是**加严**。
+        assert result["ok"] is False, "T02 E：RESIDUAL_BLOCKS=True 时残留必须计入不达标"
+        text = (out_dir / "report.md").read_text(encoding="utf-8")
+        assert "RESIDUAL_BLOCKS=True，计入不达标" in text, "达标段必须写明残留计入不达标"
         summary = " / ".join(result["messages"])
         assert "残留 1" in summary, f"汇总行必须带残留数: {summary}"
         text = (out_dir / "report.md").read_text(encoding="utf-8")
@@ -2052,7 +2315,9 @@ def case_b1_residual_and_low_conf_sections() -> None:
         assert again["counts"]["still_english"] == 0, (
             f"低置信不得计入「仍英文」: {again['counts']}"
         )
-        # 2 条：夹具自带的 `LastOutput`（I-05 兜底产出）+ 本用例刻意改低的这一条
+        # 2 条：夹具自带的 `LastOutput`（I-05 兜底产出，`conf=low` 在 detect 阶段就写死，
+        # T02 之后它的**状态**改判成 `skipped / scope:lastoutput`，但 conf 不变）
+        # + 本用例刻意改低的这一条。
         assert again["counts"]["low_conf"] == 2, f"低置信应为 2: {again['counts']}"
         text = (out_dir / "report.md").read_text(encoding="utf-8")
         assert "## 低置信（未派发，待人工确认）（2）" in text, "report.md 缺低置信段"
@@ -2091,6 +2356,69 @@ def case_export_unsupported_tsv() -> None:
         # 失败态清单里 `unsupported` 必须单列一节（6.6 ⑥）
         text = (out_dir / "report.md").read_text(encoding="utf-8")
         assert "### unsupported（1）" in text, f"失败态清单缺 unsupported 节\n{text}"
+
+
+@_case
+def case_t02_three_axes_and_noop_section() -> None:
+    """T02 D：三栏取数口径 + 「空转」独立段 + R35 独立验收门。
+
+    三栏的定义是**定案**，不得混：
+    * 状态迁移：`apply.counts` / 重放的 `from_status`（只作说明，不算成绩）；
+    * 新增写回：`stats.write.written`（唯一干净的覆盖率轴）；
+    * 零字节空转：`stats.write.accepted_noop`（旧产物缺键时由 `entries.json` 现算）。
+
+    本用例把「缺键时的兜底」也钉住：真图的 `stats.write.written` 只是最后一轮增量
+    （349），直接当覆盖率读比不报还误导，所以缺 `accepted_noop` 时改由条目现算并标注来源。
+    """
+    payload = {
+        "entries": [
+            {"uid": "a", "status": "written", "original": "Hi", "translation": ["你好"]},
+            {"uid": "b", "status": "written", "original": "Hi", "translation": ["Hi"]},
+            {"uid": "c", "status": "written_noop", "original": "[CLICK HERE]",
+             "translation": ["[CLICK HERE]"]},
+            {"uid": "d", "status": "written_noop", "original": "genericTimer",
+             "translation": ["genericTimer"],
+             "field_path": "block_entities[1].LastOutput.extra[].text",
+             "loc": {"type": "nbt_path", "carrier": "text"}},
+            {"uid": "e", "status": "idle_pending", "original": "Welcome to",
+             "translation": ["Welcome to"]},
+            {"uid": "f", "status": "todo", "original": "Still english", "translation": None},
+        ]
+    }
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_dir = pathlib.Path(tmpdir)
+        # ① 旧产物：`stats.write` 没有 `accepted_noop` 键 ⇒ 由 entries 现算并标注来源
+        (out_dir / "stats.json").write_text(
+            json.dumps({"write": {"written": 349}}, ensure_ascii=False), encoding="utf-8"
+        )
+        axes = _write_axes(out_dir, payload)
+        assert axes["source"] == "entries", f"缺 accepted_noop 时必须现算: {axes}"
+        assert axes["verify"] == 2, f"verify 轴只数 status=written: {axes}"
+        assert axes["write"] == 1, f"write 轴 = 有字节变更的条目: {axes}"
+        assert axes["noop"] == 3, f"空转 = translation==original: {axes}"
+        assert axes["cumulative"] == 4, f"写回两轴合计必须等于 written+written_noop: {axes}"
+
+        # ② 新产物：`stats.write` 两栏都在 ⇒ 直接读 stats，不再现算
+        (out_dir / "stats.json").write_text(
+            json.dumps(
+                {"write": {"written": 7, "accepted_noop": 3}}, ensure_ascii=False
+            ),
+            encoding="utf-8",
+        )
+        axes = _write_axes(out_dir, payload)
+        assert axes["source"] == "stats", f"有 accepted_noop 时必须读 stats: {axes}"
+        assert (axes["write"], axes["noop"]) == (7, 3), axes
+
+        # ③ 空转分层：驼峰（`LastOutput` 位）是 (a)；`Hi` / `[CLICK HERE]` 是 (b)
+        tiers = _idle_tiers(payload)
+        assert tiers["noop_total"] == 3, f"只对空转条目分层: {tiers}"
+        assert tiers["kept"] == 1, f"`genericTimer` 在 LastOutput 位 ⇒ (a): {tiers}"
+        assert tiers["reject"] == 2, f"`Hi` / `[CLICK HERE]` ⇒ (b): {tiers}"
+        assert tiers["idle_pending"] == 0, tiers
+
+    # ④ 该翻未翻（R35 门）= 空转非 (a) + idle_pending + 已派发未翻
+    body = _idle_body(payload, _idle_tiers(payload), None)
+    assert any("真实字节变更" not in line and "(b) 该翻未翻" in line for line in body), body
 
 
 @_case

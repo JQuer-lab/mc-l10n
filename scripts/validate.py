@@ -25,6 +25,7 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import apply
 import book
+import classify
 import cmdkit
 import entries
 import glossary
@@ -38,8 +39,9 @@ STAGE_VALIDATED = "validated"
 #: `rejects.json` 行里的阶段名（D29：各阶段只替换自己阶段的旧行）。
 STAGE_NAME = "validate"
 
-#: 6.4 四条规则的优先级（数字小 = 优先）。
-RULE_PRIORITY: Dict[str, int] = {"V1": 0, "V2": 1, "V3": 2, "V4": 3}
+#: 6.4 四条规则的优先级（数字小 = 优先）。T02 追加 V5（空转），**低于** V4 ——
+#: 术语/数字都对了但根本没有翻（译文==原文）才是最后一档问题。
+RULE_PRIORITY: Dict[str, int] = {"V1": 0, "V2": 1, "V3": 2, "V4": 3, "V5": 4}
 
 #: `__MC_KEEP_n__` 残留（V2）。
 _PLACEHOLDER_LEFT = layout._PLACEHOLDER  # noqa: SLF001 - 6.4 V2 与排版共用同一条正则
@@ -206,6 +208,39 @@ def _v4(entry: Mapping[str, object], frozen: Mapping[str, str]) -> List[dict]:
     return problems
 
 
+def _v5(entry: Mapping[str, object]) -> List[dict]:
+    """T02（issue 13）：空转 —— `translation[0] == original` 且 `idle_shape` 判 (b)/(c)。
+
+    为什么需要这一条：`V1`–`V4` 全都只看「译文自身合不合法」，一条原样抄回来的英文
+    在 V1–V4 下**全部通过**（长度不变、占位符干净、宽度够、术语和数字都「守恒」）。
+    真图 2,717 条空转就是这么被计成「已翻」的。
+
+    为什么只判 (b)/(c)：`idle_shape` 的 (a) 档是**合法保留**（内部 ID / `LastOutput` /
+    符号 / 品牌缩写）—— 那些条目在 `classify` 阶段就已经是 `kept`，根本到不了本阶段；
+    万一到了（老产物、人工改状态），此处也**不得**报 V5，否则会误杀 800 条引号 ID 与
+    129 条驼峰（R7/R8）。判据只有 `classify.idle_shape()` 一份（I8）。
+
+    返回的 problem 上带 `tier`：`reject`（(b) 该翻未翻 ⇒ `rejected`）/ `idle_pending`
+    （(c) 拿不准 ⇒ 待人工裁决）。`tier` 只在本模块内部流转，不写进 `rejects.json`（4.7 schema）。
+    """
+    original = str(entry.get("original") or "")
+    head = _head(entry)
+    if not original or head is None or head != original:
+        return []
+    loc = entry.get("loc")
+    loc_type = str(loc.get("type") or "") if isinstance(loc, Mapping) else ""
+    verdict, _why = classify.idle_shape(original, str(entry.get("field_path") or ""), loc_type)
+    if verdict == classify.IDLE_KEPT:
+        return []
+    return [
+        {
+            "rule": "V5",
+            "reason": "译文与原文逐字相同（空转）",
+            "tier": verdict,
+        }
+    ]
+
+
 def check(entry: Mapping[str, object], frozen: Mapping[str, str]) -> List[dict]:
     """单条判定：返回 `[{"rule", "reason"}]`（V3 soft 额外带 `"warning": True`）。
 
@@ -217,6 +252,7 @@ def check(entry: Mapping[str, object], frozen: Mapping[str, str]) -> List[dict]:
     problems.extend(_v2(entry))
     problems.extend(_v3(entry))
     problems.extend(_v4(entry, frozen))
+    problems.extend(_v5(entry))
     return problems
 
 
@@ -419,6 +455,9 @@ def run(
 
     accepted: List[dict] = []
     rejected: List[dict] = []
+    #: T02：V5 的 (c) 档「待人工裁决」。**不是失败态**（不进 `FIVE_FAILURES`），
+    #: 所以不并入 `rejected`、不影响本阶段 `ok`；但照常进 `rejects.json` 留料给人看。
+    idle_pending: List[dict] = []
     rejects: List[dict] = []
     for entry in candidates:
         uid = str(entry.get("uid"))
@@ -431,10 +470,15 @@ def run(
             continue
         rule = _best_rule([item["rule"] for item in problems])
         reason = next(item["reason"] for item in problems if item["rule"] == rule)
+        # T02：V5 分两档落状态 —— (b) 该翻未翻 ⇒ `rejected`；(c) 拿不准 ⇒ `idle_pending`。
+        tier = next(
+            (item.get("tier") for item in problems if item["rule"] == rule), None
+        )
+        status = "idle_pending" if tier == classify.IDLE_PENDING else "rejected"
         if isinstance(entry, dict):
-            entry["status"] = "rejected"
+            entry["status"] = status
             entry["why"] = rule
-        rejected.append(entry)
+        (idle_pending if status == "idle_pending" else rejected).append(entry)
         rejects.append(
             {
                 "uid": uid,
@@ -471,6 +515,8 @@ def run(
     counter.set("validate", "entries", len(candidates))
     counter.set("validate", "accepted", len(accepted))
     counter.set("validate", "rejected", len(rejected))
+    # T02：`idle_pending` 走 `stats` 的 `todo` 位不合适（它不是「没翻」而是「待裁决」），
+    # 4.7 的计数键是封闭集合 ⇒ 只落 `rejects.json` 与本阶段 messages，不新增计数键。
     stats_payload = counter.to_dict()
     stats_path = out_dir / "stats.json"
     if stats_path.is_file():
@@ -492,10 +538,16 @@ def run(
 
     if rejected:
         messages.append(f"拒收 {len(rejected)} 条：规则分布 {_rule_histogram(rejects)}")
+    if idle_pending:
+        messages.append(
+            f"空转待人工裁决 {len(idle_pending)} 条（V5 的 (c) 档，`status = idle_pending`；"
+            "不是失败态、不计入本阶段 ok，见 reject 清单的 V5 行）"
+        )
     if soft:
         messages.append(f"V3 soft 告警 {len(soft)} 条（不改状态，见 report.md）")
     messages.append(
         f"validate：{len(candidates)} 条 → accepted {len(accepted)} / rejected {len(rejected)}"
+        + (f" / idle_pending {len(idle_pending)}" if idle_pending else "")
     )
     return {
         "ok": not rejected,
@@ -504,6 +556,7 @@ def run(
             "entries": len(candidates),
             "accepted": len(accepted),
             "rejected": len(rejected),
+            "idle_pending": len(idle_pending),
             "warnings": len(soft),
         },
         "messages": messages,
@@ -880,13 +933,17 @@ def case_v3_book_component_literal_skipped() -> None:
     # 「换行守恒」会因夹具自身的不对称先报错，掩盖 V3 的断言点。
     entry["original"] = rendered
     entry["parts"] = [rendered]
-    assert check(entry, {}) == [], f"组件字面量页不得判 V3: {check(entry, {})}"
+    # T02：夹具的「原文==译文」本身现在是一条**真**空转（`V5`，(c) 档待人工）。
+    # 本用例守的是 V3 不得误判，所以断言点从「problems 为空」收窄成「V3 不在其中」，
+    # 并顺带钉住 V5 必须报出来（加严，不是放松）。
+    problems = check(entry, {})
+    assert "V3" not in _rules(problems), f"组件字面量页不得判 V3: {problems}"
+    assert _rules(problems) == ["V5"], f"原样返回的组件页必须报 V5（空转）: {problems}"
     escaped_entry = _entry("Hi", (escaped,), width="book")
     escaped_entry["original"] = escaped
     escaped_entry["parts"] = [escaped]
-    assert check(escaped_entry, {}) == [], (
-        f"源码形态组件页同样不得判 V3: {check(escaped_entry, {})}"
-    )
+    problems = check(escaped_entry, {})
+    assert "V3" not in _rules(problems), f"源码形态组件页同样不得判 V3: {problems}"
 
 
 @_case
@@ -1030,7 +1087,7 @@ def case_validate_writes_rejects_schema() -> None:
         fields = {"uid", "group_id", "original", "translation", "rule", "reason", "stage"}
         for row in rejects:
             assert set(row) == fields, f"字段集合不符: {sorted(row)}"
-            assert row["rule"] in {"V1", "V2", "V3", "V4"}, f"rule 非法: {row['rule']}"
+            assert row["rule"] in {"V1", "V2", "V3", "V4", "V5"}, f"rule 非法: {row['rule']}"
             assert row["stage"] == "validate", f"stage 不符: {row['stage']}"
             assert isinstance(row["reason"], str) and row["reason"], "reason 不得为空"
             uid = row["uid"]
@@ -1052,6 +1109,99 @@ def case_validate_writes_rejects_schema() -> None:
         manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
         assert manifest["stage"] == STAGE_VALIDATED, f"stage 不符: {manifest['stage']}"
         assert manifest["gate"] == "pass", "validate 不得改 gate"
+
+
+@_case
+def case_t02_v5_idle_noop() -> None:
+    """T02 B：V5 空转判据的正反例。
+
+    正例：`original` 非空 ∧ `translation[0] == original` ∧ `idle_shape ∈ (b)/(c)` ⇒ 报 V5。
+    反例：同形但落 (a) 档（键位确认的引号 ID / 驼峰 / `LastOutput` / 纯符号）**不得**报
+    —— 这是 R7/R8 的结构性保证：内部 ID 永远不会被「空转」误杀。
+    2026-11-11 用户裁决后，`EMU` 这类 2–5 全大写缩写从反例移到正例（该翻）。
+    """
+    # 正例：(b) 方括号 UI / 全大写牌面词 / 人名 / 2–5 字母全大写缩写（裁决「全部该翻」）
+    for text in ("[CLICK HERE]", "METALLIC CROWBAR", "Guard Distractor", "Magnus", "EMU"):
+        problems = check(_entry(text, (text,)), {})
+        assert _rules(problems) == ["V5"], f"{text!r} 必须报 V5: {problems}"
+        assert problems[0]["tier"] == classify.IDLE_REJECT, f"{text!r} 应落 (b) 档"
+        assert problems[0]["reason"] == "译文与原文逐字相同（空转）", problems[0]["reason"]
+    # 正例：(c) 自由文本
+    pending = check(_entry("Welcome to the gate", ("Welcome to the gate",)), {})
+    assert _rules(pending) == ["V5"], f"(c) 档同样报 V5: {pending}"
+    assert pending[0]["tier"] == classify.IDLE_PENDING, pending[0]
+
+    # 反例：(a) 档一律不报（2026-11-11 裁决：形态豁免限键位 + (a)④ 品牌档废除，
+    # 原 "brand" 条目移到上面正例）
+    kept = {
+        "quoted": ('"okimnotgonnamakethesamejokeforthetrillionthok"', "lock.components.minecraft:custom_name"),
+        "camel": ("genericTimer", "block_entities[1].LastOutput.extra[].with[].with[].text"),
+        "upper_camel": ("LockedCantOpenJustForDecoYesYes", "lock.components.minecraft:custom_name"),
+        "symbol": ("----====----", "block_entities[0].front_text.messages[0]"),
+        "empty": ("", "block_entities[0].front_text.messages[0]"),
+    }
+    for name, (text, path) in kept.items():
+        entry = _entry(text, (text,))
+        entry["field_path"] = path
+        assert check(entry, {}) == [], f"{name} 是合法保留，(a) 档不得报 V5: {check(entry, {})}"
+
+    # 译文与原文不同 ⇒ 不报（V5 只看「逐字相同」）
+    assert _rules(check(_entry("The gate is sealed", ("大门已封",)), {})) == []
+    # 原文为空 ⇒ 不报（空槽没有「翻没翻」可言）
+    assert _rules(check(_entry("", ("",), face=True), {})) == []
+
+
+@_case
+def case_t02_idle_pending_status_lands() -> None:
+    """T02 C：V5 两档落对状态 —— (b) `rejected`、(c) `idle_pending`（不是失败态）。
+
+    同时钉住 `rejects.json` 的 schema 不能被新档位污染（`tier` 只在模块内流转），
+    以及 `idle_pending` **不计入**本阶段 `ok` / 五类失败态。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work = _prepare(tmpdir, glossary_lines=[])
+        out_dir = pathlib.Path(scan.out_dir_for(str(world), work))
+        payload = entries.load(out_dir / "entries.json")
+        picks = [
+            entry
+            for entry in payload["entries"]
+            if entry.get("translation") is None
+            and str(entry.get("original") or "")
+            and entry.get("loc", {}).get("type") == "nbt_path"
+        ][:2]
+        assert len(picks) == 2, f"夹具里应有两条可造空转的 nbt_path 条目: {len(picks)}"
+        reject_text = "METALLIC CROWBAR"
+        pending_text = "Welcome to the gate"
+        for entry, text in zip(picks, (reject_text, pending_text)):
+            entry["original"] = text
+            entry["parts"] = [text]
+            entry["ref"] = text
+            entry["translation"] = [text]
+            entry["status"] = "translated"
+        entries.save(out_dir / "entries.json", payload)
+
+        result = run(str(world), work=work)
+        after = entries.load(out_dir / "entries.json")
+        by_uid = {str(entry["uid"]): entry for entry in after["entries"]}
+        first, second = (by_uid[str(entry["uid"])] for entry in picks)
+        assert first["status"] == "rejected", f"(b) 档必须 rejected: {first['status']}"
+        assert first["why"] == "V5", f"why 必须是 V5: {first['why']}"
+        assert second["status"] == "idle_pending", f"(c) 档必须 idle_pending: {second['status']}"
+        assert second["why"] == "V5", second["why"]
+        assert result["counts"]["rejected"] == 1, result["counts"]
+        assert result["counts"]["idle_pending"] == 1, result["counts"]
+        assert result["ok"] is False, "有 (b) 档拒收 ⇒ 本阶段 ok 必须 False"
+
+        rejects = entries.load_rejects(out_dir / "rejects.json")
+        rows = [row for row in rejects if row.get("rule") == "V5"]
+        assert len(rows) == 2, f"两条空转都要进 rejects.json: {rows}"
+        fields = {"uid", "group_id", "original", "translation", "rule", "reason", "stage"}
+        for row in rows:
+            assert set(row) == fields, f"`tier` 不得写进 rejects.json: {sorted(row)}"
+            assert row["stage"] == STAGE_NAME, row["stage"]
+        # `idle_pending` 不是失败态：五类失败计数里不得出现
+        assert "idle_pending" not in report.FIVE_FAILURES, "idle_pending 不是失败态"
+        assert "idle_pending" in entries.STATUSES, "状态必须在 4.4 枚举内"
 
 
 def _prepare(tmpdir: str, glossary_lines: Sequence[str]) -> Tuple[pathlib.Path, str]:

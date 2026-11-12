@@ -23,6 +23,11 @@ from typing import Dict, List
 #: 语义是同一批 `todo` 条目的两个子集 —— 「有原文可翻」与「空槽（翻不出来）」。
 #: 只用一个 `todo` 数会让「还剩多少要真花钱」虚高（真图里空槽可达上千条）。
 #: 这两个键**不进** `manifest.counts`（4.6 的三键形态不动），只进 `stats.json`。
+#:
+#: T02 增补 `accepted_noop`：紧随 `written` 之后。写回层的两个轴必须分账 ——
+#: `written` = 真实字节变更条数（唯一干净的覆盖率轴），`accepted_noop` = 译文与原文
+#: 逐字相同、源文件零字节变更的条数。以前两者共用 `written`，真图 6,673 条空转被算成
+#: 「已翻」（issue 13）。
 COUNT_KEYS = (
     "entries",
     "todo",
@@ -37,6 +42,7 @@ COUNT_KEYS = (
     "capacity_rejected",
     "version_exempt",
     "written",
+    "accepted_noop",
     "protected_skipped",
     "file_failed",
     "scan_failed",
@@ -63,6 +69,8 @@ COUNT_PRODUCERS: Dict[str, tuple] = {
     "capacity_rejected": ("write", "verify"),
     "version_exempt": ("scan", "verify"),
     "written": ("write", "verify"),
+    # T02：零字节空转只有 `write` 一个产出方（`verify` 是只读验收，不重算这个轴）。
+    "accepted_noop": ("write",),
     "protected_skipped": ("scan", "write", "verify"),
     "file_failed": ("write",),
     "scan_failed": ("scan", "check"),
@@ -151,7 +159,7 @@ def _case(fn):
 
 @_case
 def case_count_keys_match_spec() -> None:
-    """4.7 的 14 项 + P1-1 的 2 项待翻子口径，顺序即输出顺序。"""
+    """4.7 的 14 项 + P1-1 的 2 项待翻子口径 + T02 的 1 项空转轴，顺序即输出顺序。"""
     expected = (
         "entries",
         "todo",
@@ -166,13 +174,18 @@ def case_count_keys_match_spec() -> None:
         "capacity_rejected",
         "version_exempt",
         "written",
+        "accepted_noop",
         "protected_skipped",
         "file_failed",
         "scan_failed",
     )
-    assert COUNT_KEYS == expected, f"计数键与 4.7（含 P1-1 增补）不一致: {COUNT_KEYS}"
-    assert len(COUNT_KEYS) == 16, f"应为 16 键（14 + 2），实际 {len(COUNT_KEYS)}"
+    assert COUNT_KEYS == expected, f"计数键与 4.7（含 P1-1 / T02 增补）不一致: {COUNT_KEYS}"
+    assert len(COUNT_KEYS) == 17, f"应为 17 键（14 + 2 + 1），实际 {len(COUNT_KEYS)}"
     assert PHASES == ("scan", "check", "translate", "validate", "write", "verify"), "阶段名不符"
+    # T02：空转轴必须**紧跟** `written`（报告按「written / accepted_noop」两栏并列读）
+    assert COUNT_KEYS[COUNT_KEYS.index("written") + 1] == "accepted_noop", (
+        f"accepted_noop 必须紧随 written，实际 {COUNT_KEYS}"
+    )
 
 
 @_case
