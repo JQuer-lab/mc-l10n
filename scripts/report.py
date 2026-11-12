@@ -766,6 +766,58 @@ def _failure_body(payload: Mapping[str, object], failures: Mapping[str, int]) ->
     return body
 
 
+#: T05/R46：除失败态外，还视作「运行时会被英文覆盖」风险的两态。
+#: `todo` = 命令侧还没翻；`idle_pending` = 空转待人工 —— 两者都不是失败态
+#: （`FAILED_STATUSES` 不收），但对「命令会整面盖英文」这件事同样致命。
+RUNTIME_OVERRIDE_EXTRA_STATUSES: frozenset = frozenset({"todo", "idle_pending"})
+
+
+def _runtime_override_rows(payload: Mapping[str, object]) -> List[dict]:
+    """T05/R46：「运行时会被英文覆盖」的命中行（**只报不改**，R16）。
+
+    取 `scan.runtime_override_map()`（命令侧文本 → 静态牌 的唯一实现，I8），
+    对命令侧再筛状态：`status ∈ FAILED_STATUSES ∪ {todo, idle_pending}`，
+    且该文本确实也出现在静态 `front_text.messages` 里 —— 两个条件缺一不可。
+    每行一个**去重后的文本值**（施工单验收口径「N 个去重值」）。
+    """
+    mapping = scan.runtime_override_map(payload)
+    risky = set(FAILED_STATUSES) | RUNTIME_OVERRIDE_EXTRA_STATUSES
+    rows: List[dict] = []
+    for text in sorted(mapping):
+        info = mapping[text]
+        commands = [
+            item for item in info["commands"] if str(item.get("status") or "") in risky
+        ]
+        if not commands or not info["static"]:
+            continue
+        rows.append({"text": text, "commands": commands, "static": info["static"]})
+    return rows
+
+
+def _runtime_override_body(rows: Sequence[Mapping[str, object]]) -> List[str]:
+    """T05/R46 段正文。每行：文本 ← 命令条目（状态、来源） ↔ 静态牌位置。"""
+    if not rows:
+        return ["无"]
+    body: List[str] = [
+        "判据：命令侧条目（`cmd_snbt` / `line_key`，命令文本含 front_text+messages /"
+        " written_book_content+pages / click_event）状态属失败态 ∪ {todo, idle_pending}，"
+        "且其文本也出现在静态 `front_text.messages` 里 —— 玩家触发该命令时，"
+        "牌子 / 书会被英文整面盖回去（R46）。**只报不改**（R16）："
+        "修复须改命令侧源行后重扫，本工具不动这些命令。",
+        "",
+    ]
+    for row in rows:
+        commands = "；".join(
+            f"`{item['uid']}`（{item['status']}，{item['source_file']}）"
+            for item in row["commands"]
+        )
+        static = "；".join(
+            f"`{item['source_file']}` {item['field_path']}" for item in row["static"]
+        )
+        body.append(f"- 「{_clip(str(row['text']))}」 ← {commands} ↔ 静态牌 {static}")
+    return body
+
+
 def _export_unsupported(out_dir: pathlib.Path, payload: Mapping[str, object]) -> int:
     """6.6 / 3.6「必须可导出 `unsupported` 清单」：写 `unsupported.tsv`（补表输入）。
 
@@ -1526,6 +1578,10 @@ def run(
     ]
     scan_failures = [item for item in (manifest.get("scan_failures") or []) if isinstance(item, dict)]
     file_failed = _file_failed_rows(out_dir, manifest)
+    # T05/R46：命令侧文本命中静态牌 ⇒「运行时会被英文覆盖」（只报不改，R16；
+    # 不计入全量达标判定 —— 达标判据只按既有六类失败 + R35 门，本段是纯告警）
+    runtime_override_rows = _runtime_override_rows(payload)
+    counts["runtime_override"] = len(runtime_override_rows)
 
     lines: List[str] = [
         "# mc-l10n 验收报告",
@@ -1593,6 +1649,8 @@ def run(
     table.append(f"| scope:vanilla | {len(vanilla_rows)} |")
     table.append(f"| scan_failed | {len(scan_failures)} |")
     table.append(f"| file_failed | {file_failed['count']} |")
+    # T05/R46：去重后的命中文本个数（明细见「运行时会被英文覆盖」段）
+    table.append(f"| runtime_override | {counts['runtime_override']} |")
 
     # `report.md` 只合并自己这几段：`check` / `validate` 写的段原样保留（4.6）
     report_path = out_dir / "report.md"
@@ -1695,6 +1753,14 @@ def run(
         "失败态清单",
         _failure_body(payload, failures),
         heading=f"## 失败态清单（{sum(failures.values())}）",
+    )
+
+    # T05/R46：命令侧文本会在运行时被英文整面覆盖的告警段（只报不改，R16）
+    merge_section(
+        report_path,
+        "运行时会被英文覆盖",
+        _runtime_override_body(runtime_override_rows),
+        heading=f"## 运行时会被英文覆盖（{len(runtime_override_rows)} 个去重值）",
     )
 
     unchanged: List[str] = []
@@ -2594,6 +2660,83 @@ def case_p2_summary_section_goes_first() -> None:
         ]
         assert heads[0] == "## 已翻（1）", f"first=True 必须搬段: {heads}"
         assert heads.count("## 已翻（1）") == 1, f"搬完不得留副本: {heads}"
+
+
+@_case
+def case_t05_runtime_override_section() -> None:
+    """T05/R46：「运行时会被英文覆盖」段命中逻辑（合成夹具，只报不改 R16）。
+
+    在 `_prepare` 的产物里注入一条命令侧条目（`cmd_snbt`，`original` 与静态牌
+    `Welcome to` 同文，`original_component` 含 `front_text`+`messages`+`click_event`，
+    `status=todo`）⇒ report.md 出现该段并命中该文本。三个反例一起钉：
+    状态 `written` 不列、文本不在静态牌不列、`cmd_component` 不收。
+    """
+    import tempfile as tempfile_mod
+
+    with tempfile_mod.TemporaryDirectory() as tmpdir:
+        world, work, out_dir, payload = _prepare(tmpdir)
+        static = next(
+            entry
+            for entry in payload["entries"]
+            if entries.is_face_entry(entry)
+            and "front_text" in str(entry.get("field_path") or "")
+            and str(entry.get("original") or "") == "Welcome to"
+        )
+        command_line = (
+            "setblock 550 192 -888 minecraft:crimson_wall_sign[facing=south]{front_text:"
+            '{color:"pink",messages:["",{text:"Welcome to",click_event:'
+            '{action:"run_command",command:"/function demo:reset"}}]}}'
+        )
+
+        def inject(uid: str, original: str, component: str, status: str, loc: dict) -> None:
+            entry = entries.new_entry(
+                uid=uid,
+                group_id=f"t05-{uid}",
+                slot=0,
+                source_file="data/demo/function/reset.mcfunction",
+                field_path="line[7]",
+                loc=loc,
+                original=original,
+                parts=[original],
+                hints={"segments": 1, "width": "sign", "terms": [], "context": ""},
+                status=status,
+                original_component=component,
+            )
+            payload["entries"].append(entry)
+            payload["stable_keys"][uid] = "t05||synthetic||0"
+
+        inject("t05aaaaaaaaaaaa1", "Welcome to", command_line, "todo",
+               {"type": "cmd_snbt", "carrier": "command"})
+        # 反例 ①：同文但已写回（written）⇒ 不列
+        inject("t05aaaaaaaaaaaa2", "Welcome to", command_line, "written",
+               {"type": "cmd_snbt", "carrier": "command"})
+        # 反例 ②：文本不在任何静态 front_text 面 ⇒ 不列
+        inject("t05aaaaaaaaaaaa3", "orphan text", command_line, "todo",
+               {"type": "cmd_snbt", "carrier": "command"})
+        # 反例 ③：cmd_component 不是整行执行的命令 ⇒ 不列
+        inject("t05aaaaaaaaaaaa4", "Welcome to", command_line, "todo",
+               {"type": "cmd_component", "carrier": "command"})
+        entries.save(out_dir / "entries.json", payload)
+
+        result = run(str(world), work=work)
+        assert result["counts"]["runtime_override"] == 1, (
+            f"去重后应恰好命中 1 个文本值: {result['counts']}"
+        )
+        report_path = out_dir / "report.md"
+        text = report_path.read_text(encoding="utf-8")
+        assert "## 运行时会被英文覆盖（1 个去重值）" in text, (
+            "段标题必须出现且计数为 1"
+        )
+        section = text.split("## 运行时会被英文覆盖", 1)[1].split("\n## ", 1)[0]
+        assert "Welcome to" in section, f"命中文本必须列出: {section}"
+        assert "t05aaaaaaaaaaaa1" in section, "命中的命令条目 uid 必须列出"
+        assert "todo" in section, "命令条目状态必须列出"
+        # 反例逐条确认不在段里
+        for marker in ("t05aaaaaaaaaaaa2", "t05aaaaaaaaaaaa3", "t05aaaaaaaaaaaa4",
+                       "orphan text"):
+            assert marker not in section, f"反例 {marker} 不得出现在段里"
+        # 摘要表带上机器可读计数
+        assert "| runtime_override | 1 |" in text, "摘要表必须有 runtime_override 行"
 
 
 def selftest() -> None:

@@ -13,5 +13,5 @@
   "timeout_oversize": 600,
   "retries": 2,
   "response_format": {"type": "json_object"},
-  "prompt_version": "v2"
+  "prompt_version": "v3"
 }

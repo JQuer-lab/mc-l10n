@@ -107,9 +107,14 @@ SAVE_INTERVAL = 30.0
 
 #: 提示词版本；只用于组成缓存键（`entries.cache_key` 会把它算进去）。
 #: **不与 `config.prompt_version` 强校验**（D-5）：改配置后旧缓存自然不命中即自动失效。
-#: `v2` = 占位符顺序硬规则 + `face` 非空槽之间不得互换译文（D26，真机 v1 暴露的两处缺陷；
-#: 规格 7.1「prompt_version 升到 v2 的原因」）。升版后 v1 的组缓存在缓存键上自动全 miss。
-PROMPT_VERSION = "v2"
+#: `v2` = 占位符顺序硬规则 + `face` 非空槽之间不得互换译文（D26，真机 v1 暴露的两处缺陷）。
+#: `v3` = T03c/T04（施工单 §G2）：规则 5/6 按 B1 定案改写（称谓意译、纯专名音译，
+#: 方括号 UI 必须译；**明确不采纳 B2「专名一律保留」**——那会把「人名不译」永久合法化），
+#: 新增规则 13（`[XXX]` 说话人前缀先解析再译）/ 14（组内一词一译），规则 12 改为
+#: 同面联合理解并新增规则 15（`face_text` 只用于理解、不得塞槽）。
+#: 提示词正文**不进** `cache_key` 哈希，漏 bump 会静默复用旧译文；升版后 v2 的组缓存
+#: 在缓存键上自动全 miss（真图 3,318 组失效；本轮不跑 translate ⇒ 零成本，无需迁移）。
+PROMPT_VERSION = "v3"
 
 SYSTEM_PROMPT = """你是 Minecraft 地图本地化译者。把英文原文逐条译成简体中文，只输出一个 JSON 对象。
 
@@ -121,14 +126,17 @@ SYSTEM_PROMPT = """你是 Minecraft 地图本地化译者。把英文原文逐�
 2. 每个 item 的 parts 必须是只含 1 个字符串的数组。逐行翻译：不合并、不拆分、不返回多段。
 3. 只译 parts[0] 的文字。形如 __MC_KEEP_0__ 的占位符是受保护片段，必须原样保留在译文里，出现次数与相对顺序不得改变；不得翻译、不得增删空格、不得改大小写、不得移动。即使中文语序与占位符的自然位置冲突，也只能改写句式去适配占位符顺序，绝不能移动占位符；不得为了让句子通顺而调换 __MC_KEEP_0__ 与 __MC_KEEP_1__ 的先后。
 4. 不输出任何解释、注释、标题、代码围栏或前后缀，只输出那一个 JSON 对象。
-5. 用简体中文；保留原文语气与标点风格。数字、百分比、玩家名、命令、URL、颜色码（§ 开头）、键名保持原样。
-6. 专名按术语表译；术语表未列的专名保留英文原文。
+5. 用简体中文；保留原文语气与标点风格。只有命令动词/子命令/选择器/坐标/内部 ID/NBT 键与组件字段名/URL/颜色码（§ 开头）/__MC_KEEP_n__ 占位符保留原样；玩家名、称谓、方括号 UI 文案必须译，不得原样返回（R42）。
+6. 专名按术语表译；术语表未列的：称谓按意义意译（Scientist→科学家、Police Chief→警长、Shopkeeper→店主、Factory Employee→工厂员工），人名等纯专名按读音音译（Magnus→马格努斯、Jeb→杰布、Bob→鲍勃）；虚构地名/术语（如 Iskerside、Fasading）与缩写、品牌名保留英文原文（R43，B1 定案；不采纳 B2「专名一律保留」——那会把「人名不译」永久合法化）。
 7. 译文要适配载体显示宽度：hints 里 limit 是像素上限、lines 是可用行数。中文每字约 9px、ASCII 每字约 6px。宽度不够时用更短的表达，不要靠换行凑（lines 为 1 时换行会被拒收）。
 8. hints.width 为 "none" 的条目没有显示宽度限制，不要自行截断、不要加换行。
 9. 告示牌面（group 带 slots）：slots 是这一面可写的槽数，原文为空的槽也算可写槽。一句长译文可以分布到多个槽，但 items 条数不得变化、每条仍只给一段；填写必须从原文第一个有字的槽开始，不得整体上移或下移。
 10. 原文为空串的槽：可以返回承接上文的译文，也可以返回空串表示不写。
 11. 成书：整本一次性交付，每页一个 item，条数不变；跨页断句由你决定。每页译文按 hints.limit 折行后不得超过 hints.lines 行；原文页没写满时不要刻意铺满。
-12. 每个原本有字的槽是独立的一行：只译它自己的那段文字，并放回同一个槽；不得把一个非空槽的译文整体搬到另一个非空槽。只有当本槽译文放不下、且本面存在原文为空的槽时，才允许把多余的字顺延到紧邻其后的空槽；不是承接关系的空槽返回空串。"""
+12. 同一 slots 组的多个槽属于同一块牌子/同一面，必须作为版面整体理解后逐槽落字；复合词、房间名、门牌、道具名跨槽时按整体语义拆行（SHOOTING+RANGE(S) 应是「射击」「场」，不是「射击」「范围」）；uid 不得互换。每个原本有字的槽仍是独立的一行：只译它自己的那段文字，并放回同一个槽；不得把一个非空槽的译文整体搬到另一个非空槽。只有当本槽译文放不下、且本面存在原文为空的槽时，才允许把多余的字顺延到紧邻其后的空槽；不是承接关系的空槽返回空串。
+13. [XXX] 说话人前缀：先解析方括号里的人名，人名按规则 5、6 处理后再译；方括号本身与其在行首的位置原样保留，整串（含前缀）不得原样返回。
+14. 同一个 group 内同一英文词只能有一种译法；跨 group 的一致性以术语表为准。
+15. face_text 是该面各槽的完整原文（按槽序排列，空槽为空串），只用于理解整面语义：不得把多槽内容合并塞进一个槽；原文为空的槽不翻（R49），原文一个字都不能丢（R11）。"""
 
 
 class TranslateError(Exception):
@@ -377,6 +385,14 @@ def build_body(
         payload: dict = {"group_id": str(group["group_id"]), "items": items}
         if _is_face_group(group):
             payload["slots"] = len(items)
+            # T04（issue 15 / R49 同面联合理解）：把整面原文按槽序发给模型，让它先
+            # 理解「SHOOTING+RANGE(S) = 射击场」这类跨槽复合词再逐槽落字。
+            # **只进请求体**：不进 `entries.hints` schema、不进 `cache_key` 字段集、
+            # 不触发重扫；与 T03b 的 `hints.terms` 同一纪律 —— 空面（非 face 组）不发，
+            # 既有请求体对非 face 组逐字节不变。
+            payload["face_text"] = [
+                str(entry.get("original") or "") for entry in group["entries"]
+            ]
         groups.append(payload)
 
     body: dict = {
@@ -3275,6 +3291,94 @@ def case_t03b_hints_terms_reach_body() -> None:
     assert entries.group_cache_key(without_terms, *key_args) == entries.group_cache_key(
         rows, *key_args
     ), "cache_key 不得把 hints.terms 算进去（否则一改术语就 100% 缓存失效）"
+
+
+@_case
+def case_prompt_v3_rules() -> None:
+    """T03c（施工单 §G2）：`PROMPT_VERSION` 升 v3，规则 5/6 按 B1 改写、新增 13/14。
+
+    验收三关键句：「音译」（规则 6 纯专名按读音翻译）、「方括号」（规则 13 说话人
+    前缀 / 规则 5 方括号 UI 必须译）、「必须译」（规则 5，R42）。
+    提示词正文不进 `cache_key` 哈希，版本号漏 bump 会静默复用旧译文 —— 所以版本
+    断言与关键句断言必须在同一处守住。保留 `v` 前缀与 v2 时代的串格式一致
+    （`entries.group_cache_key` 按字符串拼键，`"v3"` / `3` 都会使旧缓存全 miss，
+    这里沿用既有格式，属等价选择）。
+    """
+    assert PROMPT_VERSION == "v3", f"prompt_version 必须是 v3，实际 {PROMPT_VERSION!r}"
+
+    prompt = SYSTEM_PROMPT
+    # 三处关键句（施工单 T03c 验收原文）
+    assert "音译" in prompt, "规则 6 必须写明纯专名按读音音译"
+    assert "方括号" in prompt, "规则 5/13 必须覆盖方括号 UI / 说话人前缀"
+    assert "必须译" in prompt, "规则 5 必须写明玩家名/称谓/方括号 UI 必须译（R42）"
+    # B1 定案的代表性例子在 prompt 里（称谓意译 + 纯专名音译 + 保留英文各一）
+    assert "Scientist→科学家" in prompt, "称谓意译的例子必须在场"
+    assert "Magnus→马格努斯" in prompt, "纯专名音译的例子必须在场"
+    assert "Iskerside" in prompt, "缩写/虚构专名保留英文的例子必须在场"
+    # 新增规则 13 / 14 接在 12 之后；15（T04）必须是最后一条
+    assert "13. [XXX] 说话人前缀" in prompt, "规则 13（说话人前缀先解析再译）必须在场"
+    assert "14. 同一个 group 内同一英文词只能有一种译法" in prompt, "规则 14（组内一词一译）必须在场"
+    assert prompt.index("12. 同一 slots 组") < prompt.index("13. [XXX]") < prompt.index(
+        "14. 同一个 group"
+    ), "规则 12/13/14 必须按序排列"
+    tail = prompt.split("15. face_text", 1)[1]
+    assert "丢（R11）" in tail and tail.rstrip().endswith("（R11）。"), (
+        f"规则 15 必须是 SYSTEM_PROMPT 的最后一条: {tail[-40:]!r}"
+    )
+
+
+@_case
+def case_t04_face_text_in_request_body() -> None:
+    """T04（issue 15 / R49）：face 组请求体带 `face_text`；非 face 组不发、单槽面不变形。
+
+    形状取真图 `group 779765c0815c1a5e`（4 槽 `["","SHOOTING","RANGE(S)",""]`）：
+    `face_text` 与 `items` 一一对应、`slots` 仍 4、条数不增不减。规则 12/15 负责
+    引导模型把两槽组合成「射击场」，本用例钉的是**请求体形状**（组合语义验证不跑
+    真 translate，见施工单铁律 ①）。`face_text` 只进请求体：不进 entries / hints
+    schema（hints 断言不变）、不进 `cache_key`（本函数根本不读 entries 字段）。
+    """
+    face_texts = ["", "SHOOTING", "RANGE(S)", ""]
+
+    def face_row(index: int) -> dict:
+        row = _row(f"f{index}", "face-g", index, face_texts[index], width="sign")
+        row["loc"] = {"type": "nbt_path", "carrier": "sign"}
+        row["field_path"] = f"block_entities[0].front_text.messages[{index}]"
+        return row
+
+    face_group = {"group_id": "face-g", "entries": [face_row(i) for i in range(4)]}
+    body = build_body(
+        {"groups": [face_group], "oversize": False}, _cfg(), []
+    )
+    user = json.loads(body["messages"][1]["content"])
+    group = user["groups"][0]
+    assert group["slots"] == 4, f"该面 slots 仍为 4: {group.get('slots')}"
+    assert len(group["items"]) == 4, f"该面 items 仍为 4 条: {len(group['items'])}"
+    assert group["face_text"] == face_texts, (
+        f"face_text 必须按槽序原样进请求体: {group.get('face_text')!r}"
+    )
+    assert "SHOOTING" in body["messages"][1]["content"], "整面原文必须真的发出去"
+    # hints 形状不被波及（`{"width","context",...}` 既有键集不变）
+    assert set(group["items"][1]["hints"]) >= {"width", "context"}, "hints 键集不得被 face_text 波及"
+
+    # 反例 ①：非 face 组（空面）不发 face_text —— 既有请求体逐字节不变
+    line_group = {
+        "group_id": "line-g",
+        "entries": [_row(f"l{i}", "line-g", i, f"text{i}") for i in range(2)],
+    }
+    body = build_body({"groups": [line_group], "oversize": False}, _cfg(), [])
+    user = json.loads(body["messages"][1]["content"])
+    assert "face_text" not in user["groups"][0], "非 face 组不得带 face_text"
+    assert "slots" not in user["groups"][0], "非 face 组也不得带 slots（既有行为）"
+
+    # 反例 ②：单槽 face 组行为不变 —— slots=1、face_text 长度 1
+    single = {"group_id": "single-g", "entries": [face_row(0)]}
+    single["entries"][0]["field_path"] = "block_entities[0].front_text.messages[0]"
+    body = build_body({"groups": [single], "oversize": False}, _cfg(), [])
+    user = json.loads(body["messages"][1]["content"])
+    group = user["groups"][0]
+    assert group["slots"] == 1 and group["face_text"] == [""], (
+        f"单槽 face 组必须 slots=1 / face_text 单元素: {group}"
+    )
 
 
 @_case

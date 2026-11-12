@@ -595,7 +595,7 @@ def case_default_config_shape() -> None:
         "timeout_oversize": 600,
         "retries": 2,
         "response_format": {"type": "json_object"},
-        "prompt_version": "v2",
+        "prompt_version": "v3",
     }, f"config.default.json 与 7.1 不一致: {data}"
     for key in LOCAL_KEYS:
         assert key not in data, f"{key} 不得出现在默认配置文件中（7.1 / D25）"

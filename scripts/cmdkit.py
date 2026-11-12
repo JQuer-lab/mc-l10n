@@ -84,6 +84,25 @@ WIDTH_BY_KEY: Dict[str, str] = {
     "actionbar": "none",
 }
 
+#: T05/R19：命令写牌 / 写书族。施工单原文是「`setblock/fill` 里 …」，其中 `fill`
+#: 已归 structural（`registry.COMMAND_FAMILIES`，0 字面量），实际到不了宽度判定；
+#: 列在这里只为与施工单措辞对齐，不是第二套行为。
+#: 真图形态：`setblock … crimson_wall_sign{front_text:{…,messages:["",{text:"METALLIC",
+#: bold:1b,…}]}}` —— `text` 字面量的**直接容器**是无键内层 compound（`container=None`），
+#: 自身键 `text` 又不在 `WIDTH_BY_KEY`，于是落到族默认档 `none` ⇒ V3 完全不查宽度，
+#: 运行时被英文整面覆盖无人知晓。按 A.5 给 `sign`（88px / 4 行 / hard）与 `book`
+#: 档（`layout.LIMITS` 既有数值，接 `checks_wrapped_lines()` 的折行判据；
+#: book 档是 112px/14 行 —— D35 有意定案不改 114，见 layout.py 自测）。
+CMD_SIGN_BOOK_FAMILIES: frozenset = frozenset({"setblock", "fill"})
+
+#: T05/R19：容器键 → 宽度档（只对 `CMD_SIGN_BOOK_FAMILIES` 生效）。
+#: `messages` 数组（告示牌 front_text/back_text 的消息，含 `{text:…}` 复合元素）按
+#: 整面档 `sign`；`pages` 数组（成书页，含 `{raw:…}` 复合元素）按 `book`。
+#: 直接引号元素（`messages:['Hello']` / `pages:['"…"']`）键本身在 `WIDTH_BY_KEY`
+#: （`sign_line` / `book`），优先走原有路径，行为不变 —— 施工单「none → sign」
+#: 只针对原先落到 `none` 的复合元素。
+CONTAINER_WIDTH_TIERS: Dict[str, str] = {"messages": "sign", "pages": "book"}
+
 #: 键名可带命名空间前缀（`minecraft:item_name`），归宽度时剥掉（A.2 预筛词同形）。
 _NAMESPACE = re.compile(r"^minecraft:")
 
@@ -117,6 +136,11 @@ class Literal:
     container: str | None = None
     collected: bool = True
     width_override: str | None = None
+    #: T05/R19：最近一个**带键**的祖先容器键。`messages:[{text:"X"}]` 里 `text` 的
+    #: 直接容器是无键内层 compound（`container=None`），`outer` 回溯到 `messages`；
+    #: `_width_of()` 靠它判「这条字面量运行时会写进牌面 / 书页」。只读不回写，
+    #: 不参与 `as_public()` 输出与骨架 / 重建（8.4 的行为零变化）。
+    outer: str | None = None
     #: 引号是否闭合（8.4 Q：`False` ⇒ 该字面量一路吞到行尾仍未收引号）。
     closed: bool = True
 
@@ -344,6 +368,16 @@ def _make_token(
         raw_key = stack[-1].get("key")
         container_key = raw_key if isinstance(raw_key, str) else None
 
+    # T05/R19：向栈底回溯最近一个带键的祖先帧。内层 `{text:…}` compound 无键，
+    # 但它外层的 `messages:[…]` / `pages:[…]` 帧有 —— 这就是「这条字面量属于哪个
+    # 数组」的唯一可靠判据（只读，不改 `container` 的既有语义）。
+    outer_key: str | None = None
+    for frame in reversed(stack):
+        frame_key = frame.get("key")
+        if isinstance(frame_key, str) and frame_key:
+            outer_key = frame_key
+            break
+
     effective_key = key
     if effective_key is None and container_key in registry.ARRAY_TEXT_KEYS:
         effective_key = container_key
@@ -383,6 +417,7 @@ def _make_token(
         cend=cend,
         wrap=wrap,
         container=container_key,
+        outer=outer_key,
         collected=collected,
         closed=closed,
     )
@@ -592,7 +627,14 @@ def _default_width(family: str, mode: str | None) -> str:
 
 
 def _width_of(literal: Literal, family: str, mode: str | None) -> str:
-    """位置参数显式给档优先；否则键优先（`messages` → `sign_line`）；再否则族默认档。"""
+    """位置参数显式给档优先；否则键优先（`messages` → `sign_line`）；再否则族默认档。
+
+    T05/R19 增补一层：`setblock`（`fill` 归 structural，见 `CMD_SIGN_BOOK_FAMILIES`）
+    里 `messages:[{text:"…"}]` / `pages:[{raw:"…"}]` 的**复合元素**——自身键
+    （`text` / `raw`）不在 `WIDTH_BY_KEY`，原先落到族默认 `none` ⇒ V3 完全不查宽度。
+    这类字面量的归属用 `container` / `outer`（最近带键祖先）判：落在 `messages`
+    ⇒ `sign`，落在 `pages` ⇒ `book`（施工单 T05：`none → sign` / `book`）。
+    """
     if literal.width_override:
         return literal.width_override
     key = literal.key or ""
@@ -601,6 +643,15 @@ def _width_of(literal: Literal, family: str, mode: str | None) -> str:
         return WIDTH_BY_KEY[key]
     if bare in WIDTH_BY_KEY:
         return WIDTH_BY_KEY[bare]
+    if family in CMD_SIGN_BOOK_FAMILIES:
+        for candidate in (literal.container, literal.outer):
+            if not candidate:
+                continue
+            tier = CONTAINER_WIDTH_TIERS.get(candidate) or CONTAINER_WIDTH_TIERS.get(
+                _NAMESPACE.sub("", candidate)
+            )
+            if tier:
+                return tier
     return _default_width(family, mode)
 
 
@@ -2249,6 +2300,70 @@ def case_p1d_coupled_names_reach_nbt_command() -> None:
     assert selector_coupled_names("/" + line) == ["Guard Benzilla"], (
         "带前导斜杠的命令串同样要收"
     )
+
+
+@_case
+def case_t05_command_sign_book_width_tiers() -> None:
+    """T05/R19：`setblock` 里 `messages` / `pages` 复合元素的宽度档位 `none → sign` / `book`。
+
+    真图锚点（Timeless `setblock 550 192 -888 …`）：`messages:["",{text:"METALLIC",
+    bold:1b,…}]` —— `""` 直接引号元素键继承 `messages` ⇒ `sign_line`（原行为不变）；
+    `text:"METALLIC"` 复合元素自身键 `text` 不在 `WIDTH_BY_KEY`、直接容器是无键内层
+    compound ⇒ 原先落族默认 `none`，现按 `outer` 归到 `messages` ⇒ `sign`。
+    成书页 `pages:[{raw:"…"}]` 同理 ⇒ `book`。对照组钉住范围边界：
+    `tellraw` / `say` / `data` 族的同类字面量**不变**（施工单只授权 setblock/fill；
+    `fill` 归 structural 0 字面量，一并钉住）。
+    """
+    # ① 真图原型：空槽仍 sign_line、复合元素 text → sign
+    sign_line = (
+        "setblock 550 192 -888 minecraft:crimson_wall_sign[facing=south]"
+        '{front_text:{color:"pink",has_glowing_text:1b,messages:["",{text:"METALLIC"}]}}'
+    )
+    scan = scan_line(sign_line)
+    widths = {item["text"]: item["width"] for item in scan["literals"]}
+    assert widths[""] == "sign_line", f"直接引号元素须保持 sign_line: {widths}"
+    assert widths["METALLIC"] == "sign", (
+        f"复合元素 text 必须从 none 升到 sign（真图锚点）: {widths}"
+    )
+
+    # ② 成书页：pages 复合元素 raw → book
+    book_line = (
+        "setblock ~ ~ ~ minecraft:chest"
+        '{components:{"minecraft:written_book_content":{pages:[{raw:"PAGE TEXT"}]}}}'
+    )
+    scan = scan_line(book_line)
+    widths = {item["text"]: item["width"] for item in scan["literals"]}
+    assert widths["PAGE TEXT"] == "book", f"pages 复合元素必须归 book 档: {widths}"
+
+    # ③ 对照组：范围外的族一律维持原档（none）—— 施工单只授权 setblock/fill
+    control = {
+        # tellraw 的 text 组件：显示宽度没有告示牌箱体约束（原 none）
+        'tellraw @a {text:"METALLIC"}': "none",
+        # say 裸文本：A.5 明令不查宽度
+        "say METALLIC": "none",
+        # data 族的同类复合元素：不在本批授权范围，保持 none（差异已上报施工单）
+        'data merge block 0 0 0 {front_text:{messages:[{text:"METALLIC"}]}}': "none",
+    }
+    for line, want in control.items():
+        scan = scan_line(line)
+        for item in scan["literals"]:
+            assert item["width"] == want, (
+                f"对照组档位不得变化: {line!r} -> {item['text']!r}={item['width']}"
+            )
+
+    # ④ fill 归 structural：整行 0 字面量（宽度判定根本到不了，钉住这个前提）
+    fill_line = (
+        "fill 0 0 0 1 1 1 minecraft:oak_sign"
+        "{front_text:{messages:[{text:\"METALLIC\"}]}}"
+    )
+    scan = scan_line(fill_line)
+    assert scan["recognized"] and scan["literals"] == [], (
+        f"fill 仍是 structural 0 字面量: {scan}"
+    )
+
+    # ⑤ 往返恒等式不因新字段受影响（8.4 #4）
+    rebuilt = rebuild_line(sign_line, [item["text"] for item in scan_line(sign_line)["literals"]])
+    assert rebuilt == sign_line, "加 outer 字段不得影响整行重建"
 
 
 def selftest() -> None:

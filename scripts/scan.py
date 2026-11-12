@@ -467,6 +467,89 @@ def todo_split(items: Sequence[Mapping[str, object]]) -> Tuple[int, int]:
     return total - empty, empty
 
 
+#: T05/R46：命令侧载体类型 —— 只有这两类条目的 `original_component` 是一条运行时
+#: 会执行的命令（`cmd_component` 是组件字段定位、不整行执行，不收）。
+RUNTIME_OVERRIDE_LOC_TYPES: frozenset = frozenset({"cmd_snbt", "line_key"})
+
+#: T05/R46：「运行时会重写告示牌 / 成书」的键对判据。施工单把前两类写作
+#: `front_text.messages` / `written_book_content.pages`，但真实命令里两个键之间
+#: 隔着别的 NBT 键（`{front_text:{color:…,messages:[…]}}`、
+#: `{"minecraft:written_book_content":{pages:[…]}}`），逐字子串永远匹配不上 ——
+#: 故按「一对键都出现在命令文本里」判定；`click_event` 单键即可（真图命中的
+#: 形态就是 `click_event:{action:"run_command",…}`）。
+RUNTIME_OVERRIDE_KEY_PAIRS: Sequence[Sequence[str]] = (
+    ("front_text", "messages"),
+    ("written_book_content", "pages"),
+    ("click_event",),
+)
+
+
+def _is_runtime_override_command(entry: Mapping[str, object]) -> bool:
+    """T05/R46：该条目是不是「运行时会用英文重写牌面/成书」的命令侧条目。"""
+    loc = entry.get("loc")
+    if not (isinstance(loc, Mapping) and str(loc.get("type") or "") in RUNTIME_OVERRIDE_LOC_TYPES):
+        return False
+    # `original_component` 是整条命令；缺失时回落 `original`（合成夹具/旧产物容错）
+    command_text = str(entry.get("original_component") or "") or str(entry.get("original") or "")
+    return any(
+        all(key in command_text for key in pair) for pair in RUNTIME_OVERRIDE_KEY_PAIRS
+    )
+
+
+def runtime_override_map(payload: Mapping[str, object]) -> Dict[str, dict]:
+    """T05/R46：建「命令侧文本 → 静态牌」的内存映射（**只读纯函数**，不落盘）。
+
+    命令侧条目（`loc.type ∈ {cmd_snbt, line_key}`）的 `original_component` 在玩家
+    触发时会用**英文**整面重写静态告示牌 / 成书（R46）—— 静态牌翻得再好也会被盖
+    回去。本映射把「命令侧字面量文本」对到「静态 `front_text` 面里同文的位置」，
+    供 `report` 单列「运行时会被英文覆盖」段（**只报不改**，R16）。
+
+    * 静态侧：`entries.is_face_entry()` 且 `field_path` 落在 `front_text` 的面
+      （施工单 R46 只认正面；`back_text` 不混进本段）。
+    * 命令侧：`_is_runtime_override_command()`（判据见常量注释）。
+    * 交叉匹配口径（**定死：逐字节精确相等**）：命令侧 `original`（抽出的文本片段，
+      如 `TIME`）与静态牌面行 `original` 逐字节比对，仅以 `strip()` 排除空串。
+      **不做**去空白 / 大小写归一 —— 真图实测归一（去空白 + 小写）与精确匹配命中
+      完全一致（都是 14 值、零差异），取更严格的精确口径，避免把大小写不同的
+      「另一个词」误挂到同一块牌上。若未来出现大小写漂移的真图，再议归一。
+    * 返回 `{文本: {"static": [...], "commands": [...]}}`，只含非空文本。
+    * **状态过滤不在这里做**：失败态集合的定义在 `report`（4.4），scan 不抄第二份
+      （I8）—— report 侧拿 `FAILED_STATUSES ∪ {todo, idle_pending}` 再筛。
+    """
+    static: Dict[str, List[dict]] = {}
+    for entry in payload.get("entries") or []:  # type: ignore[union-attr]
+        if not entries.is_face_entry(entry):  # type: ignore[arg-type]
+            continue
+        if "front_text" not in str(entry.get("field_path") or ""):
+            continue
+        text = str(entry.get("original") or "")
+        if not text.strip():
+            continue
+        static.setdefault(text, []).append(
+            {
+                "source_file": str(entry.get("source_file") or ""),
+                "field_path": str(entry.get("field_path") or ""),
+            }
+        )
+
+    mapping: Dict[str, dict] = {}
+    for entry in payload.get("entries") or []:  # type: ignore[union-attr]
+        if not _is_runtime_override_command(entry):  # type: ignore[arg-type]
+            continue
+        text = str(entry.get("original") or "")
+        if not text.strip():
+            continue
+        slot = mapping.setdefault(text, {"static": static.get(text, []), "commands": []})
+        slot["commands"].append(
+            {
+                "uid": str(entry.get("uid") or ""),
+                "status": str(entry.get("status") or ""),
+                "source_file": str(entry.get("source_file") or ""),
+            }
+        )
+    return mapping
+
+
 def _counts_of(payload: Mapping[str, object]) -> Dict[str, int]:
     """按状态统计（4.6 `counts` 与 CLI 摘要共用）。
 
@@ -1162,6 +1245,81 @@ def case_p1_todo_split_two_buckets() -> None:
     assert (tally["todo"], tally["todo_with_text"], tally["todo_empty"]) == (4, 1, 3), (
         f"_counts_of 的两个派生口径错误: {tally}"
     )
+
+
+@_case
+def case_t05_runtime_override_map() -> None:
+    """T05/R46：「命令侧文本 → 静态牌」映射的判据与反例（纯函数层）。
+
+    正例取真图 `setblock 550 192 -888 …` 的形态（`front_text:{…,messages:[
+    {text:"METALLIC",…,click_event:{…}}]}`）—— 施工单写作的 `front_text.messages`
+    逐字子串在真实命令里不存在（两键之间隔着 `color` 等 NBT 键），故按键对判定。
+    反例钉三个边界：键不全不收、`cmd_component` 不收、静态侧只认 `front_text`。
+    """
+    static_face = {
+        "uid": "s0",
+        "group_id": "g-face",
+        "slot": 1,
+        "source_file": "region/r.0.0.mca",
+        "field_path": "block_entities[0].front_text.messages[1]",
+        "loc": {"type": "nbt_path", "carrier": "sign"},
+        "original": "METALLIC",
+        "status": "written",
+    }
+    back_face = dict(static_face, uid="s1", field_path="block_entities[0].back_text.messages[1]")
+    command_hit = {
+        "uid": "c0",
+        "group_id": "g-cmd",
+        "slot": 1,
+        "source_file": "data/x/function/a.mcfunction",
+        "field_path": "line[3]",
+        "loc": {"type": "cmd_snbt", "carrier": "command"},
+        "original": "METALLIC",
+        "original_component": (
+            'setblock 550 192 -888 minecraft:crimson_wall_sign{front_text:'
+            '{color:"pink",messages:["",{text:"METALLIC",click_event:{action:"run_command"}}]}}'
+        ),
+        "status": "todo",
+    }
+    command_wrong_status = dict(command_hit, uid="c1", status="written")
+    command_no_key = dict(
+        command_hit,
+        uid="c2",
+        original="orphan",
+        original_component='setblock 0 0 0 minecraft:stone',
+    )
+    component_only = dict(
+        command_hit,
+        uid="c3",
+        loc={"type": "cmd_component", "carrier": "command"},
+        original="METALLIC",
+    )
+    payload = {
+        "entries": [
+            static_face,
+            back_face,
+            command_hit,
+            command_wrong_status,
+            command_no_key,
+            component_only,
+        ]
+    }
+    mapping = runtime_override_map(payload)
+    # 命中：文本归并去重；静态侧只认 front_text（back_text 不进）
+    assert set(mapping) == {"METALLIC"}, f"映射键必须只有 METALLIC: {sorted(mapping)}"
+    info = mapping["METALLIC"]
+    assert [c["uid"] for c in info["commands"]] == ["c0", "c1"], (
+        f"命令侧只收两类载体的命中条目: {info['commands']}"
+    )
+    assert info["static"] == [
+        {"source_file": "region/r.0.0.mca", "field_path": "block_entities[0].front_text.messages[1]"}
+    ], f"静态侧必须只认 front_text 面: {info['static']}"
+    assert info["commands"][0]["status"] == "todo", "命令侧摘要必须带 status（report 侧再筛）"
+    # 键不全的命令 / 组件定位条目不进映射
+    assert all("orphan" not in key for key in mapping), "无键对标志的命令不得命中"
+    assert [c["uid"] for c in info["commands"]] != ["c3"], "cmd_component 不得命中"
+    # 空输入
+    assert runtime_override_map({"entries": []}) == {}
 
 
 def selftest() -> None:
