@@ -329,7 +329,8 @@ def _run_translate(args: argparse.Namespace) -> int:
         result = translate_mod.run(
             root,
             work=work,
-            # P2-1：只有命令行给了 `progress` —— 逐批进度走 stderr，`run` 编排不打开。
+            # 逐批进度走 stderr（可被 `2>/dev/null` 关掉）。T08 起进度行还带
+            # `attempts=`（本批真实请求数）与 `workers=`（当前并发），`run` 编排同样打开。
             progress=True,
             retry_failed=bool(getattr(args, "retry_failed", False)),
         )
@@ -345,8 +346,11 @@ def _run_translate(args: argparse.Namespace) -> int:
     for message in result["messages"]:
         print(f"提示: {message}")
     counts = result["counts"]
+    # T11：`请求` 一律取**真实请求数**（`counts.requests`，含补发/重出/重试），
+    # 「待发组数」另标，两者不再混用同一个词。
     print(
-        f"translate 完成：组 {counts['groups']} / 请求 {counts['requested_groups']}"
+        f"translate 完成：组 {counts['groups']} / 请求 {counts.get('requests', 0)}"
+        f"（待发组 {counts['requested_groups']}）"
         f" / 缓存命中 {counts['cache_hit_groups']} / 译文 {counts['translated']}"
         f" / 失败 {counts['translate_failed']} / 批 {counts['batches']}"
         f" / 重出 {counts['re_emit']} → {result['out_dir']}"
@@ -434,6 +438,11 @@ def _replay_gate(root: str, work: str) -> dict:
     except (OSError, json.JSONDecodeError) as exc:
         raise _Stop("check", EXIT_USAGE, f"manifest.json 无法读取: {exc}") from exc
 
+    # T06/R4：重放分支同样不许跑在 schema 1 产物上（阶段链不存在）。
+    schema_problem = scan.schema_error(manifest)
+    if schema_problem:
+        raise _Stop("check", EXIT_USAGE, schema_problem)
+
     if str(manifest.get("gate") or "") != "pass":
         raise _Stop(
             "check",
@@ -498,8 +507,9 @@ def _stage_translate(root: str, work: str, only: Sequence[str] | None, gate_chec
     )
     counts = result["counts"]
     _say(
-        f"translate 完成：组 {counts['groups']} / 待发组 {counts['requested_groups']}"
-        f" / 批 {counts['batches']}（另加冒烟 1 次）"
+        f"translate 完成：组 {counts['groups']} / 请求 {counts.get('requests', 0)}"
+        f"（待发组 {counts['requested_groups']}）"
+        f" / 批 {counts['batches']}（冒烟 1 次，复用则 0 次）"
         f" / 缓存命中 {counts['cache_hit_groups']} / 译文 {counts['translated']}"
         f" / 失败 {counts['translate_failed']} / 重出 {counts['re_emit']}"
     )

@@ -387,6 +387,10 @@ def run(
     entries_path = out_dir / "entries.json"
     if not entries_path.is_file():
         raise ValidateError(f"缺少 {entries_path.name}，请先跑 scan")
+    # T06/R4：旧产物（schema 1）拒跑 —— 阶段链与 `attempts` 在旧结构里不存在。
+    schema_problem = scan.schema_error(scan.read_manifest(out_dir))
+    if schema_problem:
+        raise ValidateError(schema_problem)
     try:
         payload = entries.load(entries_path)
     except entries.EntriesError as exc:
@@ -533,8 +537,10 @@ def run(
 
     _write_report_sections(out_dir, rejects, soft)
 
-    manifest["stage"] = STAGE_VALIDATED
-    _write_json(out_dir / "manifest.json", manifest)
+    # T06：`stage` 由阶段链派生。`validate` 的 `ok=False` 只表示「有拒收」——拒收正是
+    # 本阶段的正常产出（写进 `rejects.json` 供人工补表），不代表阶段没跑完，所以照常 push。
+    scan.record_stage(manifest, STAGE_VALIDATED, produced=True)
+    scan.write_manifest(out_dir / "manifest.json", manifest)
 
     if rejected:
         messages.append(f"拒收 {len(rejected)} 条：规则分布 {_rule_histogram(rejects)}")

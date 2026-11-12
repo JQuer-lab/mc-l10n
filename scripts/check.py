@@ -535,6 +535,10 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
         raise CheckError(str(exc)) from exc
 
     manifest = _read_manifest(out_dir)
+    # T06/R4：旧产物（schema 1）拒跑并提示重扫 —— 阶段链无法从旧结构推出。
+    schema_problem = scan.schema_error(manifest)
+    if schema_problem:
+        raise CheckError(schema_problem)
     row_list = list(payload["entries"])  # type: ignore[index]
     todo = sum(1 for entry in row_list if entry.get("status") == "todo")
     # P1-1：`todo` 混着「有原文」与「空槽」两类，口径与 `scan` 共用一份实现。
@@ -659,6 +663,122 @@ def _read_manifest(out_dir: pathlib.Path) -> dict:
     return loaded if isinstance(loaded, dict) else {}
 
 
+# --------------------------------------------------------------------------
+# T10：闸门结论复用（`manifest.gate_stamp`）
+# --------------------------------------------------------------------------
+
+#: 闸门结论凭据的 schema（格式一变就必须整体失效，不许「旧格式当新格式读」）。
+GATE_STAMP_SCHEMA = 1
+
+
+def _gate_entries_stat(out_dir: pathlib.Path) -> dict:
+    """`entries.json` 的 `(size, mtime_ns)` —— 复用凭据里最便宜的那道失效开关。"""
+    path = pathlib.Path(out_dir) / "entries.json"
+    try:
+        stat = path.stat()
+    except OSError:
+        return {}
+    return {"size": int(stat.st_size), "mtime_ns": int(stat.st_mtime_ns)}
+
+
+def gate_stamp(root: str, out_dir: pathlib.Path, result: Mapping[str, object]) -> dict:
+    """把本次闸门结论连同**失效条件**一起记下来（T10）。
+
+    为什么必须记「凭什么还能用」：`translate` 每轮开头重跑七道闸门，其中第 4 道要对
+    每个组调 `apply.plan_file` 做重建往返 —— 真图 5,675 组，这是每轮最贵的一块固定
+    开销，而它在「输入与产物都没变」时给出的结论必然相同。
+
+    凭据里**只放判据，不放路径**（R18 的同一条路子）：`entries.json` 的
+    `(size, mtime_ns)`、存档指纹 digest、三个哈希、schema 号。任何一项变了，
+    `gate_stamp_reusable()` 立刻判「不可复用」并退回全量闸门。
+    """
+    recorded = fingerprint.load(out_dir) or {}
+    hashes = result.get("hashes") or {}
+    return {
+        "schema": GATE_STAMP_SCHEMA,
+        "gate": str(result.get("gate") or ""),
+        "empty_input": bool(result.get("empty_input")),
+        "entries": _gate_entries_stat(out_dir),
+        "fingerprint_digest": str(recorded.get("digest") or ""),
+        "fingerprint_count": int(recorded.get("count") or 0),
+        "glossary_hash": str(hashes.get("glossary_hash") or ""),  # type: ignore[union-attr]
+        "overrides_hash": str(hashes.get("overrides_hash") or ""),  # type: ignore[union-attr]
+        "registry_hash": str(hashes.get("registry_hash") or ""),  # type: ignore[union-attr]
+    }
+
+
+def save_state_gate(root: str, out_dir: pathlib.Path) -> dict:
+    """第 0 道：存档在 `scan` 之后未被改写（P0-1）。**永远跑，不许省**（T10 / R10）。
+
+    闸门结论可以复用，这一道不行：它读的是 `fingerprint.json` 的 `(size, mtime_ns)`，
+    是毫秒级的 stat 比对，而它挡住的是「半新半旧的存档」这类会毁掉整轮工作的情形。
+    """
+    return _gate_fingerprint(root, out_dir)
+
+
+def gate_stamp_reusable(
+    root: str, out_dir: pathlib.Path, manifest: Mapping[str, object]
+) -> Tuple[bool, str]:
+    """`manifest.gate_stamp` 还能不能用；返回 `(可复用, 原因)`。
+
+    判定顺序按「查得越便宜越靠前」排：schema → 上次结论 → `entries.json` 的 stat →
+    存档指纹 → 三个哈希。**任何一项读不到就当不可复用**（宁可多跑一遍闸门）。
+    """
+    stamp = manifest.get("gate_stamp")
+    if not isinstance(stamp, Mapping):
+        return False, "无闸门结论凭据（首轮 / 旧产物）"
+    if stamp.get("schema") != GATE_STAMP_SCHEMA:
+        return False, f"凭据格式已变（schema={stamp.get('schema')!r}）"
+    if str(stamp.get("gate") or "") != GATE_PASS:
+        return False, f"上次闸门未过（gate={stamp.get('gate')!r}）"
+    if dict(stamp.get("entries") or {}) != _gate_entries_stat(out_dir):
+        return False, "entries.json 已变（size / mtime）"
+    recorded = fingerprint.load(out_dir) or {}
+    if str(stamp.get("fingerprint_digest") or "") != str(recorded.get("digest") or ""):
+        return False, "存档指纹已变（scan 之后动过存档）"
+    try:
+        current = {
+            "glossary_hash": glossary.frozen_hash(out_dir / "glossary.tsv"),
+            "overrides_hash": overrides_hash(out_dir),
+            "registry_hash": registry.registry_hash(),
+        }
+    except (glossary.GlossaryError, OSError) as exc:
+        return False, f"哈希读不到（{exc}）"
+    drifted = [
+        name for name, value in current.items() if str(stamp.get(name) or "") != value
+    ]
+    if drifted:
+        return False, f"三哈希已变（{', '.join(sorted(drifted))}）"
+    return True, "闸门结论可复用（entries.json / 存档指纹 / 三哈希均未变）"
+
+
+def refresh_gate_stamp(
+    out_dir: pathlib.Path, manifest: Mapping[str, object]
+) -> dict:
+    """按**当前**产物把凭据里的「失效条件」重签一次（T10）。
+
+    为什么必须重签：`translate` 每轮都会改 `entries.json`（`status` / `translation`），
+    凭据若一直停在「`check` 看到的那一版 stat」，下一轮必然判「entries.json 已变」——
+    复用就永远不会命中，等于白造一个键。
+
+    重签的**只有失效条件**（`entries` stat + 存档指纹摘要）；结论部分（`gate` /
+    `empty_input` / 三哈希）一律沿用 `manifest` 里已有的值，**不重判**
+    —— 重判就成了「顺手把闸门也重跑一遍」，与复用的目的正相反。
+    """
+    recorded = fingerprint.load(out_dir) or {}
+    return {
+        "schema": GATE_STAMP_SCHEMA,
+        "gate": str(manifest.get("gate") or ""),
+        "empty_input": bool(manifest.get("empty_input")),
+        "entries": _gate_entries_stat(out_dir),
+        "fingerprint_digest": str(recorded.get("digest") or ""),
+        "fingerprint_count": int(recorded.get("count") or 0),
+        "glossary_hash": str(manifest.get("glossary_hash") or ""),
+        "overrides_hash": str(manifest.get("overrides_hash") or ""),
+        "registry_hash": str(manifest.get("registry_hash") or ""),
+    }
+
+
 def _write_json(path: pathlib.Path, payload: object) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -692,8 +812,16 @@ def _note_messages(result: Mapping[str, object]) -> List[str]:
     return lines
 
 
-def _gap_body(result: Mapping[str, object]) -> List[str]:
-    """`report.md` 缺口清单段正文。"""
+def _gap_body(result: Mapping[str, object], out_dir: pathlib.Path | None = None) -> List[str]:
+    """`report.md` 缺口清单段正文（T09：明细走 `_section_body()` 外置）。
+
+    外置的理由与 `report._section_body()` 完全同一份实现（I8）：真图第 4 道一次能报
+    上千条「按组重建往返」缺口，全内联会把 `report.md` 撑到几 MB、编辑器直接打不开，
+    而人要看的只是「哪一道、几项、头几条长什么样」。超出 `INLINE_LIMIT` 的部分写进
+    `lists/gate-<no>.txt`（一行一项，可直接 grep），段尾补一行「其余 N 条见 …」。
+
+    **段头与计数仍按全量**：`（5000 项）` 说的是总数，不是内联条数。
+    """
     body: List[str] = []
     if result["gate"] == GATE_PASS:
         body.append("闸门通过（`manifest.gate = pass`）。")
@@ -708,9 +836,20 @@ def _gap_body(result: Mapping[str, object]) -> List[str]:
         body.append("")
         body.append(f"**第 {bucket['no']} 道 · {bucket['title']}**（{len(bucket['items'])} 项）")
         body.append("")
-        for item in bucket["items"]:
-            body.append(f"- {item}")
+        body.extend(
+            report._section_body(
+                bucket["items"],
+                out_dir,
+                f"gate-{bucket['no']}",
+                render=_gap_line,
+            )
+        )
     return body
+
+
+def _gap_line(item: object) -> str:
+    """缺口段的一行明细（与 T09 之前逐字节一致：`- <item>`）。"""
+    return f"- {item}"
 
 
 def run(root: str, work: str = scan.DEFAULT_WORK) -> dict:
@@ -720,13 +859,19 @@ def run(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     messages: List[str] = []
 
     manifest = _read_manifest(out_dir)
+    if not manifest:
+        raise CheckError("缺少 manifest.json，请先跑 scan")
     manifest["gate"] = result["gate"]
-    manifest["stage"] = STAGE_CHECKED
     manifest["empty_input"] = bool(result["empty_input"])
     manifest["glossary_hash"] = result["hashes"]["glossary_hash"]
     manifest["registry_hash"] = result["hashes"]["registry_hash"]
     manifest["overrides_hash"] = result["hashes"]["overrides_hash"]
-    _write_json(out_dir / "manifest.json", manifest)
+    # T06：`stage` 改成派生量 —— 只有「闸门 pass」这一种 `ok` 才 push `checked`
+    #（blocked 的 check 没跑完，阶段链停在上一阶段，报告抬头会如实写出来）。
+    scan.record_stage(manifest, STAGE_CHECKED, produced=result["gate"] == GATE_PASS)
+    # T10：闸门结论与其失效条件一起落盘（下一轮 `translate` 据此省掉 1–7 道）。
+    manifest["gate_stamp"] = gate_stamp(root, out_dir, result)
+    scan.write_manifest(out_dir / "manifest.json", manifest)
 
     counts = {
         "entries": result["counts"]["entries"],
@@ -758,7 +903,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     report_path = out_dir / "report.md"
     if not report_path.is_file():
         report_path.write_text("# mc-l10n 验收报告\n", encoding="utf-8")
-    report.merge_section(report_path, "闸门缺口清单", _gap_body(result))
+    report.merge_section(report_path, "闸门缺口清单", _gap_body(result, out_dir))
     # 信息项单独成段：缺口清单只说「哪几道不通过」，而「第 0 道跑了没有」属于另一类事实
     # —— 它必须在 gate=pass 时也留下痕迹（否则=静默失效）。
     report.merge_section(report_path, "闸门提示", _notes_body(result))
@@ -770,6 +915,8 @@ def run(root: str, work: str = scan.DEFAULT_WORK) -> dict:
         messages.append(f"第 {bucket['no']} 道不通过：{bucket['title']}（{len(bucket['items'])} 项）")
     # 缺口在前、信息项在后：先给「必须处理的事」，再给「你应该知道的事」。
     messages.extend(_note_messages(result))
+    # T09：报告体积预算**只告警**，不影响 `ok` / `gate`（明细早已外置到 lists/）。
+    messages.extend(report.budget_warnings(out_dir))
     messages.append(
         f"check：gate={result['gate']}，{len(result['checks'])} 道闸门，"
         f"{len(result['gaps'])} 道不通过"
@@ -1234,8 +1381,30 @@ def case_gate_empty_input_passes() -> None:
 
 @_case
 def case_gate_writes_only_its_own_keys() -> None:
-    """⑩ `check` 前后 `manifest` diff 只允许 `{stage, gate, *_hash, empty_input}`。"""
-    allowed = {"stage", "gate", "glossary_hash", "registry_hash", "overrides_hash", "empty_input"}
+    """⑩ `check` 前后 `manifest` diff 只允许「闸门结论 + 阶段记录」这 9 个键。
+
+    T06 起多了两个键：`completed_stages`（单调追加的阶段链）与 `attempts`
+    （每阶段跑一次 +1）。**放开的是键集，不是口径** —— 下面逐条把它们的取值也钉住，
+    所以这不是放松：以前只需要「没改别的键」，现在还要求「阶段链恰好是
+    `[scanned, checked]`、`attempts` 恰好各 1 次、`stage` 恰等于链尾」。
+
+    T10 起再多 `gate_stamp`（闸门结论 + 失效条件），同样把内容一并钉住：
+    schema / gate / `entries.json` 的 stat / 存档指纹 digest / 三哈希，且**不许出现
+    路径或密钥**（R17 / R18）。
+    """
+    allowed = {
+        "stage",
+        "gate",
+        "glossary_hash",
+        "registry_hash",
+        "overrides_hash",
+        "empty_input",
+        # T06（schema 2）
+        "completed_stages",
+        "attempts",
+        # T10
+        "gate_stamp",
+    }
     with tempfile.TemporaryDirectory() as tmpdir:
         world, work, out_dir = _prepare(tmpdir, [])
         before = _manifest_of(out_dir)
@@ -1248,14 +1417,232 @@ def case_gate_writes_only_its_own_keys() -> None:
             if before.get(key) != after.get(key)
         }
         assert changed <= allowed, f"check 越权改了 {sorted(changed - allowed)}"
-        assert changed == allowed, f"check 应恰好改这 6 个键，实际 {sorted(changed)}"
+        assert changed == allowed, f"check 应恰好改这 9 个键，实际 {sorted(changed)}"
         assert after["gate"] == GATE_PASS, "gate 应写 pass"
         assert after["stage"] == STAGE_CHECKED, "stage 应写 checked"
         assert after["empty_input"] is False, "非空输入 empty_input 应写 false"
+        # T06：阶段链与 attempts 的取值（键集放开的对价）
+        assert after["completed_stages"] == ["scanned", STAGE_CHECKED], (
+            f"阶段链应为 [scanned, checked]: {after['completed_stages']}"
+        )
+        assert after["attempts"] == {"scanned": 1, STAGE_CHECKED: 1}, (
+            f"attempts 不符: {after['attempts']}"
+        )
+        assert after["stage"] == after["completed_stages"][-1], "stage 必须等于链尾"
+        # T10：闸门结论凭据的取值（键集放开的对价）
+        stamp = after["gate_stamp"]
+        assert stamp["schema"] == GATE_STAMP_SCHEMA, f"凭据 schema 不符: {stamp}"
+        assert stamp["gate"] == GATE_PASS, "凭据里应记本次结论 pass"
+        assert stamp["empty_input"] is False, "凭据里应记 empty_input=false"
+        assert stamp["entries"] == _gate_entries_stat(out_dir), (
+            f"凭据里的 entries.json stat 与现场不符: {stamp['entries']}"
+        )
+        recorded = fingerprint.load(out_dir) or {}
+        assert stamp["fingerprint_digest"] == recorded.get("digest"), (
+            "凭据里的存档指纹 digest 应等于 fingerprint.json 的 digest"
+        )
+        assert stamp["fingerprint_count"] == recorded.get("count"), "凭据里应记指纹文件数"
+        for name in ("glossary_hash", "overrides_hash", "registry_hash"):
+            assert stamp[name] == after[name], f"凭据里的 {name} 应与 manifest 同名字段一致"
+        raw_stamp = json.dumps(stamp, ensure_ascii=False)
+        assert "\\" not in raw_stamp and "/" not in raw_stamp, (
+            f"凭据里不许出现路径（R18）: {raw_stamp}"
+        )
+        assert "api_key" not in raw_stamp.lower(), "凭据里不许出现密钥（R17）"
         # scan 写下的键一个都不能动
         for key in ("root", "kind", "census", "scan_failures", "counts", "mc_version", "protect"):
             assert before.get(key) == after.get(key), f"{key} 被 check 改动了"
         assert len(after["registry_hash"]) == 64, "registry_hash 应是 64 位全哈希"
+
+
+@_case
+def case_manifest_completed_stages_append_idempotent() -> None:
+    """T06：`completed_stages` **单调追加且幂等**，`attempts` 每跑一次 +1。
+
+    这三种情形必须分开：同一阶段重跑 → 链不变、`attempts` +1；新阶段 → 链尾追加；
+    从未跑过的阶段 → `attempts` 不出现。若把「重跑」也 push 一次，链会变成
+    `[scanned, checked, checked, checked…]`，「最后一个跑完的阶段」就再也读不出来。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir = _prepare(tmpdir, [])
+        run(str(world), work=work)
+        first = _manifest_of(out_dir)
+        run(str(world), work=work)  # 同一阶段重复跑（幂等性）
+        second = _manifest_of(out_dir)
+
+    assert first["completed_stages"] == ["scanned", STAGE_CHECKED], (
+        f"一次 check 后阶段链应为 [scanned, checked]: {first['completed_stages']}"
+    )
+    assert second["completed_stages"] == first["completed_stages"], (
+        f"重跑同一阶段不得重复 push: {second['completed_stages']}"
+    )
+    assert first["attempts"][STAGE_CHECKED] == 1, f"第一次 attempts 应为 1: {first['attempts']}"
+    assert second["attempts"][STAGE_CHECKED] == 2, f"重跑后 attempts 应为 2: {second['attempts']}"
+    assert second["attempts"]["scanned"] == 1, "scan 没重跑，attempts 不得变"
+    assert second["stage"] == second["completed_stages"][-1], "stage 必须恒等于链尾"
+
+    # QA 观察 1：`STAGE_ORDER` 在唯一写出口上做名字白名单 —— 写岔的阶段名必须当场炸，
+    # 否则它会一路传进报告抬头，印出一个谁都不认识的阶段（又一句假话）。
+    broken = dict(second)
+    broken["completed_stages"] = ["scanned", "verifed"]  # 故意拼错
+    broken["stage"] = "verifed"
+    try:
+        scan.write_manifest(out_dir / "manifest.json", broken)
+    except AssertionError as exc:
+        assert "未知阶段名" in str(exc), f"断言消息必须点名问题: {exc}"
+    else:
+        raise AssertionError("未知阶段名未被拒绝：STAGE_ORDER 白名单没生效")
+
+
+@_case
+def case_manifest_schema1_refused_by_all_stages() -> None:
+    """T06/R4：schema 1 旧产物 ⇒ **各阶段一律拒跑**，提示可执行且不抛 traceback。
+
+    为什么必须拒跑：schema 1 没有 `completed_stages`，「阶段链走到哪」只能靠自报的
+    `stage` 猜。拿它去印报告抬头 / 判闸门复用，读出来的都是假结论 —— 重扫一次便宜得多。
+    这里逐个阶段点名，防止将来有人只给一个阶段加守卫。
+    """
+    import report as report_mod  # noqa: PLC0415 - `report` 反向依赖本模块
+    import translate as translate_mod  # noqa: PLC0415
+    import validate as validate_mod  # noqa: PLC0415
+
+    def _never(_body: dict, _timeout: float) -> dict:
+        raise AssertionError("schema 1 拒跑必须发生在任何请求之前（零 API）")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir = _prepare(tmpdir, [])
+        run(str(world), work=work)  # 先造一份合法的 schema 2 产物
+        manifest = _manifest_of(out_dir)
+        manifest["schema"] = 1  # 回退成 schema 1 形态
+        manifest.pop("completed_stages", None)
+        manifest.pop("attempts", None)
+        manifest["stage"] = STAGE_CHECKED
+        (out_dir / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+
+        targets = (
+            ("check", lambda: run(str(world), work=work), CheckError),
+            (
+                "translate",
+                lambda: translate_mod.run(str(world), work=work, transport=_never),
+                translate_mod.TranslateError,
+            ),
+            ("validate", lambda: validate_mod.run(str(world), work=work), validate_mod.ValidateError),
+            ("write", lambda: apply.run(str(world), work=work), apply.ApplyError),
+            ("verify", lambda: report_mod.run(str(world), work=work), apply.ApplyError),
+        )
+        for name, call, error in targets:
+            try:
+                call()
+            except error as exc:
+                text = str(exc)
+            else:  # pragma: no cover - 拒跑失效时才会走到
+                raise AssertionError(f"{name} 必须拒跑 schema 1 产物")
+            assert "重跑 scan" in text, f"{name} 的提示必须可执行（重跑 scan）: {text}"
+            assert "Traceback" not in text, f"{name} 的提示不得带 traceback: {text}"
+            assert "schema" in text, f"{name} 的提示必须点明 schema 不符: {text}"
+
+
+@_case
+def case_gap_body_capped() -> None:
+    """T09：缺口明细**按块**内联前 `INLINE_LIMIT` 条，其余外置成 `lists/gate-<no>.txt`。
+
+    缺口清单是**唯一**能一次报上千条的门（真图第 4 道每组一条），也是报告最容易爆掉的
+    地方。判据：每块的明细行 = `INLINE_LIMIT` 条 + 1 条「其余 N 条见 …」，总数按全量算；
+    外置文件的行数与内联侧**同一份渲染**（不然两份清单对不上账）。
+
+    QA 裁决 1 起，预算判据从「整段行数 ≤210」改成**按块**：
+
+      * 单道 5,000 项 ⇒ 这一块内联 200 条明细（真产物 206 行那种「没外置」才该报警）；
+      * **多道各 5,000 项** ⇒ 每道各自 ≤200、各有自己的 `lists/gate-<no>.txt`，且
+        `report_budget()` 的块级 `over` 必须是空的 —— 整段几百行是**合法**的
+        （老判据会误报，这正是要修的那一头）。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_dir = pathlib.Path(tmpdir)
+        items = [f"组 g{index:05d} 重建失败" for index in range(5000)]
+        bucket = {"no": 4, "title": "rebuild", "ok": False, "items": items, "notes": []}
+        result = {
+            "gate": GATE_BLOCKED,
+            "empty_input": False,
+            "checks": [bucket],
+            "gaps": [bucket],
+        }
+        body = _gap_body(result, out_dir)
+        detail = [line for line in body if line.startswith("- ")]
+        listing = out_dir / "lists" / "gate-4.txt"
+
+        assert len(detail) == report.INLINE_LIMIT + 1, (
+            f"明细行应为 {report.INLINE_LIMIT} 条 + 1 条「其余」: {len(detail)}"
+        )
+        # T09 的「只换承载方式、不改内容」：内联部分必须与改造前逐行相同（含顺序）
+        assert detail[: report.INLINE_LIMIT] == [
+            f"- {item}" for item in items[: report.INLINE_LIMIT]
+        ], "内联部分必须与改造前逐行相同（顺序也不许动）"
+        assert len(detail) <= 202, f"5,000 项缺口的正文不得超过 202 行: {len(detail)}"
+        assert len(body) <= 205, f"整段（含段头）不得超过 205 行: {len(body)}"
+        assert listing.is_file(), "超出的明细必须外置成 lists/gate-4.txt"
+        exported = listing.read_text(encoding="utf-8").splitlines()
+        assert len(exported) == 5000 - report.INLINE_LIMIT, (
+            f"外置行数不符: {len(exported)}"
+        )
+        assert exported[0].startswith("- 组 g00200"), (
+            f"外置第一行应与内联同一渲染（第 201 条起外置）: {exported[0]!r}"
+        )
+        assert "其余 4800 条见 lists/gate-4.txt" in body[-1], f"段尾必须指路: {body[-1]}"
+
+        # ---- QA 裁决 1：**多道**缺口（3 道各 5,000 项）—— 每道都 ≤200，整段不再按行数报警
+        buckets = [
+            {
+                "no": number,
+                "title": f"门 {number}",
+                "ok": False,
+                "items": [f"组 g{number}-{index:05d} 失败" for index in range(5000)],
+                "notes": [],
+            }
+            for number in (2, 4, 6)
+        ]
+        multi = _gap_body(
+            {"gate": GATE_BLOCKED, "empty_input": False, "checks": buckets, "gaps": buckets},
+            out_dir,
+        )
+        # 每一块：200 条明细 + 1 条指引
+        block_sizes: List[int] = []
+        current = 0
+        for line in multi:
+            if line.startswith("- "):
+                current += 1
+            elif current:
+                block_sizes.append(current)
+                current = 0
+        if current:
+            block_sizes.append(current)
+        assert block_sizes == [report.INLINE_LIMIT + 1] * 3, (
+            f"三道缺口必须各内联 {report.INLINE_LIMIT} 条 + 1 条指引: {block_sizes}"
+        )
+        for number in (2, 4, 6):
+            path = out_dir / "lists" / f"gate-{number}.txt"
+            assert path.is_file(), f"每道缺口都要有自己的外置清单: {path.name}"
+            assert len(path.read_text(encoding="utf-8").splitlines()) == (
+                5000 - report.INLINE_LIMIT
+            ), f"{path.name} 的外置行数不符"
+        # 整段 700 行左右是合法的 —— 块级预算必须**不**报警
+        report_path = out_dir / "report.md"
+        report_path.write_text(
+            "## 闸门缺口清单\n" + "\n".join(multi) + "\n", encoding="utf-8"
+        )
+        info = report.report_budget(out_dir)
+        assert info["over"] == [], (
+            f"每块都已外置，整段行数再多也不算超预算: {info['over']}"
+        )
+        # 反面：一块 206 条明细、**没有**指引行（= 绕过了外置通路）⇒ 必须被点名
+        bare = ["## 闸门缺口清单", ""] + [f"- 组 g{index:05d} 失败" for index in range(206)]
+        report_path.write_text("\n".join(bare) + "\n", encoding="utf-8")
+        info = report.report_budget(out_dir)
+        assert [count for _name, count in info["over"]] == [206], (
+            f"没有外置的 206 条明细块必须被点名: {info['over']}"
+        )
 
 
 def _plain_chunk(x: int, z: int) -> nbt.Node:

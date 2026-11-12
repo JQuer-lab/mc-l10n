@@ -1944,6 +1944,10 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
     entries_path = out_dir / "entries.json"
     if not entries_path.is_file():
         raise ApplyError(f"缺少 {entries_path.name}，请先跑 scan")
+    # T06/R4：旧产物（schema 1）拒跑 —— 阶段链与 `attempts` 在旧结构里不存在。
+    schema_problem = scan.schema_error(scan.read_manifest(out_dir))
+    if schema_problem:
+        raise ApplyError(schema_problem)
     try:
         payload = entries.load(entries_path)
     except entries.EntriesError as exc:
@@ -2227,7 +2231,6 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         manifest_path = out_dir / "manifest.json"
         if manifest_path.is_file():
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            manifest["stage"] = STAGE_WRITTEN
             # 8.6 / 4.7：文件级事实落盘（`report.md` 的两段清单的唯一数据源）。
             # 每次重写 ⇒ 幂等：上次的失败不会留在这次，这次成功也不留残影。
             manifest["write_replaced"] = list(replaced_files)
@@ -2239,9 +2242,14 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
                 }
                 for label, detail in failed
             ]
-            manifest_path.write_text(
-                json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            # T06：`stage` 由阶段链派生。真正的产出是「有文件被替换」且整轮没中断 ——
+            # 全命中（一个字节都不用改）或中断都只记 `attempts`，不推进阶段链。
+            scan.record_stage(
+                manifest,
+                STAGE_WRITTEN,
+                produced=bool(replaced_files) and not halted,
             )
+            scan.write_manifest(manifest_path, manifest)
 
         # P0-1：全部替换成功 ⇒ 刷新指纹到「写回后」；部分失败 ⇒ 保持扫描时那份，
         # 让下一次 write 被拦住而不是踩在半新半旧的存档上继续写。

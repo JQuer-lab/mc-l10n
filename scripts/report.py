@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pathlib
@@ -23,7 +24,7 @@ import re
 import sys
 import tempfile
 import zipfile
-from typing import Dict, List, Mapping, Sequence, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import apply
 import book
@@ -39,6 +40,70 @@ import stats
 
 #: 4.6 `manifest.stage` 的验收完成值。
 STAGE_VERIFIED = "verified"
+
+#: T06：报告抬头用的**互斥 verdict 枚举** —— 任意时刻只有一个值（不并列、不叠加）。
+#: 引入它的原因：抬头的「阶段」在 G3 之前恒等于一句 `verified`（写死的），
+#: 而闸门 blocked 的产物照样印 `verified`，等于报告第一行就在说假话。
+VERDICT_PASS = "pass"
+VERDICT_BLOCKED = "blocked"
+VERDICT_INCOMPLETE = "incomplete"
+VERDICTS: Tuple[str, ...] = (VERDICT_PASS, VERDICT_BLOCKED, VERDICT_INCOMPLETE)
+
+
+#: T06 补丁（QA 复核未 1）：`verify` 每轮把**本轮结论**写进 manifest 的这个键。
+#:
+#: 为什么需要它：`completed_stages` 是**单调链**（跑过的阶段只追加、不删除，这是对的设计），
+#: 所以「链尾 == `verified`」只能说明「曾经验收过一次」，说明不了**本轮**达没达标。
+#: QA 实测的真场景：先跑一次达标 verify（链尾 verified），之后冒出 1 条拒收再跑 verify ——
+#: 正文写「全量达标状态（不通过）」，抬头却印「判定：pass」，报告第一行又说了一次假话。
+#:
+#: 只写 `True` 不写 `False` 等于没写（旧的 `True` 会残留），所以**每轮 true / false 都落**。
+VERIFY_OK_KEY = "verify_ok"
+
+
+def header_stage(manifest: Mapping[str, object]) -> str:
+    """抬头「阶段」= `manifest.stage`（= `completed_stages[-1]`，T06 派生量）。
+
+    只有连 `manifest.json` 都没有（早期产物 / 手工调用）时才退回 `verified` ——
+    那时没有阶段链可读，而本函数只在 `verify` 里被调用。
+    """
+    return scan.stage_of(manifest) or STAGE_VERIFIED
+
+
+def header_verdict(manifest: Mapping[str, object]) -> str:
+    """抬头「判定」：闸门 blocked → 本轮验收结论 → 阶段链（向后兼容）。
+
+    判序的三段各有理由：
+
+      1. `gate == "blocked"` ⇒ `blocked`：闸门没过，后面的一切都无从谈起（最高优先，不变）；
+      2. manifest 里**有** `verify_ok` ⇒ 直接听本轮的（`True`→pass / `False`→incomplete）
+         —— 这是「抬头与正文同源」，不再靠阶段链猜；
+      3. **没有**该键（旧产物 / 手工调用）⇒ 退回旧逻辑（阶段链到 `verified` ⇒ pass）。
+    """
+    if str(manifest.get("gate") or "") == "blocked":
+        return VERDICT_BLOCKED
+    if VERIFY_OK_KEY in manifest:
+        return VERDICT_PASS if bool(manifest.get(VERIFY_OK_KEY)) else VERDICT_INCOMPLETE
+    if header_stage(manifest) == STAGE_VERIFIED:
+        return VERDICT_PASS
+    return VERDICT_INCOMPLETE
+
+
+def _verdict_note(manifest: Mapping[str, object], verdict: str) -> str:
+    """判定后面那句依据（**不含 `verified` 字样**：抬头里这个单词只属于阶段名）。"""
+    gate = str(manifest.get("gate") or "unset")
+    stage = header_stage(manifest)
+    if verdict == VERDICT_BLOCKED:
+        return (
+            f"`manifest.gate = blocked`：闸门未过，阶段链停在 `{stage}`，"
+            "本报告不含写回与验收结论（修掉缺口后重跑 check）"
+        )
+    if verdict == VERDICT_PASS:
+        return f"闸门 {gate} + 阶段链已到 `{stage}`"
+    if VERIFY_OK_KEY in manifest and not bool(manifest.get(VERIFY_OK_KEY)):
+        # 两种 incomplete 的成因必须分开说：这里不是「还没跑完」，而是**跑完了、没达标**。
+        return "本轮验收未达标（R35），依据见「全量达标状态」段"
+    return f"闸门 {gate}、阶段链停在 `{stage}`：写回或验收尚未跑完"
 
 #: 4.4 的失败态（verify 只统计，不改状态）。
 FAILED_STATUSES = ("ref_mismatch", "capacity_rejected", "syntax_bad", "rejected", "translate_failed")
@@ -160,10 +225,135 @@ def _residual_text(entry: Mapping[str, object]) -> str | None:
     return None
 
 
+#: T12：`verify` 的指纹缓存文件名 / schema 号。
+#:
+#: 缓存的是「每个源文件下、每条条目的比对结论」，失效条件是**双侧**的：
+#:   * 源文件 `(size, mtime_ns)` 变了（用户改了存档 / 上一轮 write 改过它）；
+#:   * 条目的「期望值 / 状态 / `lang_kept`」变了（重翻、重写、人工改）。
+#: 两侧都没变时，比对结论必然相同 —— 这是把结论复用，不是把判据放宽：
+#: 统计范围仍是**全量** `entries.json`，缓存只省掉「把文件读回来」这一步。
+VERIFY_CACHE = "verify.cache.json"
+VERIFY_CACHE_SCHEMA = 1
+
+
+def _source_fp(source: sources.Source) -> Optional[List[int]]:
+    """源文件的 `(size, mtime_ns)`；读不到 stat ⇒ `None`（该条不缓存，照常真读）。
+
+    zip 内条目的 `abs_path` 指向**归档**：归档一改，整个包里的条目一起失效 ——
+    保守但正确（宁可多读一遍，也不许拿旧结论冒充新结论）。
+    """
+    try:
+        stat = source.abs_path.stat()
+    except OSError:
+        return None
+    return [int(stat.st_size), int(stat.st_mtime_ns)]
+
+
+def _verdict_key(entry: Mapping[str, object]) -> str:
+    """逐条判定的种子：期望值 + 状态 + `lang_kept`。
+
+    `_verify_entries()` 的结论只由「文件里的实际值」（→ 文件指纹）与这三样决定，
+    所以两侧指纹一致 ⇒ 结论必然一致。
+    """
+    seed = json.dumps(
+        {
+            "expected": _expected(entry),
+            "status": str(entry.get("status") or ""),
+            "lang": entry.get("lang_kept"),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+
+
+class _VerifyCache:
+    """`verify.cache.json` 的读写（T12）。**只复用结论，不改任何统计范围。**"""
+
+    def __init__(self, out_dir: pathlib.Path) -> None:
+        self.path = pathlib.Path(out_dir) / VERIFY_CACHE
+        self.files: Dict[str, dict] = {}
+        self.seen: set = set()
+        self.hits = 0
+        self.misses = 0
+        try:
+            loaded = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(loaded, dict) or loaded.get("schema") != VERIFY_CACHE_SCHEMA:
+            return  # 格式不符 ⇒ 当没有缓存（整体失效，不「旧格式当新格式读」）
+        files = loaded.get("files")
+        if isinstance(files, dict):
+            self.files = {str(rel): dict(bucket) for rel, bucket in files.items() if isinstance(bucket, dict)}
+
+    def verdict(
+        self, entry: Mapping[str, object], source: sources.Source
+    ) -> Optional[bool]:
+        """命中 ⇒ 上一轮该条的结论；未命中 / 已失效 ⇒ `None`（调用方去真读）。"""
+        rel = str(entry.get("source_file") or "")
+        self.seen.add(rel)
+        bucket = self.files.get(rel)
+        if not isinstance(bucket, dict):
+            return None
+        if bucket.get("fp") != _source_fp(source):
+            return None  # 源文件变了 ⇒ 该文件下的结论整体作废
+        verdicts = bucket.get("verdicts")
+        if not isinstance(verdicts, dict):
+            return None
+        saved = verdicts.get(str(entry.get("uid")))
+        if not isinstance(saved, dict) or saved.get("key") != _verdict_key(entry):
+            return None
+        ok = saved.get("ok")
+        if not isinstance(ok, bool):
+            return None
+        self.hits += 1
+        return ok
+
+    def store(
+        self, entry: Mapping[str, object], source: sources.Source, ok: bool
+    ) -> None:
+        rel = str(entry.get("source_file") or "")
+        self.seen.add(rel)
+        fp = _source_fp(source)
+        if fp is None:
+            return  # stat 都读不到，不写缓存
+        bucket = self.files.get(rel)
+        if not isinstance(bucket, dict) or bucket.get("fp") != fp:
+            bucket = {"fp": fp, "verdicts": {}}
+            self.files[rel] = bucket
+        bucket["verdicts"][str(entry.get("uid"))] = {
+            "key": _verdict_key(entry),
+            "ok": bool(ok),
+        }
+        self.misses += 1
+
+    def save(self) -> None:
+        """落盘；**只留本轮真正看过**的源文件（消失的文件不留残渣）。"""
+        payload = {
+            "schema": VERIFY_CACHE_SCHEMA,
+            "files": {
+                rel: dict(self.files[rel])
+                for rel in sorted(self.seen)
+                if isinstance(self.files.get(rel), dict)
+            },
+        }
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+
+
 def _verify_entries(
-    payload: Mapping[str, object], reader: apply.Reader
+    payload: Mapping[str, object],
+    reader: apply.Reader,
+    cache: Optional["_VerifyCache"] = None,
 ) -> Tuple[List[dict], List[dict], List[dict], List[dict], List[dict], List[dict]]:
-    """返回 `(已翻, 该翻未翻, 仍英文, 失败态, 未校验, 残留英文)` 六组条目。"""
+    """返回 `(已翻, 该翻未翻, 仍英文, 失败态, 未校验, 残留英文)` 六组条目。
+
+    `cache`（T12）只影响**怎么得到**「这一条在源里的值」：命中缓存就复用上一轮结论，
+    没命中就真读一遍。分类口径、分组、统计范围一个都没动 —— 所以缓存失效最多让这一轮
+    多读几个文件，绝不会让某一类条目数变多或变少。
+    """
     done: List[dict] = []
     missing: List[dict] = []
     still_english: List[dict] = []
@@ -188,12 +378,28 @@ def _verify_entries(
             if _loc_type(entry) not in apply.SUPPORTED_LOCS:
                 unverified.append(entry)
                 continue
+            # T12：先问缓存。命中就完全跳过「把源文件读回来」，结论与上一轮逐字相同。
+            source = (
+                reader.source_map.get(str(entry.get("source_file") or ""))
+                if cache is not None
+                else None
+            )
+            cached = cache.verdict(entry, source) if (cache and source) else None
+            if cached is True:
+                done.append(entry)
+                continue
+            if cached is False:
+                missing.append(entry)
+                continue
             try:
                 current = reader.value_of(entry)
             except apply.ApplyError:
                 missing.append(entry)
                 continue
-            if current == _expected(entry) or _lang_satisfied(entry, current):
+            ok = current == _expected(entry) or _lang_satisfied(entry, current)
+            if cache is not None and source is not None:
+                cache.store(entry, source, ok)
+            if ok:
                 done.append(entry)
             else:
                 missing.append(entry)
@@ -742,8 +948,17 @@ def _stats_write_file_failed(out_dir: pathlib.Path) -> int:
         return 0
 
 
-def _failure_body(payload: Mapping[str, object], failures: Mapping[str, int]) -> List[str]:
-    """6.6 ⑥ 失败态清单：六类终态逐条摊开（只有 `unsupported` 进 5.5 #1 的闸门）。"""
+def _failure_body(
+    payload: Mapping[str, object],
+    failures: Mapping[str, int],
+    out_dir: pathlib.Path | None = None,
+) -> List[str]:
+    """6.6 ⑥ 失败态清单：六类终态逐条摊开（只有 `unsupported` 进 5.5 #1 的闸门）。
+
+    T09：每类明细改走 `_section_body()` 外置（`lists/failed-<status>.txt`）。
+    真图里 `translate_failed` / `rejected` 各能上千条，全内联是这个段最容易撑爆报告的
+    地方；段头 `### rejected（1234）` 里的数字仍是**全量**。
+    """
     body: List[str] = [
         "五类失败态（`rejected` / `translate_failed` / `ref_mismatch` / `syntax_bad` / "
         "`capacity_rejected`）计入 6.6 的两段达标判定；`unsupported` 只在此列出。",
@@ -753,17 +968,21 @@ def _failure_body(payload: Mapping[str, object], failures: Mapping[str, int]) ->
     for name in FAILURE_STATUSES:
         picked = [entry for entry in rows if str(entry.get("status") or "") == name]
         body.extend([f"### {name}（{len(picked)}）", ""])
-        if not picked:
-            body.append("无")
-        else:
-            for entry in picked:
-                body.append(
-                    f"- `{entry.get('uid')}` {_cell(entry.get('original'))!r}"
-                    f"（{entry.get('source_file')} · {entry.get('field_path')}"
-                    f" · why={entry.get('why')}）"
-                )
+        body.extend(
+            _section_body(picked, out_dir, f"failed-{name}", render=_failure_line)
+        )
         body.append("")
     return body
+
+
+def _failure_line(entry: object) -> str:
+    """失败态明细行（与 T09 之前逐字节一致）。"""
+    item = entry if isinstance(entry, Mapping) else {}
+    return (
+        f"- `{item.get('uid')}` {_cell(item.get('original'))!r}"
+        f"（{item.get('source_file')} · {item.get('field_path')}"
+        f" · why={item.get('why')}）"
+    )
 
 
 #: T05/R46：除失败态外，还视作「运行时会被英文覆盖」风险的两态。
@@ -1261,10 +1480,46 @@ def _full_status(
     return ok, lines
 
 
+def _byte_mismatch_uids(
+    inside: Sequence[Mapping[str, object]], reader: apply.Reader
+) -> List[str]:
+    """重放集合里「状态说写完了、但源里的字节不是译文」的 uid（T12）。
+
+    为什么要单独一列：`written` 只是 `write` 阶段**自己**打的标。它之后源文件仍可能
+    没真正带上译文（写回被回滚、用户手动改回、同组其它条目把它顶掉），这时重放段
+    的五类失败态全是 0、`非 written` 也是 0 —— 老口径照样报「达标」。
+    这一列把「文件里到底是不是译文」接进判定：**集合内为 0 才算达标**。
+
+    读不到（`ApplyError`）也算不符：那说明该条的内容确实不在源里，正是要报的东西。
+    """
+    bad: List[str] = []
+    for entry in inside:
+        translation = entry.get("translation")
+        if not isinstance(translation, list) or not translation:
+            continue  # 没译文（todo / 拒收）⇒ 不在「字节不符」的口径里
+        if _is_noop_entry(entry):
+            continue  # 译文 == 原文：源里本就该是原文，比对是同义反复
+        if _loc_type(entry) not in apply.SUPPORTED_LOCS:
+            continue
+        try:
+            current = reader.value_of(entry)
+        except apply.ApplyError:
+            bad.append(str(entry.get("uid")))
+            continue
+        if current == _expected(entry) or _lang_satisfied(entry, current):
+            continue
+        bad.append(str(entry.get("uid")))
+    return bad
+
+
 def _replay_status(
-    payload: Mapping[str, object], replay: Mapping[str, object]
+    payload: Mapping[str, object],
+    replay: Mapping[str, object],
+    reader: Optional[apply.Reader] = None,
 ) -> Tuple[bool, List[str]]:
-    """6.6 重放段：**本次重放集合内**五类为 0，且被扩展的同组条目全部 `written`。"""
+    """6.6 重放段：**本次重放集合内**五类为 0，被扩展的同组条目全部 `written`，
+    且**集合内字节不符为 0**（T12：`written` 的标不算数，源里的字节才算）。
+    """
     expanded = {str(uid) for uid in replay.get("expanded") or []}
     inside = [
         entry
@@ -1290,6 +1545,14 @@ def _replay_status(
     ]
     lines.append(f"- 集合内非 `written` 条目：{len(not_written)} 条")
     ok = ok and not not_written
+    # T12：字节口径。`not_written` 看的是状态，这里看的是**源里的实际内容**。
+    byte_bad = _byte_mismatch_uids(inside, reader) if reader is not None else []
+    lines.append(
+        f"- 集合内字节不符：{len(byte_bad)} 条"
+        + (f"（{', '.join(byte_bad[:10])}）" if byte_bad else "")
+        + "（源里的实际内容 ≠ 译文 ⇒ 写回没落到源上）"
+    )
+    ok = ok and not byte_bad
     others = sorted(
         {
             str(entry.get("group_id"))
@@ -1337,21 +1600,30 @@ def _list_line(entry: Mapping[str, object]) -> str:
 
 
 def _write_list(
-    out_dir: pathlib.Path, slug: str, rows: Sequence[Mapping[str, object]]
+    out_dir: pathlib.Path,
+    slug: str,
+    rows: Sequence[object],
+    render: Optional[Callable[[object], str]] = None,
 ) -> pathlib.Path:
-    """把超出内联上限的行写进 `out_dir/lists/<slug>.txt`，返回该路径。"""
+    """把超出内联上限的行写进 `out_dir/lists/<slug>.txt`，返回该路径。
+
+    `render`（T09）：与内联侧**同一份**渲染函数 —— 外置文件里的每一行与它本来会内联
+    的那一行逐字节相同（口径统一，不另生一套格式）。
+    """
     base = pathlib.Path(out_dir) / "lists"
     base.mkdir(parents=True, exist_ok=True)
     path = base / f"{slug}.txt"
-    body = "\n".join(_list_line(entry) for entry in rows)
+    line_of: Callable[[object], str] = render if render is not None else _list_line
+    body = "\n".join(line_of(entry) for entry in rows)
     path.write_text((body + "\n") if body else "", encoding="utf-8")
     return path
 
 
 def _section_body(
-    rows: Sequence[Mapping[str, object]],
+    rows: Sequence[object],
     out_dir: pathlib.Path | None = None,
     slug: str = "",
+    render: Optional[Callable[[object], str]] = None,
 ) -> List[str]:
     """某一段的正文（无行时写「无」）。
 
@@ -1361,25 +1633,146 @@ def _section_body(
     **数字仍按全量算**：段头 `## 已翻（5321）` 里的 5321 是总数，不是内联条数 ——
     报告首先要回答「有多少」，明细只是佐证。没给 `out_dir` / `slug` 时（自测与
     内部调用）也**不静默丢**：退化成一行「其余 N 条未内联」，让人知道被截了。
+
+    T09：`render` 让**别的段**（`check._gap_body` 的缺口明项、`report._failure_body`
+    的失败态明细）复用同一条外置通路。以前它们各自循环 `for item in items: body.append(...)`
+    —— 一份 5,000 条的缺口段就这样把报告撑爆，而库里已经有一个现成的「内联 + 外置」
+    实现（I8：口径只该有一份）。
     """
     if not rows:
         return ["无"]
-    body: List[str] = []
-    for entry in rows[:INLINE_LIMIT]:
-        body.append(
-            f"- `{entry.get('uid')}` [{entry.get('status')}] "
-            f"{_cell(entry.get('original'))!r} → {_cell(_expected(entry))!r}"
-            f"（{entry.get('source_file')} · {entry.get('field_path')}）"
-        )
+    line_of: Callable[[object], str] = render if render is not None else _entry_line
+    body: List[str] = [line_of(entry) for entry in rows[:INLINE_LIMIT]]
     rest = list(rows[INLINE_LIMIT:])
     if not rest:
         return body
     if out_dir is not None and slug:
-        path = _write_list(out_dir, slug, rest)
+        # 条目段的外置文件仍是 TSV（`_list_line`：uid/status/原文→译文/路径，可直接
+        # 用 Excel 打开）；给了 `render` 的其它段（缺口 / 失败态）沿用同一渲染，
+        # 保证「外置的那一行」与「本来会内联的那一行」逐字节相同。
+        path = _write_list(out_dir, slug, rest, render=render)
         body.append(f"- …（其余 {len(rest)} 条见 lists/{path.name}）")
     else:
         body.append(f"- …（其余 {len(rest)} 条未内联）")
     return body
+
+
+def _entry_line(entry: object) -> str:
+    """条目行（`_section_body` 的默认渲染，与 P2-4 时期逐字节一致）。"""
+    item = entry if isinstance(entry, Mapping) else {}
+    return (
+        f"- `{item.get('uid')}` [{item.get('status')}] "
+        f"{_cell(item.get('original'))!r} → {_cell(_expected(item))!r}"
+        f"（{item.get('source_file')} · {item.get('field_path')}）"
+    )
+
+
+#: T09：`report.md` 的**体积预算**（超预算只告警，**不计入不达标**）。
+#:
+#: 「只告警」是**硬约束**，不是偷懒：报告是给人看的交付物，它的体积不改变「翻译做完了
+#: 没有」这个事实。把人卡在「再删几条明细才能过关」上毫无意义 —— 真正的判据在
+#: 「全量达标状态」段。用例 `case_report_size_budget` 就钉这一条（超预算时 `ok` 不变）。
+REPORT_MAX_BYTES = 2 * 1024 * 1024
+
+#: 块级明细上限 = `INLINE_LIMIT`。**按块判，不按段判**（QA 裁决 1）。
+#:
+#: 为什么不能按段：一道缺口 5,394 项是**合法**的（每道闸门各自外置），三道 5,000 项
+#: 的段共 600 多行也照样合法 —— 段级行数把它们判成超预算（不该报却报），而单道
+#: 真产物 206 行 < 旧的 210 又漏报（该报不报）。两头都不准。
+#:
+#: 现在判的是「**一次外置块**里到底内联了多少条明细」：`_section_body()` 的结构保证
+#: 内联 ≤ `INLINE_LIMIT` 并把其余写进 `lists/<slug>.txt`、段尾留一行指引。所以
+#: 「一个连续明细块既超过上限、又**没有**指引行」就是唯一的违规形态（= 有人绕过了
+#: 外置通路，直接往段里灌明细），这条判据正好只抓它。
+BLOCK_DETAIL_LIMIT = INLINE_LIMIT
+
+#: 段尾那行指引的起始串（它也算 `- ` 开头，但**不是**明细，不能计入块内条数）。
+_POINTER_PREFIX = "- …（其余"
+
+
+def report_budget(out_dir: str | pathlib.Path) -> dict:
+    """量一份 `report.md`：总字节数 + 每段行数 + **超上限的内联明细块**。
+
+    返回 `{"bytes", "sections": [(title, lines)], "over": [(title, details)], "ok"}`。
+    `over` 里每一项是「某个**没有外置**的明细块内联了太多条」—— 见 `BLOCK_DETAIL_LIMIT`。
+    文件不存在 ⇒ 全 0 / `ok=True`（没报告就没有超预算这回事）。
+    """
+    path = pathlib.Path(out_dir) / "report.md"
+    if not path.is_file():
+        return {"bytes": 0, "sections": [], "over": [], "ok": True}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return {"bytes": 0, "sections": [], "over": [], "ok": True}
+    sections: List[Tuple[str, int]] = []
+    over: List[Tuple[str, int]] = []
+    title: Optional[str] = None
+    lines = 0
+    #: 当前连续明细块的状态：(明细条数, 块内是否出现过指引行)。
+    run_details = 0
+    run_has_pointer = False
+    run_title: Optional[str] = None
+
+    def _close_run() -> None:
+        nonlocal run_details, run_has_pointer, run_title
+        if (
+            run_title is not None
+            and run_details > BLOCK_DETAIL_LIMIT
+            and not run_has_pointer
+        ):
+            over.append((run_title, run_details))
+        run_details = 0
+        run_has_pointer = False
+        run_title = None
+
+    for line in text.splitlines():
+        if line.startswith("## "):
+            _close_run()
+            if title is not None:
+                sections.append((title, lines))
+            title = line[3:].strip()
+            lines = 1
+            continue
+        if title is not None:
+            lines += 1
+        if line.startswith("- "):
+            if run_title is None:
+                run_title = title or ""
+            if line.startswith(_POINTER_PREFIX):
+                run_has_pointer = True
+            else:
+                run_details += 1
+        else:
+            _close_run()
+    _close_run()
+    if title is not None:
+        sections.append((title, lines))
+    size = len(text.encode("utf-8"))
+    return {
+        "bytes": size,
+        "sections": sections,
+        "over": over,
+        "ok": size <= REPORT_MAX_BYTES and not over,
+    }
+
+
+def budget_warnings(out_dir: str | pathlib.Path) -> List[str]:
+    """超预算的**告警**行（调用方只往 `messages` 里加，绝不允许拿它改 `ok`）。"""
+    info = report_budget(out_dir)
+    lines: List[str] = []
+    if int(info["bytes"]) > REPORT_MAX_BYTES:
+        lines.append(
+            f"report.md 体积 {int(info['bytes']) / 1024 / 1024:.2f} MB 超过预算 "
+            f"{REPORT_MAX_BYTES // 1024 // 1024} MB（只告警，不计入不达标；"
+            "明细已外置到 lists/，需要完整清单请直接读那里。"
+            "若为历史产物，重跑 check / translate 会重写「未完成组」「闸门缺口清单」两段）"
+        )
+    for name, details in info["over"]:
+        lines.append(
+            f"报告段「{name}」有一块内联明细 {details} 条超过上限 {BLOCK_DETAIL_LIMIT} 条"
+            "且未外置（只告警，不计入不达标；检查是不是绕过了 lists/ 外置通路）"
+        )
+    return lines
 
 
 def merge_section(
@@ -1503,11 +1896,23 @@ def run(
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             manifest = {}
+    # T06/R4：旧产物（schema 1）拒跑 —— 抬头阶段与 verdict 都从阶段链派生。
+    schema_problem = scan.schema_error(manifest)
+    if schema_problem:
+        raise apply.ApplyError(schema_problem)
 
     reader = apply.Reader(source_map)
+    # T12：指纹缓存。**判据不变、范围不变**，只省「把没变的文件读回来」这一步。
+    cache = _VerifyCache(out_dir)
     done, missing, still_english, failed, unverified, residual = _verify_entries(
-        payload, reader
+        payload, reader, cache
     )
+    cache.save()
+    if cache.hits or cache.misses:
+        messages.append(
+            f"verify 指纹缓存：命中 {cache.hits} 条 / 重算 {cache.misses} 条"
+            f"（`{VERIFY_CACHE}`；统计范围仍是全量 entries.json，缓存只省读取）"
+        )
     # D40 修正 3：逐本完整性（拆页写回后逐字拼回必须等于译文）。放在 `_verify_entries`
     # 之后 —— 后者判「每条首块写对了没」，这里判「整本一个字都没丢」，两道互补。
     book_gaps = _book_completeness(payload, reader)
@@ -1582,14 +1987,75 @@ def run(
     # 不计入全量达标判定 —— 达标判据只按既有六类失败 + R35 门，本段是纯告警）
     runtime_override_rows = _runtime_override_rows(payload)
     counts["runtime_override"] = len(runtime_override_rows)
+    # T07：`rejects.json` 里的**当前有效**拒收（任何阶段、任何规则）。
+    # 以前它有写没人读：`write_stage_rejects` 每轮都在维护这份清单，但没有任何判定
+    # 消费它 —— 带着一串「该人工补表」的拒收照样能报「达标」（R35 的需求缺口）。
+    rejects_now = len(entries.load_rejects(out_dir / "rejects.json"))
+    counts["rejects_now"] = rejects_now
 
+    full_ok, full_body = _full_status(counts, failures, not payload["entries"])
+    # T02 D：R35 的独立验收门接进全量段（「该翻未翻」= 0 才算达标）。
+    # `_full_status()` 的最后一行是「判定：…」，先把这行取出来，等下面的新判据
+    # 都并完、`ok` 定了再放回去 —— 否则判定行会出现在依据之前（读起来是倒的）。
+    judgement_line = full_body.pop() if full_body and full_body[-1].startswith("- 判定：") else ""
+    full_body.append(
+        f"- 该翻未翻（R35 门）= {counts['should_translate']}（空转非 (a) 档"
+        f" {counts['noop_should_translate']} + idle_pending {counts['idle_pending']}"
+        f" + 已派发未翻 {counts['still_english']}）"
+    )
+    full_ok = full_ok and counts["should_translate"] == 0
+    # T07 / R35：当前有效拒收非 0 ⇒ 不达标。它进的是**判定**（不是新栏目）：
+    # 拒收意味着有一条该翻的没落进源里、且需要人工补表，那正是「验收不通过」的定义。
+    full_body.append(
+        f"- 当前有效拒收（`rejects.json`）= {rejects_now}"
+        "（R35：非 0 即不达标；明细见「拒收清单」段，历史见 `lists/rejects-history.jsonl`）"
+    )
+    full_ok = full_ok and rejects_now == 0
+    # B1-1 / T02 E：残留英文**计入不达标**（`RESIDUAL_BLOCKS = True`，R41 不得仅告警）
+    if residual:
+        if RESIDUAL_BLOCKS:
+            full_ok = False
+            full_body.append(
+                f"- residual = {len(residual)}（RESIDUAL_BLOCKS=True，计入不达标）"
+            )
+        else:
+            full_body.append(
+                f"- residual = {len(residual)}（仅告警：RESIDUAL_BLOCKS=False，不计入不达标）"
+            )
+    if judgement_line:
+        full_body.append(
+            f"- 判定：{'达标' if full_ok else '不达标'}（统计范围＝全量 `entries.json`）"
+        )
+    if low_conf:
+        full_body.append(
+            f"- 低置信 = {len(low_conf)}（不派发 / 不写回，单列待人工确认，不计入本段）"
+        )
+    if replay is None:
+        replay_ok: bool | None = None
+        replay_body = ["不适用：本次不是 `--only` 重放 `run`（本段只在重放时判定）"]
+    else:
+        replay_ok, replay_body = _replay_status(payload, replay, reader)
+
+    # QA 复核未 1：**抬头与正文同源** —— 先把本轮结论算出来、写进 manifest，再取抬头。
+    #
+    # 之前抬头只看 `manifest.gate` 与「阶段链尾是否 `verified`」，而阶段链是单调的：
+    # 达标过一次就永远停在 `verified`，于是「先达标、后出现拒收」的第二轮抬头照样印
+    # `pass`，正文却写「不通过」—— 报告第一行又说了一次假话。
+    round_ok = full_ok if replay is None else bool(replay_ok)
+    # true / false **都写**：只写 true 的话上一轮的 true 会残留，等于没修。
+    manifest[VERIFY_OK_KEY] = bool(round_ok)
+
+    # T06：抬头两行都从 `manifest` 派生（阶段名 + 互斥 verdict），不再写死 `verified`。
+    head_stage = header_stage(manifest)
+    head_verdict = header_verdict(manifest)
     lines: List[str] = [
         "# mc-l10n 验收报告",
         "",
         f"- 输入：`{manifest.get('root', root)}`（kind={manifest.get('kind')}）",
         f"- 版本：{manifest.get('mc_version')} / {manifest.get('mc_band')}"
         f"（{manifest.get('version_source')}；词库档位 {manifest.get('snapshot_tier')}）",
-        f"- 阶段：{STAGE_VERIFIED}",
+        f"- 阶段：{head_stage}",
+        f"- 判定：{head_verdict}（{_verdict_note(manifest, head_verdict)}）",
         # T02 D：三轴并列写进抬头 —— 以前抬头只有一个「已翻（20,504）」，那是 verify 轴的
         # 观测值（含空转），被当成覆盖率读就会虚高一大截。三行都在，且各自注明轴名。
         "- 写回口径（**三轴并列，不得互相顶替**）：",
@@ -1751,7 +2217,7 @@ def run(
     merge_section(
         report_path,
         "失败态清单",
-        _failure_body(payload, failures),
+        _failure_body(payload, failures, out_dir),
         heading=f"## 失败态清单（{sum(failures.values())}）",
     )
 
@@ -1847,47 +2313,12 @@ def run(
         ),
     )
 
-    full_ok, full_body = _full_status(counts, failures, not payload["entries"])
-    # T02 D：R35 的独立验收门接进全量段（「该翻未翻」= 0 才算达标）。
-    # `_full_status()` 的最后一行是「判定：…」，先把这行取出来，等下面的新判据
-    # 都并完、`ok` 定了再放回去 —— 否则判定行会出现在依据之前（读起来是倒的）。
-    judgement_line = full_body.pop() if full_body and full_body[-1].startswith("- 判定：") else ""
-    full_body.append(
-        f"- 该翻未翻（R35 门）= {counts['should_translate']}（空转非 (a) 档"
-        f" {counts['noop_should_translate']} + idle_pending {counts['idle_pending']}"
-        f" + 已派发未翻 {counts['still_english']}）"
-    )
-    full_ok = full_ok and counts["should_translate"] == 0
-    # B1-1 / T02 E：残留英文**计入不达标**（`RESIDUAL_BLOCKS = True`，R41 不得仅告警）
-    if residual:
-        if RESIDUAL_BLOCKS:
-            full_ok = False
-            full_body.append(
-                f"- residual = {len(residual)}（RESIDUAL_BLOCKS=True，计入不达标）"
-            )
-        else:
-            full_body.append(
-                f"- residual = {len(residual)}（仅告警：RESIDUAL_BLOCKS=False，不计入不达标）"
-            )
-    if judgement_line:
-        full_body.append(
-            f"- 判定：{'达标' if full_ok else '不达标'}（统计范围＝全量 `entries.json`）"
-        )
-    if low_conf:
-        full_body.append(
-            f"- 低置信 = {len(low_conf)}（不派发 / 不写回，单列待人工确认，不计入本段）"
-        )
     merge_section(
         report_path,
         "全量达标状态",
         full_body,
         heading=f"## 全量达标状态（{'通过' if full_ok else '不通过'}）",
     )
-    if replay is None:
-        replay_ok: bool | None = None
-        replay_body = ["不适用：本次不是 `--only` 重放 `run`（本段只在重放时判定）"]
-    else:
-        replay_ok, replay_body = _replay_status(payload, replay)
     merge_section(
         report_path,
         "本次重放集合状态",
@@ -1940,17 +2371,21 @@ def run(
             f"未校验 {len(unverified)} 条（loc.type 不在 8.1 清单内，没有对应写回器）"
         )
     _write_verify_stats(out_dir, payload, counts, failures)
+    # T09：体积预算**只告警**（`ok` 与 `full_ok` 都不受它影响 —— 见 `budget_warnings`）。
+    messages.extend(budget_warnings(out_dir))
+    # QA 复核未 1：`ok` 与 `manifest.verify_ok` 在抬头之前就定好了（见 `round_ok`）——
+    # 这里只负责**落盘**，保证「报告抬头」与「manifest 记的」是同一个值。
+    ok = round_ok
     if manifest_path.is_file():
-        manifest["stage"] = STAGE_VERIFIED
-        manifest_path.write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
+        # T06：`stage` 由阶段链派生 —— 全量段达标才算「验收跑完」。
+        scan.record_stage(manifest, STAGE_VERIFIED, produced=bool(full_ok))
+        scan.write_manifest(manifest_path, manifest)
 
-    ok = full_ok if replay is None else bool(replay_ok)
     messages.append(
         f"verify：已翻 {counts['translated']} / 该翻未翻 {counts['missing']}"
         f" / 仍英文 {counts['still_english']} / 失败态 {counts['failed']}"
         f" / 残留 {counts['residual']} / 书本缺口 {counts['book_gaps']}"
+        f" / 有效拒收 {rejects_now}"
         f" / 全量段 {'达标' if full_ok else '不达标'}"
         + ("" if replay_ok is None else f" / 重放段 {'达标' if replay_ok else '不达标'}")
     )
@@ -1997,6 +2432,98 @@ def _fixtures():
 def _case(fn):
     _CASES.append(fn)
     return fn
+
+
+@_case
+def case_verify_rejects_now_blocks() -> None:
+    """T07 / R35：`rejects.json` 里有当前有效拒收 ⇒ 全量段**不达标**。
+
+    G3 之前这份清单只写不读 —— 带着「待人工补表」的拒收照样能打「达标」。
+    这里刻意让条目状态**全部干净**（基线与之前一样 ok），只多一条拒收行，
+    证明结论确实由它翻转，与其它计数无关。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir, _payload = _prepare(tmpdir)
+        clean = run(str(world), work=work)
+        assert clean["ok"] is True, f"基线应通过: {clean['counts']}"
+        assert clean["counts"]["rejects_now"] == 0, "干净产物不该有拒收"
+
+        entries.write_stage_rejects(
+            out_dir / "rejects.json",
+            [
+                {
+                    "uid": ["u1"],
+                    "group_id": "g1",
+                    "original": "Hello",
+                    "translation": None,
+                    "rule": "V1",
+                    "reason": "占位符不匹配（夹具造的行）",
+                }
+            ],
+            "validate",
+        )
+        dirty = run(str(world), work=work)
+        assert dirty["counts"]["rejects_now"] == 1, f"应读到 1 条: {dirty['counts']}"
+        assert dirty["ok"] is False, "有效拒收非 0 时 ok 必须为 False"
+        text = (out_dir / "report.md").read_text(encoding="utf-8")
+        assert "## 全量达标状态（不通过）" in text, "全量段必须判不通过"
+        assert "当前有效拒收" in text, "依据必须写进全量段（不能只在 messages 里）"
+
+
+@_case
+def case_report_size_budget() -> None:
+    """T09：报告体积预算「超预算**只告警**、不计入不达标」。
+
+    造一份**真的超预算**的报告（塞一段 2.1 MB 的「外来的段」，明细只有 3 行 ——
+    刻意让它**只**踩总大小、不踩块级明细上限，这样断的就是纯大小路径），再跑一次
+    `verify`：`ok` 必须仍是 True、`manifest.stage` 仍是 `verified`，同时 messages 里
+    必须出现那条告警。这条用例存在的唯一目的，就是拦住将来有人「顺手把告警改成硬失败」
+    —— 报告体积不改变「翻译做完了没有」这个事实。
+
+    QA 裁决 1 之后，**块级**明细的判据不在本用例里（见 `check.case_gap_body_capped`）。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir, _payload = _prepare(tmpdir)
+        clean = run(str(world), work=work)
+        assert clean["ok"] is True, f"基线应通过: {clean['counts']}"
+
+        report_path = out_dir / "report.md"
+        padding = "x" * (2 * 1024 * 1024 + 1024)  # 2 MB + 1 KB：只靠体积就超预算
+        big = ["## 人工塞进来的大段", "", padding] + [f"- 行 {index}" for index in range(3)]
+        with report_path.open("a", encoding="utf-8") as handle:
+            handle.write("\n".join(big) + "\n")
+
+        info = report_budget(out_dir)
+        assert info["bytes"] > REPORT_MAX_BYTES, f"体积应已超预算: {info['bytes']}"
+        assert info["over"] == [], (
+            f"3 行明细不该触发块级告警（本用例只考总大小）: {info['over']}"
+        )
+        warnings = budget_warnings(out_dir)
+        assert warnings, "超预算必须有告警"
+        assert len(warnings) == 1 and "体积" in warnings[0], (
+            f"只该有「体积」一条告警: {warnings}"
+        )
+        assert all("只告警" in line for line in warnings), f"告警必须写明只告警: {warnings}"
+
+        dirty = run(str(world), work=work)
+        assert dirty["ok"] is True, f"超预算不得影响达标判定: {dirty['counts']}"
+        assert any("只告警" in message for message in dirty["messages"]), (
+            f"verify 的 messages 里必须带上告警: {dirty['messages']}"
+        )
+        manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["stage"] == STAGE_VERIFIED, (
+            f"超预算不得影响阶段推进: {manifest['stage']}"
+        )
+
+
+def _header_of(path: pathlib.Path) -> str:
+    """`report.md` 的**抬头**（第一行 `## ` 之前的全部行）。"""
+    lines: List[str] = []
+    for line in pathlib.Path(path).read_text(encoding="utf-8").splitlines():
+        if line.startswith("## "):
+            break
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def _prepare(tmpdir: str) -> Tuple[pathlib.Path, str, pathlib.Path, dict]:
@@ -2132,6 +2659,87 @@ def case_verify_reports_zero_when_clean() -> None:
         manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
         assert manifest["stage"] == STAGE_VERIFIED, f"stage 不符: {manifest['stage']}"
         assert manifest["gate"] == "unset", "verify 不得改 gate（4.6）"
+
+
+@_case
+def case_report_header_stage_from_manifest() -> None:
+    """T06：抬头「阶段」取 `completed_stages[-1]`，verdict 互斥。
+
+    锚点：`manifest{stage: checked, gate: blocked}` ⇒ 抬头必须含 `checked`，
+    **不得含 `verified`**。G3 之前抬头写死 `- 阶段：verified`，一个闸门都没过的产物
+    也会在报告第一行声称「已验收」—— 这正是本用例要钉死的那句假话。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir, _payload = _prepare(tmpdir)
+        manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        manifest["completed_stages"] = ["scanned", "checked"]
+        manifest["stage"] = "checked"
+        manifest["gate"] = "blocked"
+        (out_dir / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        run(str(world), work=work)
+        header = _header_of(out_dir / "report.md")
+
+    assert "阶段：checked" in header, f"抬头阶段应取 manifest 的阶段链: {header}"
+    assert "verified" not in header, f"blocked 的产物抬头不得出现 verified: {header}"
+    assert f"判定：{VERDICT_BLOCKED}" in header, f"verdict 应为 blocked: {header}"
+    # verdict 互斥：三个值里恰好命中一个
+    hits = [name for name in VERDICTS if f"判定：{name}" in header]
+    assert hits == [VERDICT_BLOCKED], f"verdict 必须互斥（只出现一个）: {hits}"
+
+    # ---- QA 复核未 1：**先达标、后失败** —— 抬头必须跟着本轮结论走，不能停在 pass。
+    #
+    # 这条正是「单调阶段链」的漏洞：达标过一次，链尾就永远是 `verified`，只看链尾的话
+    # 第二轮（多了 1 条拒收）抬头照样印 `pass`，正文却写「不通过」。
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir, _payload = _prepare(tmpdir)
+        first = run(str(world), work=work)
+        assert first["ok"] is True, f"第一轮应达标: {first['counts']}"
+        head_first = _header_of(out_dir / "report.md")
+        st_first = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert st_first[VERIFY_OK_KEY] is True, f"达标轮必须记 verify_ok=True: {st_first.get(VERIFY_OK_KEY)}"
+        assert f"判定：{VERDICT_PASS}" in head_first, f"达标轮抬头应为 pass: {head_first}"
+
+        # 造 1 条「当前有效拒收」⇒ 第二轮必然不达标（R35），而阶段链**仍然**停在 verified
+        entries.write_stage_rejects(
+            out_dir / "rejects.json",
+            [
+                {
+                    "uid": ["deadbeefdeadbeef"],
+                    "group_id": "0123456789abcdef",
+                    "original": "",
+                    "translation": None,
+                    "rule": "RESP_SHAPE",
+                    "reason": "QA 复核未 1：造一条当前有效拒收",
+                }
+            ],
+            "validate",
+        )
+        second = run(str(world), work=work)
+        head_second = _header_of(out_dir / "report.md")
+        st_second = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        text_second = (out_dir / "report.md").read_text(encoding="utf-8")
+
+    assert second["ok"] is False, f"有拒收必须不达标: {second['counts']}"
+    assert second["counts"]["rejects_now"] == 1, f"rejects_now 应为 1: {second['counts']}"
+    # 阶段链仍是单调的（verifed 不会被摘掉）—— 这正是必须靠 verify_ok 的地方
+    assert st_second["completed_stages"][-1] == STAGE_VERIFIED, st_second["completed_stages"]
+    assert st_second[VERIFY_OK_KEY] is False, (
+        f"不达标轮必须把 verify_ok 改写成 False（只写 True 等于没修）: {st_second.get(VERIFY_OK_KEY)}"
+    )
+    assert f"判定：{VERDICT_PASS}" not in head_second, (
+        f"未达标的一轮抬头**不得**出现 pass: {head_second}"
+    )
+    assert f"判定：{VERDICT_INCOMPLETE}" in head_second, (
+        f"未达标的一轮抬头应为 incomplete: {head_second}"
+    )
+    assert "本轮验收未达标（R35）" in head_second, f"incomplete 的原因要写清是「未达标」: {head_second}"
+    # 不变量：抬头不是 pass ⟺ 正文的全量段是「不通过」
+    assert "## 全量达标状态（不通过）" in text_second
+    assert (f"判定：{VERDICT_PASS}" in head_second) == (
+        "## 全量达标状态（通过）" in text_second
+    ), "抬头判定与正文全量段必须同源（不得一个说 pass 一个说不通过）"
 
 
 @_case
@@ -2737,6 +3345,113 @@ def case_t05_runtime_override_section() -> None:
             assert marker not in section, f"反例 {marker} 不得出现在段里"
         # 摘要表带上机器可读计数
         assert "| runtime_override | 1 |" in text, "摘要表必须有 runtime_override 行"
+
+
+@_case
+def case_t12_verify_cache_invalidation() -> None:
+    """T12：`verify.cache.json` 指纹缓存 —— 双侧失效（文件指纹 / 条目种子），范围不变。
+
+    四条判据：
+
+      1. **自带 schema 号**：格式不符整体作废，不许「旧格式当新格式读」；
+      2. **同文件同结论 ⇒ 命中**（这是缓存存在的意义，`hits` 必须涨）；
+      3. **条目侧变了 ⇒ 失效**：期望值 / 状态 / `lang_kept` 任一变，种子变、结论重算；
+      4. **文件侧变了 ⇒ 失效**：`(size, mtime_ns)` 一变，该文件下的结论整体作废。
+
+    最后在 `run()` 上钉一句最关键的：**缓存不改变任何统计数字**（范围仍是全量）。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir, payload = _prepare(tmpdir)
+        entry = next(
+            item
+            for item in payload["entries"]
+            if str(item.get("status")) == "written"
+            and str(item.get("source_file") or "").endswith(".mcfunction")
+        )
+        source_map = {item.rel: item for item in sources.iter_sources(str(world))}
+        source = source_map[str(entry["source_file"])]
+
+        # ① 空缓存 ⇒ 未命中；写下去必须带 schema 号
+        cache = _VerifyCache(out_dir)
+        assert cache.verdict(entry, source) is None, "空缓存不得命中"
+        cache.store(entry, source, True)
+        cache.save()
+        saved = json.loads((out_dir / VERIFY_CACHE).read_text(encoding="utf-8"))
+        assert saved["schema"] == VERIFY_CACHE_SCHEMA, f"缓存必须自带 schema 号: {saved}"
+        assert str(entry["source_file"]) in saved["files"], f"应按源文件分桶: {saved}"
+
+        # ② 命中
+        again = _VerifyCache(out_dir)
+        assert again.verdict(entry, source) is True, "同文件同结论必须命中"
+        assert again.hits == 1, f"命中计数不对: {again.hits}"
+
+        # ③ 条目侧变（期望值不同）⇒ 失效
+        changed = dict(entry)
+        changed["translation"] = ["中换了一段完全不同的译文"]
+        assert again.verdict(changed, source) is None, "期望值变了必须失效"
+
+        # ④ 文件侧变（mtime）⇒ 失效
+        stat = source.abs_path.stat()
+        os.utime(
+            source.abs_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10**9)
+        )
+        assert again.verdict(entry, source) is None, "源文件变了必须失效"
+
+        # ⑤ run 级：缓存只省读取，不改统计范围
+        first = run(str(world), work=work)
+        second = run(str(world), work=work)
+        for name in ("missing", "still_english", "translated", "failed", "entries", "residual"):
+            assert first["counts"][name] == second["counts"][name], (
+                f"{name} 不该因为缓存而变化: {first['counts'][name]} vs {second['counts'][name]}"
+            )
+        assert any("verify 指纹缓存" in str(message) for message in second["messages"]), (
+            f"缓存命中要留痕（不许静默）: {second['messages']}"
+        )
+
+
+@_case
+def case_t12_replay_byte_mismatch_blocks() -> None:
+    """T12：状态写着 `written`、源里却不是译文 ⇒ 重放段**不通过**。
+
+    这是 `written` 这个标的漏洞：`write` 之后源文件仍可能没带上译文（回滚 / 手改回），
+    此时五类失败态全 0、非 `written` 也全 0 —— 老口径照样报「达标」。
+    新口径补一列「集合内字节不符」，`ok = replay_ok and 字节不符 == 0`。
+    """
+    import nbt  # noqa: PLC0415 - 仅本用例需要
+    import region  # noqa: PLC0415
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir, payload = _prepare(tmpdir)
+        target = next(
+            entry for entry in payload["entries"] if entry["original"] == "Welcome to"
+        )
+        uid = str(target["uid"])
+        replay = {
+            "uids": [uid],
+            "groups": 1,
+            "start": "write",
+            "expanded": [uid],
+            "translate_set": [],
+        }
+
+        clean = run(str(world), work=work, replay=replay)
+        assert clean["ok"] is True, f"字节对得上时应达标: {clean['counts']}"
+        text = (out_dir / "report.md").read_text(encoding="utf-8")
+        assert "集合内字节不符：0 条" in text, f"干净时应为 0\n{text}"
+
+        # 把源里的值改回英文：entries.json 里这条仍是 `written`，但源里已经不是译文
+        region_path = world / "region" / "r.0.0.mca"
+        plane = region.read(region_path)
+        node = nbt.parse(plane.chunks[0].nbt_bytes)
+        nbt.set_str(node, str(target["field_path"]), "Welcome to")
+        region_path.write_bytes(region.rebuild(plane, {0: nbt.dump(node)}))
+
+        dirty = run(str(world), work=work, replay=replay)
+        assert dirty["ok"] is False, "集合内字节不符必须让重放段不达标"
+        text = (out_dir / "report.md").read_text(encoding="utf-8")
+        assert "## 本次重放集合状态（不通过）" in text, f"重放段应判不通过\n{text}"
+        assert "集合内字节不符：1 条" in text, f"字节不符必须计到 1 条\n{text}"
+        assert uid in text, "不达标时要把 uid 点出来（可行动）"
 
 
 def selftest() -> None:

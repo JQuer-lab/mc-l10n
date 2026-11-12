@@ -27,12 +27,14 @@ from __future__ import annotations
 import collections
 import concurrent.futures
 import datetime
+import hashlib
 import http.client
 import json
 import pathlib
 import re
 import sqlite3
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -45,6 +47,7 @@ import config
 import entries
 import glossary
 import layout
+import registry
 import report
 import scan
 import stats as stats_mod
@@ -737,11 +740,16 @@ def _progress_line(
     outcome: Mapping[str, object],
     batch_seconds: float,
     elapsed: float,
+    workers: int = 1,
 ) -> None:
     """P2-1：往 **stderr** 打一行批进度（`flush=True`，不等缓冲区攒满）。
 
-    形态：`[12/91] 3.2s 32组 成功30/失败2 累计38.4s`，失败批在行尾补首条 `why`
-    （截 60 字符）—— 一眼能看出是「模型只回了一半」还是「端点 429」。
+    形态：`[12/91] 3.2s 32组 成功30/失败2 attempts=2 workers=12 累计38.4s`，
+    失败批在行尾补首条 `why`（截 60 字符）—— 一眼能看出是「模型只回了一半」还是「端点 429」。
+
+    T08：补 `attempts=`（本批**真实请求数**，含缺组补发与硬超宽重出）与
+    `workers=`（当前并发路数，降并发后会变）。这两个数是「一批为什么慢」的唯一线索：
+    以前只看得到耗时，看不出「是模型退化还是自己在补发/重出」。
 
     为什么是 stderr 而不是 stdout：进度是**给人看的临时信息**，而 stdout 上那一行
     「translate：组 … / 译文 …」是给脚本和验收对照的固定摘要，两者混在一起会让
@@ -751,17 +759,237 @@ def _progress_line(
     failures = outcome.get("failures") or []
     line = (
         f"[{index}/{total}] {batch_seconds:.1f}s {groups}组 "
-        f"成功{success}/失败{len(failures)} 累计{elapsed:.1f}s"
+        f"成功{success}/失败{len(failures)} "
+        f"attempts={int(outcome.get('requests') or 0)} workers={int(workers)} "
+        f"累计{elapsed:.1f}s"
     )
     if failures:
         why = str(failures[0].get("why") or "")  # type: ignore[union-attr]
         line += f" · {why[:60]}"
-    print(line, file=sys.stderr, flush=True)
+    with _LOG_LOCK:
+        print(line, file=sys.stderr, flush=True)
 
 
 def _is_number(value: object) -> bool:
     """`int` / `float` 且不是 `bool`（与 `config._is_number` 同口径，此处独立一份不入循环依赖）。"""
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+# --------------------------------------------------------------------------
+# T08：观测落盘（`lists/net.jsonl` / `lists/batches.jsonl`）
+# --------------------------------------------------------------------------
+
+#: 一请求一行（**追加**）。字段集固定，见 `_Observability.__call__`。
+NET_LOG = "lists/net.jsonl"
+
+#: 每批 start / land 两行（**追加**），`batch` 字段配对。
+BATCH_LOG = "lists/batches.jsonl"
+
+#: 并发下 jsonl 追加的互斥锁。
+#:
+#: `_fetch_batch()` 跑在 `ThreadPoolExecutor` 的 worker 线程里，观测行也从那里写；
+#: 没有锁时两个线程的 `write()` 可能交错成一个**半行**，而审计脚本是按行解析的
+#: —— 半行的后果是「这一行的 JSON 读不出来」，比丢一行更糟。
+#: 同一把锁也保护 `_progress_line`（虽然它目前只在主线程调用，但口径统一更省心）。
+_LOG_LOCK = threading.Lock()
+
+
+def _append_jsonl(path: pathlib.Path, record: Mapping[str, object]) -> None:
+    """追加一行 JSON（整行写完再放锁；写失败只跳过 —— 观测不许打断翻译）。"""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(dict(record), ensure_ascii=False) + "\n"
+        with _LOG_LOCK:
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(line)
+    except OSError:
+        return
+
+
+def _proxy_mode_of(cfg: Mapping[str, object]) -> str:
+    """代理**模式枚举**（`direct` / `proxy`）—— **绝不写地址**（R18 的同一条路子）。
+
+    真图里代理地址常常带内网域名 / 端口 / 凭据片段，落进产物就等于泄露环境；
+    要判断「这一轮是不是走了代理」，一个枚举加一个布尔就够了。
+    """
+    return "proxy" if cfg.get(config.PROXY_FIELD) is not None else "direct"
+
+
+class _Observability:
+    """请求级观测落盘器：`_send` 外层的 transport 包装回调（T08）。
+
+    硬约束（一条都不能破）：
+
+    * **不写 api_key**（R17）：密钥只在 `Authorization` 头里，本文件一行都不出现；
+    * **不写代理地址**：只写 `proxy_mode` 枚举 + `proxied` 布尔；
+    * **不写绝对路径**（R18）：只写 `net.jsonl` 这个产物相对名，行内不含任何路径；
+    * **不进 `stats.json`**：`stats.COUNT_KEYS` 是 17 键封闭白名单，硬塞会当场炸
+      （所以观测只走旁路 jsonl）。
+
+    `usage` **原样落**（模型返回什么就写什么，不自己算 token）：
+    汇总是消费方的事，工具一算就等于造数。
+
+    线程模型：`observe()` 只**入内存缓冲**（worker 线程里不碰磁盘），
+    `flush()` 在**主线程**按批序落盘。两条理由：
+
+    1. worker 里一次磁盘写会明显拉长「主请求 → 缺组补发」之间的间隔，
+       足以把请求顺序搅乱（T08 实测：加了同步写之后，补发请求会排到下一批主请求之后）；
+    2. 一行完整由「同一线程按顺序写」直接保证，不依赖锁的行为细节（锁仍保留，
+       因为它同时保护进度行的 stderr 输出）。
+    """
+
+    def __init__(self, out_dir: pathlib.Path, cfg: Mapping[str, object]) -> None:
+        self.path = pathlib.Path(out_dir) / NET_LOG
+        self.workers = _workers_of(cfg)
+        self.mode = _proxy_mode_of(cfg)
+        self.proxied = self.mode == "proxy"
+        #: 每线程「上一次请求体摘要 + 该链条上已经发了几次」—— 用来数**重试链**：
+        #: `_send()` 的重试是**同一线程内连续**重发同一份 body，所以「连续相同摘要」
+        #: 就是「上一次是同一次请求」。用全局字典会把「冒烟样本 == 首批内容」
+        #: 这种合法重复误算成第 2 次尝试。
+        self._local = threading.local()
+        self._pending: List[dict] = []
+        self.count = 0
+
+    def _attempt_of(self, digest: str) -> int:
+        last = getattr(self._local, "digest", "")
+        count = int(getattr(self._local, "count", 0))
+        count = count + 1 if digest and digest == last else 1
+        self._local.digest = digest
+        self._local.count = count
+        return count
+
+    def observe(self, record: Mapping[str, object]) -> None:
+        attempt = self._attempt_of(str(record.get("digest") or ""))
+        line = {
+            "event": "net",
+            "attempt": attempt,
+            "status": str(record.get("status") or ""),
+            "error": str(record.get("error") or ""),
+            "dur": round(float(record.get("dur") or 0.0), 3),
+            "timeout": float(record.get("timeout") or 0.0),
+            "workers": self.workers,
+            "proxy_mode": self.mode,
+            "proxied": self.proxied,
+            # 请求体 UTF-8 字节数（可复现、与端点无关）；响应大小不进日志，见类文档。
+            "bytes": int(record.get("bytes") or 0),
+            # 原样落；缺就是 `null`，不补零、不估算。
+            "usage": record.get("usage"),
+        }
+        with _LOG_LOCK:
+            self._pending.append(line)
+            # QA 观察 2：计数挪进锁内 —— `+=` 是「读-改-写」，16 并发下理论上可丢计数，
+            # 而 `counts.requests` 现在是要写进 CLI 与 `land.requests` 的真口径。
+            self.count += 1
+
+    def flush(self) -> None:
+        """把缓冲区按顺序落盘（幂等；写失败只跳过）。"""
+        with _LOG_LOCK:
+            pending, self._pending = self._pending, []
+        if not pending:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with _LOG_LOCK:
+                with self.path.open("a", encoding="utf-8") as handle:
+                    for line in pending:
+                        handle.write(json.dumps(line, ensure_ascii=False) + "\n")
+        except OSError:
+            return
+
+
+def _observed_sender(
+    sender: Callable[[dict, float], dict], observe: Optional[_Observability]
+) -> Callable[[dict, float], dict]:
+    """把 transport 包一层：每个**线上请求**记一行 `net.jsonl`，其余语义原样透传。
+
+    包在 transport 外层而不是 `_send` 里：`_send` 只管 429/5xx 的重试语义，
+    而观测要的是「这次真的发了 / 失败在哪个异常类型 / 耗时 / 响应 usage」——
+    那些只有 transport 这一层看得到。重试链每失败一次也会各记一行，
+    `attempt` 按请求体摘要累计（同一请求体的第二次尝试 ⇒ `attempt=2`）。
+    """
+    if observe is None:
+        return sender
+
+    def send(body: Mapping[str, object], timeout: float) -> dict:
+        raw = json.dumps(dict(body), ensure_ascii=False).encode("utf-8")
+        digest = hashlib.sha256(raw).hexdigest()[:16]
+        started = time.monotonic()
+        try:
+            response = sender(dict(body), timeout)  # type: ignore[arg-type]
+        except Exception as exc:  # noqa: BLE001 - 只记录，重试/分类交给 `_send`
+            observe.observe(
+                {
+                    "digest": digest,
+                    "status": "error",
+                    # 只记**异常类型名**：异常正文可能带代理地址 / 主机名（R18）。
+                    "error": type(exc).__name__,
+                    "dur": time.monotonic() - started,
+                    "timeout": timeout,
+                    "bytes": len(raw),
+                }
+            )
+            raise
+        usage = response.get("usage") if isinstance(response, Mapping) else None
+        observe.observe(
+            {
+                "digest": digest,
+                "status": "ok",
+                "dur": time.monotonic() - started,
+                "timeout": timeout,
+                "bytes": len(raw),
+                "usage": usage,
+            }
+        )
+        return response  # type: ignore[return-value]
+
+    return send
+
+
+class _BatchLog:
+    """批级观测（`lists/batches.jsonl`）：每批 **start / land 两行**，按 `batch` 配对。"""
+
+    def __init__(self, out_dir: pathlib.Path) -> None:
+        self.path = pathlib.Path(out_dir) / BATCH_LOG
+
+    def start(self, index: int, *, groups: int, pending: int, oversize: bool) -> None:
+        _append_jsonl(
+            self.path,
+            {
+                "event": "start",
+                "batch": int(index),
+                "groups": int(groups),
+                "pending": int(pending),
+                "cached": int(groups) - int(pending),
+                "oversize": bool(oversize),
+            },
+        )
+
+    def land(
+        self,
+        index: int,
+        *,
+        success: int,
+        dur: float,
+        failures: int,
+        requested: int,
+        returned: Optional[int],
+        requests: int,
+    ) -> None:
+        _append_jsonl(
+            self.path,
+            {
+                "event": "land",
+                "batch": int(index),
+                "success": int(success),
+                "failures": int(failures),
+                "dur": round(float(dur), 3),
+                "requested": int(requested),
+                # `None` = 没走到解析（请求就挂了），如实写 null，不当 0。
+                "returned": None if returned is None else int(returned),
+                "requests": int(requests),
+            },
+        )
 
 
 def _build_opener(proxy: object) -> "urllib.request.OpenerDirector":
@@ -916,17 +1144,12 @@ def _cache_key_of(
     return entries.group_cache_key(group_entries, prompt_version, model, glossary_hash)
 
 
-def _cache_lookup(
-    connection: "sqlite3.Connection",
-    key: str,
-    group_entries: Sequence[Mapping[str, object]],
+def _decode_cached(
+    raw: object, group_entries: Sequence[Mapping[str, object]]
 ) -> Optional[Dict[str, Optional[str]]]:
-    """整组命中 ⇒ 返回 `uid → 译文`；uid 集合不符视为未命中（7.4）。"""
-    row = connection.execute("SELECT payload FROM grp WHERE key = ?", (key,)).fetchone()
-    if not row:
-        return None
+    """把缓存里的 `payload` 解成 `uid → 译文`；结构不符 / uid 集合不符 ⇒ `None`。"""
     try:
-        decoded = json.loads(row[0])
+        decoded = json.loads(raw)  # type: ignore[arg-type]
     except (TypeError, json.JSONDecodeError):
         return None
     if not isinstance(decoded, list):
@@ -948,6 +1171,52 @@ def _cache_lookup(
     if set(restored) != {str(entry.get("uid")) for entry in group_entries}:
         return None  # 与本组 uid 集合不一致 ⇒ 视为未命中并重请求
     return restored
+
+
+def _cache_lookup(
+    connection: "sqlite3.Connection",
+    key: str,
+    group_entries: Sequence[Mapping[str, object]],
+) -> Optional[Dict[str, Optional[str]]]:
+    """整组命中 ⇒ 返回 `uid → 译文`；uid 集合不符视为未命中（7.4）。
+
+    单键版本（自测与零散调用用）。批量路径走 `_cache_prefetch()` —— 一轮几千组时
+    逐组 `SELECT` 本身就是「每轮固定开销」里可观的一块（T10）。
+    """
+    row = connection.execute("SELECT payload FROM grp WHERE key = ?", (key,)).fetchone()
+    if not row:
+        return None
+    return _decode_cached(row[0], group_entries)
+
+
+#: T10：一次 `SELECT ... IN (?)` 最多塞多少个键（SQLite 默认变量上限是 999）。
+_CACHE_SELECT_CHUNK = 500
+
+
+def _cache_prefetch(
+    connection: "sqlite3.Connection",
+    keyed: Mapping[str, Sequence[Mapping[str, object]]],
+) -> Dict[str, Optional[Dict[str, Optional[str]]]]:
+    """T10：**一次**把本轮全部组键取回，再在内存里逐键判命中。
+
+    以前是「每组一次 `SELECT`」：真图 5,675 组 ⇒ 5,675 次跨 SQLite 调用 + 5,675 次
+    `json.loads`（解析量无法省，跨调用可以）。这里按 `_CACHE_SELECT_CHUNK` 分块查询
+    （SQLite 的变量数有上限），结果语义与 `_cache_lookup()` 逐键完全相同 ——
+    同一条 `_decode_cached()`，不另写一份判据（I8）。
+    """
+    keys = [str(key) for key in keyed]
+    if not keys:
+        return {}
+    found: Dict[str, object] = {}
+    for start in range(0, len(keys), _CACHE_SELECT_CHUNK):
+        chunk = keys[start : start + _CACHE_SELECT_CHUNK]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = connection.execute(
+            f"SELECT key, payload FROM grp WHERE key IN ({placeholders})", chunk
+        ).fetchall()
+        for key, payload in rows:
+            found[str(key)] = payload
+    return {key: _decode_cached(found.get(key), keyed[key]) for key in keys}
 
 
 def _cache_store(
@@ -1317,15 +1586,51 @@ def _items_of_group(items: object) -> List[dict]:
     return mapped
 
 
-#: D36 / B7：**单次补发调用**总共最多发几个请求（一个请求已按 `batch_size` /
-#: `max_chars_per_batch` 合并多组，所以「组数」不再等于「请求数」）。
-REPAIR_CAP = 8
+#: D36 / B7：**单批**总共最多发几个请求（T11：补发与重出共用这一份预算）。
+#:
+#: G3 之前是两份各 8 的额度：`_repair_missing(cap=REPAIR_CAP)` 一次，
+#: `_reemit()` 里再 `_repair_missing()` 开一份 —— 单批最坏 1 + 8 + 8 = 17~18 个请求
+#: （真图实测「缺组 + 硬超宽」同批出现时会走到这个量级）。
+#:
+#: 合并口径 = **主请求 1 + 缺组补发至多 2 + 硬超宽重出 1 = 4**。三条都是「这一批能救
+#: 回来的最后一招」：补发救缺组（模型只回前几组），重出救宽度（译文超显示限制）。
+#:
+#: 验收场景（缺组与硬超宽**同时**出现、补发一次即成）实际只发 **3** 次：
+#: 主 1 + 补发 1 + 重出 1。多出来的那 1 个补发名额只在「补发也没补全」时才会用到，
+#: 而那时的批已经注定要留失败行了 —— 让它多试一次比直接判死便宜。
+#:
+#: 另有 `reserve`（见 `_may_need_reemit()`）：本批没有任何宽度档位时把重出的名额让给
+#: 补发，纯文本批因此能补 3 轮；有宽度档位时留住那 1 个名额，保证宽度违规的译文
+#: 一定有机会重出。
+BATCH_REQUEST_BUDGET = 4
 
 #: B7：合并补发之后仍然缺的组，最多再走几轮（每轮重新 `plan_batches` 切批再发）。
-#: `REPAIR_CAP` 是**跨轮累计**的请求预算（不是每轮各 8 个）⇒ 总请求数恒 ≤ 8，
-#: 轮数只在预算没花完时才有意义；缺口批数超过预算的组直接判「按原判失败」，
-#: 并**不再进入后续轮**（否则轮数会把上限放大成假象）。
+#: 预算（`_RequestBudget`）是**跨轮累计**的 ⇒ 轮数只在预算没花完时才有意义；
+#: 缺口批数超过预算的组直接判「按原判失败」，并**不再进入后续轮**
+#: （否则轮数会把上限放大成假象）。
 REPAIR_ROUNDS = 3
+
+
+class _RequestBudget:
+    """一批的**请求预算**（T11）：同时覆盖「缺组补发」与「硬超宽重出」。
+
+    `used` 同时是 T08 进度行里 `attempts=` 的口径：**真实请求数**（`_send` 调用次数，
+    含补发与重出；一次请求内的 429/5xx 重试链算一次请求、多次尝试）。
+    """
+
+    def __init__(self, total: int = BATCH_REQUEST_BUDGET) -> None:
+        self.total = max(0, int(total))
+        self.used = 0
+
+    def remaining(self) -> int:
+        return max(0, self.total - self.used)
+
+    def take(self, reserve: int = 0) -> bool:
+        """占一个名额；`reserve` 是**必须给后续环节留着**的名额数。"""
+        if self.remaining() - max(0, int(reserve)) <= 0:
+            return False
+        self.used += 1
+        return True
 
 
 def _present_uids(parsed: Mapping[str, object]) -> set:
@@ -1428,7 +1733,9 @@ def _repair_missing(
     retries: int,
     use_response_format: bool,
     messages: List[str],
-    cap: int = REPAIR_CAP,
+    cap: Optional[int] = None,
+    budget: Optional[_RequestBudget] = None,
+    reserve: int = 0,
 ) -> Mapping[str, object]:
     """D36 / B7：批内缺组**合并补发**（**在三重校验之前**，不放宽任何判据、不补空串）。
 
@@ -1445,8 +1752,9 @@ def _repair_missing(
       切批，每批一次 `_send`（`build_body` 全新构造 ⇒ 不带重出追加段），
       回包按 `group_id` 逐组 `_merge_group_items()` 合并（合并规则一个字没改）；
     * 合并轮之后**仍然缺**的组最多再走 `REPAIR_ROUNDS - 1` 轮（每轮重新切批）；
-    * 整个调用最多发 `cap` 个请求（**跨轮累计**）；超出的组按原判失败并留痕，
-      **不再进入后续轮**；
+    * 整个调用只花**一份预算**（`budget`，跨轮累计；`cap` 是「自己开一份」的简写）：
+      超出的组按原判失败并留痕，**不再进入后续轮**；
+      `reserve` 是留给调用方后续环节（硬超宽重出）的名额 —— 见 `BATCH_REQUEST_BUDGET`；
     * 补发失败只记一句、**不抛出**；
     * 发生过补发就追加一行汇总：
       `补发缺组 K 个（首轮响应只回 M 组），合并 R 个请求，补发成功 J 个`。
@@ -1459,7 +1767,10 @@ def _repair_missing(
     if not missing_total:
         return parsed
 
-    limit = max(0, int(cap))
+    if budget is None:
+        cut = BATCH_REQUEST_BUDGET if cap is None else max(0, int(cap))
+        budget = _RequestBudget(cut)
+    limit = budget.total
     rounds = max(1, int(REPAIR_ROUNDS))
     batch_size, max_chars, max_groups = _repair_batch_limits(cfg)
     dropped: set = set()
@@ -1474,22 +1785,25 @@ def _repair_missing(
             for group in _missing_groups(still, parsed)
             if str(group["group_id"]) not in dropped
         ]
-        budget = limit - requests
-        if not still or budget <= 0:
+        # 本批**还能**发几个：总预算减去已用，再扣掉给重出留的名额。
+        available = budget.remaining() - max(0, int(reserve))
+        if not still or available <= 0:
             break
         planned = plan_batches(still, batch_size, max_chars, max_groups)
-        if len(planned) > budget:
-            for batch in planned[budget:]:
+        if len(planned) > available:
+            for batch in planned[available:]:
                 dropped.update(str(group["group_id"]) for group in batch["groups"])
-            planned = planned[:budget]
+            planned = planned[:available]
             if not cap_reported:
                 messages.append(
-                    f"缺组 {len(still)} 个超过补发上限 {limit} 个请求，"
-                    f"剩余 {len(dropped)} 个按原判失败"
+                    f"缺组 {len(still)} 个超过补发预算 {limit} 个请求"
+                    f"（本批剩 {available} 个），剩余 {len(dropped)} 个按原判失败"
                 )
                 cap_reported = True
         for batch in planned:
             batch_groups = list(batch["groups"])
+            if not budget.take():
+                break
             requests += 1
             try:
                 payload = build_body(
@@ -1607,6 +1921,69 @@ def _smoke_sample(batch: Mapping[str, object]) -> Optional[dict]:
     return {"groups": picked, "oversize": bool(batch.get("oversize"))}
 
 
+# --------------------------------------------------------------------------
+# T11：冒烟凭据（`smoke.json`）
+# --------------------------------------------------------------------------
+
+#: 冒烟凭据文件名（落在产物目录根下，与 `manifest.json` 平级）。
+SMOKE_FILE = "smoke.json"
+
+#: 凭据的 schema 号：格式一变必须整体失效，不许「旧格式当新格式读」。
+SMOKE_SCHEMA = 1
+
+
+def _smoke_key(cfg: Mapping[str, object], glossary_hash: str) -> dict:
+    """冒烟凭据的判据集合：**同一模型 + 同一提示词 + 同一术语表 + 同一注册表 + 同一端点**。
+
+    施工单把它叫「四元组」，实际列的是 5 项（`prompt_version` / `model` /
+    `glossary_hash` / `registry_hash` / `base_url_sha[:12]`），按 5 项实现 —— 少一项
+    都会让「换了模型却复用上次的冒烟结论」这类事故从缝里溜过去。
+
+    端点只落 `sha256` 的前 12 位：**不落原始 `base_url`**（R17 / R18 的同一条路子，
+    代理地址、内网域名都在里面）。12 位十六进制 = 48 bit，碰撞概率对本用途足够。
+    """
+    base_url = str(cfg.get("base_url") or "")
+    return {
+        "schema": SMOKE_SCHEMA,
+        "prompt_version": str(cfg.get("prompt_version") or PROMPT_VERSION),
+        "model": str(cfg.get("model") or ""),
+        "glossary_hash": str(glossary_hash),
+        "registry_hash": registry.registry_hash(),
+        "base_url_sha": hashlib.sha256(base_url.encode("utf-8")).hexdigest()[:12],
+    }
+
+
+def _load_smoke(out_dir: pathlib.Path) -> dict:
+    """读冒烟凭据；不存在 / 损坏 / schema 不符 ⇒ 空字典（= 没凭据）。"""
+    path = pathlib.Path(out_dir) / SMOKE_FILE
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(loaded, dict):
+        return {}
+    if loaded.get("schema") != SMOKE_SCHEMA:
+        return {}
+    return loaded
+
+
+def _save_smoke(out_dir: pathlib.Path, key: Mapping[str, object]) -> None:
+    """写下「这套判据下冒烟已通过」；**只在冒烟真通过之后调**。"""
+    path = pathlib.Path(out_dir) / SMOKE_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(dict(key), ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def _drop_smoke(out_dir: pathlib.Path) -> None:
+    """冒烟失败时把凭据删掉：坏端点下一轮必须**重新**冒烟，不许靠旧结论混过去。"""
+    try:
+        (pathlib.Path(out_dir) / SMOKE_FILE).unlink()
+    except OSError:
+        pass
+
+
 def _check_smoke(parsed: Mapping[str, object], sample: Mapping[str, object]) -> None:
     """冒烟校验：每个请求到的 uid 都回来了、每条 `parts` 是长度 1 的数组。"""
     by_id: Dict[str, object] = {}
@@ -1691,6 +2068,7 @@ def _reemit(
     cfg: Optional[Mapping[str, object]] = None,
     rows: Sequence[Tuple[str, str]] = (),
     scope: Optional[Sequence[str]] = None,
+    budget: Optional[_RequestBudget] = None,
 ) -> List[str]:
     """重出一次：成功则把 `placed` 里的译文换成重出结果，返回被替换的组 id。
 
@@ -1712,6 +2090,12 @@ def _reemit(
         for record in placed
         if allowed is None or str(record["group"]["group_id"]) in allowed
     ]
+
+    # T11：重出与「缺组补发」共用同一份预算（`BATCH_REQUEST_BUDGET`）。
+    # 预算耗尽时**保留首次译文**并说一句 —— 绝不能为了省请求把这一批的译文丢掉。
+    if budget is not None and not budget.take():
+        messages.append("重出预算已用尽，保留首次译文（宽度违规交由 validate 终判）")
+        return []
 
     try:
         content, _finish = _content_of(_send(sender, body, timeout, retries))
@@ -1736,6 +2120,9 @@ def _reemit(
                     retries,
                     use_response_format,
                     messages,
+                    # 重出这一路也吃同一份预算：它已经花掉 1 个名额（上面的 `take`），
+                    # 剩下多少就补多少，不再另开一份 8。
+                    budget=budget,
                 )
             )
         except Exception as exc:  # noqa: BLE001 - 补发失败不得让重出整段失败
@@ -1947,6 +2334,8 @@ def _new_outcome(index: int) -> dict:
     * `re_emit`：本批是否触发过「硬超宽重出」（0/1，落盘时加到 `counts["re_emit"]`）；
     * `skips`：`component_pages` 之类的跳过计数（**每批一份**，避免多线程抢写同一 dict）；
     * `hard_uids`：重出后仍超宽的 uid 集合（落盘时用来决定要不要报那一行）；
+    * `requests`（T08/T11）：本批**真实请求数**（主请求 + 缺组补发 + 硬超宽重出，
+      取自 `_RequestBudget.used`；一次请求内部的 429 重试链只算一次请求）；
     * `requested` / `returned`（P1-4）：本批**请求了几组**、**首轮回了几组**。
       `returned` 初值 `None` 表示「没走到解析这一步」（请求就挂了），不计入退化统计 ——
       那种批属于失败，不属于「模型退化」；
@@ -1962,9 +2351,25 @@ def _new_outcome(index: int) -> dict:
         "skips": {},
         "hard_uids": set(),
         "requested": 0,
+        "requests": 0,
         "returned": None,
         "net_only": False,
     }
+
+
+def _may_need_reemit(groups: Sequence[Mapping[str, object]]) -> bool:
+    """T11：本批**是否可能**触发硬超宽重出（静态判据，只看 `hints.width` 档位）。
+
+    为什么不看译文：重出的名额必须在**主请求之前**就预留出来，那时还没有译文。
+    保守估计是对的 —— `none` 档进不了 `_width_issue()` 的任何分支（`layout` 两张表都
+    不认它），所以「有档位」是「可能硬超宽」的必要条件：宁可多留一个名额，
+    也不能让宽度违规的译文因为「没预算重出」而卡住。
+    """
+    for group in groups:
+        for entry in group["entries"]:  # type: ignore[index,union-attr]
+            if str((entry.get("hints") or {}).get("width") or "none") != "none":
+                return True
+    return False
 
 
 def _fetch_batch(
@@ -1997,6 +2402,11 @@ def _fetch_batch(
     """
     effective = timeout_oversize if oversize else timeout
     outcome = _new_outcome(index)
+    # T11：**一批一份请求预算** —— 主请求 + 缺组补发 + 硬超宽重出共用（见
+    # `BATCH_REQUEST_BUDGET`）。T08 的进度行 / 批日志里的 `requests` 就取它的 `used`。
+    budget = _RequestBudget(BATCH_REQUEST_BUDGET)
+    budget.take()  # 主请求占第一个名额
+    outcome["requests"] = budget.used
     # P1-4：本批请求了几组 —— 与「首轮回了几组」配对，用来统计模型退化。
     outcome["requested"] = len(pending)
     messages: List[str] = outcome["messages"]
@@ -2089,7 +2499,13 @@ def _fetch_batch(
         retries,
         use_response_format,
         messages,
+        budget=budget,
+        # 留 1 个名额给下面的「硬超宽重出」：缺组是模型退化，宽度是硬约束，
+        # 两者同批出现时不能再各花各的额度（G3 前单批最坏 18 个请求）。
+        # 本批压根没有宽度档位（`hints.width == none`）⇒ 不需要预留，补发可以多走一轮。
+        reserve=1 if _may_need_reemit(pending) else 0,
     )
+    outcome["requests"] = budget.used
 
     requested = {str(group["group_id"]) for group in pending}
     by_id: Dict[str, object] = {}
@@ -2207,7 +2623,9 @@ def _fetch_batch(
             # D47：重出体里只有这几组，补发与替换都必须限制在它们之内（否则整批
             # 几十个没被问过的组会被误判成「缺组」再发一轮，译文也被第二轮覆盖）。
             scope=sorted(seen),
+            budget=budget,
         )
+        outcome["requests"] = budget.used
         if replaced:
             messages.append(f"重出 {len(replaced)} 组并采用重出译文（每组最多重出一次）")
 
@@ -2332,6 +2750,11 @@ def run(
     entries_path = out_dir / "entries.json"
     if not entries_path.is_file():
         raise TranslateError(f"缺少 {entries_path.name}，请先跑 scan")
+    # T06/R4：旧产物（schema 1）拒跑 —— 阶段链与 `attempts` 在旧结构里不存在。
+    manifest = scan.read_manifest(out_dir)
+    schema_problem = scan.schema_error(manifest)
+    if schema_problem:
+        raise TranslateError(schema_problem)
     try:
         payload = entries.load(entries_path)
     except entries.EntriesError as exc:
@@ -2365,13 +2788,38 @@ def run(
             messages.append("没有 translate_failed 条目可重置（--retry-failed 为空操作）")
 
     # ---- 2. 闸门（纯只读，不改任何文件）；重放路径已由调用方复验
+    #
+    # T10：**闸门结论复用**。第 4 道（按组重建往返）真图要跑 5,675 组 `plan_file`，
+    # 而它在「输入 / 产物 / 三哈希都没变」时必然给同一结论 —— 凭据落在
+    # `manifest.gate_stamp`，由 `check` 写、这里只读。
+    #
+    # **第 0 道永远跑**（R10）：存档指纹是 stat 级比对，挡住的是「半新半旧的存档」，
+    # 省掉它省不了几毫秒却能把整轮工作作废。所以快路径省的是 1–7 道，不是第 0 道。
     if not gate_checked:
-        try:
-            gated = check.gate(root, work=work)
-        except check.CheckError as exc:
-            raise TranslateError(str(exc)) from exc
-        if gated["gate"] != check.GATE_PASS:
-            raise TranslateError(_gate_error(gated))
+        reusable, why = check.gate_stamp_reusable(root, out_dir, manifest)
+        if reusable:
+            save_state = check.save_state_gate(root, out_dir)
+            if not save_state.get("ok"):
+                reusable = False
+                why = "第 0 道存档指纹不通过（scan 之后存档被改过）"
+        if reusable:
+            # `stderr` 而不是 stdout：这是「本轮省了多少工作」的运行时事实，
+            # 与 `progress` 同一条流（可被 `2>/dev/null` 关掉），不污染 stdout 摘要。
+            print(
+                "闸门结论复用（manifest.gate_stamp）：上次 gate=pass、entries.json 与"
+                "存档指纹均未变，本轮跳过第 1–7 道，第 0 道存档指纹照跑（R10）",
+                file=sys.stderr,
+                flush=True,
+            )
+            messages.append(f"闸门结论复用：{why}（第 0 道照跑）")
+        else:
+            messages.append(f"闸门未复用（{why}）：本轮重跑全量 check")
+            try:
+                gated = check.gate(root, work=work)
+            except check.CheckError as exc:
+                raise TranslateError(str(exc)) from exc
+            if gated["gate"] != check.GATE_PASS:
+                raise TranslateError(_gate_error(gated))
     else:
         messages.append("重放：闸门与三哈希已由 run 复验，本阶段不重跑 check（3.6）")
 
@@ -2380,7 +2828,7 @@ def run(
     if not glossary_path.is_file():
         raise TranslateError(f"缺少 {glossary_path.name}，请重跑 check")
     digest = glossary.frozen_hash(glossary_path)
-    if str(_read_manifest(out_dir).get("glossary_hash") or "") != digest:
+    if str(manifest.get("glossary_hash") or "") != digest:
         raise TranslateError("glossary.tsv 已变更，请重跑 check")
 
     # ---- 4. 配置（缺密钥由 config 自己抛，不包装、不回显、不回退其它后端）
@@ -2405,6 +2853,10 @@ def run(
         "batches": 0,
         "re_emit": 0,
         "chars_sent": 0,
+        #: T11：**真实请求数**（含缺组补发 / 硬超宽重出 / 冒烟 / 429 重试链）。
+        #: `requested_groups` 是「待发组数」，两者不是一回事 —— CLI 以前把前者
+        #: 印成「请求 N」，让人以为发了 N 个请求。
+        "requests": 0,
     }
     if not groups:
         messages.append("无待翻条目")
@@ -2416,6 +2868,12 @@ def run(
                 messages.append(hint)
             else:
                 messages.append(f"--only 未命中任何 todo 条目（传入 {len(list(only))} 个 uid）")
+        # T10：**空转轮次也要重签凭据**。本轮闸门刚刚验过（复用或重跑都算通过），
+        # 但 `entries.json` 的 stat 可能早在上一轮之后就被动过（例如手工 `touch`）——
+        # 不重签的话下一轮会拿一个本就过期的 stat 去比对，白跑一次全量闸门。
+        if manifest:
+            manifest["gate_stamp"] = check.refresh_gate_stamp(out_dir, manifest)
+            scan.write_manifest(out_dir / "manifest.json", manifest)
         return {"ok": True, "out_dir": str(out_dir), "counts": counts, "messages": messages}
 
     # ---- 切批阈值（去重与切批都要用，先取出来）
@@ -2456,7 +2914,13 @@ def run(
     oversize_timeout = _read_timeout(cfg, oversize=True)
     retries = int(cfg["retries"])
     use_response_format = bool(cfg.get("response_format"))
-    sender = transport if transport is not None else http_transport(cfg)
+    # T08：观测包在 transport 外层（一行一个**线上请求**）。`observe` 同时是本轮真实
+    # 请求数的唯一计数器（`counts["requests"]`，T11 用它替换掉「待发组数」那个假口径）。
+    observe = _Observability(out_dir, cfg)
+    batch_log = _BatchLog(out_dir)
+    sender = _observed_sender(
+        transport if transport is not None else http_transport(cfg), observe
+    )
 
     connection = _open_cache(out_dir / CACHE_FILE)
     rejects: List[dict] = []
@@ -2503,7 +2967,7 @@ def run(
         owner = owners.get(key)
         if owner is None:
             owners[key] = group
-            group["cached_texts"] = _cache_lookup(connection, key, group["entries"])  # type: ignore[arg-type]
+            # 命中查询**推迟**到 `_cache_prefetch()`（T10）：这里只定键与去重归属。
             primaries.append(group)
             continue
         # 别名：不查库、不进批、不发请求，等 primary 落盘后按槽位顺序抄过来。
@@ -2536,7 +3000,24 @@ def run(
                 continue
             key = _cache_key_of(group["entries"], prompt_version, model, digest)  # type: ignore[arg-type]
             group["cache_key"] = key
-            group["cached_texts"] = _cache_lookup(connection, key, group["entries"])  # type: ignore[arg-type]
+
+    # ---- T10：命中查询**一次取回**（原来每组一次 `SELECT`）
+    #
+    # 键与组一一对应到「这一组要判命中」的粒度：整组键（primary）与片键（切批后补打标
+    # 的片）都进同一张表，只查一次。同键多条时取**首见**的那条的 `entries` 去解 ——
+    # 键是 entries 内容算出来的，同键 ⇒ uid 集合相同，取谁解出来的 `uid → 译文` 都一样。
+    lookup: Dict[str, Sequence[Mapping[str, object]]] = {}
+    for batch in batches:
+        for group in batch["groups"]:
+            if "cached_texts" in group:  # 别名组：恒 None，不查库
+                continue
+            lookup.setdefault(str(group["cache_key"]), group["entries"])  # type: ignore[arg-type]
+    cached_by_key = _cache_prefetch(connection, lookup)
+    for batch in batches:
+        for group in batch["groups"]:
+            if "cached_texts" in group:
+                continue
+            group["cached_texts"] = cached_by_key.get(str(group["cache_key"]))
 
     # ---- P1-6 落盘节流
     #
@@ -2641,6 +3122,11 @@ def run(
         return landed
 
     # ---- 7.4 冒烟试译：常规批前置、独立请求、不回填 / 不改状态 / 不计入 translated
+    #
+    # T11：**凭据复用**。冒烟是「端点 + 模型 + 提示词现在还能正常回包」的探针，判据只有
+    # 5 项（见 `_smoke_key`）。这 5 项都没变时再冒一次烟，结论必然相同 —— 白白多花一个
+    # 请求，还让「重跑」多一个可能失败的点（真图重跑就常被这一下绊住）。
+    # 凭据只认上次**真的通过**的那一套判据：失败时 `_drop_smoke()` 会把文件删掉。
     pending_any = any(not _is_cached(group) for batch in batches for group in batch["groups"])
     if pending_any:
         # 只拿**未命中缓存**的常规批做冒烟（命中缓存的组没有请求可冒烟）
@@ -2663,6 +3149,18 @@ def run(
                     "oversize": False,
                 }
             )
+        #: 本轮冒烟用的判据（只在真冒烟时赋值）：通过后立刻写成凭据。
+        smoke_key: Optional[dict] = None
+        if sample is not None:
+            smoke_key = _smoke_key(cfg, digest)
+            if _load_smoke(out_dir) == smoke_key:
+                # 凭据命中：一个请求都不发（`_send` 调用 0 次），但要**说出来**，不许静默。
+                messages.append(
+                    "冒烟复用（smoke.json 判据未变：prompt_version / model / glossary_hash / "
+                    "registry_hash / base_url_sha），本轮跳过前置试译、不发请求"
+                )
+                sample = None
+                smoke_key = None
         if sample is not None:
             try:
                 content, _finish = _content_of(
@@ -2686,10 +3184,17 @@ def run(
                 _check_smoke(smoke_parsed, sample)
             except Exception as exc:  # noqa: BLE001 - 任何失败都不发整批
                 messages.append(f"冒烟试译失败，整批不发、entries.json 未改动：{exc}")
+                # T11：坏端点 / 坏凭据不许留下「已通过」的凭据 —— 下一轮必须重新冒烟。
+                _drop_smoke(out_dir)
                 counts["translate_failed"] = sum(
                     len(group["entries"]) for batch in batches for group in batch["groups"]
                 )
                 connection.close()
+                observe.flush()  # T08：冒烟那一次请求也要落 net.jsonl
+                # QA 复核未 2：冒烟失败这条路也得把**真实请求数**填上 —— 否则坏端点下
+                # `net.jsonl` 有 1 行、transport 被调 1 次，而 `counts.requests` 是 0，
+                # CLI 会印「请求 0」，直接顶翻 T11 的「真计数」。
+                counts["requests"] = observe.count
                 return {
                     "ok": False,
                     "out_dir": str(out_dir),
@@ -2700,6 +3205,9 @@ def run(
                 f"冒烟试译通过（{len(sample['groups'])} 组 / 共 "
                 f"{sum(len(group['entries']) for group in sample['groups'])} 条）"
             )
+            # T11：记下「这套判据下冒烟已通过」，下一轮同样判据直接跳过这个请求。
+            if smoke_key is not None:
+                _save_smoke(out_dir, smoke_key)
 
     circuit = False
     circuit_at = 0
@@ -2735,6 +3243,13 @@ def run(
         """把一批挂到线程池；缓存命中的组不产生请求（落盘时才回填）。"""
         index, frozen_batch, pending = _prepare(index, batch)
         plan_batches_index[index] = pending
+        # T08：批级观测的 start 行（主线程写，与 land 行按 `batch` 配对）。
+        batch_log.start(
+            index,
+            groups=len(frozen_batch["groups"]),
+            pending=len(pending),
+            oversize=bool(frozen_batch["oversize"]),
+        )
         if not pending:
             # 整批都命中缓存：不需要占线程，给一个已完成的 future 保持流水线同构。
             done: "concurrent.futures.Future" = concurrent.futures.Future()
@@ -2829,6 +3344,18 @@ def run(
                 if requested >= 2 and isinstance(returned, int) and returned * 2 < requested:
                     degraded_batches += 1
 
+                # T08：批级观测的 land 行（与上面的 start 行配对）+ 请求级观测落盘
+                batch_log.land(
+                    index,
+                    success=success,
+                    dur=time.monotonic() - batch_started,
+                    failures=len(outcome.get("failures") or []),
+                    requested=requested,
+                    returned=returned if isinstance(returned, int) else None,
+                    requests=int(outcome.get("requests") or 0),
+                )
+                observe.flush()
+
                 # P2-1 逐批进度（stderr，可被 `2>/dev/null` 关掉）
                 if progress:
                     _progress_line(
@@ -2839,6 +3366,7 @@ def run(
                         outcome=outcome,
                         batch_seconds=time.monotonic() - batch_started,
                         elapsed=time.monotonic() - loop_started,
+                        workers=current_workers,
                     )
 
                 if success:
@@ -2874,9 +3402,16 @@ def run(
                 if len(inflight) < current_workers:
                     pump()
     finally:
-        # P1-6：**任何**退出路径（正常结束 / 熔断 break / 异常）都把内存里的最后状态写下去。
-        # 正常路径下这一写之后 `counts["translate_failed"]` 还会变，末尾还有一次强写。
-        _save(force=True)
+        # P1-6：**任何**退出路径都不许把内存里的最后状态丢掉。
+        #
+        # T10：删掉重复的那一次 —— 正常走完 / 熔断 break 这两条路径都会落到函数尾部那次
+        # `_save(force=True)`（相隔几十行，见结尾），在这里再整份序列化一遍纯属白烧
+        # （真图 20,561 条，一次全量 dump + 原子替换）。真正只有**异常逃逸**这一条路径
+        # 到不了末尾，所以这里只给它兜底。
+        if sys.exc_info()[0] is not None:
+            _save(force=True)
+        # T08：请求级观测同样按「任何退出路径都不丢」处理（缓冲区余量在这里落盘）。
+        observe.flush()
         # 连接也必须在这里关：主循环抛异常时若漏掉，Windows 上 `cache.sqlite` 会一直被占，
         # 后续删产物目录 / 临时目录直接报「另一个程序正在使用此文件」—— 把真正的异常盖掉。
         connection.close()
@@ -2899,17 +3434,30 @@ def run(
 
     # 连接已在上面 `finally` 里关闭（异常路径也要关，见那里的注释）。
     counts["translate_failed"] = len(failed_uids)
+    # T11：真实请求数（含补发 / 重出 / 冒烟 / 重试），与「待发组数」分开报。
+    counts["requests"] = observe.count
 
     _save(force=True)  # 末尾强写：`_save()` 的节流不能把最终状态留在内存里
     _write_stats(out_dir, counts)
     # D29：**无条件**调用 —— 本次没失败就传空 rows，等于清掉上一轮遗留的 translate 行
     #（「失败后重试成功也不清旧行」正是 D29 要修的缺陷之一）。
     _write_stage_rejects(out_dir / "rejects.json", rejects)
-    _write_report(out_dir, entries.load(entries_path), circuit_line)
+    # T10：直接用内存里的 `payload`（就是上面 `_save()` 刚写出去的那一份），不再
+    # `entries.load()` 一遍 —— 真图 163 MB / 20,561 条，末尾多解析一次纯属白烧。
+    # 两段清单是 payload 的纯函数（见 `_report_sections` 文档），读写同一份数据即可。
+    _write_report(out_dir, payload, circuit_line)
     manifest = _read_manifest(out_dir)
     if manifest:
-        manifest["stage"] = STAGE_TRANSLATED
-        _write_json(out_dir / "manifest.json", manifest)
+        # T10：本轮改过 `entries.json`（status / translation），凭据里的失效条件必须按
+        # **当前**产物重签，否则下一轮必因「stat 已变」判失效、复用永远不命中。
+        # 只重签失效条件，闸门结论与三哈希沿用 manifest 里已有的值（不重判）。
+        manifest["gate_stamp"] = check.refresh_gate_stamp(out_dir, manifest)
+        # T06：`stage` 由阶段链派生。真产出 = 本轮确实译出了条目；一条都没译出来
+        #（全缓存命中 / 全失败）不推进阶段链，但仍照常记 `attempts`。
+        scan.record_stage(
+            manifest, STAGE_TRANSLATED, produced=counts["translated"] > 0
+        )
+        scan.write_manifest(out_dir / "manifest.json", manifest)
 
     # D35 补漏：跳过必须可见（不许静默）。
     if skips.get("component_pages"):
@@ -2928,7 +3476,8 @@ def run(
         )
 
     messages.append(
-        f"translate：组 {counts['groups']} / 请求 {counts['requested_groups']} / "
+        f"translate：组 {counts['groups']} / 请求 {counts['requests']}"
+        f"（待发组 {counts['requested_groups']}） / "
         f"缓存命中 {counts['cache_hit_groups']} / 译文 {counts['translated']} / "
         f"失败 {counts['translate_failed']}"
     )

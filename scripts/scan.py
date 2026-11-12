@@ -53,9 +53,32 @@ import stats as stats_mod
 DEFAULT_WORK = "./.mc-l10n"
 
 #: 4.6 `manifest.json` 的固定取值。
-MANIFEST_SCHEMA = 1
+#:
+#: T06（G3）：`1 → 2`。schema 2 相对 1 的三处结构变化，全部由本模块的
+#: `record_stage()` 维护，各阶段**不再自己硬写 `stage`**：
+#:
+#: * `completed_stages`：**单调追加**的阶段名链（只在本阶段 ok 且确有产出时 push，
+#:   同一阶段重复跑不重复 push ⇒ 幂等）；
+#: * `attempts`：每阶段跑一次 +1，纯观测，**不参与任何判定**；
+#: * `stage`：**派生量** = `completed_stages[-1]`，不再是各阶段自报的值。
+#:
+#: 旧产物（schema 1）没有 `completed_stages`，「阶段链」与「本阶段是否真的跑完」
+#: 无从判定，因此各阶段一律**拒跑并提示重扫**（R4），见 `schema_error()`。
+MANIFEST_SCHEMA = 2
 STAGE_SCANNED = "scanned"
 GATE_UNSET = "unset"
+
+#: T06：六个阶段的**合法取值**。判定从不按顺序推（允许跳级：真图里 `write` 之后可以
+#: 直接重跑 `verify`），它只在 `write_manifest()` 里当**名字白名单**用 —— 阶段名写岔
+#: （`verifed` / `Verified`）会让报告抬头印出一个谁都不认识的阶段，必须当场炸。
+STAGE_ORDER: Tuple[str, ...] = (
+    "scanned",
+    "checked",
+    "translated",
+    "validated",
+    "written",
+    "verified",
+)
 
 #: 8.6 #5：残留临时文件后缀（与 `sources.TMP_SUFFIX` 同一来源，I8）。
 TMP_SUFFIX = sources.TMP_SUFFIX
@@ -670,6 +693,116 @@ def _write_json(path: pathlib.Path, payload: object) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+# --------------------------------------------------------------------------
+# 4.6 `manifest.json` 的读写与阶段链（T06 / G3）
+# --------------------------------------------------------------------------
+
+
+def read_manifest(out_dir: str | pathlib.Path) -> dict:
+    """读 `manifest.json`；不存在 / 不可解析 / 根节点不是对象 ⇒ 空 dict（宽容）。"""
+    path = pathlib.Path(out_dir) / "manifest.json"
+    if not path.is_file():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def schema_error(manifest: Mapping[str, object]) -> str | None:
+    """旧产物（`manifest.schema != 2`）的**拒跑提示**（R4）；当前产物返回 `None`。
+
+    为什么必须拒跑而不是「按缺键兜底」：schema 2 的 `stage` 是 `completed_stages[-1]`
+    的派生量，「本阶段跑完没有」这件事在 schema 1 里根本无法表达（旧产物只有一个
+    自报的 `stage`）。按缺键兜底会让报告抬头、闸门复用、拒收历史三处同时读到
+    假结论 —— 那比让人重扫一次贵得多。
+
+    提示必须是**可执行**的：只说「重跑 scan」，且点明不会丢已翻内容（`scan` 按
+    `entries.stable_keys` 搬运旧译文，D17/D19）。
+    """
+    schema = manifest.get("schema")
+    if schema == MANIFEST_SCHEMA:
+        return None
+    if not manifest:
+        # 空 dict（文件缺失 / 损坏）走各阶段自己的「缺少产物，请先跑 scan」，不在这里重复。
+        return None
+    found = "缺失" if schema is None else repr(schema)
+    return (
+        f"产物由旧版 scan 生成（manifest.schema={found}，当前需要 {MANIFEST_SCHEMA}）："
+        "schema 2 把 `stage` 改成 `completed_stages[-1]` 的派生量，旧产物无从判定"
+        "「哪个阶段真的跑完了」。请重跑 scan（不会丢已翻内容：重扫按 stable_keys 搬运"
+        "旧译文）后继续"
+    )
+
+
+def stage_of(manifest: Mapping[str, object]) -> str:
+    """`stage` 的派生口径（T06 不变量）：`completed_stages[-1]`，缺键时退回 `stage`。
+
+    为什么留 `stage` 这条退路：手工构造 / 被测试改写过的 manifest 可能只有 `stage`。
+    派生量优先，`stage` 只在阶段链为空时作兜底 —— 两者在正常产物里恒等（见
+    `write_manifest()` 的断言）。
+    """
+    completed = manifest.get("completed_stages")
+    if isinstance(completed, list) and completed:
+        return str(completed[-1])
+    return str(manifest.get("stage") or "")
+
+
+def record_stage(manifest: dict, stage: str, *, produced: bool = True) -> dict:
+    """把「本阶段跑了一次」记进 `manifest`：`attempts += 1`，必要时 push 阶段链。
+
+    * `attempts[stage] += 1`：**每跑一次就 +1**（含失败重试），纯观测值，
+      任何判定都不许读它；
+    * `completed_stages`：只在 `produced=True`（本阶段 ok **且确有产出**）时追加，
+      且**同一阶段不重复追加**（重复跑幂等）；
+    * `stage`：写完恒等于 `completed_stages[-1]`（不变量由 `write_manifest()` 断言）。
+    """
+    attempts = manifest.get("attempts")
+    if not isinstance(attempts, dict):
+        attempts = {}
+    attempts[str(stage)] = int(attempts.get(str(stage)) or 0) + 1
+    manifest["attempts"] = attempts
+
+    completed = manifest.get("completed_stages")
+    completed = [str(name) for name in completed] if isinstance(completed, list) else []
+    if produced and str(stage) not in completed:
+        completed.append(str(stage))
+    manifest["completed_stages"] = completed
+    # 派生量：阶段链非空就取末位；空链（只可能是 `produced=False` 的首个阶段）保留
+    # 传入值，`stage` 仍是「最近一个跑完的阶段」。
+    if completed:
+        manifest["stage"] = completed[-1]
+    else:
+        manifest.setdefault("stage", "")
+    return manifest
+
+
+def write_manifest(path: str | pathlib.Path, manifest: Mapping[str, object]) -> None:
+    """写 `manifest.json` 的**唯一出口**：先把 `stage == completed_stages[-1]` 钉住。
+
+    这条断言是 T06 的核心不变量：任何阶段忘了走 `record_stage()` 而是硬写 `stage`
+    （G3 之前 `check` / `apply` / `translate` / `validate` / `report` 各写各的），
+    会在这里当场炸掉，而不是在几周后被人从报告抬头里读出一句假话。
+    """
+    completed = manifest.get("completed_stages")
+    if isinstance(completed, list) and completed:
+        expected = str(completed[-1])
+        actual = str(manifest.get("stage") or "")
+        assert actual == expected, (
+            f"manifest.stage 必须是 completed_stages[-1]（期望 {expected!r}，实际 {actual!r}）："
+            "阶段名只能由 record_stage() 派生，不许硬写"
+        )
+        # QA 观察 1：`STAGE_ORDER` 不是文档摆件 —— 它在**唯一写出口**上守一件事：
+        # 阶段名写岔（`verifed` / `Verified`）时，报告抬头会印出一个谁都不认识的阶段，
+        # 而 `stage_of()` 会把它当成合法值一路传下去。这里当场炸，比事后读假话便宜。
+        unknown = [str(name) for name in completed if str(name) not in STAGE_ORDER]
+        assert not unknown, (
+            f"completed_stages 里出现未知阶段名 {unknown}（合法值：{list(STAGE_ORDER)}）"
+        )
+    _write_json(pathlib.Path(path), dict(manifest))
+
+
 def _carry_previous(out_dir: pathlib.Path, payload: dict, messages: List[str]) -> dict:
     """8.6 重扫搬运：旧 `entries.json` 存在则按 D17/D19 搬运译文与人工决定。"""
     path = out_dir / "entries.json"
@@ -782,7 +915,6 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
         "mc_band": mc_band,
         "version_source": version["version_source"],
         "data_version": version["data_version"],
-        "stage": STAGE_SCANNED,
         "counts": {name: counts.get(name, 0) for name in ("entries", "todo", "unsupported")},
         "census": dict(sorted(census.items())),
         "protect": protect,
@@ -799,7 +931,9 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
         # 它非空就意味着玩家切到简体中文仍会看到英文，属交付缺口，必须显形。
         "book_translate": book_summary,
     }
-    _write_json(out_dir / "manifest.json", manifest)
+    # T06：`stage` 不是常量，而是 `completed_stages[-1]` 的派生量 —— 唯一入口。
+    record_stage(manifest, STAGE_SCANNED, produced=True)
+    write_manifest(out_dir / "manifest.json", manifest)
 
     counter = stats_mod.Stats()
     counter.set("scan", "entries", counts["entries"])
@@ -1186,6 +1320,9 @@ def case_manifest_key_set() -> None:
         "snapshot_tier",
         "version_exempt",
         "book_translate",
+        # T06（schema 2）：阶段链 + 尝试次数。`stage` 是 `completed_stages[-1]` 的派生量。
+        "completed_stages",
+        "attempts",
     }
     with tempfile.TemporaryDirectory() as tmpdir:
         world = fx.make_world(pathlib.Path(tmpdir) / "src")
@@ -1198,6 +1335,17 @@ def case_manifest_key_set() -> None:
     assert set(manifest["counts"]) == {"entries", "todo", "unsupported"}, "counts 只允许三键"
     assert set(manifest["registry_coverage"]) == {"registered", "missing"}, "覆盖键不符"
     assert isinstance(manifest["protect"], list) and isinstance(manifest["census"], dict)
+    # T06：schema 2 的三条硬不变量（键集之外的语义）
+    assert manifest["schema"] == MANIFEST_SCHEMA == 2, f"schema 必须是 2: {manifest['schema']}"
+    assert manifest["completed_stages"] == [STAGE_SCANNED], (
+        f"扫描后阶段链应只有 scanned: {manifest['completed_stages']}"
+    )
+    assert manifest["attempts"] == {STAGE_SCANNED: 1}, (
+        f"attempts 应只记一次 scanned: {manifest['attempts']}"
+    )
+    assert manifest["stage"] == manifest["completed_stages"][-1], (
+        "stage 必须恒等于 completed_stages[-1]（派生量）"
+    )
 
 
 @_case

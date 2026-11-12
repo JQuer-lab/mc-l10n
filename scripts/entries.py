@@ -929,6 +929,72 @@ def load_rejects(path: str | pathlib.Path) -> List[dict]:
     return [row for row in loaded if isinstance(row, dict)] if isinstance(loaded, list) else []
 
 
+#: T07：拒收**历史**的旁路文件（相对产物目录，**只追加、不重写**）。
+#:
+#: 两条通道分工，不得合并（R35 依赖前者）：
+#:
+#: * `rejects.json` = **当前有效**的拒收（D29 按阶段替换）—— `verify` 的
+#:   `rejects_now != 0 ⇒ 不达标` 读它；
+#: * `lists/rejects-history.jsonl` = **留痕**：每一条被写下的拒收、以及每一次
+#:   「这一阶段清掉了 N 条旧行」，都追加一行。没有它，「上一轮 9 条这一轮 0 条」
+#:   到底是修好了还是被覆盖掉了，事后无从回答。
+REJECTS_HISTORY = "lists/rejects-history.jsonl"
+
+
+def _append_rejects_history(
+    path: pathlib.Path, stage: str, rows: Sequence[Mapping[str, object]], cleared: int
+) -> None:
+    """把本次写入口径追加进 `lists/rejects-history.jsonl`（写失败只跳过）。
+
+    `cleared` 事件排在前面：它描述的是「写之前」发生了什么，读历史的人先看到
+    「清掉 9 条」再看到「新写 0 条」，顺序与因果一致。
+    """
+    events: List[dict] = []
+    if cleared:
+        events.append({"event": "cleared", "stage": str(stage), "cleared": int(cleared)})
+    for row in rows:
+        item = {key: value for key, value in row.items() if key != "stage"}
+        item["event"] = "reject"
+        item["stage"] = str(stage)
+        events.append(item)
+    if not events:
+        return
+    history = path.parent / REJECTS_HISTORY
+    try:
+        history.parent.mkdir(parents=True, exist_ok=True)
+        with history.open("a", encoding="utf-8") as handle:
+            for event in events:
+                handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+    except OSError:
+        # 旁路文件：磁盘只读 / 路径被占都不该把一次已经写成功的阶段弄成异常。
+        return
+
+
+def load_rejects_history(path: str | pathlib.Path) -> List[dict]:
+    """读 `lists/rejects-history.jsonl`（按 `rejects.json` 的路径推同目录）。
+
+    不存在 / 某行坏 ⇒ 跳过那一行，其余照读（历史是旁路，读不全也不该炸）。
+    """
+    history = pathlib.Path(path).parent / REJECTS_HISTORY
+    if not history.is_file():
+        return []
+    rows: List[dict] = []
+    try:
+        for line in history.read_text(encoding="utf-8").splitlines():
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                loaded = json.loads(text)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(loaded, dict):
+                rows.append(loaded)
+    except OSError:
+        return rows
+    return rows
+
+
 def write_stage_rejects(
     path: str | pathlib.Path, rows: Sequence[Mapping[str, object]], stage: str
 ) -> None:
@@ -951,7 +1017,8 @@ def write_stage_rejects(
     因为 `stage` 缺失而清不掉它）。
     """
     stage_name = str(stage)
-    kept = [row for row in load_rejects(path) if str(row.get("stage") or "") != stage_name]
+    existing = load_rejects(path)
+    kept = [row for row in existing if str(row.get("stage") or "") != stage_name]
     fresh: List[dict] = []
     for row in rows:
         item = dict(row)
@@ -959,6 +1026,9 @@ def write_stage_rejects(
         fresh.append(item)
     target = pathlib.Path(path)
     target.write_text(json.dumps(kept + fresh, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    # T07：**另一条通道**留痕（追加，不是重写）。`rejects.json` 的「按阶段替换」语义
+    # 一个字都没改（R35 的 `rejects_now` 依赖它）；这里只负责回答「为什么少了」。
+    _append_rejects_history(target, stage_name, fresh, len(existing) - len(kept))
 
 
 # --------------------------------------------------------------------------
@@ -1301,6 +1371,13 @@ def case_rejects_stage_replace() -> None:
         assert sorted(row["stage"] for row in load_rejects(path)) == ["validate", "write"], (
             "空 rows 必须清掉该阶段的旧行（重试成功要清）"
         )
+        # T07：清掉的这条事实必须留在历史里（**改判据，不删断言**）。
+        # `rejects.json` 只会告诉你「现在剩 2 行」，不会告诉你「上一轮那 2 号/1 号行
+        # 是被谁清掉的」—— 历史里的 `cleared` 事件就是那个答案。
+        cleared = [row for row in load_rejects_history(path) if row.get("event") == "cleared"]
+        assert cleared, f"清旧行必须留 cleared 事件: {load_rejects_history(path)}"
+        assert cleared[-1]["cleared"] == 1, f"清掉的行数应记 1: {cleared[-1]}"
+        assert cleared[-1]["stage"] == "translate", f"事件必须带阶段名: {cleared[-1]}"
 
         # 行里没带 stage ⇒ 强制补成本阶段的，避免下一轮清不掉
         write_stage_rejects(path, [{"uid": ["e"], "rule": "V2"}], "validate")
@@ -1313,6 +1390,48 @@ def case_rejects_stage_replace() -> None:
         assert load_rejects(path) == [], "损坏的旧文件当空清单，不得抛"
         write_stage_rejects(path, [{"uid": ["f"], "rule": "V3"}], "validate")
         assert len(load_rejects(path)) == 1, "损坏文件之后仍能正常写"
+
+
+@_case
+def case_rejects_history_never_lost() -> None:
+    """T07：`rejects.json` 会被后续阶段覆盖，**历史一行都不许丢**。
+
+    真图现场（G1 复审发现 2）：「`rejects.json` 整体覆盖，连跑两次 `apply` 第二次把
+    warning 冲成空，报告里的『体检器误判（已放行）』由 1 变 0」—— 当前有效清单按设计
+    就该被替换（R35 读它），但「曾经有过 1 条」这件事必须留得下来，否则永远查不清
+    「是修好了还是被冲掉了」。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = pathlib.Path(tmpdir) / "rejects.json"
+        write_stage_rejects(path, [{"uid": ["a"], "rule": "RESP_SHAPE"}], "translate")
+        write_stage_rejects(path, [{"uid": ["a2"], "rule": "V1"}], "validate")
+        first_len = len(load_rejects_history(path))
+        assert first_len == 2, f"两次写入应留 2 条历史: {load_rejects_history(path)}"
+
+        # 本阶段清空（重试成功）⇒ current 变 0，历史仍增不减
+        write_stage_rejects(path, [], "translate")
+        second = load_rejects_history(path)
+        assert len(second) > first_len, "清旧行必须**追加**（不是重写）历史"
+        assert second[:first_len] == load_rejects_history(path)[:first_len]
+        assert [row["event"] for row in second[:first_len]] == ["reject", "reject"], (
+            f"前两条历史必须原样保留: {second}"
+        )
+        assert {"event": "cleared", "stage": "translate", "cleared": 1} in second, (
+            f"cleared 事件必须记录清掉几条: {second}"
+        )
+
+        # 全部清空之后历史仍在（current 为空 ≠ 历史为空）
+        write_stage_rejects(path, [], "validate")
+        assert load_rejects(path) == [], "当前有效拒收应已清空"
+        assert len(load_rejects_history(path)) >= len(second), "历史不得因清空而缩短"
+
+        # 损坏的历史行只跳过那一行，其余照读
+        before_bad = len(load_rejects_history(path))
+        history = pathlib.Path(tmpdir) / REJECTS_HISTORY
+        history.write_text(
+            history.read_text(encoding="utf-8") + "{ not json\n", encoding="utf-8"
+        )
+        assert len(load_rejects_history(path)) == before_bad, "坏行必须被跳过，不牵连其余"
 
 
 @_case
