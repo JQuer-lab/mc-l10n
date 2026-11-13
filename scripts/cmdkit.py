@@ -44,7 +44,7 @@ import json
 import re
 import sys
 from dataclasses import dataclass
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import registry
 
@@ -109,8 +109,15 @@ _NAMESPACE = re.compile(r"^minecraft:")
 #: A.3 里「显示名是**位置参数**」的四族（其文本参数没有键名，不能按键名过滤）。
 POSITIONAL_FAMILIES: frozenset = frozenset({"team", "bossbar", "scoreboard", "title"})
 
-#: 组件形态的开头字符：命中即走键名路径，否则按裸位置参数处理。
-_COMPONENT_HEADS = "{[\"'"
+#: 主参数**本身就是组件**的族（`tellraw <目标> <组件>`）。这些族的裸引号串
+#: （`tellraw @a "纯文本"`）是组件本体，不是「碰巧带引号的裸词」—— I-13 的补收
+#: 只看 `[`/`{`，漏掉了这种合法写法（I-20，真图审计 A 桶实证）。
+COMPONENT_ARG_FAMILIES: frozenset = frozenset({"tellraw"})
+
+#: 组件形态的开头字符：`{` / `[`。**引号不算**——引号只是「文本的边界」，
+#: `title @p title "X"` 是位置参数的**引号写法**，不是 JSON 组件（I-19）。
+#: 把 `"`/`'` 算进来会让 `_positional_span()` 早退、退回键名扫描器，整条静默丢失。
+_COMPONENT_HEADS = "{["
 
 #: 单引号 / 双引号包住的「组件字符串」：`item_name='"Magic Wand"'`（9.2 #5）。
 _INNER_QUOTED = re.compile(r"^([\"'])(.*)\1$", re.DOTALL)
@@ -225,7 +232,11 @@ _BARE_STOP = frozenset(',}][{ \t"\'):=')
 
 
 def _scan_literals(
-    line: str, start: int, stop: int, key_spans: List[tuple] | None = None
+    line: str,
+    start: int,
+    stop: int,
+    key_spans: List[tuple] | None = None,
+    component_root: bool = False,
 ) -> List[Literal]:
     """从 `start` 扫到 `stop`，返回这段里**全部**字符串字面量（含未收的）。
 
@@ -235,6 +246,10 @@ def _scan_literals(
     `key_spans` 非 `None` 时，顺手把**键名区间的 `(start, end)`** 追加进去
     （8.4 的 M 判据要知道「键」也是引号单元）。这是同一次扫描的第二项输出，
     不构成第二套引号识别（I8）。
+
+    `component_root`（I-13）为真表示这段是**组件本体**（`[/{` 已出现）：组件数组的
+    裸串元素（`tellraw @a ["",{"text":"a"}, "：中文…"]` 里的第三个）没有键名，
+    靠键名过滤永远收不到，交给 `_make_token` 按「无键且祖先全无键」补收。
     """
     tokens: List[Literal] = []
     stack: List[Dict[str, object]] = []
@@ -308,6 +323,7 @@ def _scan_literals(
                     cend=content_end,
                     stack=stack,
                     closed=closed,
+                    component_root=component_root,
                 )
             )
             pending_key = None
@@ -341,6 +357,7 @@ def _scan_literals(
                 cstart=index,
                 cend=cursor,
                 stack=stack,
+                component_root=component_root,
             )
         )
         pending_key = None
@@ -361,6 +378,7 @@ def _make_token(
     cend: int,
     stack: Sequence[Dict[str, object]],
     closed: bool = True,
+    component_root: bool = False,
 ) -> Literal:
     """构造一个字面量：套用「数组元素继承容器键」与「组件字符串剥一层引号」。"""
     container_key = None
@@ -382,6 +400,11 @@ def _make_token(
     if effective_key is None and container_key in registry.ARRAY_TEXT_KEYS:
         effective_key = container_key
 
+    # I-16：hover 的 `value` 算不算可见文本取决于同层 `action`（只有 show_text 才有文本）。
+    # 记在容器帧上：字面量按出现顺序构造，`action` 总在 `value` 之前。
+    if key == "action" and stack and stack[-1].get("key") in HOVER_CONTAINERS:
+        stack[-1]["action"] = text
+
     wrap: str | None = None
     inner_text = text
     match = _INNER_QUOTED.match(text)
@@ -400,11 +423,26 @@ def _make_token(
         collected = False
     if effective_key == "value" and container_key is not None:
         if container_key in HOVER_CONTAINERS:
-            collected = True
+            action = stack[-1].get("action") if stack else None
+            # I-16：`show_item` / `show_entity` 的 value 是 SNBT 物品/实体串，不是文本
+            collected = action is None or action == "show_text"
         else:
             collected = False
     elif effective_key == "value":
         collected = False
+
+    # I-13：组件本体里的**无键引号串**（`tellraw @a ["",{"text":"a"}, "：…"]` 的
+    # 第三个元素）没有键名可继承，只能按「自身与全部祖先帧都无键」认。只认引号串：
+    # `execute` 这类组件族的裸词（`stone` / `0` / `@e`）满地都是，放进来只是噪音。
+    if (
+        not collected
+        and component_root
+        and quote is not None
+        and text.strip()
+        and key is None
+        and all(frame.get("key") is None for frame in stack)
+    ):
+        collected = True
 
     return Literal(
         slot=slot,
@@ -477,10 +515,11 @@ def _detect(line: str) -> tuple:
         return "say", None, min(lead + slash + say_match.end(), len(text))
 
     first = registry.command_word(probe)
-    family_class = registry.COMMAND_FAMILIES.get(first)
-    if family_class is None:
+    # I-02：`family_class()` = 登记表 + 配置追加的 structural 词（不许另抄一张清单）
+    known_class = registry.family_class(first)
+    if known_class is None:
         return "other", None, 0
-    if family_class == "pattern":
+    if known_class == "pattern":
         # 已登记但 A.3 前缀未命中的合法子命令形态：已认出、无字面量。
         # region 取到行尾 ⇒ `_collect` 见空 raw ⇒ 0 条，绝不掉回 other。
         return first, None, len(text)
@@ -489,10 +528,17 @@ def _detect(line: str) -> tuple:
 
 
 def _positional_span(text: str, family: str, mode: str | None, region: int) -> tuple | None:
-    """A.3 位置参数（裸文本）的字符区间；不适用时返回 `None`。
+    """A.3 位置参数的字符区间；不适用时返回 `None`。
 
-    `rest` 为空（`team add red` 这类合法省略）或以组件开头时返回 `None` ——
-    前者 0 条、后者走键名路径。
+    返回 `(start, end, quote)`：`start`/`end` 覆盖整段（**含引号**），`quote` 为
+    `None`（裸文本）或引号字符（整段被一对引号包住）。
+
+    `rest` 为空（`team add red` 这类合法省略）或以组件（`{` / `[`）开头时返回
+    `None` —— 前者 0 条、后者走键名路径。
+
+    I-19：引号写法在这里解掉。只认「整段一对引号」：`"a" b`（多段）、`"a" + "b"`
+    （引号中途闭合）、`""` / `"  "`（无可见文本）一律返回 `None`，交回通用扫描器
+    —— 它们都不是「一条文本」，硬收会写出错误的边界或空条目。
     """
     if family not in POSITIONAL_FAMILIES:
         return None
@@ -502,7 +548,20 @@ def _positional_span(text: str, family: str, mode: str | None, region: int) -> t
         return None
     lead = len(raw) - len(raw.lstrip())
     start = region + lead
-    return start, start + len(rest)
+    end = start + len(rest)
+    body = text[start:end]
+    if body[0] not in "\"'":
+        return start, end, None
+    match = _INNER_QUOTED.match(body)
+    if match is None:
+        return None
+    quote, candidate = match.group(1), match.group(2)
+    # 与 `_make_token()` 同一判据：引号若在中间提前闭合，就不是「整段一对引号」。
+    if quote in candidate.replace("\\" + quote, ""):
+        return None
+    if not _unescape(candidate).strip():
+        return None
+    return start, end, quote
 
 
 def _positional_key(family: str, mode: str | None) -> tuple:
@@ -524,7 +583,7 @@ def _filter_component_tokens(family: str, tokens: List[Literal]) -> List[Literal
     之类的纯结构空槽误建成 `todo` 条目。`scan_line()` 与 `rebuild_line()` 都经
     `_collect()` 走本函数，过滤口径一致，整行重建仍逐字节保真（8.4）。
     """
-    if family not in registry.COMPONENT_FAMILIES:
+    if registry.family_class(family) != "component":
         return tokens
     return [token for token in tokens if str(token.text).strip()]
 
@@ -582,11 +641,16 @@ def _collect(text: str, family: str, mode: str | None, region: int) -> List[Lite
     """
     if family in ("other", "say") or family == registry.MACRO_FAMILY:
         return []
-    if family in registry.STRUCTURAL_FAMILIES:
+    if registry.family_class(family) == "structural":
         return []
     raw = text[region:]
     if not raw.strip():
         return []
+
+    # I-13：这段里有组件本体（`[/{`）才启用「无键引号串」补收 —— 没有数组/对象语义的
+    # 位置参数字面量不会走到这里，故不按族再划一次线（`tellraw` 归 pattern 也带组件）。
+    # I-20：`tellraw <目标> <组件>` 的主参数**就是**组件，裸引号串同样算组件本体。
+    component_root = "[" in raw or "{" in raw or family in COMPONENT_ARG_FAMILIES
 
     def _picked(all_tokens: List[Literal]) -> List[Literal]:
         """补收 storage 裸串 ⇒ 只留 collected ⇒ 组件族再滤空串（顺序不可换）。"""
@@ -596,23 +660,26 @@ def _collect(text: str, family: str, mode: str | None, region: int) -> List[Lite
         )
 
     if raw.strip()[0] in _COMPONENT_HEADS:
-        return _picked(_scan_literals(text, region, len(text)))
+        return _picked(_scan_literals(text, region, len(text), component_root=component_root))
 
     span = _positional_span(text, family, mode, region)
     if span is None:
-        return _picked(_scan_literals(text, region, len(text)))
-    start, end = span
+        return _picked(_scan_literals(text, region, len(text), component_root=component_root))
+    start, end, quote = span
     key, width = _positional_key(family, mode)
+    # I-19：引号写法取内层（`_unescape` 与 `_scan_literals` 同一套解码），重建时由
+    # `escape_text(body, quote)` 按原引号风格加回，字节保真不受影响。
+    value = _unescape(text[start + 1 : end - 1]) if quote else text[start:end]
     return [
         Literal(
             slot=0,
             key=key,
-            text=text[start:end],
-            quote=None,
+            text=value,
+            quote=quote,
             start=start,
             end=end,
-            cstart=start,
-            cend=end,
+            cstart=start + 1 if quote else start,
+            cend=end - 1 if quote else end,
             collected=True,
             width_override=width,
         )
@@ -834,9 +901,10 @@ def skeleton(line: str) -> str:
         if token.quote is not None
     ]
     bare = _positional_span(text, family, mode, region)
-    if bare is not None:
-        # 位置参数的裸文本同样进骨架：否则改显示名会改行身份（4.5 性质 1）
-        spans.append(bare)
+    if bare is not None and bare[2] is None:
+        # 位置参数的裸文本同样进骨架：否则改显示名会改行身份（4.5 性质 1）。
+        # 引号写法**不用补**：`_scan_literals` 已按内容区间掩码，再追加会出两个哨兵。
+        spans.append((bare[0], bare[1]))
     spans.sort()
 
     pieces: List[str] = []
@@ -1305,6 +1373,103 @@ def is_component_literal(text: str) -> bool:
     return isinstance(_load_json_or_snbt(stripped), (dict, list))
 
 
+#: 组件里承载可见文本的键（JSON 的 `"text":` 与 SNBT 的 `text:` 两种写法）。
+_COMPONENT_TEXT_KEY = re.compile(r'(?:"text"|(?<![A-Za-z0-9_"])text)\s*:\s*')
+
+
+def _collect_component_text(node: object) -> Tuple[List[str], bool]:
+    """递归收集组件里 `text` 键的字符串值；第二个返回值 = 结构是否「单一且可定位」。
+
+    `translate:…` 出现即 `False`：那种节点的可见文本由语言文件决定，改它没有意义
+    （与 `inline_literals` 排除 `translate` 值同一条纪律）。
+    """
+    values: List[str] = []
+    ok = True
+    if isinstance(node, Mapping):
+        for key, value in node.items():
+            name = str(key)
+            if name == "translate":
+                ok = False
+            if name == "text":
+                if isinstance(value, str):
+                    values.append(value)
+                else:
+                    ok = False
+            sub_values, sub_ok = _collect_component_text(value)
+            values.extend(sub_values)
+            ok = ok and sub_ok
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            sub_values, sub_ok = _collect_component_text(item)
+            values.extend(sub_values)
+            ok = ok and sub_ok
+    return values, ok
+
+
+def component_text_span(text: str) -> Optional[Tuple[str, Tuple[int, int]]]:
+    """整条组件字面量里**唯一**那个 `text` 节点的 `(内层文本, 引号串的字符区间)`。
+
+    I-03（真图 10 条 `["",{"text":"Fishing Net","italic":false}]` 原样返回被 V4/V5 拒收）：
+    这种条目整条都是组件，模型看到的是 JSON 源码，很难「只改 text 值」而不重排结构。
+    请求侧只下发内层文本、回包侧按**原字节位置**回填（不重新序列化），骨架因此逐字节
+    不变 —— 兄弟字段（`italic` / `color` / `click_event`）不可能被模型改坏。
+
+    返回 `None` 的四种情形（都退回整串下发的旧路径，**不报错**）：
+    * 不是组件字面量 / 解析不出 `dict|list`；
+    * `text` 节点不是恰好一个（多个 text、含 `translate`、text 非字符串）；
+    * 原文里 `text` 键出现不止一次（无法确定是哪一个）；
+    * 值不是双引号串（SNBT 裸串 / 单引号串）或与解析结果对不上。
+
+    区间**含引号**（`"Fishing Net"` 整段），回填时整段替换成新的引号串。
+    """
+    stripped = str(text or "").strip()
+    if not stripped or stripped[0] not in "[{":
+        return None
+    loaded = _load_json_or_snbt(stripped)
+    if not isinstance(loaded, (dict, list)):
+        return None
+    values, ok = _collect_component_text(loaded)
+    if not ok or len(values) != 1 or not values[0].strip():
+        return None
+    inner = values[0]
+    matches = list(_COMPONENT_TEXT_KEY.finditer(text))
+    if len(matches) != 1:
+        return None
+    start = matches[0].end()
+    if start >= len(text) or text[start] != '"':
+        return None
+    try:
+        # `json.decoder.scanstring` 的第二个参数是**开引号之后**的下标（解码器内部约定），
+        # 返回 `(解出的字符串, 闭引号之后的下标)`。
+        value, end = json.decoder.scanstring(text, start + 1)
+    except ValueError:
+        return None
+    if value != inner:
+        return None
+    return inner, (start, end)
+
+
+def component_inner_text(text: str) -> Optional[str]:
+    """整条组件字面量的可见文本（不可定位 ⇒ `None`）。
+
+    宽度/行数判据用它：量 JSON 源码只会得到假溢出（`name` / `title` 档同理）。
+    """
+    span = component_text_span(text)
+    return span[0] if span is not None else None
+
+
+def splice_component_text(text: str, inner: str) -> Optional[str]:
+    """把译文写回**原字符串**里那个 `text` 值的位置，其余字节逐字不动。
+
+    模板不可定位 ⇒ `None`（调用方按 shape 失败处理，绝不猜一个位置乱插）。
+    """
+    span = component_text_span(text)
+    if span is None:
+        return None
+    _old, (start, end) = span
+    return text[:start] + json.dumps(str(inner), ensure_ascii=False) + text[end:]
+
+
 def _component_json_issue(
     text: str, spans: Sequence[tuple], region: int
 ) -> List[str]:
@@ -1374,8 +1539,9 @@ def cmd_issue(line: str) -> List[str]:
     if family == "say":
         c_spans.append((region, len(text)))
     bare = _positional_span(text, family, mode, region)
-    if bare is not None:
-        c_spans.append(bare)
+    if bare is not None and bare[2] is None:
+        # 引号写法不必补：引号内的中文已被 value_spans 掩掉（补了会重复）
+        c_spans.append((bare[0], bare[1]))
     for match in _CJK.finditer(_masked_equal(text, c_spans)):
         issues.append(f"C: 引号外出现中文 {text[match.start():match.end()]!r}（位置 {match.start()}）")
         break  # 同类问题只报一次，避免长行刷屏
@@ -1485,9 +1651,193 @@ def case_04_hover_event_both_spellings() -> None:
     # 4.5 性质 1：`action` 取值变化不得改骨架（值不进身份）
     other_action = camel.replace("show_text", "show_item")
     assert skeleton(camel) == skeleton(other_action), "改 action 取值不得改骨架"
-    assert _texts(other_action) == ["Hover me", "Secret hint here"], "action 值不得被收"
+    # I-16：`show_item` 的 value 是 SNBT 物品串，不是可见文本 ⇒ 只收主 text
+    assert _texts(other_action) == ["Hover me"], f"show_item 的 value 不得被收: {_texts(other_action)}"
     # 两种写法是**结构不同**的行（键名本身属结构），骨架不要求相同，只要求各自稳定
     assert skeleton(camel) != skeleton(snake), "键名属结构，两种写法骨架应不同（不得互相覆盖）"
+
+
+@_case
+def case_i03_component_text_span() -> None:
+    """I-03：整条组件字面量的「唯一 text 节点」定位 + 原字节回填。
+
+    `translate` 请求侧只发内层文本、回包侧按这个区间回填；`validate` 的 V3 也用它把
+    宽度改成量内层。三处共用这一份判据（I8），所以边界必须在这里守住。
+    """
+    literal = '["",{"text":"Fishing Net","italic":false}]'
+    inner, (start, end) = component_text_span(literal)
+    assert inner == "Fishing Net", f"内层文本不符: {inner!r}"
+    assert literal[start:end] == '"Fishing Net"', (
+        f"区间必须正好圈住那个引号串: {literal[start:end]!r}"
+    )
+    assert component_inner_text(literal) == "Fishing Net"
+    assert splice_component_text(literal, "渔网") == '["",{"text":"渔网","italic":false}]', (
+        "回填只换内层，骨架逐字节不变"
+    )
+
+    # 转义值：回填必须重新正确转义，且结果仍可解析
+    escaped = '{"text":"He said \\"hi\\""}'
+    assert component_inner_text(escaped) == 'He said "hi"', "解出的必须是真文本"
+    spliced = splice_component_text(escaped, '他说“你好”')
+    assert spliced == '{"text":"他说“你好”"}', f"回填不符: {spliced!r}"
+    assert is_component_literal(spliced), "回填结果必须仍是可解析组件"
+
+    # SNBT 的引号值同样可定位
+    assert component_inner_text('{text:"Bare",color:"red"}') == "Bare"
+
+    # 四种退回：多 text 节点 / 含 translate / 非引号值 / 解析失败
+    for text in (
+        '{"text":"A","extra":[{"text":"B"}]}',
+        '{"translate":"book.madeby"}',
+        "{text:Plain value}",
+        "[WARNING] plain text",
+        '{"text":"   "}',
+        '{"text":"A"} {"text":"B"}',
+    ):
+        assert component_text_span(text) is None, f"不可定位必须返回 None: {text!r}"
+        assert splice_component_text(text, "x") is None, f"定位不到就不许猜位置: {text!r}"
+
+
+@_case
+def case_i13_component_array_bare_string() -> None:
+    """I-13：组件数组里的**无键引号串**必须建条（`tellraw @a ["",{…}, "：中文…"]`）。
+
+    只认引号串、只认「自身与祖先帧都无键」：选择器参数（`@e[tag="x"]`）与裸词
+    （`stone` / `0`）不得因此进条目，否则 `execute` 一类的行会被噪音灌满。
+    """
+    line = 'tellraw @a ["",{"text":"Sensor"}, ": Oxidizing chamber offline"]'
+    texts = _texts(line)
+    assert texts == ["Sensor", ": Oxidizing chamber offline"], f"裸串元素漏收: {texts}"
+    assert _roundtrip(line) == line, "重建必须逐字节相同"
+    rebuilt = rebuild_line(line, ["传感器", "：氧化室离线"])
+    assert rebuilt == 'tellraw @a ["",{"text":"传感器"}, "：氧化室离线"]', f"重建错误: {rebuilt!r}"
+
+    # 反例一：选择器参数有键（`tag`），不得收
+    assert _texts('execute if entity @e[tag="x"] run say hi') == [], "选择器参数不得被收"
+    # 反例二：裸词没有引号，不是文本组件写法
+    assert _texts("execute if block 0 0 0 minecraft:stone run say hi") == [], "裸词不得被收"
+    # 反例三：带键数组不受新规则影响（原有 ARRAY_TEXT_KEYS 路径，不得重复建条）
+    assert _texts('data merge storage x {text:"a"}') == ["a"], "带键字面量不得重复建条"
+    # 空串元素照旧过滤
+    assert _texts('tellraw @a ["","  "]') == [], "空串/纯空白不得建条"
+
+
+@_case
+def case_i19_positional_quoted_args() -> None:
+    """I-19：位置参数族的**引号写法**必须收（引号是文本边界，不是 JSON 组件）。
+
+    修复前这 9 种写法全部 0 条：`_COMPONENT_HEADS` 把 `"` 当组件开头，`_positional_span()`
+    早退后落键名路径，而引号串没有键名 ⇒ 静默丢失（报告上看不见，既不算 unsupported
+    也不进「该翻未翻」）。
+    """
+    cases = {
+        'title @p title "Main Title"': ("title", "title"),
+        'title @p subtitle "Second line"': ("subtitle", "subtitle"),
+        'title @p actionbar "Action Bar"': ("actionbar", "none"),
+        'bossbar set minecraft:x name "Boss Name"': ("name", "none"),
+        'bossbar add minecraft:boss "Boss Name"': ("name", "none"),
+        'scoreboard objectives add foo dummy "Board Name"': ("display_name", "none"),
+        'scoreboard objectives modify foo displayName "Board Name"': ("display_name", "none"),
+        'team add red "Red Team"': ("display_name", "none"),
+        'team modify red displayName "Red Team"': ("display_name", "none"),
+    }
+    for line, (key, width) in cases.items():
+        scan = scan_line(line)
+        assert len(scan["literals"]) == 1, (
+            f"引号写法必须出 1 条: {line!r} -> {scan['literals']}"
+        )
+        literal = scan["literals"][0]
+        assert (literal["key"], literal["quote"], literal["width"]) == (key, '"', width), (
+            f"key/quote/width 不符: {line!r} -> {(literal['key'], literal['quote'], literal['width'])}"
+        )
+        assert _roundtrip(line) == line, f"往返必须逐字节相同: {line!r}"
+        rebuilt = rebuild_line(line, ["译文"])
+        assert scan_line(rebuilt)["literals"][0]["text"] == "译文", (
+            f"译文回读失败: {line!r} -> {rebuilt!r}"
+        )
+        assert cmd_issue(rebuilt) == [], f"重建行体检必须干净: {rebuilt!r} -> {cmd_issue(rebuilt)}"
+
+    # 引号风格与转义：单引号写法、`\"` 转义都按原样加回
+    assert rebuild_line("team add red 'Red Team'", ["红队"]) == "team add red '红队'"
+    escaped = 'title @p title "He said \\"hi\\""'
+    assert _texts(escaped) == ['He said "hi"'], f"转义解码错误: {_texts(escaped)}"
+    assert _roundtrip(escaped) == escaped
+    assert rebuild_line(escaped, ['他说"你好"']) == 'title @p title "他说\\"你好\\""'
+
+
+@_case
+def case_i19_team_displayname() -> None:
+    """I-19：`team modify … displayName` 连 JSON 写法一起收；`color` 是枚举，仍 0 条。
+
+    修复前该子命令根本没登记（只有 `prefix|suffix`），`_detect()` 落到「已认出、
+    region=行尾」兜底 ⇒ 连 `{"text":"Red Team"}` 这种标准写法也一条不出。
+    """
+    json_line = 'team modify red displayName {"text":"Red Team"}'
+    assert _texts(json_line) == ["Red Team"], f"JSON 显示名漏收: {_texts(json_line)}"
+    assert _roundtrip(json_line) == json_line
+    assert _texts('team modify red prefix "[Admin] "') == ["[Admin] "], "prefix 回归失败"
+    # 合法的「只改枚举 / 不带值」形态保持 0 条：枚举值不是可见文本
+    assert _texts('team modify red color "red"') == [], "color 是枚举值，不得收"
+    assert _texts("team modify red displayName") == [], "缺显示名不得收"
+
+
+@_case
+def case_i19_positional_quoted_edges() -> None:
+    """I-19 边界：只认「整段一对引号」；空串 / 多段 / 裸写法不受影响；骨架不漂移。"""
+    assert _texts('title @p title ""') == [], "空显示名不得建条"
+    assert _texts('team add red ""') == [], "空显示名不得建条"
+    assert _texts('title @p title "a" b') == [], "多段不是一条文本，不得硬收"
+    # 引号内含花括号：修复前靠 I-13 捞到半条（key=None），现在必须带键
+    curly = 'title @p title "abc {def}"'
+    assert _texts(curly) == ["abc {def}"]
+    assert scan_line(curly)["literals"][0]["key"] == "title", "引号写法的 key 不得退化成 None"
+    # 裸写法（原本就正常）不得被挤掉
+    assert _texts("title @p title Main Title") == ["Main Title"]
+    assert _texts('title @p title {"text":"Main Title"}') == ["Main Title"]
+    # 4.5 性质 1：骨架只由结构决定，换文本不改行身份
+    assert skeleton('title @p title "A"') == skeleton('title @p title "B"')
+    assert skeleton("team add red 'A'") == skeleton("team add red 'B'")
+    # 嵌套命令不在本批：`execute … run` 后的引号位置参数仍不收（另案）
+    assert _texts('execute as @a run title @a title "Nested"') == []
+
+
+@_case
+def case_i20_tellraw_bare_quoted_component() -> None:
+    """I-20：`tellraw <目标> <组件>` 的裸引号串就是组件本体，必须收。
+
+    I-13 的补收只看 `[`/`{`，`tellraw @p "What are you up to??"` 这种合法写法一条
+    不出（B6 残留审计 A 桶实证，真图 3 条）。
+    """
+    line = 'tellraw @p "What are you up to??"'
+    assert _texts(line) == ["What are you up to??"], f"裸引号组件漏收: {_texts(line)}"
+    assert _roundtrip(line) == line
+    assert rebuild_line(line, ["你到底在干什么？？"]) == 'tellraw @p "你到底在干什么？？"'
+    # 选择器参数不是文本（region 之外的引号串本就不在扫描范围）
+    assert _texts('tellraw @a[tag="x"] "Hi"') == ["Hi"], "选择器参数不得混进来"
+    # 空串与数组形态行为不变
+    assert _texts('tellraw @a ""') == []
+    assert _texts('tellraw @a ["",{"text":"X"}]') == ["X"]
+
+
+@_case
+def case_i16_hover_value_by_action() -> None:
+    """I-16：hover 的 `value` 只有 `show_text`（或缺省）才是可见文本。"""
+    show_text = 'tellraw @a {"text":"X","hoverEvent":{"action":"show_text","value":"Hint"}}'
+    show_item = (
+        'tellraw @a {"text":"X","hoverEvent":{"action":"show_item",'
+        '"value":"{id:\\"minecraft:cod\\",Count:1b}"}}'
+    )
+    show_entity = (
+        'tellraw @a {"text":"X","hoverEvent":{"action":"show_entity",'
+        '"value":"{type:\\"minecraft:pig\\"}"}}'
+    )
+    no_action = 'tellraw @a {"text":"X","hoverEvent":{"value":"Hint"}}'
+    assert _texts(show_text) == ["X", "Hint"], f"show_text 必须收: {_texts(show_text)}"
+    assert _texts(show_item) == ["X"], f"show_item 的物品串不得收: {_texts(show_item)}"
+    assert _texts(show_entity) == ["X"], f"show_entity 的实体串不得收: {_texts(show_entity)}"
+    assert _texts(no_action) == ["X", "Hint"], f"缺省 action 即 show_text: {_texts(no_action)}"
+    for line in (show_text, show_item, show_entity, no_action):
+        assert _roundtrip(line) == line, f"重建必须逐字节相同: {line!r}"
 
 
 @_case
@@ -2041,8 +2391,26 @@ def case_k1_family_table_is_single_source() -> None:
 
     assert check_mod.known_prefixes() == frozenset(registry.COMMAND_FAMILIES) | {
         registry.MACRO_FAMILY
-    }, "表外前缀与 unsupported 必须同源收敛（5.5 #2 / I8；D46 额外认 macro 桶）"
-    assert len(registry.COMMAND_FAMILIES) == 44, "8 pattern + 4 component + 32 structural = 44 族"
+    } | registry.extra_structural(), (
+        "表外前缀与 unsupported 必须同源收敛（5.5 #2 / I8；D46 额外认 macro 桶；"
+        "I-02 再并上配置追加的 structural 词）"
+    )
+    assert len(registry.COMMAND_FAMILIES) == 97, (
+        "8 pattern + 4 component + 85 structural = 97 族（I-01）"
+    )
+    # I-02：配置追加的词必须**在本模块也**认成 structural（0 字面量），否则会掉回 other
+    #（临时改动用完复原，不清空：`check` 的 gate 内会调 selftest，清空会擦掉配置追加）
+    previous_extra = registry.extra_structural()
+    registry.set_extra_structural(["setworldspawn", "totally_new"])
+    try:
+        for line in ("totally_new @s 0 0 0", "setworldspawn 0 64 0"):
+            scan = scan_line(line)
+            assert scan["recognized"] is True, f"追加词必须已认出: {line!r}"
+            assert scan["literals"] == [], f"追加词按 structural ⇒ 0 字面量: {line!r}"
+            assert rebuild_line(line, []) == line, f"追加词整行重建必须逐字节相同: {line!r}"
+        assert "totally_new" in check_mod.known_prefixes(), "追加词必须进 census 白名单"
+    finally:
+        registry.set_extra_structural(sorted(previous_extra))
     # `pattern` 八族仍由 A.3 / A.4 的既有前缀驱动，行为不回退
     for line, family in (
         ('tellraw @a {"text":"x"}', "tellraw"),

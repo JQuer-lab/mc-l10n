@@ -50,6 +50,10 @@ _IDENT = r"^(?:[a-z][a-z0-9_]*|[A-Z]?[a-z][A-Za-z0-9_]*[A-Z][A-Za-z0-9_]*)$"
 _NAME_ABBR = r"^(?=.*[a-z])(?:[A-Z]\.\s*)+[A-Za-z][\w\'\-]*$"
 _URL = r"[a-z]+://"
 
+#: B6：**裸域名**（无协议）。要求末段是 2+ 字母 TLD，且整串无空格 / 无标点空白，
+#: 避免把普通英文句子里的句号当成域名（`e.g.` 这种由 `_NAME_ABBR` 之外的分支处理）。
+_BARE_DOMAIN = r"^[A-Za-z0-9][A-Za-z0-9\-]*(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}$"
+
 #: A.7 `_ID_WORDS` 全集（逐项照抄，不得增删）。
 _ID_WORDS = frozenset(
     """
@@ -387,13 +391,42 @@ def internal_id_shape(text: str, path: str) -> bool:
 
 
 def keep_shape(text: str) -> bool:
-    """A.6 `keep_shape`（G3）：西文人名缩写与网址本来就该是英文。"""
+    """A.6 `keep_shape`（G3）：西文人名缩写与网址本来就该是英文。
+
+    B6 补一条**裸域名**（`YouTube.com` / `example.net`）：A.6 原文只写「网址」，
+    既有正则是 `[a-z]+://`（只看带协议的），于是告示牌上写个裸域名会被当成要翻的
+    英文句子。判据刻意做窄 —— 无空格 + 末段是 2+ 字母的 TLD —— 不碰 `26.3` 这类
+    数字、也不碰 `J. R. R. Tolkien`（那档由 `_NAME_ABBR` 负责）。
+    """
     s = (text or "").strip()
     if not s:
         return False
     if re.fullmatch(_NAME_ABBR, s):
         return True
-    return re.search(_URL, s, re.IGNORECASE) is not None
+    if re.search(_URL, s, re.IGNORECASE) is not None:
+        return True
+    return re.fullmatch(_BARE_DOMAIN, s) is not None
+
+
+def visible_english(text: str, min_words: int = 2) -> bool:
+    """B6 / I-18：这段文字是不是「玩家能看见、且显然还没翻」的英文。
+
+    判据只有两条，刻意做得又窄又硬（宽了会淹掉真缺陷，而白名单是人工兜底的口）：
+
+    * **不含 CJK** —— 含汉字就不再是「残留英文」；
+    * **≥ `min_words` 个 ASCII 单词**（`[A-Za-z]{2,}`）—— 单个词一律放过：专名
+      （`Iskerside`）、缩写（`CXXIV`）、单个英文词是既有判据里最难自动裁决的一档，
+      交给人工；这类噪音在真图里占绝大多数。
+
+    残留审计（`audit.py`）与 `overrides.tsv` 的 SKIP 风险提示共用本函数（I8：同一口径
+    只写一份，否则两处迟早对不上）。
+    """
+    s = (text or "").strip()
+    if not s:
+        return False
+    if _CJK_ANY.search(s):
+        return False
+    return len(re.findall(r"[A-Za-z]{2,}", s)) >= int(min_words)
 
 
 def protect(text: str, path: str = "") -> bool:
@@ -992,6 +1025,10 @@ def case_keep_shape_rules() -> None:
     assert keep_shape("A. Scrivener") is True, "单个缩写名应判 kept"
     assert keep_shape("https://example.com") is True, "网址应判 kept"
     assert keep_shape("HTTP://EXAMPLE.COM") is True, "网址判定忽略大小写"
+    # B6：裸域名（无协议）同样是「网址」，不该被当成要翻的英文句子
+    assert keep_shape("YouTube.com") is True, "裸域名应判 kept"
+    assert keep_shape("26.3") is False, "版本号不是域名"
+    assert keep_shape("Welcome to example.com") is False, "带空格的句子不按域名放行"
     assert keep_shape("Deaths") is False, "标题式单词不受形状保护（A.6）"
     assert keep_shape("Welcome to") is False, "普通英文不受形状保护"
     # B0：对话选项标签是全大写，末词无小写字母 ⇒ 必须可翻（否则 80 条 option 全被误判 kept）

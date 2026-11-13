@@ -261,8 +261,11 @@ def _run_verify(args: argparse.Namespace) -> int:
     for message in result["messages"]:
         print(f"提示: {message}")
     counts = result["counts"]
+    # B5 / I-06：两个数各带名字 —— `missing` 是「已识别未翻明细」，不是 R35 门
     print(
-        f"verify 完成：已翻 {counts['translated']} / 该翻未翻 {counts['missing']}"
+        f"verify 完成：已翻 {counts['translated']}"
+        f" / 该翻未翻(R35 门) {counts['should_translate']}"
+        f" / 已识别未翻(明细) {counts['missing']}"
         f" / 仍英文 {counts['still_english']} / 失败态 {counts['failed']}"
         f" → {result['out_dir']}"
     )
@@ -552,7 +555,9 @@ def _stage_verify(
     )
     counts = result["counts"]
     _say(
-        f"verify 完成：已翻 {counts['translated']} / 该翻未翻 {counts['missing']}"
+        f"verify 完成：已翻 {counts['translated']}"
+        f" / 该翻未翻(R35 门) {counts['should_translate']}"
+        f" / 已识别未翻(明细) {counts['missing']}"
         f" / 仍英文 {counts['still_english']} / 失败态 {counts['failed']}"
         f" → {result['out_dir']}"
     )

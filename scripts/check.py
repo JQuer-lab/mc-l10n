@@ -59,6 +59,7 @@ from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 import apply
 import classify
 import cmdkit
+import config
 import entries
 import fingerprint
 import glossary
@@ -118,8 +119,15 @@ def known_prefixes() -> frozenset:
 
     D46：`registry.MACRO_FAMILY`（`.mcfunction` 宏行 `$…`）也是合法桶键 —— 它不在
     `COMMAND_FAMILIES` 里（没有「首词 + 参数」形态），但 census 会把宏行统一记成这一个桶。
+
+    I-02：再并上配置 `extra_structural_commands` 追加的词（`registry.extra_structural()`）
+    —— 否则「第 1 道认出、第 2 道仍判表外」会把闸门卡在同一个地方，人工放行口等于没开。
     """
-    return frozenset(registry.COMMAND_FAMILIES) | {registry.MACRO_FAMILY}
+    return (
+        frozenset(registry.COMMAND_FAMILIES)
+        | {registry.MACRO_FAMILY}
+        | registry.extra_structural()
+    )
 
 
 # --------------------------------------------------------------------------
@@ -458,6 +466,7 @@ def _gate_overrides(
 
     reverse = _reverse_stable_keys(payload)
     by_uid = {str(entry.get("uid")): entry for entry in payload["entries"]}  # type: ignore[index]
+    risky: List[str] = []
     for key, record in overrides.items():
         lineno = record.get("line")
         uid = reverse.get(key)
@@ -478,9 +487,42 @@ def _gate_overrides(
                 f"第 {lineno} 行的 ref 与条目 {uid} 不一致（文件 {record.get('ref')!r} / "
                 f"条目 {entry.get('ref')!r}）；建议先重跑 scan 再按新 ref 重写该行",
             )
+            continue
+        # B5 / I-18：SKIP 命中即静默吞掉，`Key Card` 这种还含可见英文的条目就这样
+        # 无声消失。**语义不变**（命中即 SKIP 是用户手工裁决，不得推翻），只让它可见：
+        # 计数进闸门提示 + 明细落 `lists/overrides-risky.txt`。
+        if record.get("flag") == "SKIP" and classify.visible_english(
+            str(entry.get("original") or "")
+        ):
+            risky.append(
+                f"{entry.get('source_file')} · {entry.get('field_path')} · "
+                f"{str(entry.get('original') or '')[:80]}"
+            )
     digest_note = f"overrides_hash = {digest[:12]}…（{len(overrides)} 行）"
     _note(bucket, digest_note)
+    # 明细**每轮重写**（含空表）：否则上一轮的名单会留在盘上，报告说「0 条」而文件里
+    # 还有一堆旧行，读的人分不清哪个是现状。
+    _write_risky_overrides(out_dir, risky)
+    if risky:
+        _note(
+            bucket,
+            f"override SKIP 命中但原文仍含可见英文 {len(risky)} 条"
+            "（语义不变、照样不翻；明细见 lists/overrides-risky.txt）",
+        )
     return digest, len(overrides)
+
+
+#: B5 / I-18：SKIP 但仍然「像没翻」的条目清单（人工复核用）。
+OVERRIDES_RISKY_NAME = "overrides-risky.txt"
+
+
+def _write_risky_overrides(out_dir: pathlib.Path, rows: Sequence[str]) -> pathlib.Path:
+    """把 SKIP 风险明细写进 `out_dir/lists/overrides-risky.txt`（与报告外置同一目录）。"""
+    base = pathlib.Path(out_dir) / "lists"
+    base.mkdir(parents=True, exist_ok=True)
+    path = base / OVERRIDES_RISKY_NAME
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    return path
 
 
 # --------------------------------------------------------------------------
@@ -525,6 +567,12 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     entries_path = out_dir / "entries.json"
     if not entries_path.is_file():
         raise CheckError(f"缺少 {entries_path.name}，请先跑 scan")
+    # I-02：check 是独立进程入口，配置追加的 structural 命令必须在本进程同样生效 ——
+    # 否则 `scan` 认得出、`check` 第 2 道却判「表外前缀」，人工放行口形同虚设。
+    try:
+        registry.apply_config(config.load(require_key=False))
+    except config.ConfigError as exc:
+        raise CheckError(f"默认配置不可用: {exc}") from exc
     try:
         payload = entries.load(entries_path)
     except entries.EntriesError as exc:
@@ -1043,6 +1091,61 @@ def _patch_manifest(out_dir: pathlib.Path, **values: object) -> None:
 
 
 @_case
+def case_i01_setworldspawn_passes_gate2() -> None:
+    """I-01 / I-02：原版命令不再把闸门卡死，配置追加口能放行**未登记**命令。
+
+    真事故：`.mcfunction` 用了 `setworldspawn` ⇒ 第 1 道（unsupported）+ 第 2 道
+    （census 表外前缀）同时拦住，整轮 check 卡死，只能改源码。本用例钉三件事：
+
+    ① `setworldspawn` 已在登记表里 ⇒ 同一份 census 第 2 道必须放行；
+    ② 判据**没有**因此放宽：真正未登记的词仍然 blocked；
+    ③ `extra_structural_commands` 是从 `config.load()` 一路灌到 `known_prefixes()`
+       的（走 `registry.apply_config()`，不是测试里手工 `set_extra_structural`，
+       否则验不到接线本身）。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir = _prepare(tmpdir, [])
+        # 命令侧：表内族 ⇒ 已认出、0 字面量、整行重建逐字节不变
+        scan_result = cmdkit.scan_line("setworldspawn 0 64 0")
+        assert scan_result["recognized"] is True, "setworldspawn 必须判为已认出（I-01）"
+        assert scan_result["family"] == "setworldspawn", scan_result["family"]
+        assert scan_result["literals"] == [], "纯坐标命令不得造出字面量"
+        assert cmdkit.rebuild_line("setworldspawn 0 64 0", []) == "setworldspawn 0 64 0"
+
+        _patch_manifest(out_dir, census={"setworldspawn": 3})
+        assert gate(str(world), work=work)["checks"][2]["ok"] is True, (
+            "setworldspawn 已在表内，第 2 道不得再判表外前缀"
+        )
+
+        _patch_manifest(out_dir, census={"fakecommand": 1})
+        blocked = gate(str(world), work=work)
+        assert blocked["checks"][2]["ok"] is False, "未登记命令必须仍然 blocked（判据不放宽）"
+        assert blocked["gate"] == GATE_BLOCKED
+
+        # I-02：走配置接线（gate() 每次都会按 config 重置追加集，手工注入会被冲掉）
+        real_load = config.load
+
+        def load_with_extra(*args: object, **kwargs: object) -> dict:
+            cfg = dict(real_load(*args, **kwargs))  # type: ignore[arg-type]
+            cfg["extra_structural_commands"] = ["fakecommand"]
+            return cfg
+
+        config.load = load_with_extra  # type: ignore[assignment]
+        try:
+            allowed = gate(str(world), work=work)
+        finally:
+            config.load = real_load  # type: ignore[assignment]
+        assert allowed["checks"][2]["ok"] is True, (
+            f"配置追加的词必须进白名单（I-02）：{allowed['checks'][2]['items']}"
+        )
+        assert "fakecommand" in known_prefixes(), "追加词必须真的进了 census 白名单"
+        # 复位：下一次 gate 按出厂配置重置 ⇒ 追加词不再放行
+        assert gate(str(world), work=work)["checks"][2]["ok"] is False, (
+            "追加集是进程级注入，配置不写就该复位"
+        )
+
+
+@_case
 def case_gate_blocks_on_unsupported() -> None:
     """① 有 `unsupported` 条目 ⇒ 第 1 道 blocked，列出 uid / source_file / why。"""
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -1311,6 +1414,45 @@ def case_gate_overrides_bad_line() -> None:
         assert gate(str(world), work=work)["checks"][6]["ok"] is True, "缺文件必须视为空"
         (out_dir / "overrides.tsv").write_text("", encoding="utf-8")
         assert gate(str(world), work=work)["checks"][6]["ok"] is True, "空文件必须视为空"
+
+
+@_case
+def case_i18_override_skip_risky_visible() -> None:
+    """B5 / I-18：SKIP 命中即吞的条目里，仍含可见英文的必须**可见**（不阻断、只告警）。
+
+    语义不变（命中 SKIP 仍不翻 —— 那是用户手工裁决，不得推翻）；但 `Key Card` 这类
+    「还该翻」的条目不能无声消失：条数进闸门提示、明细落 `lists/overrides-risky.txt`。
+    单英文词（`English` / `Iskerside`）不报 —— 专名与单词是最难自动裁决的一档。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir = _prepare(tmpdir, [])
+        payload = entries.load(out_dir / "entries.json")
+        multi = next(item for item in payload["entries"] if item["original"] == "Welcome to")
+        single = next(item for item in payload["entries"] if item["original"] == "Stone")
+
+        def skip_row(entry: dict) -> str:
+            key = str(payload["stable_keys"][entry["uid"]])
+            return f"{key}\tSKIP\t{entry['ref']}\n"
+
+        # ① 多词英文 + SKIP ⇒ 告警 + 明细落盘，但不阻断
+        (out_dir / "overrides.tsv").write_text(skip_row(multi), encoding="utf-8")
+        result = gate(str(world), work=work)
+        sixth = result["checks"][6]
+        assert sixth["ok"] is True, f"SKIP 风险只告警、不阻断: {sixth['items']}"
+        notes = " ".join(sixth["notes"])
+        assert "仍含可见英文 1 条" in notes, f"必须点名风险条数: {sixth['notes']}"
+        risky_path = out_dir / "lists" / "overrides-risky.txt"
+        assert risky_path.is_file(), "必须在 lists/overrides-risky.txt 落明细"
+        assert "Welcome to" in risky_path.read_text(encoding="utf-8"), "明细要含原文"
+
+        # ② 单个英文词 + SKIP ⇒ 不报（专名 / 缩写这一档交人工）
+        (out_dir / "overrides.tsv").write_text(skip_row(single), encoding="utf-8")
+        result = gate(str(world), work=work)
+        notes = " ".join(result["checks"][6]["notes"])
+        assert "仍含可见英文" not in notes, f"单词不得报: {notes}"
+        assert "Welcome to" not in risky_path.read_text(encoding="utf-8"), (
+            "明细文件必须每轮重写，不得留上一轮的名单"
+        )
 
 
 @_case
@@ -1890,7 +2032,9 @@ def case_census_and_recognition_share_one_table() -> None:
     """
     assert known_prefixes() == frozenset(registry.COMMAND_FAMILIES) | {
         registry.MACRO_FAMILY
-    }, "census 白名单必须是 registry.COMMAND_FAMILIES ∪ {macro}（I8 / D46）"
+    } | registry.extra_structural(), (
+        "census 白名单必须是 registry.COMMAND_FAMILIES ∪ {macro} ∪ 配置追加（I8 / D46 / I-02）"
+    )
     for family in sorted(registry.COMMAND_FAMILIES):
         # `say @s 0 0 0` 的整段尾部本身就是玩家可见文本（A.4 的裸文本命令），
         # 这里取 `say` 的空行形态；其余族用无组件 / 无位置文本的纯结构形态。

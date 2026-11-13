@@ -27,6 +27,7 @@ import zipfile
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import apply
+import audit
 import book
 import classify
 import cmdkit
@@ -761,6 +762,59 @@ def _residual_body(
     return body
 
 
+def _audit_body(
+    rows: Sequence[Mapping[str, object]],
+    counts: Mapping[str, int],
+    lang: Mapping[str, int],
+    out_dir: pathlib.Path,
+) -> List[str]:
+    """B6：`report.md` 的「残留审计」段正文（四桶 + 明细 + 白名单用法）。
+
+    P2-4：明细走同一条外置通路（`lists/residual-audit.txt`），内联行与外置行用
+    `audit.row_line()` **同一份渲染**，逐字节相同。
+    """
+    body: List[str] = [
+        "第二条读档路径：**不复用** `detect` 的条目流水线，只按「文本载体白名单 + 形状判据」"
+        "重读一遍源，再拿回 `entries.json` 对账 —— 这样才兜得住「整段没建条目」这类漏扫。",
+        "",
+        "判据：`looks_text` → `auto_skip` → `keep_shape` → `protect` → `is_decoration` "
+        "→ `is_fixed_slot` → ≥2 个 ASCII 单词且不含 CJK（单英文词放过：专名 / 缩写交人工）。",
+        "",
+        "| 桶 | 条数 | 含义 | 计入不达标 |",
+        "| --- | --- | --- | --- |",
+        f"| A 漏扫 | {counts.get('A', 0)} | 源里有可见英文，`entries.json` 里根本没有条目 | 是（R41） |",
+        f"| B 漏写 | {counts.get('B', 0)} | 有条目但状态不是 `written`（含 `written_noop`） | 是（R41） |",
+        f"| C 白名单 | {counts.get('C', 0)} | `lists/audit_allow.txt` 人工放行 | 否 |",
+        f"| D 已裁决 | {counts.get('D', 0)} | `kept` / `skipped` / `version_exempt` / `unsupported` | 否 |",
+        "",
+        "白名单写法：`lists/audit_allow.txt` 每行 `路径|原文`（`路径` 可写 `source_file` 或 "
+        "`field_path`；`#` 开头为注释）。写了才不计数 —— 这是唯一降噪口，别改判据。",
+        "",
+        "已知边界：`.mcfunction` 只扫**引号串**（组件 JSON 取内层 `text`）。裸位置参数"
+        "（`say Hello` / `title @p title Victory`）不在本审计范围内，那类漏扫由 `entries` "
+        "侧的提取路径负责（见既有 issue「四族引号位置参数」）。",
+        "",
+    ]
+    body.extend(_section_body(list(rows), out_dir, "residual-audit", render=audit.row_line))
+    # **总是**落一份全量清单（`_section_body` 只在超出内联上限时才写，且只写后半截）。
+    # 审计的用途就是「照着这份名单逐条处理」，只给前 200 条等于没给。
+    _write_list(out_dir, "residual-audit", list(rows), render=audit.row_line)
+    body.extend(
+        [
+            "",
+            "### 语言文件键覆盖（只报键数，不逐条列）",
+            "",
+            "只统计**已经有** `zh_cn` 兄弟文件的语言包；「缺键」可能回落官方词库，"
+            "因此只作观测，**不计入** `audit_residual`。",
+            "",
+            f"- 已配对的 `en_us` / `zh_cn` 文件：{int(lang.get('files', 0))} 个",
+            f"- `en` 键总数：{int(lang.get('keys', 0))}",
+            f"- `zh` 缺键：{int(lang.get('missing', 0))}",
+            f"- `zh` 值与英文相同：{int(lang.get('same', 0))}",
+        ]
+    )
+    return body
+
 
 #: 6.6 / 3.1：全量段要求同时为 0 的五类终态（`version_exempt` 不计，另列清单）。
 FIVE_FAILURES = ("rejected", "translate_failed", "ref_mismatch", "syntax_bad", "capacity_rejected")
@@ -1110,6 +1164,8 @@ def _write_verify_stats(
     for name in FIVE_FAILURES:
         counter.set("verify", name, int(failures.get(name, 0)))
     counter.set("verify", "written", _count_status(payload, "written"))
+    # B6：残留审计（A 漏扫 + B 漏写）是 `verify` 的只读观测值
+    counter.set("verify", "audit_residual", int(counts.get("audit_residual", 0)))
     path = out_dir / "stats.json"
     payload_stats: object = {}
     if path.is_file():
@@ -1465,9 +1521,14 @@ def _full_status(
     ok = True
     if empty_input:
         lines.append("- 空输入（5.5）：无可译文本，本段按 0 条计")
-    for name in ("missing", "still_english"):
+    # B5 / I-06：两个名字必须分清 —— `missing` 是「有译文但与源里现值不符」的明细，
+    # R35 门是 `should_translate`（在下面单列）。同一个词指两个集合是本条 issue 的根因。
+    for name, label in (
+        ("missing", "missing（已识别未翻明细）"),
+        ("still_english", "still_english（已派发未翻）"),
+    ):
         value = int(counts.get(name, 0))
-        lines.append(f"- {name} = {value}")
+        lines.append(f"- {label} = {value}")
         ok = ok and value == 0
     book_gaps = int(counts.get("book_gaps", 0))
     lines.append(f"- book_gaps = {book_gaps}（逐本完整性：拆页后逐字拼回必须等于译文）")
@@ -1928,6 +1989,19 @@ def run(
         and entry["translation"][0] is None
     ]
 
+    # B6：残留审计 —— 第二条读档路径（不复用 detect 的条目流水线）。
+    # 只读；源读不出来不算验收失败（降级成空结果 + 一句 message），否则一次 IO 抖动
+    # 就会把「翻完了」判成「不达标」，而审计本身只是补洞用的旁路。
+    try:
+        audit_result = audit.audit(root, payload, out_dir)
+    except audit.AuditError as exc:
+        audit_result = {"rows": [], "counts": {"A": 0, "B": 0, "C": 0, "D": 0, "residual": 0},
+                        "lang": {"files": 0, "keys": 0, "missing": 0, "same": 0}}
+        messages.append(f"残留审计未跑（{exc}）；本项按 0 条计")
+    audit_rows = list(audit_result["rows"])
+    audit_counts = dict(audit_result["counts"])
+    audit_lang = dict(audit_result["lang"])
+
     counts = {
         "translated": len(done),
         "missing": len(missing),
@@ -1944,6 +2018,12 @@ def run(
         "book_translate_pages": 0,
         "book_uncovered": 0,
         "book_gaps": len(book_gaps),
+        # B6：残留审计四桶（A+B 才是 `audit_residual`）
+        "audit_missing": int(audit_counts.get("A", 0)),
+        "audit_unwritten": int(audit_counts.get("B", 0)),
+        "audit_allowed": int(audit_counts.get("C", 0)),
+        "audit_decided": int(audit_counts.get("D", 0)),
+        "audit_residual": int(audit_counts.get("residual", 0)),
     }
     # P1-1：待翻条目拆两个口径（与 scan / check 共用 `scan.todo_split` 一份实现）。
     # 「仍英文」那一栏**看不见空槽** —— 它要求 `original` 非空，而空槽正是原文为空
@@ -2022,6 +2102,16 @@ def run(
             full_body.append(
                 f"- residual = {len(residual)}（仅告警：RESIDUAL_BLOCKS=False，不计入不达标）"
             )
+    # B6 / R41：残留审计（A 漏扫 + B 漏写）**计入不达标** —— 它兜的正是「整段没建条目」
+    # 与「有条目始终没写回」这两类，只告警就等于把 R41 又放宽回去。
+    # 不并进 `should_translate`：B 里绝大多数条目已在「仍英文 / 明细」里统计过，相加会
+    # 重复计数；门的效果相同（非 0 即不达标），数字却不虚高。
+    full_body.append(
+        f"- 残留审计（A 漏扫 {counts['audit_missing']} + B 漏写 {counts['audit_unwritten']}）"
+        f" = {counts['audit_residual']}（C 白名单 {counts['audit_allowed']} /"
+        f" D 已裁决 {counts['audit_decided']} 不计入；明细见「残留审计」段）"
+    )
+    full_ok = full_ok and counts["audit_residual"] == 0
     if judgement_line:
         full_body.append(
             f"- 判定：{'达标' if full_ok else '不达标'}（统计范围＝全量 `entries.json`）"
@@ -2117,6 +2207,12 @@ def run(
     table.append(f"| file_failed | {file_failed['count']} |")
     # T05/R46：去重后的命中文本个数（明细见「运行时会被英文覆盖」段）
     table.append(f"| runtime_override | {counts['runtime_override']} |")
+    # B6：残留审计四桶（机器可读；`audit_residual = A + B`）
+    table.append(f"| audit_missing | {counts['audit_missing']} |")
+    table.append(f"| audit_unwritten | {counts['audit_unwritten']} |")
+    table.append(f"| audit_allowed | {counts['audit_allowed']} |")
+    table.append(f"| audit_decided | {counts['audit_decided']} |")
+    table.append(f"| audit_residual | {counts['audit_residual']} |")
 
     # `report.md` 只合并自己这几段：`check` / `validate` 写的段原样保留（4.6）
     report_path = out_dir / "report.md"
@@ -2127,7 +2223,10 @@ def run(
     merge_section(report_path, "摘要", table, heading="## 摘要（计数）", first=True)
     for title, rows, slug in (
         ("已翻", done, "done"),
-        ("该翻未翻", missing, "missing"),
+        # B5 / I-06：`missing` 与 R35 门（`should_translate`）**不是同一个集合**：
+        # 前者是「有译文、但与源里现值不符」的明细（翻过却没落到源里），后者是
+        # 「该翻未翻」的验收门。同名会让人以为是同一个数（CLI 一度打 23、报告门是 12）。
+        ("已识别未翻（明细）", missing, "missing"),
         ("仍英文", still_english, "still-english"),
         ("失败态", failed, "failed"),
     ):
@@ -2179,6 +2278,17 @@ def run(
         "残留英文（需人工确认）",
         _residual_body(residual, payload, out_dir),
         heading=f"## 残留英文（需人工确认）（{len(residual)}）",
+    )
+    # B6：残留审计单列一段 —— 独立于 `entries` 的第二条读档路径（A 漏扫 / B 漏写 /
+    # C 白名单 / D 已裁决）。外置明细与内联行由 `audit.row_line()` 同一份渲染保证一致。
+    merge_section(
+        report_path,
+        "残留审计",
+        _audit_body(audit_rows, audit_counts, audit_lang, out_dir),
+        heading=(
+            f"## 残留审计（A 漏扫 {counts['audit_missing']} / B 漏写 {counts['audit_unwritten']}"
+            f" / C 白名单 {counts['audit_allowed']} / D 已裁决 {counts['audit_decided']}）"
+        ),
     )
     # B1-2：低置信单列一段（不派发 / 不写回，等人工确认；与 residual 分账）
     merge_section(
@@ -2381,13 +2491,22 @@ def run(
         scan.record_stage(manifest, STAGE_VERIFIED, produced=bool(full_ok))
         scan.write_manifest(manifest_path, manifest)
 
+    # B5 / I-06：两个「该翻未翻」必须各带名字、同时出现 —— 只打一个数就会让人以为
+    # R35 门过了（或没过），而另一个数其实是「已识别但没落到源里」的明细。
     messages.append(
-        f"verify：已翻 {counts['translated']} / 该翻未翻 {counts['missing']}"
+        f"verify：已翻 {counts['translated']} / 该翻未翻(R35 门) {counts['should_translate']}"
+        f" / 已识别未翻(明细) {counts['missing']}"
         f" / 仍英文 {counts['still_english']} / 失败态 {counts['failed']}"
         f" / 残留 {counts['residual']} / 书本缺口 {counts['book_gaps']}"
         f" / 有效拒收 {rejects_now}"
         f" / 全量段 {'达标' if full_ok else '不达标'}"
         + ("" if replay_ok is None else f" / 重放段 {'达标' if replay_ok else '不达标'}")
+    )
+    # B6：审计结论单独一行（四桶并列，"0" 也是一句实话：这条路径真的跑了）
+    messages.append(
+        f"残留审计：A 漏扫 {counts['audit_missing']} / B 漏写 {counts['audit_unwritten']}"
+        f" / C 白名单 {counts['audit_allowed']} / D 已裁决 {counts['audit_decided']}"
+        f"（A+B = {counts['audit_residual']}，非 0 即不达标）"
     )
     return {"ok": ok, "out_dir": str(out_dir), "counts": counts, "messages": messages}
 
@@ -2594,6 +2713,71 @@ def case_verify_detects_missing_translation() -> None:
 
 
 @_case
+def case_i06_two_should_translate_numbers() -> None:
+    """B5 / I-06：CLI 一行必须同时给出「该翻未翻(R35 门)」与「已识别未翻(明细)」。
+
+    两个名字指的是**两个不同集合**：`should_translate` 是 R35 验收门，
+    `missing` 是「有译文但与源里现值不符」的明细。旧文案两处都叫「该翻未翻」，
+    于是 CLI 打 23、报告门是 12 —— 同一名字两个数字。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir, payload = _prepare(tmpdir)
+        written = [
+            entry
+            for entry in payload["entries"]
+            if entry.get("status") == "written" and str(entry.get("original") or "")
+        ]
+        assert len(written) >= 4, f"夹具里应有 ≥4 条已写回条目: {len(written)}"
+        # missing：有译文但与源里现值不符（明细）
+        for entry in written[:3]:
+            entry["translation"] = ["改后译文"]
+        # should_translate：回到 todo 且无译文 ⇒ 已派发未翻（R35 门）
+        written[3]["translation"] = None
+        written[3]["status"] = "todo"
+        entries.save(out_dir / "entries.json", payload)
+
+        result = run(str(world), work=work)
+        assert result["counts"]["missing"] == 3, f"明细应为 3: {result['counts']}"
+        assert result["counts"]["should_translate"] == 1, f"R35 门应为 1: {result['counts']}"
+        line = next(item for item in result["messages"] if item.startswith("verify："))
+        assert "该翻未翻(R35 门) 1" in line, f"R35 门必须带名字给出: {line}"
+        assert "已识别未翻(明细) 3" in line, f"明细必须另给一个数字: {line}"
+
+
+@_case
+def case_b6_audit_section_and_gate() -> None:
+    """B6：审计段必须存在；A 桶非 0 ⇒ 全量段不达标（R41 不得只告警）。
+
+    造「整段没建条目」的方式是往 `.mcfunction` 里加一条**扫描之后才出现**的命令 ——
+    它的文本不在 `entries.json` 里，正是审计要兜的那类漏扫（I-13 形态）。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work, out_dir, _payload = _prepare(tmpdir)
+        clean = run(str(world), work=work)
+        assert clean["ok"] is True, f"应通过: {clean['counts']}"
+        assert clean["counts"]["audit_residual"] == 0, f"干净夹具审计应为 0: {clean['counts']}"
+        text = (out_dir / "report.md").read_text(encoding="utf-8")
+        assert "## 残留审计" in text, "报告必须有残留审计段"
+
+        script = next((world / "datapacks").rglob("*.mcfunction"))
+        with script.open("a", encoding="utf-8") as handle:
+            handle.write('tellraw @a {"text":"Ghost of the gate"}\n')
+
+        dirty = run(str(world), work=work)
+        assert dirty["counts"]["audit_missing"] >= 1, f"应报漏扫: {dirty['counts']}"
+        assert dirty["counts"]["audit_residual"] >= 1, dirty["counts"]
+        assert dirty["ok"] is False, "A 桶非 0 ⇒ 全量段不达标（R41）"
+        body = (out_dir / "report.md").read_text(encoding="utf-8")
+        assert "Ghost of the gate" in body, "明细必须点名那段文本"
+        assert "[A]" in body, "明细行必须带桶标记"
+        stats_payload = json.loads((out_dir / "stats.json").read_text(encoding="utf-8"))
+        assert stats_payload["verify"]["audit_residual"] >= 1, (
+            f"`stats.verify.audit_residual` 必须落盘: {stats_payload.get('verify')}"
+        )
+        assert any("残留审计" in item for item in dirty["messages"]), dirty["messages"]
+
+
+@_case
 def case_report_splits_h1_by_why() -> None:
     """T01：`syntax_bad` 必须按三档 `why` 分列，且「体检器误判（已放行）」单列成段。
 
@@ -2653,7 +2837,14 @@ def case_verify_reports_zero_when_clean() -> None:
         assert result["counts"]["translated"] == 9, f"已翻应为 9: {result['counts']}"
         assert result["counts"]["still_english"] == 0, f"全量段要求无 todo: {result['counts']}"
         text = (out_dir / "report.md").read_text(encoding="utf-8")
-        for title in ("已翻", "该翻未翻", "仍英文", "失败态", "本次未改写", "原文被清空告警"):
+        for title in (
+            "已翻",
+            "已识别未翻（明细）",
+            "仍英文",
+            "失败态",
+            "本次未改写",
+            "原文被清空告警",
+        ):
             assert f"## {title}" in text, f"report.md 缺少「{title}」段"
         assert "| missing | 0 |" in text, "计数表应含 missing 0"
         manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
@@ -2826,9 +3017,10 @@ def case_report_six_sections_and_two_status() -> None:
             assert key in group, f"stats.verify 缺 {key}: {group}"
         assert group["written"] == 9, f"verify 观测到的 written 应为 9: {group}"
         # B3 / I-05：夹具里 `block_entities[1].LastOutput = '{"text":"Hi"}'` 是白名单外
-        # 键上的文本组件 JSON ⇒ 新增 1 条 `conf=low` 条目（`status=todo`，不派发不写回），
-        # 故 entries 19 → 20；`written` 仍是 9（low 不写）。
-        assert group["entries"] == 20, f"verify 观测到的 entries 应为 20: {group}"
+        # 键上的文本组件 JSON ⇒ 新增 1 条 `conf=low` 条目（`status=todo`，不派发不写回）；
+        # I-13：夹具告示牌 `back_text` 四槽全空 ⇒ 那 4 条不再建条目（-4）。
+        # 故 entries 19 → 16；`written` 仍是 9（low 与空面都不写）。
+        assert group["entries"] == 16, f"verify 观测到的 entries 应为 16: {group}"
         # 5 条 `skipped`：`level.dat` 的 2 条 `scope:level-dat` + 语言文件的 2 条
         # `scope:vanilla` + T02 新增的 1 条 `scope:lastoutput`
         # （夹具 `block_entities[1].LastOutput` 挂着文本组件 JSON，R8 明列不得翻）。

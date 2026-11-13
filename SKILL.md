@@ -80,7 +80,9 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 - `--export-unsupported`：导出「结构认得出、但当前没有写回能力」的清单，供补登记表。
 - `write --dry-run`：只在 `translate` 与 `validate` 之后可用。
 - `run --only <uid>`（可重复）：只重放指定条目，会自动扩展到同组的全部槽位；
-  只挂在 `run` 上，单独跑某一阶段不接受该开关。
+  只挂在 `run` 上，单独跑某一阶段不接受该开关。四槽全空的告示牌面**不建条目**
+  （`stats.scan.skipped_empty_faces` 记数），拿旧产物里这类 uid 来重放会报「未命中」，
+  属正常现象。
 - `translate --retry-failed`：先把上一轮 `translate_failed` 的条目**整组**退回 `todo`
   再重翻；与 `--only` 互斥（同时给会直接报错）。适合「接口抖动了一批，想原样再来一次」。
 - `validate --retry-rejected`：把 `rejected` / `capacity_rejected` 退回 `todo`，
@@ -116,6 +118,12 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 其余落到 `lists/<段名>.txt`（`uid` / 状态 / 原文→译文 / 路径，单值截 200 字符）并在
 段尾写明「其余 N 条见 …」。**段头数字仍按全量统计**，截断只影响排版、不影响判定。
 `replay.txt` 与 `lists/` 都是纯派生文件，删掉不影响流程重放，下次跑 `translate` / `verify` 会重建。
+
+`verify` 末尾还有一道**残留审计**（`lists/residual-audit.txt`）：它不复用 `entries.json`
+的提取结果，而是独立再读一遍源文件，报出「有可见英文、但条目表里没有」的整段漏扫。
+判为「该翻」的条目会直接算作不达标；确实不该翻的（专名、缩写、人名）可写进
+`lists/audit_allow.txt`（每行 `路径|原文`）人工放行 —— 这是唯一降噪口，`lists/` 里
+其余文件都是派生的，唯独这个文件是人写的输入，不会被覆盖。
 
 `fingerprint.json` 是「扫描后有没有人动过存档」这条检测的依据（`check` 的第 0 道、
 `write` 的前置比对都读它）。它只记 `(size, mtime)`、不读内容，`session.lock` 不登记；

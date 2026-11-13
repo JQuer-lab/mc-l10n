@@ -22,7 +22,7 @@ import hashlib
 import pathlib
 import re
 import sys
-from typing import Dict, Iterable, List, Mapping, Sequence
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence
 
 #: 4.7 原文给定的候选正则，**不得改**（自测逐字比对）。
 CANDIDATE_RE = r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){0,2}|[A-Z]{3,})\b"
@@ -69,6 +69,61 @@ _KEEP_TOKEN = re.compile(r"__MC_KEEP_\d+__")
 
 #: 阿拉伯数字序列（数字守恒的最小口径，不认汉字数字与序数词）。
 _DIGITS = re.compile(r"\d+")
+
+#: I-04：汉字数字读法（`Base 10 → 十进制`、`9 → 九` 这类**正确**译法不该被判不守恒）。
+_CN_DIGIT_CHARS = "零一二三四五六七八九"
+
+
+def _cn_number(token: str) -> Optional[str]:
+    """把一个阿拉伯数字串写成中文读法；超出「千」位 ⇒ `None`（退回原判据）。
+
+    * 带前导零的编号（`007`）按**逐位**读（`零零七`）—— 那是编号不是数量；
+    * `0`–`9999` 按中文数词组合（`10 → 十`、`20 → 二十`、`105 → 一百零五`）；
+    * 更大的数（版本号 `1.21.11` 的某一段、时间戳）不做映射，免得猜错。
+    """
+    if not token.isdigit():
+        return None
+    if len(token) > 1 and token.startswith("0"):
+        return "".join(_CN_DIGIT_CHARS[int(ch)] for ch in token)
+    value = int(token)
+    if value > 9999:
+        return None
+    if value < 10:
+        return _CN_DIGIT_CHARS[value]
+    if value < 20:
+        return "十" + (_CN_DIGIT_CHARS[value % 10] if value % 10 else "")
+    if value < 100:
+        tens, ones = divmod(value, 10)
+        return _CN_DIGIT_CHARS[tens] + "十" + (_CN_DIGIT_CHARS[ones] if ones else "")
+    for unit, base in (("千", 1000), ("百", 100)):
+        if value >= base:
+            head, rest = divmod(value, base)
+            text = _CN_DIGIT_CHARS[head] + unit
+            if rest == 0:
+                return text
+            if rest < 10 and base == 1000:
+                return text + "零" + _CN_DIGIT_CHARS[rest]
+            if rest < 10:
+                return text + "零" + _CN_DIGIT_CHARS[rest]
+            return text + (_cn_number(str(rest)) or "")
+    return None
+
+
+def _chinese_numbers_in_order(source_numbers: Sequence[str], translation: str) -> bool:
+    """译文里**按序**能找到每个源数字的汉字读法（只在译文完全无阿拉伯数字时才用）。
+
+    混写（`十 9`）不走这条路 —— 调用方已先判「译文含阿拉伯数字 ⇒ 按原判据拒」。
+    """
+    cursor = 0
+    for token in source_numbers:
+        written = _cn_number(token)
+        if not written:
+            return False
+        position = translation.find(written, cursor)
+        if position < 0:
+            return False
+        cursor = position + len(written)
+    return True
 
 #: **字面** `\uXXXX`（反斜杠 + u + 四位十六进制，六个字符）。
 #: 前面的 `(?<!\\)` 负向断言不能省：作者写 `\\u0020`（转义过的反斜杠，玩家真要看到
@@ -370,6 +425,10 @@ def digits_preserved(original: str, translation: str) -> bool:
     「按序 + 等量」即两条序列逐位相等；`__MC_KEEP_n__` 内的数字由译前片段清单负责
     原样还原，不参与守恒（译文中也不该残留占位符，V2 另行拒收）。
 
+    **I-04 兜底**：译文里一个阿拉伯数字都没有时，允许按序用汉字读法匹配（`10 → 十`、
+    `9 → 九`）—— 那是**正确**译法，不该被判不守恒。混写（`十 9`）不兜：那种译文自己
+    就不自洽。判据本体在 `_chinese_numbers_in_order()`，只在原判据不通过之后才跑。
+
     **两侧都先做一次「字面 `\\uXXXX` → 字符」归一**（P0-5）：原文里的字面转义
     （反斜杠 + `u` + 四位十六进制，六个字符）本身带数字（`0020`），模型把它还原成
     真空格后数字序列就"少了一段" ⇒ 误判不守恒。只归一原文会制造**反向**误判
@@ -377,9 +436,17 @@ def digits_preserved(original: str, translation: str) -> bool:
     """
     source_numbers = _DIGITS.findall(_KEEP_TOKEN.sub(" ", _unescape_literal(original)))
     target_numbers = _DIGITS.findall(_KEEP_TOKEN.sub(" ", _unescape_literal(translation)))
-    if len(source_numbers) != len(target_numbers):
+    if len(source_numbers) == len(target_numbers) and all(
+        left == right for left, right in zip(source_numbers, target_numbers)
+    ):
+        return True
+    # I-04：阿拉伯数字逐位相等的判据只认拉丁数字，`Base 10 → 十进制` / `9 → 九` 这种
+    # **正确**译法会被判「不守恒」（真图 V4 拒收）。译文里一个阿拉伯数字都没有时，
+    # 允许按序用汉字读法匹配每个源数字；**混写**（`十 9`）仍按原判据拒 —— 那种译文
+    # 自己就不自洽，不该被兜住。
+    if not source_numbers or target_numbers:
         return False
-    return all(left == right for left, right in zip(source_numbers, target_numbers))
+    return _chinese_numbers_in_order(source_numbers, translation)
 
 
 # --------------------------------------------------------------------------
@@ -625,12 +692,18 @@ def case_bad_glossary_line_reports_number() -> None:
 def case_digits_preserved_rules() -> None:
     """数字守恒：按序、等量；占位符保护的数字不参与。"""
     assert digits_preserved("3 keys", "3 把钥匙") is True, "数字保留应通过"
-    assert digits_preserved("3 keys", "三把钥匙") is False, "汉字数字不作要求但阿拉伯数字丢了"
+    # I-04 改口：`3 → 三` 是**正确**译法（真图 `Base 10 → 十进制` / `9 → 九` 被误杀）
+    assert digits_preserved("3 keys", "三把钥匙") is True, "汉字读法也应算守恒（I-04）"
+    assert digits_preserved("Base 10", "十进制") is True, "`10 → 十` 必须通过（I-04）"
+    assert digits_preserved("20 coins", "二十枚硬币") is True, "`20 → 二十` 必须通过（I-04）"
+    assert digits_preserved("10 apples", "十 9 个") is False, "混写（汉字 + 阿拉伯）仍按原判据拒"
     assert digits_preserved("Level 3 of 5", "等级 3 / 5") is True, "按序等量应通过"
     assert digits_preserved("Level 3 of 5", "等级 5 / 3") is False, "顺序变化必须拒收"
+    assert digits_preserved("Level 3 of 5", "第三关") is False, "汉字兜底也要按序逐个对上"
     assert digits_preserved("__MC_KEEP_0__ keys", "把钥匙") is True, "保护片段内的数字不参与"
     assert digits_preserved("No numbers", "没有数字") is True, "无数字时恒通过"
     assert digits_preserved("3 keys", "3 把钥匙 3 个") is False, "多出数字必须拒收"
+    assert digits_preserved("10000 gold", "一万金币") is False, "超千位不做映射，退回原判据"
 
 
 @_case
@@ -676,6 +749,27 @@ def case_short_terms_not_checked() -> None:
         assert term_violations(f"{term} thing", "东西", {term: "定译"}) == [], (
             f"{term!r} 不该被查"
         )
+
+
+@_case
+def case_i04_chinese_numeral_readings() -> None:
+    """I-04：数字守恒认**汉字读法**（真图 `Base 10 → 十进制`、`9 → 九` 被误判丢译文）。
+
+    五个正例照施工单：`10→十`、`9→九`、`10→10`、`20→二十`；两个反例守住边界 ——
+    混写（`十 9`）与超千位（`10000→一万`）仍按原判据拒。
+    """
+    assert digits_preserved("Base 10", "十进制") is True, "`10 → 十` 必须通过"
+    assert digits_preserved("9 lives", "九条命") is True, "`9 → 九` 必须通过"
+    assert digits_preserved("Base 10", "十进制 10") is True, "`10 → 10` 原判据通过"
+    assert digits_preserved("20 coins", "二十枚硬币") is True, "`20 → 二十` 必须通过"
+    assert digits_preserved("10 apples", "十 9 个") is False, "混写仍按原判据拒"
+    assert digits_preserved("10000 gold", "一万金币") is False, "超千位不做映射"
+    assert digits_preserved("105 steps", "一百零五步") is True, "百位带零的读法"
+    assert digits_preserved("7 of 9", "九中的七") is False, "汉字兜底也要**按序**对"
+    assert _cn_number("007") == "零零七", "前导零按逐位读（编号不是数量）"
+    assert _cn_number("10") == "十" and _cn_number("11") == "十一", "10/11 的读法"
+    assert _cn_number("20") == "二十" and _cn_number("101") == "一百零一", "整十与百位带零"
+    assert _cn_number("10000") is None, "超千位返回 None（退回原判据）"
 
 
 def selftest() -> None:

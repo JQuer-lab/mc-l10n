@@ -60,6 +60,7 @@ import fingerprint
 import nbt
 import packs
 import region
+import registry
 import scan
 import sources
 import stats as stats_mod
@@ -1936,7 +1937,9 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
     """执行 `write`；返回 `{"ok", "out_dir", "counts", "messages"}`。"""
     messages: List[str] = []
     try:
-        config.load(require_key=False)
+        # I-02：`write` 也要认配置追加的 structural 词 —— 整行重建时 `_detect` 与本轮
+        # `scan` 必须同口径，否则同一行会算出不同的字面量集合（H1 体检会整行退回英文）。
+        registry.apply_config(config.load(require_key=False))
     except config.ConfigError as exc:
         raise ApplyError(f"默认配置不可用: {exc}") from exc
 
@@ -1958,7 +1961,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         raise ApplyError(str(exc)) from exc
 
     # P0-1：**先比指纹，再算任何计划**。放在最前面是刻意的 —— 拒绝时不该先吐五条
-    # 「低置信 / 保护集 / E4」之类的过程消息，那段话就是结论。
+    # 「低置信 / 保护集 / 组内混排」之类的过程消息，那段话就是结论。
     refused = _refuse_if_save_changed(root, out_dir, dry_run, messages)
     if refused is not None:
         return refused
@@ -2004,13 +2007,26 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         messages.append(f"保护集再查命中 {len(protected)} 条，已跳过（不改状态）")
     candidates = [item for item in supported if item not in protected]
 
-    rejected_groups = {
-        str(item["group_id"]) for item in payload["entries"] if item.get("status") == "rejected"
-    }
-    e4_blocked = [item for item in candidates if str(item["group_id"]) in rejected_groups]
-    if e4_blocked:
-        messages.append(f"E4：组内有 rejected 条目，{len(e4_blocked)} 条整组不写")
-        candidates = [item for item in candidates if item not in e4_blocked]
+    # B5 / I-12：**不再按组连坐**。判据（V1–V5）是对**单条译文**下的结论，同组另一条被
+    # 拒收不代表这条也翻坏了 —— 旧逻辑按 `group_id` 把整组从 `candidates` 剔除，真图
+    # 因此白丢 12 条好译文。`write_set` 只收 `accepted`，`rejected` 本身进不来，无需过滤。
+    # 容量类（`NBT_LEN` / `CHUNK_SECTORS` / 整本超容）的「整组不写」规则**保持原样**：
+    # 那是「写不下」，不是「判据不过」，见 `plan_file()` 内的整组处理。
+    status_by_group: Dict[str, set] = {}
+    for item in payload["entries"]:
+        status_by_group.setdefault(str(item.get("group_id") or ""), set()).add(
+            str(item.get("status") or "")
+        )
+    mixed_groups = sum(
+        1
+        for statuses in status_by_group.values()
+        if "rejected" in statuses and statuses & {"accepted", "written", "written_noop"}
+    )
+    if mixed_groups:
+        messages.append(
+            f"组内混排 {mixed_groups} 组（同组有 rejected，其余照常写回；"
+            "E4 连坐已取消，判据只对单条生效）"
+        )
 
     missing = sorted({str(item["source_file"]) for item in candidates} - set(source_map))
     if missing:
@@ -2204,6 +2220,8 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         # 8.5 的两个口径：新建了几个 `zh_cn.*`、有多少键因已有译文而不覆盖
         "lang_created": created_files,
         "lang_kept_existing": kept_existing,
+        # B5 / I-12：组内混排的组数（有 rejected 也有写回的组）
+        "mixed_groups": mixed_groups,
     }
 
     if not dry_run:
@@ -2222,6 +2240,8 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         counter.set("write", "ref_mismatch", counts["ref_mismatch"])
         counter.set("write", "syntax_bad", counts["syntax_bad"])
         counter.set("write", "capacity_rejected", counts["capacity_rejected"])
+        # B5 / I-12：组内混排（有 rejected 也有写回）—— 旧「整组不写」连坐的对照数
+        counter.set("write", "mixed_groups", counts["mixed_groups"])
         counter.set("write", "protected_skipped", counts["protected_skipped"])
         counter.set("write", "file_failed", counts["file_failed"])
         stats_payload["write"] = counter.to_dict()["write"]
@@ -2376,7 +2396,9 @@ def case_t02_written_noop_split_and_counted() -> None:
 
         # 新状态不得进重放白名单（否则 `run --only` 会重写已 noop 的条目）
         assert "written_noop" not in entries.REPLAY_STATUSES, "written_noop 不得进重放集合"
-        assert "idle_pending" not in entries.REPLAY_STATUSES, "idle_pending 不得进重放集合"
+        # I-09 改口：`idle_pending` 反而**必须**在集合里 —— 它是「没得出结论」，
+        # 不进集合就等于永久卡死（真图 12 条）。它与 noop 的语义正好相反。
+        assert "idle_pending" in entries.REPLAY_STATUSES, "I-09：idle_pending 必须可重放"
 
 
 def _prepare(tmpdir: str, second_chunk: bool = False) -> Tuple[pathlib.Path, str]:
@@ -2563,6 +2585,52 @@ def case_write_face_clears_null_slot() -> None:
             "二次写零字节变更必须是 written_noop"
         )
         assert _value_in_chunk(region_path, 0, target["field_path"]) == "", "槽仍是空串"
+
+
+@_case
+def case_i12_mixed_group_writes_rest() -> None:
+    """③c B5 / I-12：同组一条 `rejected` **不得连坐** —— 其余槽照写、`mixed_groups == 1`。
+
+    改口前（E4）这里会把整组 4 槽一起剔除，真图白丢 12 条好译文。判据（V1–V5）只对单条
+    下结论，同组另一条被拒收不代表这条也翻坏了。
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work = _prepare(tmpdir)
+        out_dir, payload = _scan_and_load(world, work)
+        target = _sign_pick(payload, "Welcome to")
+        group = [
+            entry
+            for entry in payload["entries"]
+            if entry.get("group_id") == target["group_id"] and entries.is_face_entry(entry)
+        ]
+        assert len(group) == 4, f"告示牌面应是 4 槽，实际 {len(group)}"
+        for entry in group:
+            entry["translation"] = ["中" + (entry["original"] or "空")]
+            entry["status"] = "accepted"
+        group[0]["status"] = "rejected"
+        group[0]["why"] = "V4"
+        _save(out_dir, payload)
+
+        result = run(str(world), work=work)
+        assert result["ok"] is True, result["messages"]
+        assert result["counts"]["written"] == 3, f"其余 3 槽应照常写回: {result['counts']}"
+        assert result["counts"]["mixed_groups"] == 1, (
+            f"混排组数应为 1: {result['counts']}"
+        )
+        assert any("组内混排 1 组" in item for item in result["messages"]), (
+            f"必须把混排组数说出来: {result['messages']}"
+        )
+
+        after = _reload(out_dir)
+        assert _by_uid(after, group[0]["uid"])["status"] == "rejected", "被拒收的那条状态不得改"
+        for entry in group[1:]:
+            assert _by_uid(after, entry["uid"])["status"] == "written", (
+                f"{entry['field_path']} 应写回: {_by_uid(after, entry['uid'])['status']}"
+            )
+        stats_payload = json.loads((out_dir / "stats.json").read_text(encoding="utf-8"))
+        assert stats_payload["write"]["mixed_groups"] == 1, (
+            f"`stats.write.mixed_groups` 必须落盘: {stats_payload['write']}"
+        )
 
 
 @_case

@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import re
 import sys
-from typing import Dict, List, Sequence
+from typing import Dict, List, Mapping, Sequence
 
 import entries
 
@@ -215,7 +215,7 @@ COMMAND_PATTERNS: Sequence[tuple] = (
     (r"\bscoreboard\s+objectives\s+modify\s+\S+\s+display[Nn]ame\s+", "scoreboard", "scoreboard objectives modify <名> displayName <组件>"),
     (r"\bbossbar\s+(?:add\s+\S+|set\s+\S+\s+name)\s+", "bossbar", "bossbar add|set <id> [name] <组件>"),
     (r"\bteam\s+add\s+\S+\s+", "team", "team add <队名> [显示名]"),
-    (r"\bteam\s+modify\s+\S+\s+(?:prefix|suffix)\s+", "team", "team modify <队名> prefix|suffix <组件>"),
+    (r"\bteam\s+modify\s+\S+\s+(?:prefix|suffix|display[Nn]ame)\s+", "team", "team modify <队名> prefix|suffix|displayName <组件>"),
 )
 
 # --------------------------------------------------------------------------
@@ -263,50 +263,135 @@ COMMAND_FAMILIES: Dict[str, str] = {
     # 后走既有通用扫描器递归抽取，写回仍由同一条 `rebuild_line()` 整行重建。
     # `loot` 不登记 ⇒ 落 `other`（标准写法不携带玩家可见文本，不构成漏扫）。
     "item": "component",
-    # -- 纯结构命令、无玩家可见文本（26 族） ----------------------------------
-    "playsound": "structural",    "schedule": "structural",
-    "tp": "structural",
-    "function": "structural",
-    "fill": "structural",
-    "particle": "structural",
-    "clear": "structural",
-    "kill": "structural",
-    "gamemode": "structural",
-    "effect": "structural",
-    "gamerule": "structural",
-    "forceload": "structural",
-    "advancement": "structural",
-    "experience": "structural",
-    "clone": "structural",
-    "stopsound": "structural",
-    "tag": "structural",
-    "tell": "structural",
-    "ride": "structural",
-    "damage": "structural",
-    "rotate": "structural",
-    "teleport": "structural",
-    "weather": "structural",
-    "difficulty": "structural",
-    "recipe": "structural",
-    "spawnpoint": "structural",
-    # -- D46：真图实测「被漏登记」的原版结构命令（6 族） -----------------------
-    # Timeless（26.1.2）的 `.mcfunction` 里 `return` 43 条、`attribute` 9 条、`xp` 4 条、
-    # `time` 2 条、`defaultgamemode` 1 条 —— 全是原版命令，只是这张图才第一次用上，
-    # 落在表外就会整行进 `unsupported`，把第 1 道闸门卡死。`random` 一并登记（同型）。
+    # -- 纯结构命令、无玩家可见文本（85 族，I-01 一次补齐） ---------------------
     #
-    # **已知限制**：`return run <子命令>` 里嵌的可见文本（如
-    # `return run tellraw @a {"text":"…"}`）本工具**不抽** —— 归 structural 即 0 字面量。
-    # 真图这 43 条 `return` 全是 `return fail` / `return 1`，无损失；将来若出现
-    # `return run tellraw`，需要把 `return` 改归 component 并自测其子命令递归。
-    "return": "structural",
-    "time": "structural",
+    # 这张表此前是「真图撞上一个补一个」，于是每遇到没见过的原版命令（`setworldspawn`
+    # 就是最新一例）都会整行进 `unsupported`、把第 1 道闸门卡死。I-01 改成**一次性
+    # 全量**登记，依据两档证据（R55，不许凭记忆补）：
+    #
+    #   1. Minecraft Wiki `Commands` 页的 Java 版命令总表（94 条，含别名
+    #      `tp` / `xp` / `tell` / `w` / `tm`，不含调试命令）；
+    #   2. 客户端 jar `1.21.11-Fabric.jar` 常量池实证 —— 每条命令都是某类的
+    #      `ldc String <命令>` 紧跟 `invokestatic Commands.literal(String)`
+    #      （obf 名 `ee.b`，返回 `LiteralArgumentBuilder`），该类还调
+    #      `CommandDispatcher.register`。据此另外捞到 wiki 主表不收的 8 条调试命令
+    #      （`chase` / `raid` / `serverpack` / `spawn_armor_trims` /
+    #      `warden_spawn_tracker` / `debugconfig` / `debugmobspawning` / `debugpath`）。
+    #
+    # 归类口径（只按「这条命令自己带不带玩家可见文本」判，不按印象）：
+    #   * `pattern` 8 族：显示名/正文是**位置参数**（A.3 七条正则 + `say` 自有前缀）；
+    #   * `component` 4 族：参数里嵌**文本组件 JSON / SNBT**（`execute` / `data` /
+    #     `summon` / `item`，见上方 P0-A 注释）；
+    #   * `structural` 85 族：纯 ID / 坐标 / 数值 / 枚举，无自由文本。
+    #     `return run <子命令>` 的已知限制照旧（`return` 归 structural 即 0 字面量）。
+    #
+    # **故意不入表**：`msg` / `w` / `me` / `tm` / `teammsg` —— 它们的正文是玩家可见聊天
+    # 文本，但形态是「纯文本参数」而非组件 JSON，按 structural 入表等于把「表外卡死」
+    # 换成「已认领但静默不翻」，更糟。它们要等一个 `message` 类才能正确抽取/写回，
+    # 属单独立项（规划 §9）；`tell` 是同一笔历史欠账，暂时仍按 structural 登记。
+    # 另：`setworldspawn` 这类**将来**才用到的命令，可先用配置
+    # `extra_structural_commands` 放行（`family_class()`，I-02），不必改源码。
+    "advancement": "structural",   "attribute": "structural",
+    "ban": "structural",           "ban-ip": "structural",
+    "banlist": "structural",       "chase": "structural",
+    "clear": "structural",         "clone": "structural",
+    "compute": "structural",       "damage": "structural",
+    "datapack": "structural",      "debug": "structural",
+    "debugconfig": "structural",   "debugmobspawning": "structural",
+    "debugpath": "structural",     "defaultgamemode": "structural",
+    "deop": "structural",          "dialog": "structural",
+    "difficulty": "structural",    "effect": "structural",
+    "enchant": "structural",       "experience": "structural",
+    "fetchprofile": "structural",  "fill": "structural",
+    "fillbiome": "structural",     "forceload": "structural",
+    "function": "structural",      "gamemode": "structural",
+    "gamerule": "structural",      "help": "structural",
+    "jfr": "structural",           "kick": "structural",
+    "kill": "structural",          "list": "structural",
+    "locate": "structural",        "loot": "structural",
+    "op": "structural",            "pardon": "structural",
+    "pardon-ip": "structural",     "particle": "structural",
+    "perf": "structural",          "place": "structural",
+    "playsound": "structural",     "posteffect": "structural",
+    "publish": "structural",       "raid": "structural",
+    "random": "structural",        "recipe": "structural",
+    "reload": "structural",        "return": "structural",
+    "ride": "structural",          "rotate": "structural",
+    "save-all": "structural",      "save-off": "structural",
+    "save-on": "structural",       "schedule": "structural",
+    "seed": "structural",          "serverpack": "structural",
+    "setidletimeout": "structural", "setworldspawn": "structural",
+    "spawn_armor_trims": "structural", "spawnpoint": "structural",
+    "spectate": "structural",      "spreadplayers": "structural",
+    "stop": "structural",          "stopsound": "structural",
+    "stopwatch": "structural",     "swing": "structural",
+    "tag": "structural",           "teleport": "structural",
+    "tell": "structural",          "test": "structural",
+    "tick": "structural",          "time": "structural",
+    "tp": "structural",            "transfer": "structural",
+    "trigger": "structural",       "unpublish": "structural",
+    "version": "structural",       "warden_spawn_tracker": "structural",
+    "waypoint": "structural",      "weather": "structural",
+    "whitelist": "structural",     "worldborder": "structural",
     "xp": "structural",
-    "attribute": "structural",
-    "random": "structural",
-    "defaultgamemode": "structural",
 }
 
-#: 从登记表派生的只读集合（`cmdkit._detect` / `_collect` 用；不另抄清单）。
+#: 追加命令的词形（与 `config._check_command_list()` 同一口径；小写、无空格）。
+_EXTRA_COMMAND_WORD = re.compile(r"^[a-z0-9_-]{1,32}$")
+
+#: 配置追加的 `structural` 命令（I-02 表外命令的人工放行口）。
+#:
+#: **只允许追加成 structural**：开「配置能让工具翻任意命令」的口子会把漏翻洗成正常。
+#: 进程级注入（`set_extra_structural()`），由 `apply_config()` 从
+#: `cfg["extra_structural_commands"]` 灌入；`selftest` 前用空集复位。
+#: 已登记在 `COMMAND_FAMILIES` 里的词以登记表为准（追加不会改类别）。
+_EXTRA_STRUCTURAL: frozenset = frozenset()
+
+
+def set_extra_structural(words: Sequence[str] | None = None) -> frozenset:
+    """设置进程级追加的 `structural` 命令（I-02）；传 `None` / 空即清空。
+
+    词形由 `config._check_command_list()` 把关；这里再兜一次（同进程内直接调用时
+    可能绕过配置校验），非法词**静默丢弃**而不是抛错 —— 它是「放行口」，不是数据源。
+    """
+    global _EXTRA_STRUCTURAL
+    cleaned = set()
+    for word in words or ():
+        text = str(word).strip().lower()
+        if _EXTRA_COMMAND_WORD.match(text):
+            cleaned.add(text)
+    _EXTRA_STRUCTURAL = frozenset(cleaned)
+    return _EXTRA_STRUCTURAL
+
+
+def extra_structural() -> frozenset:
+    """当前进程追加的 `structural` 命令集（`check.known_prefixes()` 要取并集）。"""
+    return _EXTRA_STRUCTURAL
+
+
+def family_class(word: str) -> str | None:
+    """命令首词 → 类别（`pattern` / `component` / `structural`），未知返回 `None`。
+
+    I8：`cmdkit._detect()` / `_collect()` / `check.known_prefixes()` 都走这一份，
+    不许各自维护「登记表 + 配置」两套清单。登记表优先于配置追加。
+    """
+    known = COMMAND_FAMILIES.get(word)
+    if known is not None:
+        return known
+    return "structural" if word in _EXTRA_STRUCTURAL else None
+
+
+def apply_config(cfg: Mapping[str, object] | None) -> frozenset:
+    """把配置里的 `extra_structural_commands` 灌进本进程（I-02）。
+
+    不读文件、不校验（那是 `config.py` 的事）—— 只取一个键，让 `scan` / `check` /
+    `apply` / `translate` 在各自的 `config.load()` 之后调用一行即可。
+    """
+    value = (cfg or {}).get("extra_structural_commands")
+    return set_extra_structural(value if isinstance(value, (list, tuple)) else None)
+
+#: 从登记表派生的只读集合（**只含表内族**；判定一律走 `family_class()`，它会并上
+#: 配置追加的 `structural` 词 —— I-02。直接拿这两个集合做 `in` 判断会漏掉追加项）。
 COMPONENT_FAMILIES: frozenset = frozenset(
     name for name, cls in COMMAND_FAMILIES.items() if cls == "component"
 )
@@ -739,10 +824,11 @@ def case_command_family_table() -> None:
     `COMMAND_FAMILIES`，不往 `COMMAND_PATTERNS` 里塞位置型正则（那 7 条只描述
     「显示名是位置参数」的五族，语义不同）。
     """
-    # P0-A：item 从 structural 提为 component ⇒ 8 pattern + 4 component + 32 structural
-    # D46：structural 26 → 32（补 return / time / xp / attribute / random / defaultgamemode）
-    assert len(COMMAND_FAMILIES) == 44, (
-        f"8 pattern + 4 component + 32 structural = 44 族，实际 {len(COMMAND_FAMILIES)}"
+    # I-01：8 pattern + 4 component + 85 structural = 97 族（wiki 命令总表 + jar 实证）
+    # 历史：P0-A 把 item 从 structural 提为 component（32 族）；D46 补过 6 个；
+    # I-01 一次补齐到 85（含 `setworldspawn`，它此前让第 1/2 道闸门同时卡死）。
+    assert len(COMMAND_FAMILIES) == 97, (
+        f"8 pattern + 4 component + 85 structural = 97 族，实际 {len(COMMAND_FAMILIES)}"
     )
     assert set(COMMAND_FAMILIES.values()) == set(COMMAND_FAMILY_CLASSES), (
         "登记类别必须严格取三值之一"
@@ -755,10 +841,36 @@ def case_command_family_table() -> None:
         "component 族须是真图/字节码实测确有非空可收字面量的族；"
         "P0-A 把 item 从 structural 提为 component（内联 item_name/custom_name 是漏点）"
     )
-    assert len(STRUCTURAL_FAMILIES) == 32, (
-        f"structural 应为 32 族（P0-A 移出 item；D46 补 6 个原版结构命令），"
+    assert len(STRUCTURAL_FAMILIES) == 85, (
+        f"structural 应为 85 族（I-01 按 wiki 命令总表 + jar 常量池一次补齐），"
         f"实际 {len(STRUCTURAL_FAMILIES)}"
     )
+    # I-01 的两个关键项：`setworldspawn` 缺席会让 check 第 1/2 道同时卡死（真事故）；
+    # 聊天命令故意不入表（正文是纯文本参数，等 `message` 类）。
+    assert "setworldspawn" in COMMAND_FAMILIES, "I-01：setworldspawn 必须在表内（曾卡死 check）"
+    for chat_word in ("msg", "w", "me", "tm", "teammsg"):
+        assert chat_word not in COMMAND_FAMILIES, (
+            f"聊天命令 {chat_word!r} 不得按 structural 入表（会变成「已认领但静默不翻」）"
+        )
+    # I-02：配置追加只加 structural，不改登记表里已有的类别；未知词返回 None
+    assert family_class("tellraw") == "pattern", "登记表优先于配置追加"
+    assert family_class("nope-command") is None, "未登记且未追加的词必须返回 None"
+    before = set(COMMAND_FAMILIES)
+    # 自测会临时改追加集：必须**复原**而不是清空 —— `check` 第 3 道会在 gate 内部调
+    # `selftest()`，清空会把配置追加的词一起擦掉（人工放行口在 check 里静默失效）。
+    previous_extra = extra_structural()
+    set_extra_structural(["setworldspawn", "Totally_New", "with space", ""])
+    try:
+        assert extra_structural() == frozenset({"setworldspawn", "totally_new"}), (
+            f"追加集须小写、去非法词：{sorted(extra_structural())}"
+        )
+        assert family_class("totally_new") == "structural", "追加词按 structural 生效"
+        assert set(COMMAND_FAMILIES) == before, "追加不得改动登记表本体"
+        assert family_class("tellraw") == "pattern", "追加不得改已有类别"
+    finally:
+        set_extra_structural(sorted(previous_extra))
+    if not previous_extra:
+        assert family_class("totally_new") is None, "复位后追加词失效"
     # 不许一把梭 exempt：EXEMPT_KEYS 仍是 A.6 的四条，未因 K1 增加任何一项
     assert set(EXEMPT_KEYS) == {"playsound", "translate", "hidden_nbt_name", "runtime_query"}, (
         "K1 不得借 exempt 白名单混过闸门（A.6 四键原样保留）"

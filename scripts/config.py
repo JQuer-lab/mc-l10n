@@ -3,7 +3,7 @@
 职责边界：
 
 * 配置**两层**，都在 skill 根、都相对 `__file__` 定位（I12，禁止绝对路径）：
-  - `config.default.json`：13 个非敏感键，随 skill 分发、全局共用，
+  - `config.default.json`：16 个非敏感键，随 skill 分发、全局共用，
     不进产物目录、不随单图目录复制（4.8）；
   - `config.local.json`（**可选**）：允许 `api_key` / `base_url` / `proxy` 三键，
     外加一个调优键 `concurrency`（P2-3：本机并发度常常与全局默认不同），
@@ -30,6 +30,7 @@ import contextlib
 import json
 import os
 import pathlib
+import re
 import sys
 import tempfile
 from typing import Dict, Iterator, List, Mapping, Tuple
@@ -183,6 +184,30 @@ def _check_response_format(value: object) -> str | None:
     return None
 
 
+#: I-02：`extra_structural_commands` 的单词形态（与 `registry._EXTRA_COMMAND_WORD` 同口径）。
+_COMMAND_WORD = re.compile(r"^[a-z0-9_-]{1,32}$")
+
+
+def _check_command_list(value: object) -> str | None:
+    """`extra_structural_commands`：命令字字符串列表（I-02 表外命令的人工放行口）。
+
+    只收小写命令字：大写会被 `registry.command_word()` 归一成小写，写进来反而让人
+    误以为「按原样匹配」；带空格 / 斜杠的一律报错，避免把整条命令塞进来当白名单。
+    重复项不算错（`set_extra_structural()` 会去重），但会在 `load()` 后按集合生效。
+    """
+    if not isinstance(value, (list, tuple)):
+        return "必须是命令字字符串列表（例如 [\"setworldspawn\"]）"
+    for item in value:
+        if not isinstance(item, str):
+            return f"列表元素必须是字符串，实际 {type(item).__name__}"
+        if not _COMMAND_WORD.match(item):
+            return (
+                f"{item!r} 不是合法命令字（只允许小写字母 / 数字 / `_` / `-`，1–32 位；"
+                "不要带 `/`、空格或参数）"
+            )
+    return None
+
+
 #: 必填键 → 类型校验函数（返回 None 表示通过，否则返回原因）。
 SCHEMA: Dict[str, object] = {
     "backend": _check_backend,
@@ -200,6 +225,8 @@ SCHEMA: Dict[str, object] = {
     "retries": _check_non_negative_int,
     "response_format": _check_response_format,
     "prompt_version": _check_model,
+    # I-02：表外命令的人工放行口（只追加 structural；可缺省，老配置不会因此启动失败）
+    "extra_structural_commands": _check_command_list,
 }
 
 #: 并发度缺省值 / 下限（D47：`<= 0` 一律按 1 处理；缺省与 `config.default.json` 同为 12）。
@@ -221,6 +248,8 @@ DEFAULT_MAX_GROUPS = 32
 OPTIONAL_KEYS: Dict[str, object] = {
     CONCURRENCY_FIELD: DEFAULT_CONCURRENCY,
     "max_groups_per_batch": DEFAULT_MAX_GROUPS,
+    # I-02：缺省即「不追加任何表外命令」，行为与改动前完全一致（老部署零改动可跑）。
+    "extra_structural_commands": [],
 }
 
 REQUIRED_KEYS: Tuple[str, ...] = tuple(key for key in SCHEMA if key not in OPTIONAL_KEYS)
@@ -595,7 +624,9 @@ def case_default_config_shape() -> None:
         "timeout_oversize": 600,
         "retries": 2,
         "response_format": {"type": "json_object"},
-        "prompt_version": "v3",
+        "prompt_version": "v4",
+        # I-02：缺省即「不追加任何表外命令」，出厂值必须是空列表
+        "extra_structural_commands": [],
     }, f"config.default.json 与 7.1 不一致: {data}"
     for key in LOCAL_KEYS:
         assert key not in data, f"{key} 不得出现在默认配置文件中（7.1 / D25）"
@@ -1018,6 +1049,49 @@ def case_api_key_with_whitespace_rejected() -> None:
     with _patched_env({ENV_API_KEY: dirty}), _isolated() as path:
         from_env = _expect_error(lambda: load(path), API_KEY_FIELD)
     assert dirty not in from_env, f"报错不得回显密钥: {from_env!r}"
+
+
+@_case
+def case_i02_extra_structural_commands() -> None:
+    """I-02：`extra_structural_commands` 正反例 + 缺省行为（老配置不写也能跑）。
+
+    合法：小写命令字、`_` / `-` / 数字；重复不算错。
+    拒绝：大写（`command_word()` 会归一成小写，写大写让人误以为按原文匹配）、
+    带 `/` / 空格 / 参数、非字符串、非列表。
+    """
+    good = _default_config_data()
+    good["extra_structural_commands"] = ["setworldspawn", "my_custom-cmd", "setworldspawn"]
+    with _patched_env({ENV_API_KEY: SECRET}), tempfile.TemporaryDirectory() as tmpdir:
+        cfg = load(_write_config(tmpdir, good))
+    assert cfg["extra_structural_commands"] == ["setworldspawn", "my_custom-cmd", "setworldspawn"], (
+        "配置层只校验、不去重（去重是 registry.set_extra_structural 的事）"
+    )
+    # 缺省：不写这个键 ⇒ 补空列表，行为与改动前一致
+    legacy = _default_config_data()
+    del legacy["extra_structural_commands"]
+    with _patched_env({ENV_API_KEY: SECRET}), tempfile.TemporaryDirectory() as tmpdir:
+        cfg = load(_write_config(tmpdir, legacy))
+    assert cfg["extra_structural_commands"] == [], "缺省必须补成空列表（老配置零改动可跑）"
+    for bad in (
+        ["Setworldspawn"],
+        ["/setworldspawn"],
+        ["setworldspawn 0 64 0"],
+        [""],
+        ["a" * 33],
+        ["ok", 3],
+        "setworldspawn",
+        {"a": 1},
+        None,
+    ):
+        data = _default_config_data()
+        data["extra_structural_commands"] = bad
+        with _patched_env({ENV_API_KEY: SECRET}), tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                load(_write_config(tmpdir, data))
+            except ConfigError:
+                pass
+            else:
+                raise AssertionError(f"extra_structural_commands={bad!r} 必须被 schema 拒绝")
 
 
 def selftest() -> None:

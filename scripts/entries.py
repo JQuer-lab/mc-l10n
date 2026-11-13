@@ -51,7 +51,8 @@ HASH_LEN = 16
 #: * `written_noop` —— 写回层**内容未变**（译文与原文逐字相同，源文件零字节变更）。
 #:   与 `written`（真实字节变更）分账，`stats.write.written` 才是干净的覆盖率轴。
 #: * `idle_pending` —— 空转里 (c) 档「待人工裁决」。**不是失败态**：不进五类失败计数、
-#:   不进 `FAILED_STATUSES`，只作为 R35 那个独立验收门的输入。
+#:   不进 `FAILED_STATUSES`，只作为 R35 那个独立验收门的输入。它**可以重放**（I-09）：
+#:   重翻一遍是唯一能自动收敛的处置。
 STATUSES: tuple = (
     "todo",
     "translated",
@@ -87,11 +88,21 @@ GROUP_TYPES: tuple = ("face", "book", "line", "single")
 #: D37：`todo` 也归「起始 `translate`」——一次在冒烟阶段就早退的 `run --only` 会把条目
 #: 留在 `todo`（`cli` 在进流水线**之前**就做好了重置），此前它不在集合内 ⇒ 永久卡死。
 #: 对 `todo` 的重置（清 `translation` / `why` → `todo`）是**等价 no-op**，不改状态机。
-REPLAY_FROM_TRANSLATE: tuple = ("rejected", "capacity_rejected", "translate_failed", "todo")
+REPLAY_FROM_TRANSLATE: tuple = (
+    "rejected",
+    "capacity_rejected",
+    "translate_failed",
+    "todo",
+    "idle_pending",
+)
 REPLAY_FROM_WRITE: tuple = ("syntax_bad",)
-#: T02：**故意不收录** `written_noop` / `idle_pending` ——
-#: 它们已经走完 `write`（源文件零字节变更），进重放集合会让 `run --only` 重写已 noop 的条目。
-#: 要重翻这些条目请走下一阶段的 `--retry-rejected` 口径（把状态退回 `todo`），不要塞进这里。
+#: T02：`written_noop` **故意不收录** —— 它已经走完 `write`（源文件零字节变更），
+#: 进重放集合会让 `run --only` 重写已 noop 的条目。
+#:
+#: I-09 改口：`idle_pending` **收录**（V5 (c) 档「待人工裁决」）。原来写的是「故意不收录，
+#: 要重翻请走 `--retry-rejected`」—— 而它同时也不在 `RETRY_REJECTED_STATUSES` 里，
+#: 两条路都是死路：真图 12 条既清不掉也重放不了，R35 永远不达标。它不是「已完成」，
+#: 只是「没得出结论」，重放（重翻一遍）正是唯一能自动收敛的处置。
 REPLAY_STATUSES: tuple = REPLAY_FROM_TRANSLATE + REPLAY_FROM_WRITE
 
 #: 4.2 的字段顺序；`save()` 按此顺序输出，便于人工比对。
@@ -1045,7 +1056,8 @@ def prepare_replay(payload: dict, uids: Sequence[str]) -> dict:
       不存在 / 重复 / 状态不合法 ⇒ `SchemaError` 并**列出合法集合**，不静默跳过、
       不自动改状态；
     * 命中条目自动扩展到**同 `group_id` 的全部条目**（4.3），整组一起重置；
-    * 起始 `translate`（`rejected` / `capacity_rejected` / `translate_failed` / `todo`）
+    * 起始 `translate`（`rejected` / `capacity_rejected` / `translate_failed` / `todo` /
+      `idle_pending`）
       ⇒ 清空 `translation` 与 `why`、置 `todo`（同组里已有译文的条目只回 `accepted`，
       不必重调 API）；`todo` 的重置是等价 no-op（D37）；
     * 起始 `write`（`syntax_bad`）⇒ **保留译文**、置 `accepted`、清 `why`
@@ -2347,6 +2359,30 @@ def case_p2_reset_statuses_by_state() -> None:
         entry["status"] == "todo" for entry in payload2["entries"][:2]
     ), "两条都必须回 todo"
     assert payload2["entries"][2]["status"] == "todo", "todo 条目本就在起点，不受影响"
+
+
+@_case
+def case_i09_idle_pending_is_replayable() -> None:
+    """I-09：`idle_pending` 必须能从两条路走掉 —— `--only` 与 `--retry-rejected`。
+
+    现场：V5 的 (c) 档「待人工裁决」既不在 `REPLAY_STATUSES`（`--only` 报 SchemaError），
+    也不在 `validate.RETRY_REJECTED_STATUSES`（`--retry-rejected` 空操作）⇒ 真图 12 条
+    永久卡住，R35 永远不可能达标。它不是「已完成」（`written_noop` 才是），是「没结论」。
+    """
+    group = make_group_id("single", source_file="w/r.0.0.mca", stable_key=["c"], slot=0)
+    rows = [_sign_entry(0, "Gamma", group_id=group, status="idle_pending")]
+    payload = _payload(rows)
+    first = payload["entries"][0]
+    first["translation"] = ["Gamma"]  # 空转：译文 == 原文
+    first["why"] = "V5"
+    assert "idle_pending" in REPLAY_STATUSES, "I-09：idle_pending 必须属重放集合"
+    assert "idle_pending" in REPLAY_FROM_TRANSLATE, "必须归「起始 translate」那一档"
+    plan = prepare_replay(payload, [str(first["uid"])])  # 不得抛 SchemaError
+    assert plan["start"] == "translate", f"idle_pending 必须从 translate 起: {plan['start']}"
+    assert (first["status"], first["why"], first["translation"]) == ("todo", None, None), (
+        f"重置必须清掉空转译文: {first['status']}/{first['why']}/{first['translation']}"
+    )
+    assert plan["translate_set"] == [str(first["uid"])], f"必须进重翻集合: {plan}"
 
 
 def selftest() -> None:

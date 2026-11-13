@@ -134,6 +134,17 @@ def _v2(entry: Mapping[str, object]) -> List[dict]:
     return []
 
 
+def _measured_head(head: str) -> str:
+    """宽度判据的入参：整条组件字面量只量内层文本（I-03，与 `translate._measured_text` 同口径）。
+
+    量 JSON 源码（`{"text":"…","italic":false}`）会把引号、键名、`false` 都算成像素，
+    `name` / `title` 档因此得到假超宽。定位不到内层（多 text 节点 / SNBT 裸串）就按原串量，
+    与旧行为一致。
+    """
+    inner = cmdkit.component_inner_text(head)
+    return inner if inner is not None else head
+
+
 def _v3(entry: Mapping[str, object]) -> List[dict]:
     """V3 排版：按 `hints.width` 查 A.5；`hard` 拒收、`soft` 只告警；`book` 判折行行数。"""
     head = _head(entry)
@@ -179,14 +190,14 @@ def _v3(entry: Mapping[str, object]) -> List[dict]:
         return []
 
     ok, measured, limit_px, line_budget, enforce = layout.check(
-        head, kind, width_px if isinstance(width_px, int) else None
+        _measured_head(head), kind, width_px if isinstance(width_px, int) else None
     )
     if ok:
         return []
     detail = (
         f"{kind} 宽度 {measured}px 超过 {limit_px}px"
         if measured > limit_px
-        else f"{kind} 渲染 {head.count(chr(10)) + 1} 行超过 {line_budget} 行"
+        else f"{kind} 渲染 {_measured_head(head).count(chr(10)) + 1} 行超过 {line_budget} 行"
     )
     if enforce == "soft":
         return [{"rule": "V3", "warning": True, "reason": detail + "（soft：仅告警，不改状态）"}]
@@ -292,15 +303,24 @@ def _face_groups(
 
 def _cross_term_failures(
     candidates: Sequence[Mapping[str, object]], frozen: Mapping[str, str]
-) -> List[Tuple[str, List[Mapping[str, object]]]]:
+) -> List[Tuple[str, List[Mapping[str, object]], str]]:
     """6.4 步骤 5：同一英文专名出现两种以上中文定译 ⇒ 涉及的条目全部拒收。
 
     「两种以上」的判据：`frozen` 里登记了 `英文 → 定译`，全图里含该专名的条目中，
     一部分译文含定译、另一部分不含 ⇒ 说明同图出现了第二个译名（不含定译的那些
     已由 V4 术语子项单独判；此处按跨条目一致性把**整批**一起拒收，`Gate` 分别译成
     「大门」「城门」两条都进拒收清单）。只对 `frozen` 登记过的专名判。
+
+    **I-15 / I-05：原样抄回英文的条目不算「第二种定译」。** 真图 `渔网`（译对）与
+    同名的 `["",{"text":"Fishing Net","italic":false}]`（模型原样返回、一个字没翻）
+    撞在一起，两边一起被拒 —— 而后者根本不是一次翻译选择，它只是没翻。所以先把
+    `译文 == 原文` 的成员剔掉再判「两种以上」：它们要么由 V5 另行处理，要么本来就是
+    `kept`。剔完不足 2 条 ⇒ 没有「两种译法」可比，直接放行。
+
+    返回 `(专名, 参与判定的成员, 明细串)`；明细串列出每个成员的 `uid` 与各自译文片段，
+    写进拒收理由，省得人再去翻 `entries.json` 对照。
     """
-    failures: List[Tuple[str, List[Mapping[str, object]]]] = []
+    failures: List[Tuple[str, List[Mapping[str, object]], str]] = []
     for english, chinese in frozen.items():
         term = str(english).strip()
         if not chinese or not glossary.mentions(term, term):
@@ -310,11 +330,23 @@ def _cross_term_failures(
             for entry in candidates
             if glossary.mentions(str(entry.get("original") or ""), term)
         ]
-        if len(members) < 2:
+        # I-15：只把**真的动过手**的条目算作一种译法（原样抄回 == 没翻）
+        attempted = [
+            entry
+            for entry in members
+            if (_head(entry) or "") != str(entry.get("original") or "")
+        ]
+        if len(attempted) < 2:
             continue
-        hits = [entry for entry in members if str(chinese) in (_head(entry) or "")]
-        if 0 < len(hits) < len(members):
-            failures.append((term, members))
+        hits = [entry for entry in attempted if str(chinese) in (_head(entry) or "")]
+        if 0 < len(hits) < len(attempted):
+            detail = " / ".join(
+                f"uid={entry.get('uid')} 译作 {_head(entry)[:20]!r}"  # type: ignore[index]
+                for entry in attempted[:6]
+            )
+            if len(attempted) > 6:
+                detail += f" …（共 {len(attempted)} 条）"
+            failures.append((term, attempted, detail))
     return failures
 
 
@@ -324,12 +356,17 @@ def _cross_term_failures(
 #: 上一轮之所以在 `write` 就被挡住，往往是因为译文被 V3 放宽过一次；重翻（translate）
 #: 会有新的译文，两条状态一起退回 `todo` 才是「重来一遍」。这也是 3.6 的重放分态表
 #: 里两条同归「起始 `translate`」的原因。
-RETRY_REJECTED_STATUSES: tuple = ("rejected", "capacity_rejected")
+#:
+#: I-09 补 `idle_pending`：V5 的 (c) 档「待人工裁决」原先**没有任何命令能清掉**
+#: （不在重放集合、也不在本集合）⇒ 真图 12 条永久卡住、R35 永远不达标。
+#: 它的处置本来就是「要么判它该翻、要么重翻一遍」，重翻是唯一能自动收敛的选项。
+RETRY_REJECTED_STATUSES: tuple = ("rejected", "capacity_rejected", "idle_pending")
 
 
 def _retry_rejected(payload: dict, out_dir: pathlib.Path, entries_path: pathlib.Path,
                     messages: List[str]) -> dict:
-    """P2-2：把 `rejected` / `capacity_rejected` 整组退回 `todo`，返回该阶段的 result。
+    """P2-2：把 `rejected` / `capacity_rejected` / `idle_pending` 整组退回 `todo`，
+    返回该阶段的 result。
 
     **重置完就返回，不进入校验**（这是 `--retry-rejected` 的全部工作）：
 
@@ -350,7 +387,7 @@ def _retry_rejected(payload: dict, out_dir: pathlib.Path, entries_path: pathlib.
     counts["reset"] = len(reset["uids"])
     if not reset["uids"]:
         messages.append(
-            "没有 rejected / capacity_rejected 条目可重置（--retry-rejected 为空操作）"
+            "没有 " + " / ".join(RETRY_REJECTED_STATUSES) + " 条目可重置（--retry-rejected 为空操作）"
         )
         return {
             "ok": True,
@@ -361,7 +398,7 @@ def _retry_rejected(payload: dict, out_dir: pathlib.Path, entries_path: pathlib.
     entries.save(entries_path, payload)
     dropped = entries.drop_rejects(out_dir / "rejects.json", reset["expanded"])
     messages.append(
-        f"已重置 {len(reset['uids'])} 条 rejected / capacity_rejected → todo"
+        f"已重置 {len(reset['uids'])} 条 " + " / ".join(RETRY_REJECTED_STATUSES) + " → todo"
         f"（{reset['groups']} 组，下一步请重跑 translate）"
     )
     if dropped:
@@ -452,8 +489,10 @@ def run(
         )
 
     # 步骤 5：跨条目译名一致性
-    for term, members in _cross_term_failures(candidates, frozen):
-        reason = f"同一专名 {term!r} 在全图出现两种以上定译（跨条目一致性，rule=V4）"
+    for term, members, detail in _cross_term_failures(candidates, frozen):
+        reason = (
+            f"同一专名 {term!r} 在全图出现两种以上定译（跨条目一致性，rule=V4）：{detail}"
+        )
         for entry in members:
             entry_rules.setdefault(str(entry.get("uid")), []).append({"rule": "V4", "reason": reason})
 
@@ -992,7 +1031,7 @@ def case_v4_term_and_digits() -> None:
     assert "V4" in _rules(check(_entry("Level 3 of 10", ("第三关",)), {})), "数字丢失必须 V4"
     assert _rules(check(_entry("Level 3 of 10", ("第 3 关，共 10 关",)), {})) == [], "数字守恒 ⇒ 通过"
     # 空术语表 ⇒ 术语子项跳过，数字守恒照常
-    assert "V4" in _rules(check(_entry("Level 3", ("第三关",)), {})), "空术语表也要判数字"
+    assert "V4" in _rules(check(_entry("Level 7", ("第三关",)), {})), "空术语表也要判数字"
     # 少于 3 字符的专名不查
     assert _rules(check(_entry("Go now", ("走吧",)), {"Go": "走"})) == [], "≤3 字符专名不查"
 
@@ -1246,13 +1285,17 @@ def case_p2_retry_rejected_resets_to_todo() -> None:
         out_dir = pathlib.Path(scan.out_dir_for(str(world), work))
         payload = entries.load(out_dir / "entries.json")
         rows = payload["entries"]
-        assert len(rows) >= 2, f"夹具至少要两条: {len(rows)}"
-        # 造出两条拒收态（一条 validate 的 rejected、一条 write 的 capacity_rejected）
+        assert len(rows) >= 3, f"夹具至少要三条: {len(rows)}"
+        # 造出三条可重置态：validate 的 rejected、write 的 capacity_rejected、
+        # 以及 I-09 之前**两条路都走不通**的 idle_pending（V5 (c) 档待人工裁决）
         rows[0]["status"] = "rejected"
         rows[0]["why"] = "V1"
         rows[0]["translation"] = ["随便一段中文"]
         rows[1]["status"] = "capacity_rejected"
         rows[1]["why"] = "CHUNK_SECTORS"
+        rows[2]["status"] = "idle_pending"
+        rows[2]["why"] = "V5"
+        rows[2]["translation"] = [str(rows[2].get("original") or "")]
         entries.save(out_dir / "entries.json", payload)
         entries.write_stage_rejects(
             out_dir / "rejects.json",
@@ -1264,14 +1307,16 @@ def case_p2_retry_rejected_resets_to_todo() -> None:
                     "reason": "y",
                     "stage": "write",
                 },
+                {"uid": str(rows[2]["uid"]), "rule": "V5", "reason": "z", "stage": "validate"},
             ],
             "validate",
         )
 
         result = run(str(world), work=work, retry_rejected=True)
+        wanted = " / ".join(RETRY_REJECTED_STATUSES)
         assert result["ok"] is True, f"重置本身必须算成功: {result['messages']}"
-        assert result["counts"]["reset"] == 2, f"重置条数不符: {result['counts']}"
-        assert any("已重置 2 条 rejected / capacity_rejected → todo" in m for m in result["messages"]), (
+        assert result["counts"]["reset"] == 3, f"重置条数不符: {result['counts']}"
+        assert any(f"已重置 3 条 {wanted} → todo" in m for m in result["messages"]), (
             f"必须报出重置条数并指出下一步: {result['messages']}"
         )
         assert any("translate" in m for m in result["messages"]), (
@@ -1279,13 +1324,13 @@ def case_p2_retry_rejected_resets_to_todo() -> None:
         )
 
         reloaded = entries.load(out_dir / "entries.json")
-        for row in reloaded["entries"][:2]:
+        for row in reloaded["entries"][:3]:
             assert row["status"] == "todo", f"重置后必须是 todo: {row['status']}"
             assert row["why"] is None and row["translation"] is None, (
                 "重置必须清 why 与 translation（否则会把旧译文再写一遍）"
             )
         assert entries.load_rejects(out_dir / "rejects.json") == [], (
-            "被重置条目的旧 rejects 行必须清掉"
+            "被重置条目的旧 rejects 行必须清掉（含 idle_pending 的 V5 行）"
         )
         # 没有进入校验：stats / manifest 的阶段不该被推进
         manifest = _read_manifest(out_dir)
@@ -1297,9 +1342,57 @@ def case_p2_retry_rejected_resets_to_todo() -> None:
         again = run(str(world), work=work, retry_rejected=True)
         assert again["ok"] is True
         assert again["counts"]["reset"] == 0
-        assert any("没有 rejected / capacity_rejected 条目可重置" in m for m in again["messages"]), (
+        assert any(f"没有 {wanted} 条目可重置" in m for m in again["messages"]), (
             f"空操作必须说明: {again['messages']}"
         )
+
+
+@_case
+def case_i15_untranslated_is_not_a_second_wording() -> None:
+    """I-15 / I-05：原样抄回英文的条目不是「第二种定译」，不该连坐译对的那条。
+
+    真图：`Fishing Net` 译成 `渔网`（对）与同名的整条组件字面量原样返回（没翻）
+    撞在一起 ⇒ 两条一起被判 V4「两种定译」。8 个物品名 + 3 条 lore 就这么丢的。
+    """
+    frozen = {"Fishing Net": "渔网"}
+    good = _entry("Fishing Net", ("渔网",), uid="1" * 16)
+    untranslated = _entry("Fishing Net", ("Fishing Net",), uid="2" * 16)
+    assert _cross_term_failures([good, untranslated], frozen) == [], (
+        "一条译对 + 一条原样英文 ⇒ 不构成两种定译"
+    )
+    assert _cross_term_failures([good], frozen) == [], "只有一条 ⇒ 无从比较"
+
+    other = _entry("Fishing Net", ("钓网",), uid="3" * 16)
+    failures = _cross_term_failures([good, other], frozen)
+    assert len(failures) == 1, f"两条真不同译名必须判失败: {failures}"
+    term, members, detail = failures[0]
+    assert term == "Fishing Net", f"专名不符: {term}"
+    assert {str(entry["uid"]) for entry in members} == {"1" * 16, "3" * 16}, (
+        "只该拒真正译过的两条，不该把没翻的那条也算进去"
+    )
+    assert "渔网" in detail and "钓网" in detail, f"明细必须带各自译文: {detail}"
+    # 拒收理由也带上明细（人工不必再翻 entries.json 对照）
+    problems = check(other, frozen)
+    assert "V4" in _rules(problems), f"缺定译的条目仍要 V4: {problems}"
+
+
+@_case
+def case_i15_v3_measures_inner_text_of_component() -> None:
+    """I-03 配套：组件字面量的宽度按**内层文本**量，不按 JSON 源码量。"""
+    long_json = '{"text":"Short","color":"red"}'
+    translated = '{"text":"短","color":"red"}'
+    entry = _entry(long_json, (translated,), width="name")
+    assert _rules(check(entry, {})) == [], "内层只有 1 个字符，不该报超宽"
+    # 若按 JSON 源码量，这条 34 个字符必然超 120px —— 正好用来证明量的是内层
+    assert _measured_head(translated) == "短", "宽度必须量内层文本"
+    # 内层真的超长时才报（`name` 是 soft ⇒ 只告警）
+    wide_inner = "x" * 40
+    wide = _entry('{"text":"x"}', ('{"text":"' + wide_inner + '"}',), width="name")
+    problems = check(wide, {})
+    assert [item for item in problems if item["rule"] == "V3"], f"真超宽必须报: {problems}"
+    assert all(item.get("warning") for item in problems if item["rule"] == "V3"), (
+        "`name` 档是 soft（仅告警）"
+    )
 
 
 def selftest() -> None:

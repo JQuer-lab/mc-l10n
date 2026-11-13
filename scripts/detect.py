@@ -596,6 +596,8 @@ class _Context:
         self.payload: dict = entries.new_payload()
         self.faces: List[dict] = []
         self.face_links: List[Tuple[dict, List[dict]]] = []
+        #: 四槽全空、未建条目的面数（`scan` 记进 `stats.scan.skipped_empty_faces`）。
+        self.skipped_empty_faces = 0
         self.census: Dict[str, int] = {}
         self.scan_failures: List[dict] = []
         self.skipped_compression: List[dict] = []
@@ -779,6 +781,7 @@ class _Context:
             "skipped_compression": self.skipped_compression,
             "coupled_names": sorted(self.coupled_names),
             "book_translate": list(self.book_translate),
+            "skipped_empty_faces": self.skipped_empty_faces,
         }
 
     # -- 遍历 ---------------------------------------------------------------
@@ -1240,6 +1243,7 @@ class _Context:
     ) -> None:
         """4.3 D11 #1：每面**固定 4 条**，空槽也建条目（`why = face:empty-slot`）。
 
+        唯一例外：四槽全空的面不建条目（见下方 I-13 瘦身，`skipped_empty_faces`）。
         K2 / D32：26.3 一行是 `Component`（`TAG_Compound` 文本组件），不再假定为
         `TAG_String`。可见文本由 `nbt.component_text_tag()` 解析（`text` / 空键
         `""` 子字段）；`translate` 等无可见字面量的组件按**空槽**处理，A.6 / 8.5
@@ -1277,6 +1281,15 @@ class _Context:
             "near": [],
         }
         self.faces.append(face)
+
+        # 四槽全空的面不建条目（真图 85% 的条目是这种空槽）。**面必须照旧 append**：
+        # `_assign_contexts` 用全部面建空间索引，删掉会让邻近有字牌子的 context 变化，
+        # 而 context 进 `group_cache_key` ⇒ 已付费的组缓存整体失效。
+        # 只删整组、绝不逐槽删：混合组里空槽是 D11 长译文分布与 messages[n] 位置身份。
+        if not any(text.strip() for text in texts):
+            self.skipped_empty_faces += 1
+            self.face_links.append((face, []))
+            return
 
         links: List[dict] = []
         for slot in range(FACE_SLOTS):
@@ -2157,6 +2170,54 @@ def case_sign_face_four_slots() -> None:
         face_obj = next(item for item in result["faces"] if item["side"] == "front_text")
         assert face_obj["block_pos"] == [0, 64, 0], f"面坐标不符: {face_obj['block_pos']}"
         assert face_obj["txt"] == ["Welcome to", "the gate", "", ""], "面对象 txt 必须是 4 槽"
+
+
+@_case
+def case_i13_empty_face_group_skipped() -> None:
+    """I-13：四槽全空的面不建条目；面对象必须留在 `faces` 里（保 context 几何）。
+
+    混合面（只填一槽）一条都不能少 —— 逐槽删会破坏 D11 长译文分布与 `messages[n]` 身份。
+    """
+    fx = _fixtures()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = fx.make_world(pathlib.Path(tmpdir))
+        result = _detect_rel(root, "region/r.0.0.mca")
+        back = [
+            entry
+            for entry in result["entries"]
+            if str(entry["field_path"]).startswith("block_entities[0].back_text")
+        ]
+        assert back == [], f"四槽全空的面不得建条目: {[e['original'] for e in back]}"
+        assert result["skipped_empty_faces"] == 1, (
+            f"空面计数应为 1，实际 {result['skipped_empty_faces']}"
+        )
+        assert len(_front_faces(result)) == 4, "有字面的四槽一条都不能少"
+        # 几何必须保：`_assign_contexts` 用全部面建空间索引，少一面会让邻近有字牌子的
+        # context 变化 ⇒ `group_cache_key` 变 ⇒ 已付费的组缓存整体失效。
+        assert {face["side"] for face in result["faces"]} == {"front_text", "back_text"}, (
+            f"空面对象必须照旧进 faces: {[f['side'] for f in result['faces']]}"
+        )
+
+        # 混合面：背面只填第 3 槽 ⇒ 仍是 4 条
+        node = fx.chunk_nbt(0, 0)
+        sign = nbt.get_path(node, "block_entities[0]")
+        assert sign is not None
+        back_text = nbt.compound_get(sign, "back_text")
+        assert back_text is not None
+        messages = nbt.compound_get(back_text, "messages")
+        assert messages is not None
+        messages.value.items[2] = nbt.make_string("Only one")
+        (root / "region" / "r.1.0.mca").write_bytes(fx.build_mca({1: nbt.dump(node)}))
+        mixed = _detect_rel(root, "region/r.1.0.mca")
+        mixed_back = [
+            entry
+            for entry in mixed["entries"]
+            if str(entry["field_path"]).startswith("block_entities[0].back_text")
+        ]
+        assert [entry["slot"] for entry in mixed_back] == [0, 1, 2, 3], (
+            f"混合面必须仍是 4 槽: {[e['slot'] for e in mixed_back]}"
+        )
+        assert mixed["skipped_empty_faces"] == 0, "混合面不是空面，不得计入"
 
 
 @_case

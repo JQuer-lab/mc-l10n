@@ -1,8 +1,8 @@
 """结构化计数（规格 4.7 / 3.3 / 3.6）。
 
-* 计数口径键为 4.7 的固定 14 项，**外加 P1-1 拆出的两个待翻子口径**
-  （`todo_with_text` / `todo_empty`，共 16 项，详见 `COUNT_KEYS` 的注释）；
-  键白名单外的 key 直接报错（防拼写错误）。
+* 计数口径键为 4.7 的固定 14 项，**外加** P1-1 拆出的两个待翻子口径
+  （`todo_with_text` / `todo_empty`）与 T02 / I-13 / B5 / B6 各一项，共 20 项
+  （详见 `COUNT_KEYS` 的注释）；键白名单外的 key 直接报错（防拼写错误）。
 * `to_dict()` 按阶段名分组，结构稳定：六个阶段恒定存在，键按白名单顺序输出，
   只列非零项；同一状态连续调用两次结果完全相同。
 * `--only` 重放只记本次增量、不重复累加全量（3.6）：`bump()` 同时累加总量与
@@ -30,6 +30,9 @@ from typing import Dict, List
 #: 「已翻」（issue 13）。
 COUNT_KEYS = (
     "entries",
+    # I-13：四槽全空的告示牌面不建条目，删掉多少面记在这里（不是删条目，别和
+    # `entries` 对不上时误判为漏扫）。
+    "skipped_empty_faces",
     "todo",
     "todo_with_text",
     "todo_empty",
@@ -40,12 +43,16 @@ COUNT_KEYS = (
     "ref_mismatch",
     "syntax_bad",
     "capacity_rejected",
+    # B5 / I-12：同组既有 `rejected` 又有 `accepted`（写回不再连坐）的组数。
+    "mixed_groups",
     "version_exempt",
     "written",
     "accepted_noop",
     "protected_skipped",
     "file_failed",
     "scan_failed",
+    # B6：残留可见文本审计（独立于 entries 的第二条读档路径）判为「应翻」的条数。
+    "audit_residual",
 )
 
 #: 六阶段名（0.3：实现状态一律登记为阶段名）。
@@ -57,6 +64,7 @@ PHASES = ("scan", "check", "translate", "validate", "write", "verify")
 #: 无关的改动炸掉整条流水线）。
 COUNT_PRODUCERS: Dict[str, tuple] = {
     "entries": ("scan", "check", "validate", "verify"),
+    "skipped_empty_faces": ("scan",),
     "todo": ("scan", "check", "verify"),
     "todo_with_text": ("scan", "check"),
     "todo_empty": ("scan", "check"),
@@ -67,6 +75,8 @@ COUNT_PRODUCERS: Dict[str, tuple] = {
     "ref_mismatch": ("write", "verify"),
     "syntax_bad": ("write", "verify"),
     "capacity_rejected": ("write", "verify"),
+    # B5 / I-12：组内混排只有 `write` 一个产出方（汇总口径，`verify` 不重算）
+    "mixed_groups": ("write",),
     "version_exempt": ("scan", "verify"),
     "written": ("write", "verify"),
     # T02：零字节空转只有 `write` 一个产出方（`verify` 是只读验收，不重算这个轴）。
@@ -74,6 +84,8 @@ COUNT_PRODUCERS: Dict[str, tuple] = {
     "protected_skipped": ("scan", "write", "verify"),
     "file_failed": ("write",),
     "scan_failed": ("scan", "check"),
+    # B6：残留审计是 `verify` 的只读观测值
+    "audit_residual": ("verify",),
 }
 
 
@@ -159,9 +171,10 @@ def _case(fn):
 
 @_case
 def case_count_keys_match_spec() -> None:
-    """4.7 的 14 项 + P1-1 的 2 项待翻子口径 + T02 的 1 项空转轴，顺序即输出顺序。"""
+    """4.7 的 14 项 + P1-1 的 2 项待翻子口径 + T02 / I-13 / B5 / B6 各 1 项，顺序即输出顺序。"""
     expected = (
         "entries",
+        "skipped_empty_faces",
         "todo",
         "todo_with_text",
         "todo_empty",
@@ -172,15 +185,17 @@ def case_count_keys_match_spec() -> None:
         "ref_mismatch",
         "syntax_bad",
         "capacity_rejected",
+        "mixed_groups",
         "version_exempt",
         "written",
         "accepted_noop",
         "protected_skipped",
         "file_failed",
         "scan_failed",
+        "audit_residual",
     )
-    assert COUNT_KEYS == expected, f"计数键与 4.7（含 P1-1 / T02 增补）不一致: {COUNT_KEYS}"
-    assert len(COUNT_KEYS) == 17, f"应为 17 键（14 + 2 + 1），实际 {len(COUNT_KEYS)}"
+    assert COUNT_KEYS == expected, f"计数键与 4.7（含 P1-1 / T02 / I-13 / B5 / B6 增补）不一致: {COUNT_KEYS}"
+    assert len(COUNT_KEYS) == 20, f"应为 20 键（14 + 2 + 1 + 1 + 1 + 1），实际 {len(COUNT_KEYS)}"
     assert PHASES == ("scan", "check", "translate", "validate", "write", "verify"), "阶段名不符"
     # T02：空转轴必须**紧跟** `written`（报告按「written / accepted_noop」两栏并列读）
     assert COUNT_KEYS[COUNT_KEYS.index("written") + 1] == "accepted_noop", (

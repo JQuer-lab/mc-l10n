@@ -34,6 +34,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import sys
 from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 
@@ -358,9 +359,9 @@ def _snapshot_for(tier: str | None) -> object | None:
 
 def _scan_sources(
     source_list: Iterable[sources.Source], mc_band: str
-) -> Tuple[dict, Dict[str, int], List[dict], List[dict], List[str], List[dict]]:
+) -> Tuple[dict, Dict[str, int], List[dict], List[dict], List[str], List[dict], int]:
     """逐文件 `detect`；返回 `(payload, census, scan_failures, version_exempt, coupled,
-    book_translate)`。
+    book_translate, empty_faces)`。
 
     `coupled`（P1-D）是全图「被选择器按名引用的实体名」并集，供 `classify` 判
     `kept / coupled`。跨文件的并集是必须的：引用可能在 `.mcfunction` 里，而被引用的
@@ -375,6 +376,7 @@ def _scan_sources(
     version_exempt: List[dict] = []
     coupled: set = set()
     book_translate: List[dict] = []
+    empty_faces = 0
 
     for source in source_list:
         if source.file_kind in _NON_TEXT_KINDS and not (
@@ -404,7 +406,16 @@ def _scan_sources(
             version_exempt.append({**chunk, "reason": "region:compression"})
         coupled.update(result.get("coupled_names") or [])
         book_translate.extend(result.get("book_translate") or [])
-    return payload, census, scan_failures, version_exempt, sorted(coupled), book_translate
+        empty_faces += int(result.get("skipped_empty_faces") or 0)
+    return (
+        payload,
+        census,
+        scan_failures,
+        version_exempt,
+        sorted(coupled),
+        book_translate,
+        empty_faces,
+    )
 
 
 def _classify_all(
@@ -653,8 +664,18 @@ def _protect_rules(payload: Mapping[str, object]) -> List[str]:
     return sorted(used)
 
 
+#: I-11：合法命令首词的形态（与 `registry.command_word()` 的归一口径一致，只多一个长度限）。
+_COMMAND_WORD_FULL = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+
+
 def _registry_coverage(payload: Mapping[str, object]) -> dict:
-    """4.6 `registry_coverage`：被 `registry` 认领（载体有重建器）的条目数 + 缺口清单。"""
+    """4.6 `registry_coverage`：被 `registry` 认领（载体有重建器）的条目数 + 缺口清单。
+
+    I-11：`missing` 只统计 **`loc is None`** 的条目（真·无载体 = 真·表外命令）。
+    此前对**所有**未认领条目取首词，把 `text_display` 的正文（`0..9`、`↷`、牌面
+    分隔线）也算成「缺 14 个命令」—— 那些条目有 `loc`，只是重建器不在 `CARRIERS` 里，
+    与「命令表缺族」是两件事。首词还要过命令字形态，空串 / 标点一律丢掉。
+    """
     covered = 0
     missing = set()
     for entry in payload["entries"]:  # type: ignore[index]
@@ -666,8 +687,14 @@ def _registry_coverage(payload: Mapping[str, object]) -> dict:
         ):
             covered += 1
             continue
+        if loc is not None:
+            # 有载体、只是不在这张「一份实现」的表里 ⇒ 归 unsupported / 逐条 why 去说，
+            # 不是「命令表缺族」。放进 missing 只会把报告的数字变成噪音。
+            continue
         text = str(entry.get("original") or "").strip().lstrip("/")
-        missing.add(text.split()[0].lower() if text else "<unknown>")
+        word = text.split()[0].lower() if text else ""
+        if _COMMAND_WORD_FULL.match(word):
+            missing.add(word)
     return {"registered": covered, "missing": sorted(missing)}
 
 
@@ -851,9 +878,18 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
     messages: List[str] = []
     # 不调模型的阶段：缺 `DASHSCOPE_API_KEY` 不得阻塞（本批变更 0）
     try:
-        config.load(require_key=False)
+        cfg = config.load(require_key=False)
     except config.ConfigError as exc:
         raise ScanError(f"默认配置不可用: {exc}") from exc
+    # I-02：把 `extra_structural_commands` 灌进登记表视图（本进程内 `cmdkit._detect`
+    # 立刻按 structural 认这些词、0 字面量）。census / coverage 都基于同一份视图。
+    extra_structural = registry.apply_config(cfg)
+    if extra_structural:
+        messages.append(
+            f"配置追加 structural：{len(extra_structural)} 族"
+            f"（{', '.join(sorted(extra_structural))}）"
+            "—— 按「无玩家可见文本」处理，不抽字面量"
+        )
 
     try:
         detail = sources.detect_kind_detail(root)
@@ -878,9 +914,15 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
     if tier is not None and vanilla is None:
         messages.append(f"词库档位 {tier} 取不到快照：D30 原版闸门不生效（检查 data/snap）")
 
-    payload, census, scan_failures, version_exempt, coupled, book_translate = _scan_sources(
-        source_list, mc_band
-    )
+    (
+        payload,
+        census,
+        scan_failures,
+        version_exempt,
+        coupled,
+        book_translate,
+        empty_faces,
+    ) = _scan_sources(source_list, mc_band)
 
     out_dir = out_dir_for(root, work)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -937,8 +979,9 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
 
     counter = stats_mod.Stats()
     counter.set("scan", "entries", counts["entries"])
+    counter.set("scan", "skipped_empty_faces", empty_faces)
     counter.set("scan", "todo", counts["todo"])
-    # P1-1：`todo` 拆两个口径（4.7 的键表已随之扩到 16 项，见 `stats.COUNT_KEYS`）
+    # P1-1：`todo` 拆两个口径（键表已随之扩到 20 项，见 `stats.COUNT_KEYS`）
     counter.set("scan", "todo_with_text", counts["todo_with_text"])
     counter.set("scan", "todo_empty", counts["todo_empty"])
     counter.set("scan", "unsupported", counts["unsupported"])
@@ -1468,6 +1511,44 @@ def case_t05_runtime_override_map() -> None:
     assert [c["uid"] for c in info["commands"]] != ["c3"], "cmd_component 不得命中"
     # 空输入
     assert runtime_override_map({"entries": []}) == {}
+
+
+@_case
+def case_i11_registry_coverage_missing_only_unsupported() -> None:
+    """I-11：`registry_coverage.missing` 只收「真·无载体」的命令首词。
+
+    真事故：报告说「缺 14 个命令」，实际是 `0..9`、`↷`、牌面分隔线这类**有载体**的
+    正文（`text_display` 之类重建器不在 `CARRIERS` 表里的载体），以及纯标点。
+    判据（纯函数层验，不造整张图）：
+      * `loc` 非空但载体不在重建表 ⇒ 不计 covered、也不进 missing（I-11 的核心）；
+      * `loc is None` 且首词是合法命令字 ⇒ 进 missing；
+      * `loc is None` 但首词是 `0..9` / `↷` / 空串 ⇒ 不进 missing。
+    """
+    rebuildable = sorted(_REBUILDABLE_CARRIERS)[0]
+
+    def entry(loc: object, original: str) -> dict:
+        return {"loc": loc, "original": original}
+
+    payload = {
+        "entries": [
+            entry({"carrier": rebuildable, "type": "nbt"}, "the sign text"),
+            entry({"carrier": "", "type": "nbt_path"}, "0..9"),
+            entry({"carrier": "", "type": "nbt_path"}, "↷"),
+            entry({}, "----====----"),
+            entry(None, "setworldspawn 0 64 0"),
+            entry(None, "Some_Modded_Cmd @a"),
+            entry(None, "↷ 3"),
+            entry(None, ""),
+        ]
+    }
+    coverage = _registry_coverage(payload)
+    assert coverage["registered"] == 1, f"只有重建表内的载体算 covered: {coverage}"
+    assert coverage["missing"] == ["setworldspawn", "some_modded_cmd"], (
+        f"missing 只该剩真表外命令（且小写归一），实际 {coverage['missing']}"
+    )
+    assert "0..9" not in coverage["missing"] and "↷" not in coverage["missing"], (
+        "有载体的正文不是「命令表缺族」（I-11）"
+    )
 
 
 def selftest() -> None:

@@ -117,7 +117,10 @@ SAVE_INTERVAL = 30.0
 #: 同面联合理解并新增规则 15（`face_text` 只用于理解、不得塞槽）。
 #: 提示词正文**不进** `cache_key` 哈希，漏 bump 会静默复用旧译文；升版后 v2 的组缓存
 #: 在缓存键上自动全 miss（真图 3,318 组失效；本轮不跑 translate ⇒ 零成本，无需迁移）。
-PROMPT_VERSION = "v3"
+#: `v4` = I-03：请求体形态变了（整条组件字面量只下发内层文本，见 `_request_text_of`）。
+#: 缓存键只含 `parts`（`entries.json` 里仍是整条 JSON，没变）⇒ **不 bump 就会命中旧译文**
+#: 并把上一次原样抄回的英文原封不动复用一遍。这是「改请求形态必须升版本」的硬约束。
+PROMPT_VERSION = "v4"
 
 SYSTEM_PROMPT = """你是 Minecraft 地图本地化译者。把英文原文逐条译成简体中文，只输出一个 JSON 对象。
 
@@ -364,6 +367,33 @@ def _masked_of(entry: Mapping[str, object]) -> Tuple[str, List[str]]:
     return excavate(str(entry.get("original") or ""))
 
 
+def _request_text_of(entry: Mapping[str, object]) -> Tuple[str, List[str]]:
+    """**请求侧**的 `(挖空串, 片段清单)`（I-03）。
+
+    原文是「整条组件字面量且只有一个 `text` 节点」时（真图 10 条
+    `["",{"text":"Fishing Net","italic":false}]`），只把内层文本下发 —— 否则模型看到的是
+    JSON 源码，`excavate()` 会把整条当 JSON 碎片保护起来、一个可译片段都不剩，
+    模型只能原样抄回（V4/V5 拒收）。
+
+    回包侧由 `_restore_group()` 按**原字节位置**回填（`cmdkit.splice_component_text`），
+    两处必须成对：请求换了入参而还原没跟着换，就会把 JSON 骨架当译文写回去。
+    """
+    original = str(entry.get("original") or "")
+    span = cmdkit.component_text_span(original)
+    if span is None:
+        return _masked_of(entry)
+    return excavate(span[0])
+
+
+def _measured_text(text: str) -> str:
+    """宽度自检的入参：整条组件字面量只量**内层文本**（与 `validate` 的 V3 同口径）。
+
+    量 JSON 源码只会得到假溢出（`{"text":"…","italic":false}` 的引号与键名都算像素）。
+    """
+    inner = cmdkit.component_inner_text(text)
+    return inner if inner is not None else text
+
+
 def build_body(
     batch: Mapping[str, object],
     cfg: Mapping[str, object],
@@ -381,7 +411,7 @@ def build_body(
     for group in batch["groups"]:  # type: ignore[index]
         items: List[dict] = []
         for entry in group["entries"]:
-            masked, _fragments = _masked_of(entry)
+            masked, _fragments = _request_text_of(entry)
             items.append(
                 {"uid": str(entry.get("uid")), "parts": [masked], "hints": _hints_of(entry)}
             )
@@ -1433,6 +1463,63 @@ def check_group_response(
         raise ResponseShapeError("uid 集合：" + "；".join(parts))
 
 
+def salvage_group_response(
+    entries_of_group: Sequence[Mapping[str, object]], items: object
+) -> Tuple[List[Mapping[str, object]], List[dict], List[str]]:
+    """I-14：三重校验不过时，从响应里**逐条**救回可用的那些。
+
+    现场：`Farmer Jones:` 那组因为「组内 6 条只回了 5 条」整组 `translate_failed`，
+    而那 5 条译文本身是好的 —— 一条不齐就把整组永久留在英文，代价太大。
+
+    判据（与 `check_group_response` 的三项一一对应，只是**按条**而非按组）：
+
+    * `item` 是 Mapping；
+    * `uid` ∈ 本组期望集合，且**不重复**（同 uid 出现两次即无法判断取哪条 ⇒ 两条都不收）；
+    * `translation` 是长度 1 的数组、元素为 `str` 或 `None`。
+
+    返回 `(subset_entries, subset_items, dropped_uids)`：
+
+    * `subset_entries` 按**请求顺序**取（不是响应顺序）——`_restore_group` 与缓存回填都
+      按位置对齐，顺序错了会把 A 的译文写到 B 上；
+    * `subset_items` 与 `subset_entries` 逐位同构：**不能**把整组 entries 配子集 items
+      传下去，`_restore_group` 取不到 uid 时当 `None` 处理（那是 `face` 的「刻意清空」），
+      缺的槽会被写成空字符串；
+    * `dropped_uids` 按请求顺序列出没救回来的，供调用方逐条落 `translate_failed`。
+    """
+    expected = _uids_of(entries_of_group)
+    wanted = set(expected)
+    seen: Dict[str, int] = {}
+    candidates: Dict[str, dict] = {}
+    for item in items if isinstance(items, list) else []:  # type: ignore[union-attr]
+        if not isinstance(item, Mapping):
+            continue
+        uid = item.get("uid")
+        if not isinstance(uid, str) or uid not in wanted:
+            continue
+        seen[uid] = seen.get(uid, 0) + 1
+        translation = item.get("translation")
+        if not isinstance(translation, list) or len(translation) != 1:
+            continue
+        element = translation[0]
+        if element is not None and not isinstance(element, str):
+            continue
+        candidates[uid] = {"uid": uid, "translation": [element]}
+
+    # 重复 uid：两条都可能对，但无法判断该信哪条 ⇒ 都不收（宁可重译，不猜）
+    duplicated = {uid for uid, times in seen.items() if times > 1}
+    for uid in duplicated:
+        candidates.pop(uid, None)
+
+    subset_entries = [
+        entry for entry in entries_of_group if str(entry.get("uid")) in candidates
+    ]
+    subset_items = [candidates[str(entry.get("uid"))] for entry in subset_entries]
+    dropped = [
+        uid for uid in expected if uid not in candidates
+    ]
+    return subset_entries, subset_items, dropped
+
+
 def mark_group_failure(
     entries_of_group: Sequence[Mapping[str, object]], rule: str = RULE_RESP_SHAPE
 ) -> dict:
@@ -2046,13 +2133,21 @@ def _restore_group(
         if raw is None:
             restored[uid] = None  # 刻意清空，原样保留（4.3 #2）
             continue
-        _masked, fragments = _masked_of(entry)
+        # I-03：请求侧只发了组件内层文本 ⇒ 还原也必须按内层文本判、再回填骨架
+        _masked, fragments = _request_text_of(entry)
         out = restore(raw, fragments)
         if not restore_ok(raw, fragments, out):
             return None, WHY_PLACEHOLDER, (
                 f"uid={uid} 占位符还原失败（片段 {len(fragments)} 个 / "
                 f"模型返回 {len(KEEP_PATTERN.findall(raw))} 个 token）"
             )
+        original = str(entry.get("original") or "")
+        if cmdkit.component_text_span(original) is not None:
+            spliced = cmdkit.splice_component_text(original, out)
+            if spliced is None:
+                # 请求时能定位、还原时定位不到 ⇒ 只可能是原文被改过；不猜位置，按 shape 废该组
+                return None, WHY_SHAPE, f"uid={uid} 组件字面量回填失败（text 节点不可定位）"
+            out = spliced
         restored[uid] = out
     return restored, "", ""
 
@@ -2529,9 +2624,41 @@ def _fetch_batch(
         try:
             check_group_response(group["entries"], items)  # type: ignore[arg-type]
         except ResponseShapeError as exc:
-            messages.append(f"组 {group_id} 三重校验不过（{exc}）：整组不写")
-            row = mark_group_failure(group["entries"])  # type: ignore[arg-type]
-            fail(group["entries"], WHY_SHAPE, row)
+            # I-14：整组判死之前先逐条救 —— 只缺 1 条就整组重译太贵，而且重译还会再缺。
+            subset_entries, subset_items, dropped = salvage_group_response(
+                group["entries"], items  # type: ignore[arg-type]
+            )
+            if not subset_entries:
+                messages.append(f"组 {group_id} 三重校验不过（{exc}）：整组不写")
+                row = mark_group_failure(group["entries"])  # type: ignore[arg-type]
+                fail(group["entries"], WHY_SHAPE, row)
+                continue
+            kept = {str(entry.get("uid")) for entry in subset_entries}
+            lost = [
+                entry for entry in group["entries"]  # type: ignore[union-attr]
+                if str(entry.get("uid")) not in kept
+            ]
+            messages.append(
+                f"组 {group_id} 三重校验不过（{exc}）：救回 {len(subset_entries)} 条，"
+                f"其余 {len(lost)} 条落 translate:shape（uid={dropped}）"
+            )
+            if lost:
+                fail(
+                    lost,
+                    WHY_SHAPE,
+                    _reject_row(
+                        lost,
+                        RULE_RESP_SHAPE,
+                        f"组内响应缺/坏 {len(lost)} 条的 uid={dropped}，其余 {len(subset_entries)} 条已采用",
+                    ),
+                )
+            # 只把救回来的子集往下传（entries 与 items 必须同构，见 salvage 的 docstring）。
+            # `cache_key` 置空：整组缓存键对应的是**全组** uid ⊆，用子集去写会让
+            # `_decode_cached()` 的「uid 集合必须相同」恒不成立（写了也永远命中不了，
+            # 白占一行）。
+            passing.append(
+                ({**group, "entries": subset_entries, "cache_key": None}, subset_items)
+            )
             continue
         passing.append((group, items))
 
@@ -2575,7 +2702,7 @@ def _fetch_batch(
             if text is None:
                 continue
             issue = _width_issue(
-                text,
+                _measured_text(text),
                 str((entry.get("hints") or {}).get("width") or "none"),
                 skips,
                 _width_px_of(entry),
@@ -2691,7 +2818,7 @@ def _land_batch(
             # 回填后复检**不**传 `skips`：同一批条目的跳过已在主自检里计过，重复计数会
             # 把「N 条」写成 2N（本条只为报「重出后仍超宽」）。
             issue = _width_issue(
-                text,
+                _measured_text(text),
                 str((entry.get("hints") or {}).get("width") or "none"),
             )
             if issue is not None and str(entry["uid"]) in hard_uids:
@@ -2838,6 +2965,8 @@ def run(
     # 旧缓存自然不命中 —— 这正是 7.2 #4 要的「自动失效」。硬报错反而挡住了一次
     # 合法配置变更，且保护不了任何东西（不同 `prompt_version` 各占一段缓存，不互相污染）。
     cfg = config.load(require_key=True)
+    # I-02：写回译文时同样要认配置追加的 structural 词，与 `scan` 保持同一份识别口径。
+    registry.apply_config(cfg)
 
     # ---- 待翻集合
     groups = _select_groups(payload, only)
@@ -3058,7 +3187,7 @@ def run(
             if text is None:
                 continue
             issue = _width_issue(
-                text,
+                _measured_text(text),
                 str((member.get("hints") or {}).get("width") or "none"),
                 skips,
             )
@@ -3846,6 +3975,10 @@ def case_t03b_hints_terms_reach_body() -> None:
 def case_prompt_v3_rules() -> None:
     """T03c（施工单 §G2）：`PROMPT_VERSION` 升 v3，规则 5/6 按 B1 改写、新增 13/14。
 
+    **函数名保留 v3 历史名**（测试登记表按名引用）；断言已随 I-03 升到 v4 ——
+    I-03 没有改提示词正文，改的是请求体形态（组件字面量只下发内层文本），
+    而缓存键只含 `parts`（未变）⇒ 必须靠版本号让旧译文整体失效。
+
     验收三关键句：「音译」（规则 6 纯专名按读音翻译）、「方括号」（规则 13 说话人
     前缀 / 规则 5 方括号 UI 必须译）、「必须译」（规则 5，R42）。
     提示词正文不进 `cache_key` 哈希，版本号漏 bump 会静默复用旧译文 —— 所以版本
@@ -3853,7 +3986,7 @@ def case_prompt_v3_rules() -> None:
     （`entries.group_cache_key` 按字符串拼键，`"v3"` / `3` 都会使旧缓存全 miss，
     这里沿用既有格式，属等价选择）。
     """
-    assert PROMPT_VERSION == "v3", f"prompt_version 必须是 v3，实际 {PROMPT_VERSION!r}"
+    assert PROMPT_VERSION == "v4", f"prompt_version 必须是 v4，实际 {PROMPT_VERSION!r}"
 
     prompt = SYSTEM_PROMPT
     # 三处关键句（施工单 T03c 验收原文）
@@ -4224,6 +4357,110 @@ def case_d47_max_tokens_follows_config() -> None:
     bumped = dict(base, max_tokens_batch=111, max_tokens_oversize=222)
     assert build_body({"groups": [group], "oversize": False}, bumped, [])["max_tokens"] == 111
     assert build_body({"groups": [group], "oversize": True}, bumped, [])["max_tokens"] == 222
+
+
+@_case
+def case_i03_component_literal_projection() -> None:
+    """I-03：整条组件字面量只下发内层文本，回包按原字节位置回填（骨架逐字节不变）。
+
+    真图 10 条 `["",{"text":"Fishing Net","italic":false}]` 就是被这条坑的：
+    `excavate()` 把整条当 JSON 碎片保护起来 ⇒ `parts` 里一个可译片段都不剩 ⇒
+    模型只能原样抄回 ⇒ V4/V5 拒收。
+    """
+    original = '["",{"text":"Fishing Net","italic":false}]'
+    entry = _row("a" * 16, "g" * 16, 0, original, width="name")
+    assert _masked_of(entry)[0] == "__MC_KEEP_0__", (
+        "旧路径：整条被当成一个 JSON 碎片保护起来（这就是被坑的原因）"
+    )
+
+    projected, fragments = _request_text_of(entry)
+    assert projected == "Fishing Net", f"请求侧必须只发内层文本: {projected!r}"
+    assert fragments == [], f"内层纯文本不该有保护片段: {fragments}"
+
+    group = {"group_id": "g" * 16, "entries": [entry]}
+    restored, why, problem = _restore_group(group, [{"uid": "a" * 16, "translation": ["渔网"]}])
+    assert why == "" and problem == "", f"回填必须通过: {why} {problem}"
+    assert restored["a" * 16] == '["",{"text":"渔网","italic":false}]', (
+        f"骨架必须逐字节不变，只换内层: {restored['a' * 16]!r}"
+    )
+    assert cmdkit.is_component_literal(restored["a" * 16]), "回填结果必须仍是可解析组件"
+    # 宽度自检量内层（量 JSON 源码是假溢出）
+    assert _measured_text(restored["a" * 16]) == "渔网", "宽度必须量内层文本"
+
+
+@_case
+def case_i03_projection_falls_back() -> None:
+    """I-03 的四种退回：多 text 节点 / 含 `translate` / 非双引号串 / 普通文本。
+
+    退回时 `parts` 必须与旧路径**逐字节相同**（不改变既有请求体）。
+    """
+    cases = [
+        '{"text":"A","extra":[{"text":"B"}]}',
+        '{"translate":"book.iskerside.rules.madeby"}',
+        '{text:Plain SNBT}',
+        '[WARNING] plain text',
+        'Fishing Net',
+    ]
+    for original in cases:
+        entry = _row("b" * 16, "g" * 16, 0, original)
+        assert _request_text_of(entry) == _masked_of(entry), (
+            f"不可投影时必须退回旧路径: {original!r}"
+        )
+    # 原文是普通纯文本 ⇒ `_restore_group` 不做 splice（译文原样落地）
+    plain = _row("c" * 16, "g" * 16, 0, "Fishing Net")
+    restored, why, _problem = _restore_group(
+        {"group_id": "g" * 16, "entries": [plain]}, [{"uid": "c" * 16, "translation": ["渔网"]}]
+    )
+    assert why == "" and restored["c" * 16] == "渔网", f"纯文本必须原样落地: {restored}"
+
+
+@_case
+def case_i14_salvage_partial_group() -> None:
+    """I-14：组内缺一条 ⇒ 缺的那条落 `translate:shape`，其余按**请求顺序**救回。
+
+    现场：`Farmer Jones:` 那组 6 条只回 5 条，整组被判死 ⇒ 5 条好译文永久英文。
+    """
+    group = _face_group(4)
+    items = _items(group[:3], ["甲", "乙", "丙"])  # 少第 4 条
+    try:
+        check_group_response(group, items)
+    except ResponseShapeError as exc:
+        assert "条数" in str(exc), f"报错须点明「条数」: {exc}"
+    else:
+        raise AssertionError("缺一条必须抛 ResponseShapeError")
+
+    subset_entries, subset_items, dropped = salvage_group_response(group, items)
+    assert [entry["uid"] for entry in subset_entries] == [e["uid"] for e in group[:3]], (
+        "救回的条目必须按请求顺序"
+    )
+    assert [item["uid"] for item in subset_items] == [e["uid"] for e in group[:3]], (
+        "items 必须与 entries 逐位同构（否则 `_restore_group` 会把缺槽当刻意清空）"
+    )
+    assert dropped == [group[3]["uid"]], f"缺的那条必须点名: {dropped}"
+    # 同构校验：子集能直接喂给 `_restore_group`
+    restored, why, problem = _restore_group(
+        {"group_id": "g" * 16, "entries": subset_entries}, subset_items
+    )
+    assert why == "" and problem == "", f"子集必须可直接还原: {why} {problem}"
+    assert restored[group[0]["uid"]] == "甲", f"译错位了: {restored}"
+
+
+@_case
+def case_i14_salvage_duplicate_and_all_bad() -> None:
+    """I-14 两个边界：重复 uid 一律不收（不猜）；全坏 ⇒ 空子集走原路整组失败。"""
+    group = _face_group(3)
+    duplicated = _items(group, ["甲", "乙", "丙"])
+    duplicated[1]["uid"] = duplicated[0]["uid"]  # 第一条 uid 出现两次
+    subset_entries, subset_items, dropped = salvage_group_response(group, duplicated)
+    assert [entry["uid"] for entry in subset_entries] == [group[2]["uid"]], (
+        f"重复 uid 的两条都不能收: {[e['uid'] for e in subset_entries]}"
+    )
+    assert dropped == [group[0]["uid"], group[1]["uid"]], f"丢的必须按请求顺序: {dropped}"
+
+    garbage = [{"uid": "zzz"}, "not-a-mapping", {"uid": group[0]["uid"], "translation": "x"}]
+    subset_entries, subset_items, dropped = salvage_group_response(group, garbage)
+    assert subset_entries == [] and subset_items == [], "全坏必须救不回任何一条"
+    assert dropped == [entry["uid"] for entry in group], f"全坏时三条都算缺: {dropped}"
 
 
 def selftest() -> None:
