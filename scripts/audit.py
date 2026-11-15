@@ -531,6 +531,29 @@ def _bucket_of(entry: Mapping[str, object] | None) -> str | None:
     return "B"
 
 
+def _override_kept_single_word(
+    hit: Mapping[str, object],
+    reason: str | None,
+    index: "Index",
+    allowed: set,
+) -> dict | None:
+    """I-11：`skip:one-word` 但对账到**人工 `override:KEEP`** 的条目 ⇒ 返回该条目。
+
+    `judge()` 对单英文词返回 `skip:one-word`（专名 / 缩写交人工），于是 41 条人工 KEEP
+    的单词串既不在 A/B、也不进 D —— 报告印「残留 0」，读的人以为是「画面里一个英文词
+    都没有」。只对 `why == override:KEEP` 开这个口：自动判据（`shape` / `skip:*`）
+    留下的单词照旧跳过，否则整片英文单词会退回噪音。
+    """
+    if reason != "skip:one-word":
+        return None
+    entry = index.find(hit)
+    if entry is None or str(entry.get("why") or "") != "override:KEEP":
+        return None
+    if _allowed(allowed, hit):
+        return None
+    return entry
+
+
 # --------------------------------------------------------------------------
 # 白名单
 # --------------------------------------------------------------------------
@@ -638,7 +661,20 @@ def audit(root: str, payload: Mapping[str, object], out_dir: pathlib.Path | str 
     counts = {"A": 0, "B": 0, "C": 0, "D": 0}
     rows: List[dict] = []
     for hit in iter_hits(source_list):
-        if judge(str(hit["text"]), str(hit["field_path"])) is not None:
+        reason = judge(str(hit["text"]), str(hit["field_path"]))
+        if reason is not None:
+            entry = _override_kept_single_word(hit, reason, index, allowed)
+            if entry is None:
+                continue
+            counts["D"] += 1
+            rows.append(
+                {
+                    **hit,
+                    "bucket": "D",
+                    "status": str(entry.get("status") or ""),
+                    "why": str(entry.get("why") or ""),
+                }
+            )
             continue
         if _allowed(allowed, hit):
             bucket, entry = "C", index.find(hit)

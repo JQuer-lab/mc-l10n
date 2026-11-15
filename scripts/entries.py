@@ -946,11 +946,44 @@ def write_json(path: str | pathlib.Path, payload: object) -> None:
 # `rejects.json` 写入口径（4.7）
 # --------------------------------------------------------------------------
 
+#: 拒收行的**作用域**（I-08）：`entry` = 一条条目一行，`group` = 整组聚合成一行。
+#:
+#: 老产物曾经靠 `uid` 的**类型**双关区分（`str` / `list[str]`），读的人必须先摸清
+#: 「这行是数组吗」才知道在看什么，写的人也容易在同一处混着塞。现在 `uid` 恒为
+#: `list[str]`（长度 1 = 单条），作用域只看 `scope` 字段。
+REJECT_SCOPE_ENTRY = "entry"
+REJECT_SCOPE_GROUP = "group"
+
+
+def normalize_reject_row(row: Mapping[str, object]) -> dict:
+    """把一行拒收归一成「`uid` 恒为 `list[str]` + `scope` 显式」的形态。
+
+    * `uid` 是字符串（老产物 / 手写）⇒ 包成单元素数组；已是数组则逐项 `str()`；
+    * `scope` 缺失或不合法 ⇒ 按 `uid` 长度补（1 ⇒ `entry`，>1 ⇒ `group`）。
+      **写入口必须显式给 `scope`**：组里只有一条（`single` 组的整组失败）也是 `group`，
+      长度判不出来。
+    """
+    item = dict(row)
+    value = item.get("uid")
+    if isinstance(value, (list, tuple)):
+        item["uid"] = [str(uid) for uid in value]
+    elif value is None:
+        item["uid"] = []
+    else:
+        item["uid"] = [str(value)]
+    scope = str(item.get("scope") or "")
+    if scope not in (REJECT_SCOPE_ENTRY, REJECT_SCOPE_GROUP):
+        scope = REJECT_SCOPE_GROUP if len(item["uid"]) > 1 else REJECT_SCOPE_ENTRY
+    item["scope"] = scope
+    return item
+
 
 def load_rejects(path: str | pathlib.Path) -> List[dict]:
     """读 `rejects.json`：不存在 / 不可解析 / 根节点不是数组 ⇒ 一律当空清单。
 
     读的时候**不修文件**：损坏的旧产物不该挡住本阶段写新行（`stats.json` 同理）。
+    返回的每一行都过一遍 `normalize_reject_row()`：老产物（`uid` 是字符串、没有
+    `scope`）一读进来就是新形态，消费方不必再判类型；下一次任何阶段写回时顺带洗盘。
     """
     target = pathlib.Path(path)
     if not target.is_file():
@@ -959,7 +992,9 @@ def load_rejects(path: str | pathlib.Path) -> List[dict]:
         loaded = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return []
-    return [row for row in loaded if isinstance(row, dict)] if isinstance(loaded, list) else []
+    if not isinstance(loaded, list):
+        return []
+    return [normalize_reject_row(row) for row in loaded if isinstance(row, dict)]
 
 
 #: 拒收**历史**的旁路文件（相对产物目录，**只追加、不重写**）。
@@ -1047,14 +1082,15 @@ def write_stage_rejects(
         与 V1 的行就没了，补表导出会缺料）。
 
     写出的每一行都强制带上 `stage` 字段（调用方漏填也算本阶段的行，避免下一轮
-    因为 `stage` 缺失而清不掉它）。
+    因为 `stage` 缺失而清不掉它）；顺带过一遍 `normalize_reject_row()`（`uid` 恒为
+    `list[str]` + `scope`），所以任何一次写回都会把旧形态洗成新形态。
     """
     stage_name = str(stage)
     existing = load_rejects(path)
     kept = [row for row in existing if str(row.get("stage") or "") != stage_name]
     fresh: List[dict] = []
     for row in rows:
-        item = dict(row)
+        item = normalize_reject_row(row)
         item["stage"] = stage_name
         fresh.append(item)
     target = pathlib.Path(path)
@@ -1180,8 +1216,9 @@ def reset_statuses(payload: dict, statuses: Iterable[str]) -> dict:
 def drop_rejects(path: str | pathlib.Path, uids: Iterable[str]) -> int:
     """3.6：移除 `rejects.json` 里属于被重放 uid 的旧记录（其余行原样保留）。
 
-    组级汇总行的 `uid` 是 `list[str]`，只要与重放集合有交集就整行移除 —— 该组已被
-    整组重置，留着旧汇总只会误导。返回移除的行数；文件不存在视为 0。
+    `uid` 读进来已由 `load_rejects()` 归一为 `list[str]`（I-08），这里直接按集合
+    求交集 —— 组级汇总行只要与重放集合有交集就整行移除（该组已被整组重置，
+    留着旧汇总只会误导）。返回移除的行数；文件不存在视为 0。
     """
     target = pathlib.Path(path)
     if not target.is_file():
@@ -1190,9 +1227,7 @@ def drop_rejects(path: str | pathlib.Path, uids: Iterable[str]) -> int:
     kept: List[dict] = []
     removed = 0
     for row in load_rejects(target):
-        value = row.get("uid")
-        row_uids = [str(item) for item in value] if isinstance(value, list) else [str(value)]
-        if wanted & set(row_uids):
+        if wanted & set(row["uid"]):
             removed += 1
             continue
         kept.append(row)
@@ -1216,12 +1251,21 @@ def carry(old_payload: Mapping[str, object], new_payload: dict) -> dict:
 
     命中后的状态归一（MUST）：
 
+    * 新侧已是 `kept` / `skipped` 且 `why` 以 `override:` 开头（`overrides.tsv` 的人工
+      裁决）⇒ **保留新状态，不搬旧译文**，只记 `carried_override`（X-01：否则「先跑
+      `run`、后写 override」的人工裁决会被下一次重扫静默撤销）；
     * 旧 `translation` 非 `null`（含 `face` 清空槽的 `[null]` 凭据）⇒ 搬译文，
       置 `status = translated`、`why = null`；原 `written` / `accepted` **不保留**；
-    * 否则旧 `status ∈ {kept, skipped}` ⇒ 搬状态与原 `why`（人工决定不得丢失）；
+    * 否则旧 `status ∈ {kept, skipped}` ⇒ 搬状态与原 `why`（人工决定不得丢失）。按旧
+      `why` 分账：`override:` ⇒ `carried_override`，其余（`shape` / `protect:` /
+      `scope:` / `coupled` …）⇒ `carried_auto` —— 自动判据也是 `kept`，混在一起会把
+      「人工定的」虚报成上千条（I-09）；
     * 其余（旧 `todo` 且无译文）⇒ 新条目保持原状。
 
-    就地改写 `new_payload`，返回 `{"carried_translation", "carried_manual", "missed"}`。
+    就地改写 `new_payload`，返回
+    `{"carried_translation", "carried_manual", "carried_override", "carried_auto", "missed"}`。
+    `carried_manual` **语义已收窄为「override 条数」**（= `carried_override`），键名保留
+    只为旧报告 / 旧测试兼容。
     """
     validate_schema(old_payload)
     validate_schema(new_payload)
@@ -1233,11 +1277,24 @@ def carry(old_payload: Mapping[str, object], new_payload: dict) -> dict:
         key = align_key(entry, str(old_keys[str(entry["uid"])]))  # type: ignore[index]
         index.setdefault(key, entry)
 
-    stats = {"carried_translation": 0, "carried_manual": 0, "missed": 0}
+    stats = {
+        "carried_translation": 0,
+        "carried_manual": 0,
+        "carried_override": 0,
+        "carried_auto": 0,
+        "missed": 0,
+    }
     for entry in new_payload["entries"]:
         old = index.get(align_key(entry, str(new_keys[str(entry["uid"])])))
         if old is None:
             stats["missed"] += 1
+            continue
+        # 人工裁决优先：新侧刚由 `scan` 按 `overrides.tsv` 判成保留态 —— 不许旧译文翻案。
+        if entry.get("status") in ("kept", "skipped") and str(
+            entry.get("why") or ""
+        ).startswith("override:"):
+            stats["carried_override"] += 1
+            stats["carried_manual"] += 1  # 旧键兼容（语义同上）
             continue
         old_translation = old.get("translation")
         if isinstance(old_translation, list):
@@ -1249,7 +1306,11 @@ def carry(old_payload: Mapping[str, object], new_payload: dict) -> dict:
         if old.get("status") in ("kept", "skipped"):
             entry["status"] = old["status"]
             entry["why"] = old.get("why")
-            stats["carried_manual"] += 1
+            if str(old.get("why") or "").startswith("override:"):
+                stats["carried_override"] += 1
+                stats["carried_manual"] += 1
+            else:
+                stats["carried_auto"] += 1
             continue
         stats["missed"] += 1
     validate_schema(new_payload)

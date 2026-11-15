@@ -8,6 +8,8 @@
 * `--only` 重放只记本次增量、不重复累加全量（3.6）：`bump()` 同时累加总量与
   待取的增量；`increments()` 取增量、`reset_increments()` 清增量，
   `reset()` 清空全部。增量语义由调用方控制，模块不自作判断。
+* `merge()` 是 `stats.json` 的**唯一写入口**：只替换自己那一段、其余段原样保留，
+  段内恒写 `ran_at`（区分「没跑」与「跑了、零计数」）。
 """
 
 from __future__ import annotations
@@ -171,9 +173,81 @@ class Stats:
 #: 各阶段计数的变化（`stats.json` 会被下一轮覆盖，历史留不下来）。
 SNAPSHOT_TEMPLATE = "stats.{phase}.jsonl"
 
+#: `stats.json` 的文件名（六阶段合并视图，唯一写入口是 `merge()`）。
+STATS_FILE = "stats.json"
+
+#: 段内时间戳键：**不是**计数键（绝不进 `COUNT_KEYS`），只为区分「没跑」与「跑了、零计」
+#: 而存在。`stats.json` 的每个段都恒有它。
+RAN_AT_KEY = "ran_at"
+
+
+def read_payload(out_dir: pathlib.Path | str) -> Dict[str, Dict[str, object]]:
+    """读 `stats.json` 的六阶段结构；缺 / 坏 / 结构不对一律按空结构（不猜、不抛）。
+
+    只认六个阶段名：文件里若混进别的顶层键（老版本残留、手工编辑），读时丢掉 ——
+    `stats.json` 的结构是封闭的，留着会让 `snapshot()` 与报告读到的形状不稳定。
+    """
+    path = pathlib.Path(out_dir) / STATS_FILE
+    raw: object = None
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raw = None
+    source = raw if isinstance(raw, dict) else {}
+    groups: Dict[str, Dict[str, object]] = {}
+    for phase in PHASES:
+        group = source.get(phase)
+        groups[phase] = dict(group) if isinstance(group, dict) else {}
+    return groups
+
+
+def merge(
+    out_dir: pathlib.Path | str,
+    phase: str,
+    counts: Mapping[str, object],
+    extra: Mapping[str, object] | None = None,
+) -> Dict[str, Dict[str, object]]:
+    """把 `phase` 段并进 `stats.json`：**只替换自己那一段**，其余段原样保留。
+
+    以前各阶段各自「读旧文件 → 覆盖自己那段 → 写回」，其中 `scan` 是直接
+    `to_dict()` **整体覆盖** —— 一轮重扫就把上一轮的 `validate` / `write` / `verify`
+    抹掉了，报告读到的 `stats.json` 只剩 scan 一段。改成单一写入口后不会再漏。
+
+    * `counts`：本阶段计数（通常就是 `Stats().to_dict()[phase]`），只列非零键；
+    * `extra`：阶段内附加计数（`carried_override` 这类不在 `COUNT_KEYS` 里的键）——
+      与 `counts` 分开是为了明示「它们不经 `Stats` 的白名单校验」；
+    * 段内**恒写** `ran_at`（UTC ISO 秒级）：零计数的段也是 `{"ran_at": ...}` 而不是
+      `{}`，读的人才能分清「这轮没跑」与「跑了、零失败」；
+    * `verify.audit_residual` 与 `Stats._dump()` 同口径恒写（0 是有意义的结论）。
+
+    返回整份六阶段 payload，调用方直接交给 `snapshot()`。
+    """
+    if phase not in PHASES:
+        raise StatsError(f"未知阶段名 {phase!r}，合法阶段为 {list(PHASES)}")
+    path = pathlib.Path(out_dir) / STATS_FILE
+    groups = read_payload(out_dir)
+    group: Dict[str, object] = {
+        key: int(value) for key, value in counts.items() if value
+    }
+    for key, value in (extra or {}).items():
+        if value:
+            group[str(key)] = int(value)
+    if phase == "verify":
+        group.setdefault("audit_residual", 0)
+    group[RAN_AT_KEY] = datetime.datetime.now(datetime.timezone.utc).isoformat(
+        timespec="seconds"
+    )
+    groups[phase] = group
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(groups, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return groups
+
 
 def snapshot(
-    out_dir: pathlib.Path | str, phase: str, payload: Mapping[str, Mapping[str, int]]
+    out_dir: pathlib.Path | str, phase: str, payload: Mapping[str, Mapping[str, object]]
 ) -> pathlib.Path:
     """阶段收尾追加一行：`{"at": ISO 时间, "phase": 阶段名, "counts": 全量计数}`。
 

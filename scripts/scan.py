@@ -942,21 +942,40 @@ def write_manifest(path: str | pathlib.Path, manifest: Mapping[str, object]) -> 
     entries.write_json(pathlib.Path(path), dict(manifest))
 
 
+#: 重扫搬运的五个计数键 —— `_carry_previous()` 的三处返回（无旧产物 / 旧产物坏 /
+#: 正常搬运）必须同一形态，抽成常量免得三处抄错（I-09）。
+_CARRIED_KEYS: Tuple[str, ...] = (
+    "carried_translation",
+    "carried_manual",
+    "carried_override",
+    "carried_auto",
+    "missed",
+)
+
+
+def _empty_carried() -> Dict[str, int]:
+    """搬运计数全零。每次返回新 dict（调用方可能就地加），不共享可变对象。"""
+    return {key: 0 for key in _CARRIED_KEYS}
+
+
 def _carry_previous(out_dir: pathlib.Path, payload: dict, messages: List[str]) -> dict:
     """8.6 重扫搬运：旧 `entries.json` 存在则按 D19 搬运译文与人工决定。"""
     path = out_dir / "entries.json"
     if not path.is_file():
-        return {"carried_translation": 0, "carried_manual": 0, "missed": 0}
+        return _empty_carried()
     try:
         previous = entries.load(path)
     except (entries.EntriesError, entries.SchemaError) as exc:
         messages.append(f"旧 entries.json 无法读取，本次不搬运（{exc}）")
-        return {"carried_translation": 0, "carried_manual": 0, "missed": 0}
+        return _empty_carried()
     carried = entries.carry(previous, payload)
-    if carried["carried_translation"] or carried["carried_manual"]:
+    if any(
+        carried[key] for key in ("carried_translation", "carried_manual", "carried_auto")
+    ):
         messages.append(
             f"重扫搬运：译文 {carried['carried_translation']} 条、"
-            f"人工决定 {carried['carried_manual']} 条"
+            f"人工决定 {carried['carried_manual']} 条（`override:`）、"
+            f"自动判定 {carried['carried_auto']} 条"
         )
     return carried
 
@@ -1065,9 +1084,19 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
         )
 
     entries.save(out_dir / "entries.json", payload)
-    glossary.write_candidates(
-        out_dir / "glossary.candidates.tsv", glossary.candidates(payload["entries"])
+    # 候选表先过滤再落盘（I-12）：普通名词 / 品牌 / 所有格修饰的名词逐行剔除，
+    # 剔掉的写 `glossary.candidates.filtered.tsv` 留痕（不静默丢弃，也不动闸门）。
+    candidate_rows = glossary.candidates(payload["entries"])
+    kept_candidates, dropped_candidates = glossary.filter_candidates(
+        candidate_rows, glossary.corpus_of(payload["entries"])
     )
+    glossary.write_candidates(out_dir / "glossary.candidates.tsv", kept_candidates)
+    glossary.write_filtered(out_dir / "glossary.candidates.filtered.tsv", dropped_candidates)
+    if dropped_candidates:
+        messages.append(
+            f"专名候选表过滤掉 {len(dropped_candidates)} 行普通名词"
+            f"（剩 {len(kept_candidates)} 行；明细见 glossary.candidates.filtered.tsv）"
+        )
 
     counts = _counts_of(payload)
     protect = _protect_rules(payload)
@@ -1118,12 +1147,12 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
     counter.set("scan", "protected_skipped", counts["skipped"])
     counter.set("scan", "version_exempt", len(version_exempt))
     counter.set("scan", "scan_failed", len(scan_failures))
-    stats_payload = counter.to_dict()
-    # 搬运记账：4.7 的 14 个口径键没有这三项，按「阶段内附加计数」追加
-    for key, value in carried.items():
-        if value:
-            stats_payload["scan"][key] = value
-    entries.write_json(out_dir / "stats.json", stats_payload)
+    # 搬运记账：4.7 的 20 个口径键没有这几项，走 `extra`（阶段内附加计数）。
+    # 只替换 `scan` 段 —— 以前这里是 `to_dict()` 整体覆盖，一轮重扫就把上一轮的
+    # `validate` / `write` / `verify` 全抹掉了（I-07）。
+    stats_payload = stats_mod.merge(
+        out_dir, "scan", counter.to_dict()["scan"], extra=carried
+    )
     # 阶段收尾追加一行快照（`stats.scan.jsonl`），供跨轮比对
     stats_mod.snapshot(out_dir, "scan", stats_payload)
 
@@ -1144,6 +1173,8 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
             "scan_failed": len(scan_failures),
             "version_exempt": len(version_exempt),
             "carried_translation": int(carried["carried_translation"]),
+            "carried_override": int(carried["carried_override"]),
+            "carried_auto": int(carried["carried_auto"]),
         },
         "messages": messages,
     }

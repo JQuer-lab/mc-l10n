@@ -804,12 +804,17 @@ def _audit_body(
         "判据：`looks_text` → `auto_skip` → `keep_shape` → `protect` → `is_decoration` "
         "→ `is_fixed_slot` → ≥2 个 ASCII 单词且不含 CJK（单英文词放过：专名 / 缩写交人工）。",
         "",
+        "判据里的例外：**单个英文词但人工明确裁决为 `override:KEEP`**（品牌 / 密码 / 人名）"
+        "进 D 桶，不静默丢掉 —— 否则这一段会印「残留 0」，读的人以为画面里一个英文词都没有。"
+        "自动判据留下的单词（`shape` / `skip:*`）仍按跳过处理，不然整片单词会退回噪音。",
+        "",
         "| 桶 | 条数 | 含义 | 计入不达标 |",
         "| --- | --- | --- | --- |",
         f"| A 漏扫 | {counts.get('A', 0)} | 源里有可见英文，`entries.json` 里根本没有条目 | 是（R41） |",
         f"| B 漏写 | {counts.get('B', 0)} | 有条目但状态不是 `written`（含 `written_noop`） | 是（R41） |",
         f"| C 白名单 | {counts.get('C', 0)} | `lists/audit_allow.txt` 人工放行 | 否 |",
-        f"| D 已裁决 | {counts.get('D', 0)} | `kept` / `skipped` / `version_exempt` / `unsupported` | 否 |",
+        f"| D 已裁决 | {counts.get('D', 0)} | `kept` / `skipped` / `version_exempt` / `unsupported`，"
+        "含 `override:KEEP` 的单英文词 | 否 |",
         "",
         "白名单写法：`lists/audit_allow.txt` 每行 `路径|原文`（`路径` 可写 `source_file` 或 "
         "`field_path`；`#` 开头为注释）。写了才不计数 —— 这是唯一降噪口，别改判据。",
@@ -916,8 +921,8 @@ def _syntax_bad_body(payload: Mapping[str, object], out_dir: pathlib.Path) -> Li
         body.append("无")
     else:
         for row in warned[:INLINE_LIMIT]:
-            uids = row.get("uid")
-            ids = "、".join(str(item) for item in (uids if isinstance(uids, list) else [uids]))
+            # I-08 起 `uid` 恒为 `list[str]`（组级 / 逐条只看 `scope`），不再判类型
+            ids = "、".join(str(item) for item in row.get("uid") or [])
             body.append(f"- `{ids}` {_cell(row.get('original'))!r}（{row.get('reason')}）")
         if len(warned) > INLINE_LIMIT:
             body.append(f"- …（其余 {len(warned) - INLINE_LIMIT} 条见 rejects.json）")
@@ -1190,19 +1195,8 @@ def _write_verify_stats(
     counter.set("verify", "written", _count_status(payload, "written"))
     # 残留审计（A 漏扫 + B 漏写）是 `verify` 的只读观测值
     counter.set("verify", "audit_residual", int(counts.get("audit_residual", 0)))
-    path = out_dir / "stats.json"
-    payload_stats: object = {}
-    if path.is_file():
-        try:
-            payload_stats = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            payload_stats = {}
-    if not isinstance(payload_stats, dict):
-        payload_stats = {}
-    payload_stats["verify"] = counter.to_dict()["verify"]
-    path.write_text(
-        json.dumps(payload_stats, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    # 只替换 `verify` 段，其余段原样保留（`stats.merge()` 是唯一写入口）
+    payload_stats = stats.merge(out_dir, "verify", counter.to_dict()["verify"])
     # 阶段收尾追加一行快照（`stats.verify.jsonl`）
     stats.snapshot(out_dir, "verify", payload_stats)
 
@@ -1259,13 +1253,16 @@ def _write_axes(out_dir: pathlib.Path, payload: Mapping[str, object]) -> dict:
     | 轴 | 取数 | 语义 |
     | --- | --- | --- |
     | verify 轴 | `status == "written"` 的条数 | 验收观测值：含历史累计与空转，**不是**覆盖率 |
-    | write 轴 | `stats.write.written` | 本轮真实字节变更条数 = 唯一干净的覆盖率轴 |
-    | 空转 | `stats.write.accepted_noop` | 译文与原文逐字相同、源文件零字节变更 |
+    | write 轴 | `entries.json` 里 `written` / `written_noop` 两态的**累计**分账 | 唯一干净的覆盖率轴 |
+    | 空转 | 同上的另一半（`_is_noop_entry()`） | 译文与原文逐字相同、源文件零字节变更 |
 
-    旧产物（之前的 `write`）没有 `accepted_noop` 这一键，且 `write.written` 只是
-    **最后一轮增量**（真图那轮只写了 349 条，而累计 20,504）—— 直接拿来当覆盖率轴会
-    读到 349，比不报还误导。所以缺键时按 `entries.json` 现算累计口径，并置
-    `source = "entries"` 让报告**明写**来源，不假装那是 `stats` 的数。
+    **两轴恒从 `entries.json` 算，不从 `stats` 取**（I-10）：`stats.write` 记的是
+    **最后一次** `write` 调用的增量，`entries.json` 才是**累计**。以前「stats 有
+    `accepted_noop` 键就整体读 stats」，只要最后一次同时有 written 和 noop，报告就会
+    把「最后一次的 9 条」当成「累计 704 条」印出去（那一轮恰好最后一次 `accepted_noop`
+    为 0 被零键过滤吃掉，才碰巧落到 entries 兜底）。
+
+    `last_run` 仍读 `stats.write`（连带段内 `ran_at`），**只作旁注、不得顶替累计**。
     """
     rows = list(payload["entries"])  # type: ignore[index]
     verify_written = sum(1 for entry in rows if str(entry.get("status") or "") == "written")
@@ -1278,14 +1275,12 @@ def _write_axes(out_dir: pathlib.Path, payload: Mapping[str, object]) -> dict:
     derived_written = len(written_rows) - derived_noop
 
     group = _read_stats_group(out_dir, "write")
-    stats_noop = group.get("accepted_noop")
-    if isinstance(stats_noop, int) and not isinstance(stats_noop, bool):
-        return {
-            "verify": verify_written,
-            "write": _int_of(group.get("written")),
-            "noop": stats_noop,
-            "source": "stats",
-            "cumulative": len(written_rows),
+    last_run = None
+    if group:
+        last_run = {
+            "written": _int_of(group.get("written")),
+            "noop": _int_of(group.get("accepted_noop")),
+            "ran_at": str(group.get(stats.RAN_AT_KEY) or ""),
         }
     return {
         "verify": verify_written,
@@ -1293,7 +1288,28 @@ def _write_axes(out_dir: pathlib.Path, payload: Mapping[str, object]) -> dict:
         "noop": derived_noop,
         "source": "entries",
         "cumulative": len(written_rows),
+        "last_run": last_run,
     }
+
+
+def _write_axis_line(axes: Mapping[str, object]) -> str:
+    """抬头里的「write 轴」那一行：**累计为主，最后一次只作旁注**（I-10）。
+
+    单列成函数是为了让用例能直接断言文案（数值对了但话说不清，读的人照样会把
+    「最后一次 9 条」当成「累计 704 条」）。
+    """
+    last = axes.get("last_run")
+    detail = (
+        f"；最后一次 `write` 调用另记 {last['written']:,} 条"  # type: ignore[index]
+        f" / 空转 {last['noop']:,} 条"  # type: ignore[index]
+        f"（{last['ran_at'] or '无时间戳'}）—— **不得顶替累计**）"  # type: ignore[index]
+        if last
+        else "；`stats.json` 无 `write` 段 ⇒ 本轮没跑写回）"
+    )
+    return (
+        f"  - write 轴（**累计**，取自 `entries.json`）= {axes['write']:,}"
+        "（真实字节变更条数 = **唯一干净的覆盖率轴**" + detail
+    )
 
 
 def _idle_tiers(payload: Mapping[str, object]) -> dict:
@@ -2217,11 +2233,8 @@ def run(
         f"  - verify 轴 `stats.verify.written` = {axes['verify']:,}"
         "（`entries.json` 里 `status=written` 的条数：含历史累计与空转，**不是**覆盖率；"
         f"逐条在源里比对通过的另有 {len(done):,} 条，见「已翻」段）",
-        f"  - write 轴 `write.written` = {axes['write']:,}"
-        f"（真实字节变更条数 = **唯一干净的覆盖率轴**；取自 `stats.write.written`"
-        + ("）" if axes["source"] == "stats"
-           else "，本产物 `stats.json` 缺 `accepted_noop` 键 ⇒ 由 `entries.json` 现算）"),
-        f"  - 空转 `write.accepted_noop` = {axes['noop']:,}"
+        _write_axis_line(axes),
+        f"  - 空转（**累计**，取自 `entries.json`）= {axes['noop']:,}"
         "（译文与原文逐字相同、源文件零字节变更 ⇒ `status=written_noop`）",
         f"- 该翻未翻（**R35 独立验收门，不是栏目**）= {counts['should_translate']:,}"
         f"（空转非 (a) 档 {counts['noop_should_translate']:,}"
@@ -2258,6 +2271,13 @@ def run(
     # D：三轴的机器可读版本（抬头是给人看的，这几个是给对账脚本看的）
     table.append(f"| write_axis_written | {counts['write_axis']} |")
     table.append(f"| write_axis_noop | {counts['noop']} |")
+    # 最后一次 `write` 调用的增量（只作旁注；上面的 write_axis_* 才是累计）
+    table.append(
+        f"| write_last_run_written | {axes['last_run']['written'] if axes['last_run'] else '-'} |"
+    )
+    table.append(
+        f"| write_last_run_noop | {axes['last_run']['noop'] if axes['last_run'] else '-'} |"
+    )
     table.append(f"| verify_axis_written | {axes['verify']} |")
     table.append(f"| idle_pending | {counts['idle_pending']} |")
     table.append(f"| should_translate | {counts['should_translate']} |")

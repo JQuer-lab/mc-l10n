@@ -817,7 +817,7 @@ def _is_number(value: object) -> bool:
 # 观测落盘（`lists/net.jsonl` / `lists/batches.jsonl`）
 # --------------------------------------------------------------------------
 
-#: 一请求一行（**追加**）。字段集固定，见 `_Observability.__call__`。
+#: 一请求一行（**追加**）。字段集固定，见 `_Observability.observe()`。
 NET_LOG = "lists/net.jsonl"
 
 #: 每批 start / land 两行（**追加**），`batch` 字段配对。
@@ -865,7 +865,8 @@ class _Observability:
       （所以观测只走旁路 jsonl）。
 
     `usage` **原样落**（模型返回什么就写什么，不自己算 token）：
-    汇总是消费方的事，工具一算就等于造数。
+    汇总是消费方的事，工具一算就等于造数。`finish_reason` 同理原样落 ——
+    「模型自己只回了几组」和「被 max_tokens 截断」事后全靠这一列分辨。
 
     线程模型：`observe()` 只**入内存缓冲**（worker 线程里不碰磁盘），
     `flush()` 在**主线程**按批序落盘。两条理由：
@@ -913,6 +914,10 @@ class _Observability:
             "bytes": int(record.get("bytes") or 0),
             # 原样落；缺就是 `null`，不补零、不估算。
             "usage": record.get("usage"),
+            # I-05：`finish_reason` 原样落（`stop` / `length` / 空）。
+            # 「模型自己只肯回几组」与「被 max_tokens 截断」是两种完全不同的病，
+            # 事后只有这一列能分辨；失败请求（无响应）留空串，不臆造。
+            "finish_reason": str(record.get("finish_reason") or ""),
         }
         with _LOG_LOCK:
             self._pending.append(line)
@@ -977,6 +982,9 @@ def _observed_sender(
                 "timeout": timeout,
                 "bytes": len(raw),
                 "usage": usage,
+                # I-05：这一批到底是模型自己收了（`stop`）还是被截断（`length`）。
+                # 取 `choices[0].finish_reason`，与 `_content_of()` 同一口径。
+                "finish_reason": _content_of(response)[1],
             }
         )
         return response  # type: ignore[return-value]
@@ -1765,6 +1773,7 @@ def mark_group_failure(
         "rule": rule,
         "reason": f"组内 {len(entries_of_group)} 条的响应未通过 7.3 三重校验，整组不写",
         "stage": "translate",
+        "scope": entries.REJECT_SCOPE_GROUP,
     }
 
 
@@ -1774,7 +1783,7 @@ def mark_group_failure(
 
 
 def _reject_row(group_entries: Sequence[Mapping[str, object]], rule: str, reason: str) -> dict:
-    """按组写一条汇总记录（`uid` 为 `list[str]`，4.7）。"""
+    """按组写一条汇总记录（`uid` 为 `list[str]` + `scope = group`，4.7）。"""
     group_id = str(group_entries[0].get("group_id")) if group_entries else ""
     return {
         "uid": [str(entry.get("uid")) for entry in group_entries],
@@ -1784,6 +1793,7 @@ def _reject_row(group_entries: Sequence[Mapping[str, object]], rule: str, reason
         "rule": rule,
         "reason": reason,
         "stage": "translate",
+        "scope": entries.REJECT_SCOPE_GROUP,
     }
 
 
@@ -2160,15 +2170,6 @@ def _chars_of(groups: Sequence[Mapping[str, object]]) -> int:
 # --------------------------------------------------------------------------
 
 
-def _load_json(path: pathlib.Path) -> object:
-    if not path.is_file():
-        return None
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-
-
 def _write_stage_rejects(path: pathlib.Path, rows: Sequence[dict]) -> None:
     """按阶段替换写 `rejects.json`：丢 `stage=="translate"` 的旧行，再追加本次行。
 
@@ -2463,16 +2464,15 @@ def _write_stats(out_dir: pathlib.Path, counts: Mapping[str, int]) -> None:
     `translate_failed`；`translated` / `cache_hit_groups` 等属**批次统计**
     （`counts` 返回值），不写进 `stats.json`（`Stats` 会拒收表外键）。
     """
-    stats_payload = _load_json(out_dir / "stats.json")
-    previous = stats_payload if isinstance(stats_payload, dict) else {}
-    if not previous:
-        previous = stats_mod.Stats().to_dict()  # 六阶段分组顺序保持稳定
     counter = stats_mod.Stats()
     counter.set("translate", "translate_failed", int(counts["translate_failed"]))
-    previous["translate"] = counter.to_dict()["translate"]
-    entries.write_json(out_dir / "stats.json", previous)
+    # 只替换 `translate` 段（零失败时该段只剩 `ran_at`，不再变成 `{}` ——
+    # 读的人能分出「没跑」与「跑了、零失败」，I-07）
+    stats_payload = stats_mod.merge(
+        out_dir, "translate", counter.to_dict()["translate"]
+    )
     # 阶段收尾追加一行快照（`stats.translate.jsonl`）
-    stats_mod.snapshot(out_dir, "translate", previous)
+    stats_mod.snapshot(out_dir, "translate", stats_payload)
 
 
 #: 组的全部条目都在这几个状态里 ⇒ 该组进「已完成组（重发可跳过）」。
@@ -2909,6 +2909,10 @@ def _fetch_batch(
             text = record["texts"].get(str(entry["uid"]))
             if text is None:
                 continue
+            # I-06：模型原样抄回原文时，量到的是**英文原文**的宽度，报出来是纯噪音
+            # （真图那条 151px）。按 `_measured_text` 比而不是 `text == original`：
+            # 整条组件字面量的字节可能因回填顺序不同而不等，量的本来就是内层文本。
+            echo = _measured_text(text) == _measured_text(str(entry.get("original") or ""))
             issue = _width_issue(
                 _measured_text(text),
                 str((entry.get("hints") or {}).get("width") or "none"),
@@ -2918,9 +2922,13 @@ def _fetch_batch(
             if issue is None:
                 continue
             if issue["enforce"] == "hard":
+                # echo 也照旧进重出：原文自己超限时，「再要一次更短的译文」仍是最后
+                # 一次机会，压掉它等于放弃救这条（V5 会另判「该翻未翻」）。
                 need_re_emit.append(
                     {"group": record["group"], "entry": entry, "text": text, **issue}
                 )
+            elif echo:
+                continue
             else:
                 messages.append(
                     f"超宽告警（soft，不重出）：uid={entry['uid']} "

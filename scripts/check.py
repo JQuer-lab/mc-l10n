@@ -472,9 +472,53 @@ def _gate_overrides(
 
     reverse = _reverse_stable_keys(payload)
     by_uid = {str(entry.get("uid")): entry for entry in payload["entries"]}  # type: ignore[index]
+    by_text: Dict[str, List[Mapping[str, object]]] = {}
+    for entry in payload["entries"]:  # type: ignore[index]
+        original = str(entry.get("original") or "")
+        if original:
+            by_text.setdefault(original, []).append(entry)
     risky: List[str] = []
     for key, record in overrides.items():
         lineno = record.get("line")
+        # I-03：`text:<原文>` 行按原文命中所有载体，不进 stable_key 反查（那里必然查不到，
+        # 会多报一条假错）。只做两件事：ref 自校验 + 「决定确实生效了」。
+        if record.get("kind") == "text":
+            original = str(record.get("text") or "")
+            if record.get("ref") != original:
+                _fail(
+                    bucket,
+                    f"第 {lineno} 行是 `text:` 行，但第三列 ref 与原文不一致"
+                    f"（ref {record.get('ref')!r} / 原文 {original!r}）；ref 是原文的自校验位，"
+                    "必须逐字相等",
+                )
+                continue
+            matched = by_text.get(original, [])
+            if not matched:
+                _fail(
+                    bucket,
+                    f"第 {lineno} 行的 `text:{original}` 在 entries.json 里命中 0 条"
+                    "（原文写错、或该文本本轮没被扫出来）",
+                )
+                continue
+            expected = "kept" if record.get("flag") == "KEEP" else "skipped"
+            pending = [
+                entry
+                for entry in matched
+                if str(entry.get("status") or "") != expected
+                or not str(entry.get("why") or "").startswith("override:")
+            ]
+            if pending:
+                _fail(
+                    bucket,
+                    f"第 {lineno} 行的 `text:{original}` 尚未生效：命中 {len(matched)} 条，"
+                    f"其中 {len(pending)} 条不是 {expected}/override:{record.get('flag')}"
+                    f"（如 uid={pending[0].get('uid')} status={pending[0].get('status')}"
+                    f" why={pending[0].get('why')}）；请重跑 scan —— check 只读，不替你改条目",
+                )
+                continue
+            if record.get("flag") == "SKIP" and classify.visible_english(original):
+                risky.append(f"text:{original} · 命中 {len(matched)} 条")
+            continue
         uid = reverse.get(key)
         if uid is None:
             _fail(
@@ -926,18 +970,8 @@ def run(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     counter.set("check", "todo_empty", counts["todo_empty"])
     counter.set("check", "unsupported", 0)
     counter.set("check", "scan_failed", 0)
-    stats_payload = counter.to_dict()
-    stats_path = out_dir / "stats.json"
-    previous: object = {}
-    if stats_path.is_file():
-        try:
-            previous = json.loads(stats_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            previous = {}
-    if isinstance(previous, dict):
-        previous["check"] = stats_payload["check"]
-        stats_payload = previous
-    entries.write_json(stats_path, stats_payload)
+    # 只替换 `check` 段，其余段原样保留（`stats.merge()` 是唯一写入口）
+    stats_payload = stats_mod.merge(out_dir, "check", counter.to_dict()["check"])
     # 阶段收尾追加一行快照（`stats.check.jsonl`）
     stats_mod.snapshot(out_dir, "check", stats_payload)
 

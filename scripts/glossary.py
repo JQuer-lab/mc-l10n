@@ -303,10 +303,103 @@ def write_candidates(path: str | pathlib.Path, rows: Sequence[Mapping[str, objec
     pathlib.Path(path).write_text(text, encoding="utf-8")
 
 
+#: 过滤阈值（I-12）：`X's <Term>` 占比 **`>=` 0.80** 判为普通名词。
+#:
+#: 必须用 `>=`：真图 `Journal` 恰好 4/5 = 0.80，改成 `>` 就漏掉它。
+_POSSESSIVE_RATIO = 0.8
+
+
+def corpus_of(entries_of_payload: Iterable[Mapping[str, object]]) -> str:
+    """候选过滤用的语料：所有 `status == "todo"` 的原文按行拼接。
+
+    与 `candidates()` 同口径（它也只吃 `todo`）；`filter_candidates()` 拿整份语料
+    判「小写形式出现过没有」「是不是总跟在 `X's` 后面」。
+    """
+    lines: List[str] = []
+    for entry in entries_of_payload:
+        if entry.get("status") != "todo":
+            continue
+        text = str(entry.get("original") or "")
+        if text.strip():
+            lines.append(text)
+    return "\n".join(lines)
+
+
+def _lowercase_hits(corpus: str, term: str) -> int:
+    """语料里**小写形式**出现的次数（大小写敏感匹配）。
+
+    用 `term.lower()` 去搜：语料里只有大写形态（`Blood`）时不命中，命中说明这个词
+    在同一张图里也以小写出现过（`blood loss`）—— 那就是普通名词，不是专名。
+    """
+    return len(re.findall(r"\b" + re.escape(term.lower()) + r"\b", corpus))
+
+
+def _possessive_hits(corpus: str, term: str) -> int:
+    """语料里「`X's <Term>`」的次数（**前置所有格**）。
+
+    方向别写反：查的是词**前**有没有 `'s `，不是词自己带 `'s`。真图 `Boots` /
+    `Pants` / `Suit` 自己从不带 `'s`，却 100% 出现在 `Doctor's Boots` 这种位置；
+    写成 `Term's` 会 0 命中，一条都剔不掉。
+    """
+    return len(re.findall(r"[A-Za-z]'s\s+" + re.escape(term) + r"\b", corpus))
+
+
+def filter_candidates(
+    rows: Sequence[Mapping[str, object]], corpus: str
+) -> Tuple[List[dict], List[dict]]:
+    """剔除候选表里的普通名词 / 品牌（I-12），返回 `(保留, 剔除)`。
+
+    两条**确定性**判据（任一命中即剔，不看语义、不调模型）：
+
+    1. **小写形式在语料里出现过** ⇒ 普通名词（`Blood` ← `blood loss`、`Keycard`、
+       `Minecraft` ← `minecraft:overworld`）；真专名在同一张图里不会同时以小写出现；
+    2. **≥80% 的出现带前置所有格**（`X's <Term>`）⇒ 那是「谁的什么东西」里的普通
+       名词（`Doctor's Boots` / `Frank's Journal`），不是图里自造的专名。
+
+    剔除项带 `reason`（`lowercase` / `possessive`），由 `write_filtered()` 落盘 ——
+    不静默丢弃：判错了要能一行行看回来。
+    """
+    kept: List[dict] = []
+    dropped: List[dict] = []
+    for row in rows:
+        term = str(row["term"])
+        count = int(row["count"])
+        record = {
+            "term": term,
+            "count": count,
+            "example": row.get("example"),
+            "reason": "",
+        }
+        if _lowercase_hits(corpus, term):
+            record["reason"] = "lowercase"
+        elif count and _possessive_hits(corpus, term) / count >= _POSSESSIVE_RATIO:
+            record["reason"] = "possessive"
+        if record["reason"]:
+            dropped.append(record)
+        else:
+            kept.append(dict(row))
+    return kept, dropped
+
+
+def write_filtered(path: str | pathlib.Path, rows: Sequence[Mapping[str, object]]) -> None:
+    """写 `glossary.candidates.filtered.tsv`：四列 `词<TAB>次数<TAB>原因<TAB>示例`。
+
+    与候选表严格分开：候选表是「请人工定稿这些词」，本表是「这些被自动剔掉了，原因在此」。
+    空表写零字节文件（不是报错）。
+    """
+    lines: List[str] = []
+    for row in rows:
+        term = str(row["term"]).replace("\t", " ")
+        reason = str(row.get("reason") or "").replace("\t", " ")
+        example = _example_of(str(row.get("example") or ""))
+        lines.append(f"{term}\t{int(row['count'])}\t{reason}\t{example}")
+    text = "\n".join(lines) + ("\n" if lines else "")
+    pathlib.Path(path).write_text(text, encoding="utf-8")
+
+
 # --------------------------------------------------------------------------
 # 冻结术语表（check 之后只读）
 # --------------------------------------------------------------------------
-
 
 def load_frozen(path: str | pathlib.Path) -> Dict[str, str]:
     """读 `glossary.tsv`（两列 `原文<TAB>译文`）。

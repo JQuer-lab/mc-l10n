@@ -1718,13 +1718,14 @@ def plan_lang_file(
 
 def _reject_row(entry: Mapping[str, object], rule: str, reason: str) -> dict:
     return {
-        "uid": str(entry.get("uid")),
+        "uid": [str(entry.get("uid"))],
         "group_id": str(entry.get("group_id")),
         "original": entry.get("original"),
         "translation": entry.get("translation"),
         "rule": rule,
         "reason": reason,
         "stage": REJECT_STAGE,
+        "scope": entries.REJECT_SCOPE_ENTRY,
     }
 
 
@@ -1741,6 +1742,7 @@ def _chunk_reject_row(summary: Mapping[str, object]) -> dict:
             f" > {region.MAX_SECTORS}"
         ),
         "stage": REJECT_STAGE,
+        "scope": entries.REJECT_SCOPE_GROUP,
     }
 
 
@@ -1776,6 +1778,7 @@ def _line_reject_row(summary: Mapping[str, object]) -> dict:
         "why": why,
         "reason": reason,
         "stage": REJECT_STAGE,
+        "scope": entries.REJECT_SCOPE_GROUP,
     }
     baseline = [str(item) for item in (summary.get("baseline_issues") or [])]
     if baseline:
@@ -1815,16 +1818,6 @@ def _plan_writes(
         (pathlib.Path(root) / str(rel), blob, str(rel))
         for rel, blob in plan.get("writes", [])
     ]
-
-
-def _load_stats(path: pathlib.Path) -> dict:
-    if not path.is_file():
-        return {}
-    try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return loaded if isinstance(loaded, dict) else {}
 
 
 def _refused_counts() -> dict:
@@ -2216,7 +2209,6 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         # RESP_TRUNCATED 与 `validate` 的 V1–V4 行原样保留（以前这里会把它们全抹掉，
         # 导致补表导出缺料）。
         entries.write_stage_rejects(out_dir / "rejects.json", rejects, REJECT_STAGE)
-        stats_payload = _load_stats(out_dir / "stats.json")
         counter = stats_mod.Stats()
         counter.set("write", "written", counts["written"])
         # `accepted_noop` 以前只算进返回值的 counts、**没落盘**（`stats.write` 只有
@@ -2230,10 +2222,8 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         counter.set("write", "mixed_groups", counts["mixed_groups"])
         counter.set("write", "protected_skipped", counts["protected_skipped"])
         counter.set("write", "file_failed", counts["file_failed"])
-        stats_payload["write"] = counter.to_dict()["write"]
-        (out_dir / "stats.json").write_text(
-            json.dumps(stats_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
+        # 只替换 `write` 段，其余段原样保留（`stats.merge()` 是唯一写入口）
+        stats_payload = stats_mod.merge(out_dir, "write", counter.to_dict()["write"])
         # 阶段收尾追加一行快照（`stats.write.jsonl`）
         stats_mod.snapshot(out_dir, "write", stats_payload)
         manifest_path = out_dir / "manifest.json"

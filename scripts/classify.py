@@ -22,6 +22,10 @@
 与 `entries.json` 顶层 `stable_keys` 映射里的值是同一个串；第三列 `ref` 必须与当前
 条目一致才算命中。`scan` 侧应把已算好的串经 `ctx["stable_key"]` 传入，避免重算。
 两处键与 `entries` 模块同源，不得另造一套格式。
+
+I-03 起第一列还可以写 `text:<原文>`（`OVERRIDE_TEXT_PREFIX`）：按原文命中**所有载体**，
+省掉「先跑 scan 抄 stable_key」这一步。第三列对这类行是**原文的自校验位**，必须逐字
+相等；原文含制表符或换行时不能用这种写法（TSV 会断行），仍走 `stable_key`。
 """
 
 from __future__ import annotations
@@ -38,6 +42,9 @@ import registry
 
 #: `looks_text` 的 CJK 判据区间（U+40–U+9FFF，逐字照）。
 _CJK_A7 = re.compile(r"[\u4e00-\u9fff]")
+
+#: `overrides.tsv` 第一列的「按原文」前缀（I-03）。`text:<原文>` 命中所有载体。
+OVERRIDE_TEXT_PREFIX = "text:"
 
 #: `auto_skip` 的标识符形状。
 _IDENT = r"^(?:[a-z][a-z0-9_]*|[A-Z]?[a-z][A-Za-z0-9_]*[A-Z][A-Za-z0-9_]*)$"
@@ -129,6 +136,9 @@ WHY_CODES: frozenset = frozenset(
         # `validate` 把「同原文多种译法」收敛到基准译文后留下的痕迹。
         # 状态仍是 `accepted`（不是失败态），只为可追溯（R38：不虚报覆盖）。
         "consistency:normalized",
+        # `validate` 用同原文的既译条目补回的「原样抄回」条目留下的痕迹
+        # （零 API 回填）。状态仍是 `accepted`，同样只为可追溯。
+        "consistency:echo-repaired",
         "protect:border",
         "override:KEEP",
         "override:SKIP",
@@ -810,10 +820,16 @@ def overrides_key(
 
 
 def load_overrides(path: str | pathlib.Path | None) -> Dict[str, dict]:
-    """读 `overrides.tsv`（三列 `stable_key<TAB>标记<TAB>ref`）。
+    """读 `overrides.tsv`（三列 `第一列<TAB>标记<TAB>ref`）。
+
+    第一列有两种形态（`kind` 记在 record 里）：
+
+    * `stable_key` 的序列化串（4.7 原形态，`kind="key"`）—— 精确到**一条**条目；
+    * `text:<原文>`（`kind="text"`）—— 按原文命中**所有载体**，不必先跑 scan 抄键。
+      用于「品牌 / 密码 / 人名」这类同一串在多处出现、且本来就该整串保留的文本。
 
     **文件不存在或显式空文件均返回空 dict，不报错**（4.7 / 5.5 #6）。
-    标记非 `KEEP` / `SKIP`、列数不是 3 ⇒ `ClassifyError` 并带行号。
+    标记非 `KEEP` / `SKIP`、列数不是 3、`text:` 后为空 ⇒ `ClassifyError` 并带行号。
     本函数只读，永不改写该文件。
     """
     if path is None:
@@ -831,7 +847,7 @@ def load_overrides(path: str | pathlib.Path | None) -> Dict[str, dict]:
         columns = line.split("\t")
         if len(columns) != 3:
             raise ClassifyError(
-                f"overrides.tsv 第 {lineno} 行必须是 3 列（stable_key<TAB>标记<TAB>ref），"
+                f"overrides.tsv 第 {lineno} 行必须是 3 列（第一列<TAB>标记<TAB>ref），"
                 f"实际 {len(columns)} 列"
             )
         key, flag, ref = columns
@@ -839,7 +855,22 @@ def load_overrides(path: str | pathlib.Path | None) -> Dict[str, dict]:
             raise ClassifyError(
                 f"overrides.tsv 第 {lineno} 行的标记 {flag!r} 非法，只能是 KEEP / SKIP"
             )
-        result[key] = {"flag": flag, "ref": ref, "line": lineno}
+        if key.startswith(OVERRIDE_TEXT_PREFIX):
+            original = key[len(OVERRIDE_TEXT_PREFIX) :]
+            if not original:
+                raise ClassifyError(
+                    f"overrides.tsv 第 {lineno} 行是 `{OVERRIDE_TEXT_PREFIX}` 空原文："
+                    "前缀后必须紧跟要保留的原文"
+                )
+            result[key] = {
+                "flag": flag,
+                "ref": ref,
+                "line": lineno,
+                "kind": "text",
+                "text": original,
+            }
+            continue
+        result[key] = {"flag": flag, "ref": ref, "line": lineno, "kind": "key"}
     return result
 
 
@@ -850,17 +881,31 @@ def _lookup_override(
     pattern_key: str | None = None,
     hit_no: int | None = None,
 ) -> dict | None:
-    """按 `stable_key` 文本查人工决定；`ref` 不匹配置为未命中（5.5 #6 由 check 报坏行）。
+    """按 `stable_key` 文本查人工决定，未命中再按 `text:<原文>` 查（4.7 + I-03）。
+
+    `ref` 与条目不一致 ⇒ 未命中（5.5 #6 由 `check` 报坏行）。两种形态的 `ref` 口径：
+    键行比条目的 `ref`，`text:` 行比**原文** —— 后者是人类手写的串，`ref` 列就是它的
+    自校验位，写错字不能静默命中。
 
     `key_str` 优先（`scan` 已算好）；否则按 `pattern_key` / `hit_no` 现算。
     表为空时直接返回 `None`，不触发 `stable_key()` 的行身份缺参异常。
     """
     if not overrides:
         return None
-    resolved = key_str if key_str is not None else overrides_key(entry, pattern_key, hit_no)
-    record = overrides.get(resolved)
+    record = overrides.get(key_str) if key_str is not None else None
+    if record is None and key_str is None:
+        # 键行优先（同一条既有键行又有 text 行时，键行胜）
+        record = overrides.get(overrides_key(entry, pattern_key, hit_no))
+    if record is None:
+        original = str(entry.get("original") or "")
+        if original:
+            record = overrides.get(OVERRIDE_TEXT_PREFIX + original)
     if record is None:
         return None
+    if record.get("kind") == "text":
+        if record.get("ref") != str(entry.get("original") or ""):
+            return None
+        return record
     if record.get("ref") != entry.get("ref"):
         return None
     return record

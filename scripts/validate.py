@@ -65,7 +65,11 @@ def _head(entry: Mapping[str, object]) -> Optional[str]:
 
 
 def _v1(entry: Mapping[str, object], face: bool) -> List[dict]:
-    """V1 分段完整性 + 空串 + 单条换行守恒（含 三条 `face` 例外）。"""
+    """V1 分段完整性 + 空串 + 单条换行守恒（三条 `face` 例外 + 成书页例外）。
+
+    成书页不走换行守恒：换行在书页里是排版（`book.split_pages()` 只在硬换行处断页、
+    不丢字；页数由 `book.pages_needed()` 按折行算）—— I-04。
+    """
     original = str(entry.get("original") or "")
     parts = entry.get("parts")
     translation = entry.get("translation")
@@ -103,7 +107,14 @@ def _v1(entry: Mapping[str, object], face: bool) -> List[dict]:
                 {"rule": "V1", "reason": "原文为空段却给出非空译文，仅 face 组可写空槽"}
             )
 
-    if head is not None and head.count("\n") != original.count("\n"):
+    # 成书页的换行是**排版**，不是分段：`book.pages_needed()` 按折行算页数、
+    # `split_pages()` 只在硬换行处断页且不丢字，所以「多一个换行」既不会漏字也不会
+    # 撑破页数（真图规则书首页 20 行本就是源页自己折出来的）。守恒判据对书页纯误拒。
+    if (
+        head is not None
+        and not book.is_book_page_entry(entry)
+        and head.count("\n") != original.count("\n")
+    ):
         problems.append(
             {
                 "rule": "V1",
@@ -407,6 +418,7 @@ def _face_reject_rows(
                     f"（逐槽明细见 lists/rejects-faces.txt）"
                 ),
                 "stage": STAGE_NAME,
+                "scope": entries.REJECT_SCOPE_GROUP,
             }
         )
         head = ordered[0]
@@ -435,6 +447,47 @@ def _write_face_reject_list(out_dir: pathlib.Path, lines: Sequence[str]) -> path
     path.parent.mkdir(parents=True, exist_ok=True)
     body = list(lines) or ["# 本轮没有告示牌面拒收", ""]
     path.write_text("\n".join(body) + "\n", encoding="utf-8")
+    return path
+
+
+def _write_idle_pending_list(
+    out_dir: pathlib.Path, rows: Sequence[Mapping[str, object]]
+) -> pathlib.Path:
+    """写 `lists/idle-pending.tsv`：待人工裁决（V5 的 (c) 档）按**原文**分组。
+
+    逐条列没有可读性（真图 41 条只对应 10 个原文，22 条是同一个 `PooPooPunisher`），
+    按原文分组后人工只需做 10 个决定：每个原文要么写 `override:KEEP`（保留），要么
+    改译文重放。列：`原文 / 条数 / 载体 / 示例路径`。
+
+    没有待裁决时也写一份只有表头的文件 —— 否则上一轮的旧内容会留着，读的人以为
+    这一轮还有待裁决。
+    """
+    buckets: Dict[str, Dict[str, object]] = {}
+    for entry in rows:
+        original = str(entry.get("original") or "")
+        loc = entry.get("loc")
+        carrier = str(loc.get("carrier") or "") if isinstance(loc, Mapping) else ""
+        bucket = buckets.setdefault(original, {"count": 0, "carriers": set(), "example": ""})
+        bucket["count"] = int(bucket["count"]) + 1
+        if carrier:
+            bucket["carriers"].add(carrier)  # type: ignore[union-attr]
+        if not bucket["example"]:
+            bucket["example"] = f"{entry.get('source_file')} · {entry.get('field_path')}"
+    lines = [
+        "# 待人工裁决（V5 的 (c) 档，`status = idle_pending`）：按原文分组",
+        "# 处置：该保留整串（品牌 / 密码 / 人名）⇒ 在 overrides.tsv 写 `text:<原文>\\tKEEP\\t<原文>`"
+        "，重跑 scan；否则改译文重放",
+        "# 原文\t条数\t载体\t示例路径",
+    ]
+    for original in sorted(buckets, key=lambda key: (-int(buckets[key]["count"]), key)):
+        bucket = buckets[original]
+        carriers = ",".join(sorted(bucket["carriers"])) or "-"  # type: ignore[arg-type]
+        lines.append(
+            f"{original.replace(chr(9), ' ')}\t{bucket['count']}\t{carriers}\t{bucket['example']}"
+        )
+    path = pathlib.Path(out_dir) / "lists" / "idle-pending.tsv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
 
 
@@ -502,6 +555,11 @@ def _cross_term_failures(
 # 作用域刻意收窄到「专名候选」：单行、首字母大写、≤4 词、无句末标点、不在冻结表里。
 # `Set` / `Ready` 这类多义词在不同句子里译法不同是**正确**的，硬统一会译错。
 
+#: 同原文共识回填留下的 `why`（状态仍是 `accepted`，与 `consistency:normalized` 同族）。
+#: 语义：这条译文不是模型为它单独给的，而是从同原文的另一条搬来的 —— 留痕以免 R38
+#: 把「零 API 补齐」读成「模型翻过」。
+WHY_ECHO_REPAIRED = "consistency:echo-repaired"
+
 #: 归一化时统一成全角→半角（只影响比较，不改写进存档的字节）。
 _HALF_WIDTH_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
 
@@ -547,6 +605,108 @@ def _is_proper_noun(original: str) -> bool:
     if text.lower() in _AMBIGUOUS_WORDS:
         return False
     return len(text.split()) <= _PROPER_NOUN_MAX_WORDS
+
+
+# --------------------------------------------------------------------------
+# 同原文共识回填（零 API）
+# --------------------------------------------------------------------------
+#
+# 背景（真图 I-01 / I-02）：同一串英文在**不同载体**上落进不同批次 —— 命令里的
+# `tellraw … "Horror Noor"` 与实体 `custom_name.text` 上的同一句，模型一批译对、
+# 另一批原样抄回。V5 把抄回的那批判成空转，钱白花、还得再跑一轮。
+#
+# 处置：**同原文的已译条目就是 donor**。把它的译文试写到 echo 条目上，过一遍
+# `check()` 没有问题就落 —— 同一原文在 V3 宽度 / V4 术语 / V1 分段上都是同一条判据，
+# 能过 donor 的译文（宽度更宽的那侧除外）本来就能过 echo 条目。
+#
+# 为什么不改提示词：模型「只回一组」是已知行为（`_repair_missing()` 已兜），与本条
+# 无关；改提示词要重跑全图冒烟，收益不明。
+# 为什么不做「无空格 + 内部大写 ⇒ 保留」的形状规则：R42 是硬线，`LaToya` / `McChunky`
+# 这类人名会被误判成 ID 保成英文。
+
+
+def _echo_width(entry: Mapping[str, object]) -> str:
+    """条目的宽度档（`hints.width`）；缺失按空串 —— 只用于 donor 排序，不参与判定。"""
+    hints = entry.get("hints")
+    return str((hints or {}).get("width") or "") if isinstance(hints, Mapping) else ""
+
+
+def _echo_carrier(entry: Mapping[str, object]) -> str:
+    """条目的载体名（`loc.carrier`）；只用于 donor 排序。"""
+    loc = entry.get("loc")
+    return str(loc.get("carrier") or "") if isinstance(loc, Mapping) else ""
+
+
+def _repair_echoes(
+    candidates: Sequence[Mapping[str, object]], frozen: Mapping[str, str]
+) -> Tuple[Dict[str, str], List[str]]:
+    """把「原样抄回英文」的条目用同原文的既有译文补齐（**就地改写译文**）。
+
+    返回 `(uid → 新译文, 明细行)`；明细供 `messages` 与打标使用。
+
+    处理范围刻意收窄，三条都满足才动手：
+
+    1. 原文非空，且 `translation[0] == original`（echo）；
+    2. `classify.idle_shape()` 不判 `IDLE_KEPT` —— (a) 档「本来就该保留」不算失败；
+    3. 同原文存在 donor：`head` 非空、`!= original`、且两边都**不是组件字面量**
+       （把 `{"text":…}` 整段搬进 `…custom_name.text` 这类纯字符串槽会写坏 NBT）。
+
+    写入前跑一遍 `check(entry, frozen)`：任何非 `warning` 问题就回退成原文 —— 宁可
+    留着让 V5 照旧报出来，也不能写进一条撑破显示位的译文（R11 / R19）。
+    """
+    donors: Dict[str, List[Mapping[str, object]]] = {}
+    for entry in candidates:
+        original = str(entry.get("original") or "")
+        if not original or cmdkit.is_component_literal(original):
+            continue
+        head = _head(entry)
+        if head is None or not head.strip() or head == original:
+            continue
+        if cmdkit.is_component_literal(head):
+            continue
+        donors.setdefault(original, []).append(entry)
+
+    repaired: Dict[str, str] = {}
+    details: List[str] = []
+    for entry in candidates:
+        original = str(entry.get("original") or "")
+        if not original or cmdkit.is_component_literal(original):
+            continue
+        if _head(entry) != original:
+            continue
+        pool = donors.get(original)
+        if not pool:
+            continue
+        loc = entry.get("loc")
+        loc_type = str(loc.get("type") or "") if isinstance(loc, Mapping) else ""
+        verdict, _why = classify.idle_shape(
+            original, str(entry.get("field_path") or ""), loc_type
+        )
+        if verdict == classify.IDLE_KEPT:
+            continue
+        # 优先级：同宽度档 > 同载体 > 更短 > uid 字典序（末位保证结果与输入顺序无关）。
+        width = _echo_width(entry)
+        carrier = _echo_carrier(entry)
+        donor = min(
+            pool,
+            key=lambda item: (
+                _echo_width(item) != width,
+                _echo_carrier(item) != carrier,
+                len(_head(item) or ""),
+                str(item.get("uid")),
+            ),
+        )
+        head = _head(donor)
+        if head is None or not isinstance(entry.get("translation"), list):
+            continue
+        entry["translation"] = [head]  # type: ignore[index]
+        problems = [item for item in check(entry, frozen) if not item.get("warning")]
+        if problems:
+            entry["translation"] = [original]  # type: ignore[index]
+            continue
+        repaired[str(entry.get("uid"))] = head
+        details.append(f"{original!r} → {head!r}（uid={entry.get('uid')}）")
+    return repaired, details
 
 
 def _consistency_normalize(
@@ -758,6 +918,9 @@ def run(
         raise ValidateError(f"术语表不可用: {exc}") from exc
 
     candidates = [entry for entry in payload["entries"] if entry.get("status") == "translated"]
+    # 同原文共识回填：必须在 `entry_rules` 构建**之前** —— 否则 V5 仍按「译文==原文」判，
+    # 回填等于没做（I-01 / I-02）。
+    repaired, repair_details = _repair_echoes(candidates, frozen)
     entry_rules: Dict[str, List[dict]] = {}
     soft: List[dict] = []
     for entry in candidates:
@@ -838,13 +1001,14 @@ def run(
         (idle_pending if status == "idle_pending" else rejected).append(entry)
         rejects.append(
             {
-                "uid": uid,
+                "uid": [uid],
                 "group_id": str(entry.get("group_id")),
                 "original": entry.get("original"),
                 "translation": entry.get("translation"),
                 "rule": rule,
                 "reason": reason,
                 "stage": STAGE_NAME,
+                "scope": entries.REJECT_SCOPE_ENTRY,
             }
         )
 
@@ -854,10 +1018,20 @@ def run(
     face_rows, face_lines = _face_reject_rows(by_group, entry_rules, group_failures)
     rejects.extend(face_rows)
     _write_face_reject_list(out_dir, face_lines)
+    # 待裁决按原文分组外置（I-03）：41 条常常只是 10 个原文，逐条列没法读。
+    _write_idle_pending_list(out_dir, idle_pending)
 
     # 放行条目里「同原文多种译法」收敛到基准译文（改译文、不改状态）。
     # 必须在 `entries.save()` 之前、`accepted` 定稿之后 —— 只碰已放行的条目，绝不改写
     # 被拒收的译文（那属于「补翻」的活，归 translate）。
+    #
+    # `why` 在这里补、不写进 `_repair_echoes()`：主循环对 `accepted` 有
+    # `entry["why"] = None`，写早了会被清掉。只标真正放行的（被组级判据拒收的条目
+    # 有自己的 `rule` 当 `why`）。
+    if repaired:
+        for entry in accepted:
+            if str(entry.get("uid")) in repaired:
+                entry["why"] = WHY_ECHO_REPAIRED
     normalized, normalize_details = _consistency_normalize(accepted, frozen)
 
     entries.save(entries_path, payload)
@@ -872,19 +1046,8 @@ def run(
     counter.set("validate", "rejected", len(rejected))
     # `idle_pending` 走 `stats` 的 `todo` 位不合适（它不是「没翻」而是「待裁决」），
     # 4.7 的计数键是封闭集合 ⇒ 只落 `rejects.json` 与本阶段 messages，不新增计数键。
-    stats_payload = counter.to_dict()
-    stats_path = out_dir / "stats.json"
-    if stats_path.is_file():
-        try:
-            previous_stats = json.loads(stats_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            previous_stats = {}
-    else:
-        previous_stats = {}
-    if isinstance(previous_stats, dict):
-        previous_stats["validate"] = stats_payload["validate"]
-        stats_payload = previous_stats
-    entries.write_json(stats_path, stats_payload)
+    # 只替换 `validate` 段，其余段原样保留（`stats.merge()` 是唯一写入口）
+    stats_payload = stats_mod.merge(out_dir, "validate", counter.to_dict()["validate"])
     # 阶段收尾追加一行快照（`stats.validate.jsonl`）
     stats_mod.snapshot(out_dir, "validate", stats_payload)
 
@@ -896,14 +1059,45 @@ def run(
     scan.write_manifest(out_dir / "manifest.json", manifest)
 
     if rejected:
-        messages.append(f"拒收 {len(rejected)} 条：规则分布 {_rule_histogram(rejects)}")
-    if idle_pending:
+        # X-02：这一句数的是**条目**，直方图也必须按条目的 `why` 算
+        messages.append(f"拒收 {len(rejected)} 条：规则分布 {_why_histogram(rejected)}")
+    if rejects:
+        # 第二句单独数**行**：`rejects.json` 的行 = 逐条拒收 + 待裁决 + 组级聚合。
+        # 两个口径并排放，读的人不会把「11 条」和「62 行」当成矛盾。
+        pending_uids = {str(entry.get("uid")) for entry in idle_pending}
+        per_entry = 0
+        grouped = 0
+        for row in rejects:
+            uids = [str(item) for item in row.get("uid") or []]
+            if str(row.get("scope")) == entries.REJECT_SCOPE_GROUP:
+                grouped += 1
+            elif uids and uids[0] not in pending_uids:
+                per_entry += 1
+        pending = len(rejects) - per_entry - grouped
         messages.append(
-            f"空转待人工裁决 {len(idle_pending)} 条（V5 的 (c) 档，`status = idle_pending`；"
+            f"rejects.json 共 {len(rejects)} 行"
+            f"（逐条拒收 {per_entry} + 待裁决 {pending} + 组级聚合 {grouped}）"
+        )
+        if per_entry + pending + grouped != len(rejects):
+            messages.append(
+                f"⚠ rejects.json 口径对不上：逐条 {per_entry} + 待裁决 {pending} + "
+                f"组级 {grouped} ≠ 共 {len(rejects)} 行，先查 `scope` 有没有漏标"
+            )
+    if idle_pending:
+        distinct = len({str(entry.get("original") or "") for entry in idle_pending})
+        messages.append(
+            f"空转待人工裁决 {len(idle_pending)} 条（去重后 {distinct} 个原文，"
+            "按原文分组见 lists/idle-pending.tsv；"
+            "V5 的 (c) 档，`status = idle_pending`，"
             "不是失败态、不计入本阶段 ok，见 reject 清单的 V5 行）"
         )
     if soft:
         messages.append(f"V3 soft 告警 {len(soft)} 条（不改状态，见 report.md）")
+    if repaired:
+        messages.append(
+            f"同原文共识回填 {len(repaired)} 条（零 API）：译文取自同原文的既译条目"
+            f"（`why = {WHY_ECHO_REPAIRED}`，不拒收）；例：{repair_details[0]}"
+        )
     if normalized:
         messages.append(
             f"归一化重写 {normalized} 条：同一原文的多种译法已统一到 uid 最小的那条"
@@ -923,6 +1117,7 @@ def run(
             "idle_pending": len(idle_pending),
             "warnings": len(soft),
             "normalized": normalized,
+            "repaired": len(repaired),
         },
         "messages": messages,
     }
@@ -933,6 +1128,19 @@ def _rule_histogram(rows: Sequence[Mapping[str, object]]) -> Dict[str, int]:
     for row in rows:
         rule = str(row.get("rule"))
         histogram[rule] = histogram.get(rule, 0) + 1
+    return dict(sorted(histogram.items()))
+
+
+def _why_histogram(entries: Sequence[Mapping[str, object]]) -> Dict[str, int]:
+    """按**条目**的 `why` 计数（X-02：与 `_rule_histogram` 分行计数是两个口径）。
+
+    「拒收 11 条」数的是条目，「rejects.json 62 行」数的是行（逐条 + 待裁决 + 面组
+    聚合），拿行数去配条目的说法，同一句里就混了两个口径。
+    """
+    histogram: Dict[str, int] = {}
+    for entry in entries:
+        why = str(entry.get("why") or "")
+        histogram[why] = histogram.get(why, 0) + 1
     return dict(sorted(histogram.items()))
 
 
@@ -953,8 +1161,13 @@ def _write_report_sections(
             for row in rejects:
                 if str(row.get("rule")) != rule:
                     continue
-                uid = row.get("uid")
-                label = uid if isinstance(uid, str) else f"{len(uid)} 条"
+                # I-08：`uid` 恒为 `list[str]`，单条 / 组级只看 `scope`（不再判类型）
+                uids = [str(item) for item in row.get("uid") or []]
+                label = (
+                    (uids[0] if uids else "")
+                    if str(row.get("scope")) == entries.REJECT_SCOPE_ENTRY
+                    else f"{len(uids)} 条"
+                )
                 original = str(row.get("original") or "").replace("\n", " ")[:24]
                 body.append(f"- `{label}` {original!r} — {row.get('reason')}")
     report.merge_section(report_path, "拒收清单", body)

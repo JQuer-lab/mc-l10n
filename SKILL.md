@@ -63,6 +63,13 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 | `verify`          | 验收并导出报告与清单                                      |
 | `run <路径>`       | 串六阶段，任一阶段不过即停止                                  |
 
+`run` 是「从 `scan` 开始一次串完六阶段」的**批处理入口，不是常规用法**。实际流程是分步
+驱动的：`scan` 看候选表 → 定稿 `glossary.tsv` → `check` → `translate` → `validate` →
+`write` → `verify`，每步之间都要看产物再决定下一步（补术语表、写 override、按
+`replay.txt` 重放）。**已经手工跑过 `scan` / `check` 时，直接按
+`translate → validate → write → verify` 往下跑，不要再套一层 `run`** —— `run` 会从
+`scan` 重来一遍，重扫要重算 8.6 搬运并重置条目状态，把手工确认过的中间产物盖掉。
+
 通用开关：
 
 - `--work <目录>`：产物根，默认 `./.mc-l10n`。可指向产物根，也可直接指向单图目录，
@@ -96,12 +103,14 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
   manifest.json             阶段状态、覆盖闸门、版本溯源、解析失败登记
   stats.json                分阶段结构化计数
   glossary.candidates.tsv   专名候选表（旁路文件，删除不影响重放）
+  glossary.candidates.filtered.tsv  候选表里被自动剔掉的普通名词（词 / 次数 / 原因 / 示例）
   glossary.tsv              术语表，人工定稿后由 check 冻结，之后只读
-  overrides.tsv             人工「不翻」决定（三列：稳定键 / 标记 / 原文），工具永不改写
-  rejects.json              条目级与组级拒收记录
+  overrides.tsv             人工「不翻」决定（三列：第一列 / 标记 / 原文），工具永不改写
+  rejects.json              条目级与组级拒收记录（`uid` 恒为数组，`scope` 区分 entry / group）
   report.md                 面向人工阅读的验收报告与各类清单
   replay.txt                未完成组清单：一行一个 uid（可直接抄进 run --only）
   lists/                    报告里超长清单的外置明细（一段一个文件）
+  lists/idle-pending.tsv    待人工裁决（V5 的 c 档）按原文分组：原文 / 条数 / 载体 / 示例路径
   cache.sqlite              按组缓存 + 「原文→译文」缓存，用于跳过整组 / 整条请求
   fingerprint.json          存档指纹：扫描读过的源文件各自的大小 / mtime
   stats.scan.jsonl          等 6 个阶段快照：每跑完一次该阶段追加一行（时间戳 + 全量计数）
@@ -127,9 +136,11 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 `rejects.json` / `report.md` / `glossary.candidates.tsv` / `cache.sqlite` / `stats.*.jsonl`
 属旁路文件，删掉不影响流程重放；`glossary.tsv` 与 `overrides.tsv` 不是旁路文件。
 
-`stats.json` 会被每一轮覆盖，所以每个阶段收尾还会往 `stats.<阶段>.jsonl` **追加**一行
-（时间戳 + 当时六阶段的全部计数，只增不改）。比对「这轮和上轮差了多少」看它，
-不要指望 `stats.json` 留历史。
+`stats.json` 是**各阶段最后一次运行的合并视图**：每跑完一个阶段只替换自己那一段，
+其余段原样保留（一轮重扫不会抹掉上一轮的 `validate` / `write` / `verify`），每段都带
+`ran_at` 时间戳 —— 零计数的段也是 `{"ran_at": …}` 而不是空对象，所以「没跑」与
+「跑了、零失败」分得清。它不留历史，要跨轮比对仍旧看 `stats.<阶段>.jsonl`（每阶段收尾
+**追加**一行：时间戳 + 当时六阶段的全部计数，只增不改）。
 
 ## 密钥、端点与代理（两层配置）
 
@@ -192,6 +203,12 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
   `{pos: slots}` / `{slot: text}` 这种字典遍历去写。字典顺序与「牌上第几槽」没有关系，
   按它遍历会把译文按错的槽位写进去（真图一处 17 面簇两块墙的译文整体错位，
   `Congratulations` 对应成「你可以随意」）。
+- **整串保留（品牌 / 密码 / 人名）优先写 `text:<原文>` 行**：`overrides.tsv` 第一列除了
+  `stable_key` 还能写 `text:<原文>`，一行命中该原文的**所有载体**（命令侧 / 实体名 / 告示牌
+  一起生效），不必先跑 scan 抄键再逐条写。第三列 `ref` 必须**逐字等于原文**（写错字不命中）；
+  原文含制表符或换行时不能用这种写法（TSV 会断行），仍走 `stable_key`。
+  入口是 `validate` 落的 `lists/idle-pending.tsv`（按原文分组，几十条常常只有十个原文）：
+  照着它写 `text:` 行 → 重跑 `scan`，`check` 会拦住「写了但没生效」的行并提示重扫。
 - **`manual:credit` 只用于创作者墙**：作者 / 鸣谢署名之外的「人工保留」不要打这个标。
   上一轮按「看着像人名的牌子」批量误标，27 条里有 4 条其实是墓碑碎片
   （两块牌左右拼成一个人名），复核时全被当成「人工决定」放过。角色名 / 宠物名的
@@ -215,6 +232,10 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
   代价：**物品在容器内换格会换 `uid`，已译内容需重放那一批**（`entries.json` 里的
   `translation` 是按 `uid` 索引的）。告示牌与命令行条目不受影响（它们不读路径）。
 - 工具不猜测版本：存档与包都判不出版本时必须显式给 `--mcver`。
+- **候选表的自动过滤只影响「建议」，不影响闸门**：`glossary.candidates.tsv` 里被剔掉的词
+  （小写形态在语料里出现过、或 ≥80% 出现在 `X's` 之后）明细在
+  `glossary.candidates.filtered.tsv`，判断错了照旧可以手工写进 `glossary.tsv` ——
+  冻结表是人写的输入，工具不会据此拒翻。
 - 一次性交付：验收目标是「该翻未翻 = 0」，不是「没有无法识别的结构」；
   真有漏网时只补登记表并重放相关条目，不重扫整图。
 - **同一份文本在「物品」和「命令谓词」两侧各有一份时，静态检查只能保证单侧一致**：
