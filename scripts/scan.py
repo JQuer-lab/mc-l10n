@@ -9,22 +9,20 @@ P0-1（存档在扫描后被改写的硬检测）。
 
 * 本阶段**一个字节都不改 `root` 下的文件**（2.2）：`pack.mcmeta` / `level.dat` /
   `.mca` / `.mcfunction` 全部只读。
-* 扫描**最后一步**落 `fingerprint.json`（P0-1）：只登记「本次真正读过的源文件」的
+* 扫描**最后一步**落 `fingerprint.json`：只登记「本次真正读过的源文件」的
   `(size, mtime_ns)`，不读内容 ⇒ 不是第二次扫描，也不改变「只读」这条性质。
   落盘失败只降级成一条 message（`check` 侧按「指纹缺失」放行），不把 scan 打断在
   一个已经产出完整结果的时刻。
 * `detect` 负责「找文本 + 定身份」，`classify` 负责「该不该翻」，本模块只做**编排 +
-  产物落盘**，不另写任何一条判定（I8）。
-* 重扫搬运用 `entries.carry()`（D17/D19）：旧侧稳定键只取自旧 `stable_keys`，不重算。
+  产物落盘**，不另写任何一条判定。
+* 重扫搬运用 `entries.carry()`：旧侧稳定键只取自旧 `stable_keys`，不重算。
 * 空输入（5.5）：`todo == 0` 时仍写全部产物，不提前退出、不报错。
 
 `pack` 三类（datapack / resourcepack / shaderpack）**没有游戏版本串**：`pack.mcmeta`
 给的是包格式号，经 `snapshot.parse_pack_format()` 只产 `mc_band`，**不得据以反推
-游戏版本串或跳档取词库**（A.8）。因此这三类的 `snapshot_tier` 恒为 `null`，除非调用方
+游戏版本串或跳档取词库**。因此这三类的 `snapshot_tier` 恒为 `null`，除非调用方
 用 `--mcver` 显式给出档位；档位为空时 D30 的原版闸门（`scope:vanilla`）不生效，
 消息里如实上报，不猜档。
-
-自测：`python scripts/scan.py`，全过打印 `PASS scan` 并以 0 退出。
 """
 
 from __future__ import annotations
@@ -32,10 +30,8 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
-import os
 import pathlib
 import re
-import sys
 from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 
 import classify
@@ -70,7 +66,7 @@ MANIFEST_SCHEMA = 2
 STAGE_SCANNED = "scanned"
 GATE_UNSET = "unset"
 
-#: T06：六个阶段的**合法取值**。判定从不按顺序推（允许跳级：真图里 `write` 之后可以
+#: 六个阶段的**合法取值**。判定从不按顺序推（允许跳级：真图里 `write` 之后可以
 #: 直接重跑 `verify`），它只在 `write_manifest()` 里当**名字白名单**用 —— 阶段名写岔
 #: （`verifed` / `Verified`）会让报告抬头印出一个谁都不认识的阶段，必须当场炸。
 STAGE_ORDER: Tuple[str, ...] = (
@@ -82,7 +78,7 @@ STAGE_ORDER: Tuple[str, ...] = (
     "verified",
 )
 
-#: 8.6 #5：残留临时文件后缀（与 `sources.TMP_SUFFIX` 同一来源，I8）。
+#: 8.6 #5：残留临时文件后缀（与 `sources.TMP_SUFFIX` 同一来源）。
 TMP_SUFFIX = sources.TMP_SUFFIX
 
 #: 4.6 `version_source` 的可选值（判定链的出处标记）。
@@ -104,14 +100,14 @@ _WHY_TO_RULE = {
     "scope:level-dat": "scope_exempt:level.dat",
 }
 
-#: 有重建器的载体（5.1 `rebuilder` 非空）—— `registry` 是唯一来源（I8）。
+#: 有重建器的载体（5.1 `rebuilder` 非空）—— `registry` 是唯一来源。
 _REBUILDABLE_CARRIERS: frozenset = frozenset(
     name for name, carrier in registry.CARRIERS.items() if carrier["rebuilder"]
 )
 
 #: 载体表之外的 `loc.type`，各自有独立重建器（8.1）：语言文件 → `packs.py`，
 #: 数据包 JSON 字符串 → `apply.plan_json`。`CARRIERS` 是 A.1 的六类存放形态，
-#: 不含这两档，故在此单列 —— 但重建器仍各只有一份实现，不属第二份判据（I8）。
+#: 不含这两档，故在此单列 —— 但重建器仍各只有一份实现，不属第二份判据。
 _PACK_LOC_TYPES: frozenset = frozenset({"lang_key", "json_string"})
 
 
@@ -125,7 +121,7 @@ class ScanError(Exception):
 
 
 def out_dir_for(root: str, work: str = DEFAULT_WORK) -> pathlib.Path:
-    """`<work>/<图名>_<hash8>`；`hash8` 用**传入的 root 串**（I12，不用绝对路径）。"""
+    """`<work>/<图名>_<hash8>`；`hash8` 用**传入的 root 串**（不用绝对路径）。"""
     name = pathlib.Path(root).resolve().name or pathlib.Path(root).name or "map"
     digest = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:8]
     return pathlib.Path(work) / f"{name}_{digest}"
@@ -316,7 +312,7 @@ def _resolve_version(
 
 
 def _tier_for(mc_version: str | None) -> str | None:
-    """A.8 词库档位：精确档优先，否则不高于目标的最近档；判不出返回 `None`。"""
+    """词库档位：精确档优先，否则不高于目标的最近档；判不出返回 `None`。"""
     if not mc_version:
         return None
     try:
@@ -344,9 +340,9 @@ def _tier_for(mc_version: str | None) -> str | None:
 
 
 def _snapshot_for(tier: str | None) -> object | None:
-    """按词库档位取官方快照；档位未知或数据缺失 ⇒ `None`（D30 闸门不生效，不猜档）。
+    """按词库档位取官方快照；档位未知或数据缺失 ⇒ `None`（闸门不生效，不猜档）。
 
-    A.8：包类（数据包 / 资源包 / 光影包）**没有游戏版本串**，包格式号只产 `mc_band`，
+    包类（数据包 / 资源包 / 光影包）**没有游戏版本串**，包格式号只产 `mc_band`，
     不得据以反推版本串或跳档取词库 ⇒ 这三类的 `snapshot_tier` 为 `null`，除非调用方
     用 `--mcver` 显式给出档位。档位为空时原版闸门**不生效**，且必须如实上报。
     """
@@ -361,14 +357,14 @@ def _snapshot_for(tier: str | None) -> object | None:
 def _scoreboard_summary(
     refs: Iterable[str], listed: bool, displays: Sequence[Mapping[str, object]]
 ) -> dict:
-    """B6 / I-03b：`manifest.scoreboard` —— objective 显示名的可见性对账。
+    """`manifest.scoreboard` —— objective 显示名的可见性对账。
 
     * `referenced`：全图被 `scoreboard objectives setdisplay` 引用的 objective 内部名；
     * `listed`：全图是否出现过 `scoreboard objectives list` —— 它会把**全部** objective
       的显示名打进聊天栏，所以只要出现一次，所有显示名都算可见（保守方向：宁可多翻）；
     * `unreferenced_displays`：既没被引用、也没被 `list` 打印的显示名条目（带 `uid` 与
       `field_path`）。只列 scan 阶段仍是 `todo` 的 —— `DisplayName == Name` 那批已被
-      I-07 判 `kept / shape:id`，不需要这条判据再救一次。
+      判 `kept / shape:id`，不需要这条判据再救一次。
 
     `entries.json` 里不新增字段：可见性判据的结论只落在 `status` / `why` 上，清单本身
     是**审计侧**与报告要用的对账信息，故只进 `manifest`。
@@ -412,14 +408,14 @@ def _scan_sources(
     """逐文件 `detect`；返回 `(payload, census, scan_failures, version_exempt, coupled,
     book_translate, empty_faces, objective_refs, objectives_listed, objective_displays)`。
 
-    `coupled`（P1-D）是全图「被选择器按名引用的实体名」并集，供 `classify` 判
+    `coupled`是全图「被选择器按名引用的实体名」并集，供 `classify` 判
     `kept / coupled`。跨文件的并集是必须的：引用可能在 `.mcfunction` 里，而被引用的
     `CustomName` 在同图某个 `.mca` 的实体 NBT 里。
 
-    `book_translate`（D40）是全图成书里**靠 `translate` 键显示**的页清单。跨文件合并
+    `book_translate`是全图成书里**靠 `translate` 键显示**的页清单。跨文件合并
     同样必须：书在区块里，语言文件在资源包里，两边的键名要在 `manifest` 这一层才对得上。
 
-    `objective_refs` / `objectives_listed` / `objective_displays`（B6 / I-03b）同理：
+    `objective_refs` / `objectives_listed` / `objective_displays`同理：
     `DisplayName` 在 `scoreboard.dat` 里，`setdisplay` 引用可能写在 `.mcfunction` 或
     某个区块的命令方块里 —— 只有全图并集才能判出「哪些显示名根本没人引用」。
     """
@@ -481,7 +477,7 @@ def _scan_sources(
 
 
 def _target_lang_maps(source_list: Iterable[sources.Source]) -> Dict[str, Dict[str, str]]:
-    """I-05：`rel(源语言文件) → {键: 目标语言（`zh_cn`）已有值}`。
+    """`rel(源语言文件) → {键: 目标语言（`zh_cn`）已有值}`。
 
     为什么要在这里读：语言包常常**已经带中文**（作者发布时附了 `zh_cn.json`，或上一轮
     写过一部分）。以前只在 `write` 阶段判 `skipped_existing`，于是 scan 之后
@@ -527,10 +523,10 @@ def _classify_all(
     """对 `status == "todo"` 的条目调 `classify`；终态条目一律不改写（6.1）。
 
     `vanilla` 是官方词库（`snapshot.Snapshot`）；给定则对资源包语言键执行 D30 原版闸门。
-    `coupled_names`（P1-D）是全图被选择器按名引用的实体名集合，交给 `classify` 判
-    `kept / coupled`。`target_maps`（I-05）是 `_target_lang_maps()` 的结果：目标语言里
+    `coupled_names`是全图被选择器按名引用的实体名集合，交给 `classify` 判
+    `kept / coupled`。`target_maps`是 `_target_lang_maps()` 的结果：目标语言里
     已有**不同**的非空译文 ⇒ 直接 `skipped / target:exists`，不调 `classify`、不送翻。
-    `objective_unreferenced`（B6 / I-03b）是「没有被 `setdisplay` / `objectives list`
+    `objective_unreferenced`是「没有被 `setdisplay` / `objectives list`
     引用到的 objective 显示名条目 uid」—— 这些名字玩家看不到，翻了也没人看。
     """
     stable_keys = payload["stable_keys"]
@@ -544,7 +540,7 @@ def _classify_all(
         if isinstance(loc, Mapping) and str(loc.get("type") or "") == "lang_key":
             source_rel = str(entry.get("source_file") or "").replace("\\", "/")
             existing = maps.get(source_rel, {}).get(str(loc.get("key") or ""))
-            # R23：等于源值的只是上一轮留下的英文副本（`plan_lang` D41 已开口子），
+            # R23：等于源值的只是上一轮留下的英文副本（`plan_lang` 已开口子），
             # 必须重写；只有**不同的**非空值才算「目标语言已有译文」。
             if existing is not None and existing.strip() and existing != str(
                 entry.get("original") or ""
@@ -572,7 +568,7 @@ def _classify_all(
 
 
 def _apply_group_collisions(payload: dict, scan_failures: List[dict]) -> int:
-    """D20：撞组条目置 `unsupported`，每条冲突记一条 `scan_failures`。"""
+    """撞组条目置 `unsupported`，每条冲突记一条 `scan_failures`。"""
     collisions = entries.check_group_collision(payload["entries"])
     if not collisions:
         return 0
@@ -597,7 +593,7 @@ def _apply_group_collisions(payload: dict, scan_failures: List[dict]) -> int:
 
 
 def todo_split(items: Sequence[Mapping[str, object]]) -> Tuple[int, int]:
-    """P1-1：待翻条目拆两个口径 —— 返回 `(有原文可翻, 空槽)`。
+    """待翻条目拆两个口径 —— 返回 `(有原文可翻, 空槽)`。
 
     `todo` 这一个数混着两类完全不同的东西：
 
@@ -622,11 +618,11 @@ def todo_split(items: Sequence[Mapping[str, object]]) -> Tuple[int, int]:
     return total - empty, empty
 
 
-#: T05/R46：命令侧载体类型 —— 只有这两类条目的 `original_component` 是一条运行时
+#: R46：命令侧载体类型 —— 只有这两类条目的 `original_component` 是一条运行时
 #: 会执行的命令（`cmd_component` 是组件字段定位、不整行执行，不收）。
 RUNTIME_OVERRIDE_LOC_TYPES: frozenset = frozenset({"cmd_snbt", "line_key"})
 
-#: T05/R46：「运行时会重写告示牌 / 成书」的键对判据。施工单把前两类写作
+#: R46：「运行时会重写告示牌 / 成书」的键对判据。施工单把前两类写作
 #: `front_text.messages` / `written_book_content.pages`，但真实命令里两个键之间
 #: 隔着别的 NBT 键（`{front_text:{color:…,messages:[…]}}`、
 #: `{"minecraft:written_book_content":{pages:[…]}}`），逐字子串永远匹配不上 ——
@@ -640,7 +636,7 @@ RUNTIME_OVERRIDE_KEY_PAIRS: Sequence[Sequence[str]] = (
 
 
 def _is_runtime_override_command(entry: Mapping[str, object]) -> bool:
-    """T05/R46：该条目是不是「运行时会用英文重写牌面/成书」的命令侧条目。"""
+    """R46：该条目是不是「运行时会用英文重写牌面/成书」的命令侧条目。"""
     loc = entry.get("loc")
     if not (isinstance(loc, Mapping) and str(loc.get("type") or "") in RUNTIME_OVERRIDE_LOC_TYPES):
         return False
@@ -652,7 +648,7 @@ def _is_runtime_override_command(entry: Mapping[str, object]) -> bool:
 
 
 def runtime_override_map(payload: Mapping[str, object]) -> Dict[str, dict]:
-    """T05/R46：建「命令侧文本 → 静态牌」的内存映射（**只读纯函数**，不落盘）。
+    """R46：建「命令侧文本 → 静态牌」的内存映射（**只读纯函数**，不落盘）。
 
     命令侧条目（`loc.type ∈ {cmd_snbt, line_key}`）的 `original_component` 在玩家
     触发时会用**英文**整面重写静态告示牌 / 成书（R46）—— 静态牌翻得再好也会被盖
@@ -669,7 +665,7 @@ def runtime_override_map(payload: Mapping[str, object]) -> Dict[str, dict]:
       「另一个词」误挂到同一块牌上。若未来出现大小写漂移的真图，再议归一。
     * 返回 `{文本: {"static": [...], "commands": [...]}}`，只含非空文本。
     * **状态过滤不在这里做**：失败态集合的定义在 `report`（4.4），scan 不抄第二份
-      （I8）—— report 侧拿 `FAILED_STATUSES ∪ {todo, idle_pending}` 再筛。
+      —— report 侧拿 `FAILED_STATUSES ∪ {todo, idle_pending}` 再筛。
     """
     static: Dict[str, List[dict]] = {}
     for entry in payload.get("entries") or []:  # type: ignore[union-attr]
@@ -708,7 +704,7 @@ def runtime_override_map(payload: Mapping[str, object]) -> Dict[str, dict]:
 def _counts_of(payload: Mapping[str, object]) -> Dict[str, int]:
     """按状态统计（4.6 `counts` 与 CLI 摘要共用）。
 
-    P1-1：除按状态分桶外，另给 `todo` 拆两个派生口径（`todo_with_text` /
+    除按状态分桶外，另给 `todo` 拆两个派生口径（`todo_with_text` /
     `todo_empty`，见 `todo_split`）。它们**不是**状态名，只是同一批 `todo`
     条目的两个子集大小，因此不进 `manifest.counts`。
     """
@@ -737,7 +733,7 @@ def _counts_of(payload: Mapping[str, object]) -> Dict[str, int]:
 def _book_translate_summary(
     records: Sequence[Mapping[str, object]], payload: Mapping[str, object]
 ) -> dict:
-    """D40：`manifest.book_translate` —— `translate` 页在**语言文件这一侧**的对账摘要。
+    """`manifest.book_translate` —— `translate` 页在**语言文件这一侧**的对账摘要。
 
     `translate` 页的书页一个字节都不改（需求 §三「不做覆盖」），中文写进资源包
     `zh_cn.*` 的同名键，所以「这些页到底翻到没有」只能在语言文件这一侧核对：
@@ -785,14 +781,14 @@ def _protect_rules(payload: Mapping[str, object]) -> List[str]:
     return sorted(used)
 
 
-#: I-11：合法命令首词的形态（与 `registry.command_word()` 的归一口径一致，只多一个长度限）。
+#: 合法命令首词的形态（与 `registry.command_word()` 的归一口径一致，只多一个长度限）。
 _COMMAND_WORD_FULL = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
 
 def _registry_coverage(payload: Mapping[str, object]) -> dict:
     """4.6 `registry_coverage`：被 `registry` 认领（载体有重建器）的条目数 + 缺口清单。
 
-    I-11：`missing` 只统计 **`loc is None`** 的条目（真·无载体 = 真·表外命令）。
+    `missing` 只统计 **`loc is None`** 的条目（真·无载体 = 真·表外命令）。
     此前对**所有**未认领条目取首词，把 `text_display` 的正文（`0..9`、`↷`、牌面
     分隔线）也算成「缺 14 个命令」—— 那些条目有 `loc`，只是重建器不在 `CARRIERS` 里，
     与「命令表缺族」是两件事。首词还要过命令字形态，空串 / 标点一律丢掉。
@@ -836,13 +832,8 @@ def _find_tmp_files(root: str) -> List[str]:
 # --------------------------------------------------------------------------
 
 
-def _write_json(path: pathlib.Path, payload: object) -> None:
-    """UTF-8 无 BOM、`ensure_ascii=False`、缩进 2、末尾换行（8.1 同口径）。"""
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
 # --------------------------------------------------------------------------
-# 4.6 `manifest.json` 的读写与阶段链（T06 / G3）
+# 4.6 `manifest.json` 的读写与阶段链（G3）
 # --------------------------------------------------------------------------
 
 
@@ -867,7 +858,7 @@ def schema_error(manifest: Mapping[str, object]) -> str | None:
     假结论 —— 那比让人重扫一次贵得多。
 
     提示必须是**可执行**的：只说「重跑 scan」，且点明不会丢已翻内容（`scan` 按
-    `entries.stable_keys` 搬运旧译文，D17/D19）。
+    `entries.stable_keys` 搬运旧译文）。
     """
     schema = manifest.get("schema")
     if schema == MANIFEST_SCHEMA:
@@ -885,7 +876,7 @@ def schema_error(manifest: Mapping[str, object]) -> str | None:
 
 
 def stage_of(manifest: Mapping[str, object]) -> str:
-    """`stage` 的派生口径（T06 不变量）：`completed_stages[-1]`，缺键时退回 `stage`。
+    """`stage` 的派生口径（不变量）：`completed_stages[-1]`，缺键时退回 `stage`。
 
     为什么留 `stage` 这条退路：手工构造 / 被测试改写过的 manifest 可能只有 `stage`。
     派生量优先，`stage` 只在阶段链为空时作兜底 —— 两者在正常产物里恒等（见
@@ -948,11 +939,11 @@ def write_manifest(path: str | pathlib.Path, manifest: Mapping[str, object]) -> 
         assert not unknown, (
             f"completed_stages 里出现未知阶段名 {unknown}（合法值：{list(STAGE_ORDER)}）"
         )
-    _write_json(pathlib.Path(path), dict(manifest))
+    entries.write_json(pathlib.Path(path), dict(manifest))
 
 
 def _carry_previous(out_dir: pathlib.Path, payload: dict, messages: List[str]) -> dict:
-    """8.6 重扫搬运：旧 `entries.json` 存在则按 D17/D19 搬运译文与人工决定。"""
+    """8.6 重扫搬运：旧 `entries.json` 存在则按 D19 搬运译文与人工决定。"""
     path = out_dir / "entries.json"
     if not path.is_file():
         return {"carried_translation": 0, "carried_manual": 0, "missed": 0}
@@ -973,7 +964,7 @@ def _carry_previous(out_dir: pathlib.Path, payload: dict, messages: List[str]) -
 def _write_fingerprint(
     out_dir: pathlib.Path, root: str, messages: List[str]
 ) -> dict | None:
-    """P0-1：把「本次扫描读了哪些源文件、各自多大 / 何时改」落到 `fingerprint.json`。
+    """把「本次扫描读了哪些源文件、各自多大 / 何时改」落到 `fingerprint.json`。
 
     失败的两种情形都**不抛**（scan 的产物此时已经齐了，抛出去只会白扔一轮扫描）：
 
@@ -1002,7 +993,7 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
         cfg = config.load(require_key=False)
     except config.ConfigError as exc:
         raise ScanError(f"默认配置不可用: {exc}") from exc
-    # I-02：把 `extra_structural_commands` 灌进登记表视图（本进程内 `cmdkit._detect`
+    # 把 `extra_structural_commands` 灌进登记表视图（本进程内 `cmdkit._detect`
     # 立刻按 structural 认这些词、0 字面量）。census / coverage 都基于同一份视图。
     extra_structural = registry.apply_config(cfg)
     if extra_structural:
@@ -1053,8 +1044,8 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
 
     overrides = classify.load_overrides(out_dir / "overrides.tsv")
     scoreboard = _scoreboard_summary(objective_refs, objectives_listed, objective_displays)
-    # I-05：目标语言里已有的非空译文由 scan 阶段就跳过（不等到 write）。
-    # B6：没被 setdisplay / objectives list 引用到的 objective 显示名也在这里跳过。
+    # 目标语言里已有的非空译文由 scan 阶段就跳过（不等到 write）。
+    # 没被 setdisplay / objectives list 引用到的 objective 显示名也在这里跳过。
     _classify_all(
         payload,
         overrides,
@@ -1101,18 +1092,18 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
         # 8.2 / 5.4 的「本次未改写清单」：4.6 的 scanned 形态没有这个键，
         # 但 report.md 必须能列出它，故在此落一份（见报告 ⑦ 的偏差说明）
         "version_exempt": version_exempt,
-        # D40：`translate` 页的审计摘要。这类页书里只有键名、中文落在资源包
+        # `translate` 页的审计摘要。这类页书里只有键名、中文落在资源包
         # `zh_cn.*`，所以「有没有翻到」只能在语言文件这一侧核对；`uncovered`
         # 就是「书里引用了、但没有任何 en_us 语言文件提供该键」的键名清单 ——
         # 它非空就意味着玩家切到简体中文仍会看到英文，属交付缺口，必须显形。
         "book_translate": book_summary,
-        # B6 / I-03b：objective 显示名的可见性对账（`referenced` / `listed` /
+        # objective 显示名的可见性对账（`referenced` / `listed` /
         # `unreferenced_displays`）。没被引用的那批已在上面判 `skipped`，审计侧
         # 按同一份名单跳过 —— 否则它们会以「原文是英文、条目又不该翻」的形态
         # 出现在残留审计的 D 桶里，把真缺陷埋掉。
         "scoreboard": scoreboard,
     }
-    # T06：`stage` 不是常量，而是 `completed_stages[-1]` 的派生量 —— 唯一入口。
+    # `stage` 不是常量，而是 `completed_stages[-1]` 的派生量 —— 唯一入口。
     record_stage(manifest, STAGE_SCANNED, produced=True)
     write_manifest(out_dir / "manifest.json", manifest)
 
@@ -1120,7 +1111,7 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
     counter.set("scan", "entries", counts["entries"])
     counter.set("scan", "skipped_empty_faces", empty_faces)
     counter.set("scan", "todo", counts["todo"])
-    # P1-1：`todo` 拆两个口径（键表已随之扩到 20 项，见 `stats.COUNT_KEYS`）
+    # `todo` 拆两个口径（键表已随之扩到 20 项，见 `stats.COUNT_KEYS`）
     counter.set("scan", "todo_with_text", counts["todo_with_text"])
     counter.set("scan", "todo_empty", counts["todo_empty"])
     counter.set("scan", "unsupported", counts["unsupported"])
@@ -1128,15 +1119,15 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
     counter.set("scan", "version_exempt", len(version_exempt))
     counter.set("scan", "scan_failed", len(scan_failures))
     stats_payload = counter.to_dict()
-    # D19 搬运记账：4.7 的 14 个口径键没有这三项，按「阶段内附加计数」追加
+    # 搬运记账：4.7 的 14 个口径键没有这三项，按「阶段内附加计数」追加
     for key, value in carried.items():
         if value:
             stats_payload["scan"][key] = value
-    _write_json(out_dir / "stats.json", stats_payload)
-    # B8 / I-08：阶段收尾追加一行快照（`stats.scan.jsonl`），供跨轮比对
+    entries.write_json(out_dir / "stats.json", stats_payload)
+    # 阶段收尾追加一行快照（`stats.scan.jsonl`），供跨轮比对
     stats_mod.snapshot(out_dir, "scan", stats_payload)
 
-    # P0-1：**最后一步**拍存档指纹（放在所有产物写完之后，绝不插在中间 —— 万一落盘
+    # **最后一步**拍存档指纹（放在所有产物写完之后，绝不插在中间 —— 万一落盘
     # 失败也不影响任何既有产物）。只 stat 不读内容，300+ 个 `.mca` 也只是毫秒级。
     _write_fingerprint(out_dir, root, messages)
 
@@ -1156,684 +1147,3 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
         },
         "messages": messages,
     }
-
-
-# --------------------------------------------------------------------------
-# 自测
-# --------------------------------------------------------------------------
-
-_CASES: List = []
-
-
-def _fixtures():
-    """惰性导入 `fixtures.py`（自测专用，**生产路径永不调用**）。
-
-    测试不在 skill 里（项目约定：skill 只放本体、测试放工作区），所以路径不能靠
-    `<skill>/tests` 推断 —— skill 也不该去猜开发者的测试放在哪。只认一个环境变量：
-
-        MC_L10N_TESTS=<工作区>/mc-l10n-tests
-
-    没设就抛一句明确的话。这条分支只在跑自测时才走得到，不影响任何生产行为。
-    """
-    global _FIXTURES
-    if _FIXTURES is None:
-        raw = os.environ.get("MC_L10N_TESTS")
-        if not raw:
-            raise RuntimeError(
-                "跑自测需要先设 MC_L10N_TESTS=<测试目录>（里面要有 fixtures.py）。"
-                "生产路径不需要它；这只是开发期跑自测用的。"
-            )
-        tests_dir = pathlib.Path(raw).expanduser()
-        if not (tests_dir / "fixtures.py").is_file():
-            raise RuntimeError(f"MC_L10N_TESTS={tests_dir} 下没有 fixtures.py")
-        if str(tests_dir) not in sys.path:
-            sys.path.insert(0, str(tests_dir))
-        import fixtures as module  # noqa: PLC0415 - 故意延迟到自测
-
-        _FIXTURES = module
-    return _FIXTURES
-
-
-_FIXTURES: object | None = None
-
-
-def _case(fn):
-    _CASES.append(fn)
-    return fn
-
-
-def _tree_digest(root: pathlib.Path) -> Dict[str, str]:
-    """整棵树的 `相对路径 -> sha256`，用于断言 `scan` 一个字节都不改源文件。"""
-    digest: Dict[str, str] = {}
-    for path in sorted(root.rglob("*")):
-        if path.is_file():
-            digest[path.relative_to(root).as_posix()] = hashlib.sha256(
-                path.read_bytes()
-            ).hexdigest()
-    return digest
-
-
-@_case
-def case_world_scan_writes_full_artifacts() -> None:
-    """① `make_world`：产物齐全、schema 通过、`stage/gate/mc_version/mc_band` 正确。"""
-    fx = _fixtures()
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world = fx.make_world(pathlib.Path(tmpdir) / "src")
-        result = run(str(world), work=str(pathlib.Path(tmpdir) / "work"))
-        assert result["ok"] is True, "world 扫描应成功"
-        out_dir = pathlib.Path(result["out_dir"])
-        for name in (
-            "entries.json",
-            "manifest.json",
-            "stats.json",
-            "glossary.candidates.tsv",
-            fingerprint.FILE_NAME,  # P0-1：存档指纹与其它产物同级
-        ):
-            assert (out_dir / name).is_file(), f"缺少产物 {name}"
-        payload = entries.load(out_dir / "entries.json")
-        entries.validate_schema(payload)
-        manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
-        assert manifest["stage"] == STAGE_SCANNED, f"stage 不符: {manifest['stage']}"
-        assert manifest["gate"] == GATE_UNSET, f"gate 不符: {manifest['gate']}"
-        assert manifest["mc_version"] == "26.3", f"mc_version 不符: {manifest['mc_version']}"
-        assert manifest["mc_band"] == "post-1.21.5", f"mc_band 不符: {manifest['mc_band']}"
-        assert manifest["version_source"] == SRC_LEVEL_DAT, "version_source 不符"
-        assert manifest["data_version"] == 5023, f"data_version 不符: {manifest['data_version']}"
-        assert manifest["kind"] == "world", "kind 不符"
-        assert manifest["root"] == str(world), "root 必须原样保存传入串（I12）"
-        assert manifest["snapshot_tier"] == "26.3", f"档位不符: {manifest['snapshot_tier']}"
-        assert out_dir.name.startswith(f"{world.name}_"), (
-            f"目录名应为 <图名>_<hash>: {out_dir.name}"
-        )
-        assert len(out_dir.name.rsplit("_", 1)[1]) == 8, "hash 段必须 8 位"
-        expected_hash = hashlib.sha256(str(world).encode("utf-8")).hexdigest()[:8]
-        assert out_dir.name == f"{world.name}_{expected_hash}", (
-            f"hash8 必须由传入串算出: {out_dir.name} != {world.name}_{expected_hash}"
-        )
-
-        # P0-1：指纹六项、`count` 与登记条数一致、`digest` 是 sha256 hex
-        recorded = fingerprint.load(out_dir)
-        assert recorded is not None, "scan 结束必须落 fingerprint.json"
-        assert set(recorded) == {"schema", "taken_at", "stage", "digest", "count", "files"}, (
-            f"指纹只该有六项: {sorted(recorded)}"
-        )
-        assert recorded["schema"] == fingerprint.SCHEMA
-        assert recorded["stage"] == fingerprint.STAGE_SCANNED, f"stage 不符: {recorded['stage']}"
-        assert recorded["count"] == len(recorded["files"]), "count 必须等于登记条数"
-        assert len(recorded["digest"]) == 64 and all(
-            ch in "0123456789abcdef" for ch in recorded["digest"]
-        ), "digest 必须是 sha256 hex"
-        assert {"level.dat", "region/r.0.0.mca"} <= set(recorded["files"]), (
-            f"扫描读过的源文件必须登记: {sorted(recorded['files'])}"
-        )
-        assert not [rel for rel in recorded["files"] if rel.endswith("session.lock")], (
-            "session.lock 不得登记（游戏每次进出都重写它）"
-        )
-        assert any("存档指纹" in item for item in result["messages"]), (
-            f"必须告知已登记指纹: {result['messages']}"
-        )
-        print(f"  world 条目 {result['counts']['entries']} 条（todo {result['counts']['todo']}）")
-
-
-@_case
-def case_datapack_band_from_mcmeta() -> None:
-    """② `make_datapack`：`mc_band` 由 `min_format` 判定、`mc_version` 为 null。"""
-    fx = _fixtures()
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        pack = fx.make_datapack(pathlib.Path(tmpdir) / "src")
-        result = run(str(pack), work=str(pathlib.Path(tmpdir) / "work"))
-        manifest = json.loads((pathlib.Path(result["out_dir"]) / "manifest.json").read_text("utf-8"))
-        assert manifest["kind"] == "datapack", "kind 不符"
-        assert manifest["mc_band"] == "post-1.21.5", f"mc_band 不符: {manifest['mc_band']}"
-        assert manifest["version_source"].startswith("pack.mcmeta:"), (
-            f"version_source 应指向 pack.mcmeta: {manifest['version_source']}"
-        )
-        assert manifest["data_version"] is None, "非 world 的 data_version 必须是 null"
-        assert manifest["mc_version"] is None, "pack 无游戏版本串，mc_version 必须是 null"
-        assert manifest["snapshot_tier"] is None, "pack 的 snapshot_tier 必须是 null"
-        assert any("D30 原版闸门不生效" in item for item in result["messages"]), (
-            f"pack 无版本串时必须如实上报原版闸门未生效（A.8 不猜档）: {result['messages']}"
-        )
-        assert result["counts"]["entries"] >= 2, "a.mcfunction 应产出条目"
-
-
-@_case
-def case_resourcepack_and_shaderpack() -> None:
-    """③ zip 资源包（97.1）判 post；光影包无 `pack.mcmeta` ⇒ 要求 `--mcver`。"""
-    fx = _fixtures()
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        base = pathlib.Path(tmpdir) / "src"
-        rp = fx.make_resourcepack(base)
-        result = run(str(rp), work=str(pathlib.Path(tmpdir) / "work_rp"))
-        manifest = json.loads((pathlib.Path(result["out_dir"]) / "manifest.json").read_text("utf-8"))
-        assert manifest["kind"] == "resourcepack", f"kind 不符: {manifest['kind']}"
-        assert manifest["mc_band"] == "post-1.21.5", f"97.1 应判 post: {manifest['mc_band']}"
-        assert manifest["version_source"] == SRC_MIN_FORMAT, (
-            f"应取 min_format: {manifest['version_source']}"
-        )
-
-        shader = fx.make_shaderpack(pathlib.Path(tmpdir) / "src2")
-        try:
-            run(str(shader), work=str(pathlib.Path(tmpdir) / "work_sp"))
-        except ScanError as exc:
-            assert "--mcver" in str(exc), f"报错必须要求 --mcver: {exc}"
-        else:
-            raise AssertionError("无 pack.mcmeta 的光影包必须报错要求 --mcver")
-        forced = run(
-            str(shader), work=str(pathlib.Path(tmpdir) / "work_sp2"), mcver="26.3"
-        )
-        shader_manifest = json.loads(
-            (pathlib.Path(forced["out_dir"]) / "manifest.json").read_text("utf-8")
-        )
-        assert shader_manifest["version_source"] == SRC_MCVER, "给了 --mcver 应记为 --mcver"
-        assert shader_manifest["mc_version"] == "26.3", "mc_version 应取 --mcver"
-
-
-@_case
-def case_rescan_carries_translation() -> None:
-    """④ 手工写入译文后重扫 ⇒ `translated` 且译文保留，stats 记搬运数（D19）。"""
-    fx = _fixtures()
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world = fx.make_world(pathlib.Path(tmpdir) / "src")
-        work = str(pathlib.Path(tmpdir) / "work")
-        first = run(str(world), work=work)
-        out_dir = pathlib.Path(first["out_dir"])
-        payload = entries.load(out_dir / "entries.json")
-        victim = next(
-            entry
-            for entry in payload["entries"]
-            if entry["status"] == "todo" and entry["original"] == "Welcome to"
-        )
-        victim["translation"] = ["欢迎来到"]
-        victim["status"] = "written"
-        entries.save(out_dir / "entries.json", payload)
-
-        second = run(str(world), work=work)
-        assert second["counts"]["carried_translation"] >= 1, (
-            f"应搬运到至少 1 条译文: {second['counts']}"
-        )
-        after = entries.load(out_dir / "entries.json")
-        match = next(
-            entry for entry in after["entries"] if entry["uid"] == victim["uid"]
-        )
-        print(
-            f"  搬运前 status=written translation=['欢迎来到'] ⇒ "
-            f"搬运后 status={match['status']} translation={match['translation']}"
-        )
-        assert match["status"] == "translated", f"D19 应归一为 translated: {match['status']}"
-        assert match["why"] is None, f"translated 的 why 必须为 null: {match['why']}"
-        assert match["translation"] == ["欢迎来到"], "译文必须原样保留"
-        stats_payload = json.loads((out_dir / "stats.json").read_text("utf-8"))
-        assert stats_payload["scan"]["carried_translation"] >= 1, (
-            f"stats 应记搬运数: {stats_payload['scan']}"
-        )
-
-
-@_case
-def case_rescan_is_idempotent() -> None:
-    """⑤ 连跑两次：`uid` / `group_id` / `stable_keys` 完全一致。"""
-    fx = _fixtures()
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world = fx.make_world(pathlib.Path(tmpdir) / "src")
-        work = str(pathlib.Path(tmpdir) / "work")
-        first = run(str(world), work=work)
-        out_dir = pathlib.Path(first["out_dir"])
-        before = entries.load(out_dir / "entries.json")
-        run(str(world), work=work)
-        after = entries.load(out_dir / "entries.json")
-        assert before["stable_keys"] == after["stable_keys"], "两次扫描的 stable_keys 必须一致"
-        assert [e["uid"] for e in before["entries"]] == [
-            e["uid"] for e in after["entries"]
-        ], "两次扫描的 uid 序列必须一致"
-        assert [e["group_id"] for e in before["entries"]] == [
-            e["group_id"] for e in after["entries"]
-        ], "两次扫描的 group_id 序列必须一致"
-
-
-@_case
-def case_empty_input_still_writes_artifacts() -> None:
-    """⑥ 空输入：`todo == 0` 也写全部产物、`ok=True`（5.5）。"""
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        base = pathlib.Path(tmpdir) / "EmptyPack"
-        (base / "assets" / "minecraft" / "textures").mkdir(parents=True)
-        (base / "assets" / "minecraft" / "textures" / "x.png").write_bytes(b"\x89PNG")
-        (base / "pack.mcmeta").write_text(
-            json.dumps({"pack": {"min_format": 97, "max_format": 97, "description": "空包"}}),
-            encoding="utf-8",
-        )
-        result = run(str(base), work=str(pathlib.Path(tmpdir) / "work"))
-        assert result["ok"] is True, "空输入也必须 ok"
-        assert result["counts"]["entries"] == 0, f"应为空输入: {result['counts']}"
-        assert result["counts"]["todo"] == 0, "todo 必须为 0"
-        out_dir = pathlib.Path(result["out_dir"])
-        payload = entries.load(out_dir / "entries.json")
-        assert payload["entries"] == [] and payload["stable_keys"] == {}, "空 entries 必须是合法最小实例"
-        manifest = json.loads((out_dir / "manifest.json").read_text("utf-8"))
-        assert manifest["scan_failures"] == [], "空输入的 scan_failures 必须是空数组"
-        assert manifest["census"] == {}, "空输入的 census 必须是空对象"
-        assert (out_dir / "glossary.candidates.tsv").is_file(), "候选表照常产出"
-        assert (out_dir / "glossary.candidates.tsv").read_bytes() == b"", "无候选时应为零字节"
-        print("  空输入产物齐全：" + ", ".join(sorted(item.name for item in out_dir.iterdir())))
-
-
-@_case
-def case_mcver_overrides_pack() -> None:
-    """⑦ 给 pack 传 `--mcver` ⇒ `version_source == "--mcver"`。"""
-    fx = _fixtures()
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        pack = fx.make_datapack(pathlib.Path(tmpdir) / "src")
-        result = run(str(pack), work=str(pathlib.Path(tmpdir) / "work"), mcver="26.3")
-        manifest = json.loads((pathlib.Path(result["out_dir"]) / "manifest.json").read_text("utf-8"))
-        assert manifest["version_source"] == SRC_MCVER, (
-            f"--mcver 应强制覆盖: {manifest['version_source']}"
-        )
-        assert manifest["mc_version"] == "26.3", f"mc_version 不符: {manifest['mc_version']}"
-        assert manifest["snapshot_tier"] == "26.3", "给了游戏版本串后应能取到档位"
-
-
-@_case
-def case_scan_never_touches_source() -> None:
-    """② 硬约束：`scan` 一个字节都不许改 `root` 下的文件（2.2）。"""
-    fx = _fixtures()
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world = fx.make_world(pathlib.Path(tmpdir) / "src")
-        before = _tree_digest(world)
-        run(str(world), work=str(pathlib.Path(tmpdir) / "work"))
-        after = _tree_digest(world)
-        assert before == after, "scan 不得修改源文件"
-
-
-@_case
-def case_tmp_file_reported_not_deleted() -> None:
-    """8.6 #5：残留 `*.mcl10n.tmp` 被上报、不被当输入、不被删除。"""
-    fx = _fixtures()
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world = fx.make_world(pathlib.Path(tmpdir) / "src")
-        stray = world / "region" / "r.0.0.mca.mcl10n.tmp"
-        stray.write_bytes(b"leftover")
-        result = run(str(world), work=str(pathlib.Path(tmpdir) / "work"))
-        assert stray.is_file(), "残留临时文件不得被删除"
-        assert any("mcl10n.tmp" in item for item in result["messages"]), (
-            f"应上报残留临时文件: {result['messages']}"
-        )
-        payload = entries.load(pathlib.Path(result["out_dir"]) / "entries.json")
-        assert not any("mcl10n.tmp" in str(entry["source_file"]) for entry in payload["entries"]), (
-            "残留临时文件不得作为输入"
-        )
-
-
-@_case
-def case_manifest_key_set() -> None:
-    """4.6：`scanned` 形态的键集合与取值类型。"""
-    fx = _fixtures()
-    import tempfile
-
-    expected = {
-        "schema",
-        "root",
-        "kind",
-        "mc_version",
-        "mc_band",
-        "version_source",
-        "data_version",
-        "stage",
-        "counts",
-        "census",
-        "protect",
-        "registry_coverage",
-        "scan_failures",
-        "gate",
-        "snapshot_tier",
-        "version_exempt",
-        "book_translate",
-        # B6 / I-03b：objective 显示名的可见性对账（referenced / listed /
-        # unreferenced_displays）。
-        "scoreboard",
-        # T06（schema 2）：阶段链 + 尝试次数。`stage` 是 `completed_stages[-1]` 的派生量。
-        "completed_stages",
-        "attempts",
-    }
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world = fx.make_world(pathlib.Path(tmpdir) / "src")
-        result = run(str(world), work=str(pathlib.Path(tmpdir) / "work"))
-        manifest = json.loads((pathlib.Path(result["out_dir"]) / "manifest.json").read_text("utf-8"))
-    assert set(manifest) == expected, (
-        f"manifest 键集合不符：多 {sorted(set(manifest) - expected)}，"
-        f"少 {sorted(expected - set(manifest))}"
-    )
-    assert set(manifest["counts"]) == {"entries", "todo", "unsupported"}, "counts 只允许三键"
-    assert set(manifest["registry_coverage"]) == {"registered", "missing"}, "覆盖键不符"
-    assert isinstance(manifest["protect"], list) and isinstance(manifest["census"], dict)
-    # T06：schema 2 的三条硬不变量（键集之外的语义）
-    assert manifest["schema"] == MANIFEST_SCHEMA == 2, f"schema 必须是 2: {manifest['schema']}"
-    assert manifest["completed_stages"] == [STAGE_SCANNED], (
-        f"扫描后阶段链应只有 scanned: {manifest['completed_stages']}"
-    )
-    assert manifest["attempts"] == {STAGE_SCANNED: 1}, (
-        f"attempts 应只记一次 scanned: {manifest['attempts']}"
-    )
-    assert manifest["stage"] == manifest["completed_stages"][-1], (
-        "stage 必须恒等于 completed_stages[-1]（派生量）"
-    )
-
-
-@_case
-def case_p1_todo_split_two_buckets() -> None:
-    """P1-1：`todo` 拆「有原文」/「空槽」两个口径，且 `manifest.counts` 仍只三键。
-
-    口径钉在纯函数层（`todo_split` / `_counts_of`），不依赖夹具里恰好有空槽 ——
-    真图里空槽成百上千，但测试夹具是手写的，硬塞一个空告示牌反而会连带别的用例。
-    端到端只钉**不变量**：`stats.scan` 的两个子集之和 == `todo`（`stats.json` 按
-    模块既有约定「只列非零项」，所以某一侧为 0 时那个键不出现，这是 4.7 输出形态，
-    不是漏写）。
-    """
-    fx = _fixtures()
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world = fx.make_world(pathlib.Path(tmpdir) / "src")
-        result = run(str(world), work=str(pathlib.Path(tmpdir) / "work"))
-        out_dir = pathlib.Path(result["out_dir"])
-        stats_payload = json.loads((out_dir / "stats.json").read_text("utf-8"))
-        manifest = json.loads((out_dir / "manifest.json").read_text("utf-8"))
-
-    group = stats_payload["scan"]
-    assert group.get("todo_with_text", 0) + group.get("todo_empty", 0) == group.get("todo", 0), (
-        f"两个待翻子口径之和必须等于 todo: {group}"
-    )
-    assert set(manifest["counts"]) == {"entries", "todo", "unsupported"}, (
-        "P1-1 不得扩 manifest.counts（4.6 的三键形态不动）"
-    )
-    counts = result["counts"]
-    assert counts["todo_with_text"] + counts["todo_empty"] == counts["todo"], (
-        f"run() 返回的 counts 也要一致: {counts}"
-    )
-
-    # 纯函数口径：只有空槽算空槽，`written` 不参与
-    items = [
-        {"status": "todo", "original": "Hello"},
-        {"status": "todo", "original": "   "},
-        {"status": "todo", "original": ""},
-        {"status": "todo", "original": None},
-        {"status": "written", "original": ""},
-    ]
-    assert todo_split(items) == (1, 3), f"todo_split 口径错误: {todo_split(items)}"
-    tally = _counts_of({"entries": items})
-    assert (tally["todo"], tally["todo_with_text"], tally["todo_empty"]) == (4, 1, 3), (
-        f"_counts_of 的两个派生口径错误: {tally}"
-    )
-
-
-@_case
-def case_i05_target_lang_exists_skipped() -> None:
-    """I-05：目标语言已有非空**且不同**的译文 ⇒ scan 阶段就 `skipped / target:exists`。
-
-    四条边界同时钉住（R23 不覆盖已有中文 / 英文副本必须重写）：
-
-    * `custom.alpha` 中文已有「阿尔法文本」⇒ 跳过，不送翻；
-    * `custom.beta` 中文值是空串 ⇒ 仍 `todo`（属缺失，要补）；
-    * `custom.gamma` 中文值**等于英文**（上一轮留下的副本）⇒ 仍 `todo`；
-    * `custom.delta` 中文文件里没这个键 ⇒ 仍 `todo`。
-
-    用 `custom.*` 而非原版键：原版键会被 D30 闸门先判成 `scope:vanilla`，
-    那样测的就不是本判据了。
-    """
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        root = pathlib.Path(tmpdir) / "Pack"
-        lang = root / "assets" / "minecraft" / "lang"
-        lang.mkdir(parents=True)
-        (root / "pack.mcmeta").write_text(
-            json.dumps({"pack": {"min_format": 97, "max_format": 97, "description": "t"}}),
-            encoding="utf-8",
-        )
-        (lang / "en_us.json").write_text(
-            json.dumps(
-                {
-                    "custom.alpha": "Alpha Text",
-                    "custom.beta": "Beta Text",
-                    "custom.gamma": "Gamma Text",
-                    "custom.delta": "Delta Text",
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        (lang / "zh_cn.json").write_text(
-            json.dumps(
-                {"custom.alpha": "阿尔法文本", "custom.beta": "", "custom.gamma": "Gamma Text"},
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        result = run(str(root), work=str(pathlib.Path(tmpdir) / "work"), mcver="26.3")
-        payload = entries.load(pathlib.Path(result["out_dir"]) / "entries.json")
-
-    by_key = {str(entry["loc"]["key"]): entry for entry in payload["entries"]}
-    assert set(by_key) == {"custom.alpha", "custom.beta", "custom.gamma", "custom.delta"}, (
-        f"四个键都应建条目: {sorted(by_key)}"
-    )
-    assert by_key["custom.alpha"]["status"] == "skipped", "已有中文译文必须跳过"
-    assert by_key["custom.alpha"]["why"] == "target:exists", (
-        f"跳过原因必须是 target:exists: {by_key['custom.alpha']['why']!r}"
-    )
-    for key in ("custom.beta", "custom.gamma", "custom.delta"):
-        assert by_key[key]["status"] == "todo", (
-            f"{key} 不该被跳过（空串 / 英文副本 / 缺键 都必须重写）: {by_key[key]['status']}"
-        )
-
-
-@_case
-def case_i03b_scoreboard_manifest() -> None:
-    """B6 / I-03b：`manifest.scoreboard` 三键齐全，未引用的 objective 显示名判 `skipped`。
-
-    判据必须看**全图并集**：`DisplayName` 在 `data/minecraft/scoreboard.dat` 里，
-    `setdisplay` 引用写在 `.mcfunction` 里，只看单个文件永远对不上。
-    """
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        root = _fixtures().make_world(pathlib.Path(tmpdir) / "src")
-        dat = root / "data" / "minecraft"
-        dat.mkdir(parents=True, exist_ok=True)
-        node = detect._scoreboard_node(
-            teams=[("teamIskerside", "Team Display")],
-            objectives=[
-                ("killmonster", "Arena 2 Attempts"),
-                ("barrier", "Barrier State"),
-                ("shown", "Side Objective"),
-            ],
-        )
-        (dat / "scoreboard.dat").write_bytes(nbt.dump(node))
-        function = (
-            root / "datapacks" / "demo" / "data" / "demo" / "function" / "main.mcfunction"
-        )
-        function.write_text(
-            function.read_text(encoding="utf-8")
-            + "scoreboard objectives setdisplay sidebar shown\n",
-            encoding="utf-8",
-        )
-        result = run(str(root), work=str(pathlib.Path(tmpdir) / "work"))
-        out_dir = pathlib.Path(result["out_dir"])
-        manifest = json.loads((out_dir / "manifest.json").read_text("utf-8"))
-        payload = entries.load(out_dir / "entries.json")
-
-    board = manifest["scoreboard"]
-    assert set(board) == {"referenced", "listed", "unreferenced_displays"}, (
-        f"scoreboard 三键不符: {sorted(board)}"
-    )
-    assert board["referenced"] == ["shown"], f"引用名单不符: {board['referenced']}"
-    assert board["listed"] is False, "没写 objectives list 就不该置位"
-    assert [row["objective"] for row in board["unreferenced_displays"]] == [
-        "killmonster",
-        "barrier",
-    ], f"未引用名单不符: {board['unreferenced_displays']}"
-
-    by_path = {str(entry["field_path"]): entry for entry in payload["entries"]}
-    for index, why in ((0, "scoreboard:unreferenced"), (1, "scoreboard:unreferenced")):
-        entry = by_path[f"data.Objectives[{index}].DisplayName"]
-        assert (entry["status"], entry["why"]) == ("skipped", why), (
-            f"Objectives[{index}] 应判 skipped/{why}: {entry['status']}/{entry['why']}"
-        )
-    assert by_path["data.Objectives[2].DisplayName"]["status"] == "todo", (
-        "被 setdisplay 引用的显示名必须照常待翻"
-    )
-    assert by_path["data.Teams[0].DisplayName"]["status"] != "skipped", (
-        "Teams 的显示名不受本条判据影响（I-03b 只管 objective）"
-    )
-
-
-@_case
-def case_t05_runtime_override_map() -> None:
-    """T05/R46：「命令侧文本 → 静态牌」映射的判据与反例（纯函数层）。
-
-    正例取真图 `setblock 550 192 -888 …` 的形态（`front_text:{…,messages:[
-    {text:"METALLIC",…,click_event:{…}}]}`）—— 施工单写作的 `front_text.messages`
-    逐字子串在真实命令里不存在（两键之间隔着 `color` 等 NBT 键），故按键对判定。
-    反例钉三个边界：键不全不收、`cmd_component` 不收、静态侧只认 `front_text`。
-    """
-    static_face = {
-        "uid": "s0",
-        "group_id": "g-face",
-        "slot": 1,
-        "source_file": "region/r.0.0.mca",
-        "field_path": "block_entities[0].front_text.messages[1]",
-        "loc": {"type": "nbt_path", "carrier": "sign"},
-        "original": "METALLIC",
-        "status": "written",
-    }
-    back_face = dict(static_face, uid="s1", field_path="block_entities[0].back_text.messages[1]")
-    command_hit = {
-        "uid": "c0",
-        "group_id": "g-cmd",
-        "slot": 1,
-        "source_file": "data/x/function/a.mcfunction",
-        "field_path": "line[3]",
-        "loc": {"type": "cmd_snbt", "carrier": "command"},
-        "original": "METALLIC",
-        "original_component": (
-            'setblock 550 192 -888 minecraft:crimson_wall_sign{front_text:'
-            '{color:"pink",messages:["",{text:"METALLIC",click_event:{action:"run_command"}}]}}'
-        ),
-        "status": "todo",
-    }
-    command_wrong_status = dict(command_hit, uid="c1", status="written")
-    command_no_key = dict(
-        command_hit,
-        uid="c2",
-        original="orphan",
-        original_component='setblock 0 0 0 minecraft:stone',
-    )
-    component_only = dict(
-        command_hit,
-        uid="c3",
-        loc={"type": "cmd_component", "carrier": "command"},
-        original="METALLIC",
-    )
-    payload = {
-        "entries": [
-            static_face,
-            back_face,
-            command_hit,
-            command_wrong_status,
-            command_no_key,
-            component_only,
-        ]
-    }
-    mapping = runtime_override_map(payload)
-    # 命中：文本归并去重；静态侧只认 front_text（back_text 不进）
-    assert set(mapping) == {"METALLIC"}, f"映射键必须只有 METALLIC: {sorted(mapping)}"
-    info = mapping["METALLIC"]
-    assert [c["uid"] for c in info["commands"]] == ["c0", "c1"], (
-        f"命令侧只收两类载体的命中条目: {info['commands']}"
-    )
-    assert info["static"] == [
-        {"source_file": "region/r.0.0.mca", "field_path": "block_entities[0].front_text.messages[1]"}
-    ], f"静态侧必须只认 front_text 面: {info['static']}"
-    assert info["commands"][0]["status"] == "todo", "命令侧摘要必须带 status（report 侧再筛）"
-    # 键不全的命令 / 组件定位条目不进映射
-    assert all("orphan" not in key for key in mapping), "无键对标志的命令不得命中"
-    assert [c["uid"] for c in info["commands"]] != ["c3"], "cmd_component 不得命中"
-    # 空输入
-    assert runtime_override_map({"entries": []}) == {}
-
-
-@_case
-def case_i11_registry_coverage_missing_only_unsupported() -> None:
-    """I-11：`registry_coverage.missing` 只收「真·无载体」的命令首词。
-
-    真事故：报告说「缺 14 个命令」，实际是 `0..9`、`↷`、牌面分隔线这类**有载体**的
-    正文（`text_display` 之类重建器不在 `CARRIERS` 表里的载体），以及纯标点。
-    判据（纯函数层验，不造整张图）：
-      * `loc` 非空但载体不在重建表 ⇒ 不计 covered、也不进 missing（I-11 的核心）；
-      * `loc is None` 且首词是合法命令字 ⇒ 进 missing；
-      * `loc is None` 但首词是 `0..9` / `↷` / 空串 ⇒ 不进 missing。
-    """
-    rebuildable = sorted(_REBUILDABLE_CARRIERS)[0]
-
-    def entry(loc: object, original: str) -> dict:
-        return {"loc": loc, "original": original}
-
-    payload = {
-        "entries": [
-            entry({"carrier": rebuildable, "type": "nbt"}, "the sign text"),
-            entry({"carrier": "", "type": "nbt_path"}, "0..9"),
-            entry({"carrier": "", "type": "nbt_path"}, "↷"),
-            entry({}, "----====----"),
-            entry(None, "setworldspawn 0 64 0"),
-            entry(None, "Some_Modded_Cmd @a"),
-            entry(None, "↷ 3"),
-            entry(None, ""),
-        ]
-    }
-    coverage = _registry_coverage(payload)
-    assert coverage["registered"] == 1, f"只有重建表内的载体算 covered: {coverage}"
-    assert coverage["missing"] == ["setworldspawn", "some_modded_cmd"], (
-        f"missing 只该剩真表外命令（且小写归一），实际 {coverage['missing']}"
-    )
-    assert "0..9" not in coverage["missing"] and "↷" not in coverage["missing"], (
-        "有载体的正文不是「命令表缺族」（I-11）"
-    )
-
-
-def selftest() -> None:
-    for case in _CASES:
-        try:
-            case()
-        except AssertionError as exc:
-            raise AssertionError(f"{case.__name__}: {exc}") from exc
-        except Exception as exc:  # noqa: BLE001 - 自测需把任何异常转成失败原因
-            raise AssertionError(f"{case.__name__}: {exc!r}") from exc
-
-
-def _main() -> int:
-    try:
-        selftest()
-    except AssertionError as exc:
-        print(f"FAIL {exc}")
-        return 1
-    print(f"PASS scan ({len(_CASES)} cases)")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(_main())

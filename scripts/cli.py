@@ -261,7 +261,7 @@ def _run_verify(args: argparse.Namespace) -> int:
     for message in result["messages"]:
         print(f"提示: {message}")
     counts = result["counts"]
-    # B5 / I-06：两个数各带名字 —— `missing` 是「已识别未翻明细」，不是 R35 门
+    # 两个数各带名字 —— `missing` 是「已识别未翻明细」，不是 R35 门
     print(
         f"verify 完成：已翻 {counts['translated']}"
         f" / 该翻未翻(R35 门) {counts['should_translate']}"
@@ -294,7 +294,7 @@ def _run_check(args: argparse.Namespace) -> int:
 def _run_validate(args: argparse.Namespace) -> int:
     """`validate` 的真实实现：V1–V4 + 整组 / 跨条目扫描。
 
-    `--retry-rejected`（P2-2）：只把 `rejected` / `capacity_rejected` 退回 `todo`，
+    `--retry-rejected`：只把 `rejected` / `capacity_rejected` 退回 `todo`，
     随即返回（不进入校验）；摘要行会说明「重置了几条」，下一步要重跑 `translate`。
     """
     try:
@@ -324,7 +324,7 @@ def _run_validate(args: argparse.Namespace) -> int:
 def _run_translate(args: argparse.Namespace) -> int:
     """`translate` 的真实实现：前置检查 → 切批 → 请求 / 回填 / 落盘。
 
-    `only` 与 `transport` **不挂 CLI**（3.6 / D14：`--only` 只挂 `run`；`transport`
+    `only` 与 `transport` **不挂 CLI**（3.6：`--only` 只挂 `run`；`transport`
     仅供测试注入）。缺密钥由 `config.load` 抛 `ConfigError`，按退出码 2 处理。
     """
     try:
@@ -349,7 +349,7 @@ def _run_translate(args: argparse.Namespace) -> int:
     for message in result["messages"]:
         print(f"提示: {message}")
     counts = result["counts"]
-    # T11：`请求` 一律取**真实请求数**（`counts.requests`，含补发/重出/重试），
+    # `请求` 一律取**真实请求数**（`counts.requests`，含补发/重出/重试），
     # 「待发组数」另标，两者不再混用同一个词。
     print(
         f"translate 完成：组 {counts['groups']} / 请求 {counts.get('requests', 0)}"
@@ -379,29 +379,8 @@ class _Stop(Exception):
         super().__init__(detail)
 
 
-def _fmt_counts(counts: dict) -> str:
-    """一行计数摘要；只列本篇报出的键，顺序固定便于比对。"""
-    order = (
-        "entries",
-        "todo",
-        "translated",
-        "accepted",
-        "rejected",
-        "written",
-        # T02：写回层的两个轴分开显示（`written` = 真实字节变更，`accepted_noop` = 空转）
-        "accepted_noop",
-        "translate_failed",
-        "missing",
-        "still_english",
-        "failed",
-        "unsupported",
-    )
-    parts = [f"{name} {counts[name]}" for name in order if name in counts]
-    return " / ".join(parts) if parts else "（无计数）"
-
-
 def _todo_summary(counts: dict) -> str:
-    """P1-1：待翻的两个口径写进摘要行。
+    """待翻的两个口径写进摘要行。
 
     `todo 38（空槽 6，合计 44）` —— 只有前面那个数是「要花钱调模型翻的」，
     后面那句说明剩下的是游戏留下的空槽（翻不出来也不必翻）。缺键时退化成
@@ -441,7 +420,7 @@ def _replay_gate(root: str, work: str) -> dict:
     except (OSError, json.JSONDecodeError) as exc:
         raise _Stop("check", EXIT_USAGE, f"manifest.json 无法读取: {exc}") from exc
 
-    # T06/R4：重放分支同样不许跑在 schema 1 产物上（阶段链不存在）。
+    # R4：重放分支同样不许跑在 schema 1 产物上（阶段链不存在）。
     schema_problem = scan.schema_error(manifest)
     if schema_problem:
         raise _Stop("check", EXIT_USAGE, schema_problem)

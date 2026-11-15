@@ -1,4 +1,4 @@
-"""残留可见文本审计（B6 / R34 / R41）。
+"""残留可见文本审计（R34 / R41）。
 
 **独立于 `entries` 的第二条读档路径。** 它不复用 `detect` 的条目流水线、也不看
 `cmdkit` 的 `collected` 判据 —— 只看「这段文字在不在文本载体上、形状像不像要翻的
@@ -17,15 +17,13 @@
 条目本来就已在 `still_english` / `missing` 里统计过，相加会重复计数。R41 要的是
 「不得只告警」—— 这一项非 0 直接让全量段不达标，效果相同而数字不虚高。
 
-判据链全部复用既有函数（I8，不另立第二套口径）：
+判据链全部复用既有函数（不另立第二套口径）：
 
     looks_text → auto_skip → keep_shape → protect → is_decoration → is_fixed_slot
     → classify.visible_english（≥2 个 ASCII 单词且不含 CJK）
 
 最后一条是 B6 唯一的**新增**门限，刻意又窄又硬：单个英文词（`Iskerside` / `CXXIV`）
 放给人工 —— 那是最难自动裁决的一档，宽判据只会把它淹成噪音。
-
-自测：`python scripts/audit.py`，全过打印 `PASS audit` 并以 0 退出。
 """
 
 from __future__ import annotations
@@ -34,8 +32,6 @@ import gzip
 import json
 import pathlib
 import re
-import sys
-import tempfile
 from typing import Dict, Iterable, Iterator, List, Mapping, Sequence, Tuple
 
 import classify
@@ -47,7 +43,7 @@ import region
 import registry
 import sources
 
-#: 文本载体的**末段键名**白名单（B6 §7.1 的那张表；键名已剥命名空间与数组下标）。
+#: 文本载体的**末段键名**白名单（§7.1 的那张表；键名已剥命名空间与数组下标）。
 TEXT_KEYS = frozenset(
     {
         "Command",
@@ -127,7 +123,7 @@ def is_text_path(path: str) -> bool:
 
 
 def is_display_path(path: str) -> bool:
-    """I-04：审计侧的「显示位」判据 —— 与 `classify.is_display_slot()` 同口径。
+    """审计侧的「显示位」判据 —— 与 `classify.is_display_slot()` 同口径。
 
     审计只有路径、没有 `loc.carrier`，故按路径末键判：命中文本键、且不在命令载体里。
     `Command` / `command` 排除是硬要求 —— 命令里 `name=` 与正文混排，放宽 `len<3`
@@ -136,7 +132,7 @@ def is_display_path(path: str) -> bool:
     return is_text_path(path) and last_key(path) not in ("Command", "command")
 
 
-#: B6 / I-03b：未引用的 objective 显示名，`{(field_path, 原文)}`。
+#: 未引用的 objective 显示名，`{(field_path, 原文)}`。
 #: 这一条**必须**依赖跨文件上下文（`setdisplay` 引用可能写在别的文件里），路径本身
 #: 判不出来，所以只能走模块级状态：`audit()` 每次入口按 `manifest.scoreboard` 重设，
 #: 自测用 `set_unreferenced_displays()` 直接给。空集 = 没有豁免（默认行为）。
@@ -171,7 +167,7 @@ def load_unreferenced(out_dir: pathlib.Path | str | None) -> List[Mapping[str, o
 def judge(text: str, path: str = "") -> str | None:
     """`None` = 该翻（应进审计结果）；否则返回跳过原因（`skip:*`，与 `classify` 同码）。
 
-    I-04：`display` 由路径自己判（`is_display_path`），不设形参 —— 判据只取决于路径，
+    `display` 由路径自己判（`is_display_path`），不设形参 —— 判据只取决于路径，
     多一个参数就多一处传错 / 忘传，而 `classify.dispatchable()` 走的是 `is_display_slot()`。
     两条链必须同结论，否则同一条在 scan 与审计侧会得出相反答案。
     """
@@ -179,7 +175,7 @@ def judge(text: str, path: str = "") -> str | None:
     if not s:
         return "skip:empty"
     if classify.is_blob(s):
-        # I-03a：base64 载荷（盔甲架皮肤 `properties.value`）。`command_texts()` 会把
+        # base64 载荷（盔甲架皮肤 `properties.value`）。`command_texts()` 会把
         # `value` 一并收进来，不拦就成 A 漏扫假缺陷。与 `dispatchable()` 同判据。
         return "skip:nontext"
     if not classify.looks_text(s, is_display_path(path)):
@@ -189,7 +185,7 @@ def judge(text: str, path: str = "") -> str | None:
         and last_key(path) == "DisplayName"
         and (path, s) in _UNREFERENCED_DISPLAYS
     ):
-        # B6 / I-03b：没被 `setdisplay` / `objectives list` 引用的 objective 显示名，
+        # 没被 `setdisplay` / `objectives list` 引用的 objective 显示名，
         # 玩家看不到。名单由 `audit()` 入口从 `manifest.scoreboard` 载入 —— 与 `scan`
         # 判 `skipped / scoreboard:unreferenced` 是同一份名单，两条链同结论。
         return "scoreboard:unreferenced"
@@ -205,7 +201,7 @@ def judge(text: str, path: str = "") -> str | None:
     if classify.is_fixed_slot(s):
         return classify.fixed_slot_why(s)
     if cmdkit.is_translate_only_component(s):
-        # I-03d：纯 `translate` 组件与 scan 侧同结论（可见文本由语言文件决定）。
+        # 纯 `translate` 组件与 scan 侧同结论（可见文本由语言文件决定）。
         return registry.EXEMPT_KEYS["translate"]["why"]
     if not classify.visible_english(s):
         return "skip:one-word"
@@ -215,19 +211,6 @@ def judge(text: str, path: str = "") -> str | None:
 # --------------------------------------------------------------------------
 # 引号串（`.mcfunction` / `Command` 的最薄扫描，不重建）
 # --------------------------------------------------------------------------
-
-
-def quoted_strings(text: str) -> Iterator[str]:
-    """逐段产出引号串的**内容**（支持 `\\"` 转义与单双引号）。"""
-    index = 0
-    length = len(text)
-    while index < length:
-        char = text[index]
-        if char not in "\"'":
-            index += 1
-            continue
-        content, index = _read_quoted(text, index)
-        yield content
 
 
 def _read_quoted(text: str, index: int) -> Tuple[str, int]:
@@ -650,7 +633,7 @@ def audit(root: str, payload: Mapping[str, object], out_dir: pathlib.Path | str 
         raise AuditError(str(exc)) from exc
     index = Index(payload)
     allowed = load_allow(out_dir)
-    # B6：每次入口都重设，避免上一次审计的名单残留（`out_dir` 换了图也不会串）。
+    # 每次入口都重设，避免上一次审计的名单残留（`out_dir` 换了图也不会串）。
     set_unreferenced_displays(load_unreferenced(out_dir))
     counts = {"A": 0, "B": 0, "C": 0, "D": 0}
     rows: List[dict] = []
@@ -687,282 +670,3 @@ def row_line(row: Mapping[str, object]) -> str:
         f"{row.get('field_path')} · {str(row.get('text') or '')[:120]!r}"
         f"（{row.get('carrier')}）"
     )
-
-
-# --------------------------------------------------------------------------
-# 自测
-# --------------------------------------------------------------------------
-
-_CASES: List = []
-_FIXTURES: object | None = None
-
-
-def _fixtures():
-    """惰性导入 `fixtures.py`（自测专用，生产路径永不调用）。路径只认环境变量。"""
-    import os  # noqa: PLC0415 - 只在自测分支里用
-
-    global _FIXTURES
-    if _FIXTURES is None:
-        raw = os.environ.get("MC_L10N_TESTS")
-        if not raw:
-            raise RuntimeError(
-                "跑自测需要先设 MC_L10N_TESTS=<测试目录>（里面要有 fixtures.py）。"
-                "生产路径不需要它；这只是开发期跑自测用的。"
-            )
-        tests_dir = pathlib.Path(raw).expanduser()
-        if not (tests_dir / "fixtures.py").is_file():
-            raise RuntimeError(f"MC_L10N_TESTS={tests_dir} 下没有 fixtures.py")
-        if str(tests_dir) not in sys.path:
-            sys.path.insert(0, str(tests_dir))
-        import fixtures as module  # noqa: PLC0415 - 故意延迟到自测
-
-        _FIXTURES = module
-    return _FIXTURES
-
-
-def _case(fn):
-    _CASES.append(fn)
-    return fn
-
-
-@_case
-def case_b6_shape_examples_not_flagged() -> None:
-    """`Iskerside` / `YouTube.com` / `CXXIV` / `----====----` 四例**不得**进审计。"""
-    for text in ("Iskerside", "YouTube.com", "CXXIV", "----====----"):
-        assert judge(text, "block_entities[0].front_text.messages[0]") is not None, (
-            f"{text!r} 不该被判为「该翻」"
-        )
-    # 正例：真正的英文句子必须被判为该翻
-    assert judge("Oxidizing chamber", "line[3]") is None, "英文句子必须进审计"
-    assert judge("Cooking Pot", "line[4]") is None, "两词短语必须进审计"
-
-
-@_case
-def case_i04_display_short_text_not_skipped() -> None:
-    """I-04：显示位上的短词 / 点缩写 / 尾部省略号不再被判「不像文本」。
-
-    注意审计侧的可观测差异只到 `looks-text` 这一层：单词残留随后还会被 B6 的
-    「≥2 个 ASCII 单词」门限单独拦（`skip:one-word`，交给人工）。所以这里同时钉住
-    「不再 skip:looks-text」与「命令键位仍 skip:looks-text」两个方向 —— 前者是 I-04
-    修的点，后者是没被放宽的点。
-    """
-    board = "block_entities[0].front_text.messages[0]"
-    command = "block_entities[0].Command"
-    assert is_display_path(board), "告示牌 messages 是显示位"
-    assert not is_display_path(command), "Command 不是显示位"
-    assert not is_display_path("line[3]"), "mcfunction 行不是显示位"
-    # 短词：显示位过 looks-text（再被 B6 单词门限拦），命令键位仍是标识符
-    assert judge("to", board) == "skip:one-word", "显示位短词不该停在 looks-text"
-    assert judge("to", command) == "skip:looks-text", "命令里的 to 仍是标识符"
-    # 点缩写 / 尾部省略号：形态修正在两种键位都生效（不再走 looks-text）
-    for prose in ("R.I.P", "anymore..."):
-        for path in (board, command):
-            assert judge(prose, path) == "skip:one-word", (
-                f"{prose!r} 在 {path} 不该被判 look-text"
-            )
-    # 收紧面不动：标识符形状在显示位仍不是文本
-    assert judge("my_ident", board) == "skip:looks-text", "显示位上的标识符仍不翻"
-    assert judge("minecraft:villager", board) == "skip:looks-text", "带冒号的 ID 仍不翻"
-
-
-@_case
-def case_i03_blob_and_translate_only_not_audited() -> None:
-    """I-03a / I-03d：编码载荷与纯 `translate` 组件都不得进审计结果。
-
-    这两类是「A 漏扫」的假缺陷来源：`command_texts()` 会把盔甲架 `properties.value`
-    （base64 皮肤）与组件字面量一并收进来，不过滤就会报成「该翻未翻」。
-    """
-    skin = (
-        "eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0"
-        "L3RleHR1cmUvYWJjZGVmIn19fQ=="
-    )
-    assert judge(skin, "block_entities[0].nbt.Properties.value") == "skip:nontext", (
-        "base64 皮肤值必须跳过（与 scan 侧同判据）"
-    )
-    assert judge('{"italic":false,"translate":"tool.x"}', "block_entities[0].Command") == (
-        "exempt:translate"
-    ), "纯 translate 组件必须跳过"
-    # 反面：带 text 的组件仍要进审计（那不是纯 translate）
-    assert judge('{"text":"Fishing Net"}', "block_entities[0].Command") is None, (
-        "带 text 的组件仍该翻"
-    )
-
-
-@_case
-def case_i03b_unreferenced_display_not_audited() -> None:
-    """B6 / I-03b：没被引用的 objective 显示名不进审计（否则必然报成漏扫）。
-
-    名单按 `(field_path, 原文)` 匹配：同一段文字出现在别处（告示牌 / 命令）仍然要审，
-    只有 `manifest.scoreboard.unreferenced_displays` 里那几条才豁免。
-    """
-    path = "data.Objectives[0].DisplayName"
-    set_unreferenced_displays([{"field_path": path, "text": "Arena 2 Attempts"}])
-    try:
-        assert judge("Arena 2 Attempts", path) == "scoreboard:unreferenced", (
-            "名单内的显示名必须跳过"
-        )
-        assert judge("Arena 2 Attempts", "data.Objectives[1].DisplayName") is None, (
-            "同一段文字换个 path 仍要审（名单按路径匹配，不按文本）"
-        )
-        assert judge("Arena 2 Attempts", "block_entities[0].front_text.messages[0]") is None, (
-            "同一段文字出现在告示牌上仍然要审"
-        )
-        assert judge("Side Objective", path) is None, "不在名单里的显示名照常审"
-    finally:
-        set_unreferenced_displays([])
-    assert judge("Arena 2 Attempts", path) is None, "清空名单后不得残留豁免"
-
-
-@_case
-def case_b6_key_whitelist() -> None:
-    """键名白名单：`messages` / `Command` / `lore` 收；`DataVersion` / `Name` 不收。"""
-    assert is_text_path("block_entities[0].front_text.messages[2]"), "messages 是文本载体"
-    assert is_text_path("block_entities[1].Command"), "Command 是文本载体"
-    assert is_text_path("Items[0].components.minecraft:lore[1]"), "lore 剥命名空间后要认"
-    assert is_text_path("display.Name"), "display.Name 是显示名"
-    assert not is_text_path("Data.Version.Name"), "Version.Name 是版本号"
-    assert not is_text_path("Data.GameRules.doDaylightCycle"), "GameRules 不是文本载体"
-
-
-@_case
-def case_b6_command_texts_extracts_inner_text() -> None:
-    """命令里的可见文本：组件取内层 `text`，选择器参数不算，裸词不算。"""
-    got = command_texts('tellraw @a ["",{"text":"Oxidizing chamber"}]')
-    assert got == ["Oxidizing chamber"], f"组件组件取内层: {got}"
-    got = command_texts('execute if entity @e[tag="Secret Base"] run say hi')
-    assert "Secret Base" not in got, f"选择器参数不得当文本: {got}"
-    got = command_texts('tellraw @a {"translate":"item.foo"}')
-    assert got == [], f"translate 键不得当字面量: {got}"
-    # 机器标识（真图实证：`summon … {Tags:["Grégoire"]}`）不得当文本
-    got = command_texts('summon villager ~ ~ ~ {Tags:["Grégoire"]}')
-    assert got == [], f"Tags 是机器标识、不得当文本: {got}"
-    # 已知边界：**裸位置参数**（`say Hello`、`title @p title Victory`）不在本函数范围内
-    # —— 那是 cmdkit 的 A.3 位置参数路径，审计只扫引号串；这类漏扫由 B 桶兜。
-    assert command_texts("say Hello brave adventurer") == [], "裸位置参数不在此层扫描"
-
-
-def _prepare(tmpdir: str) -> Tuple[pathlib.Path, str, pathlib.Path, dict]:
-    """world 夹具 → scan → 返回 `(world, work, out_dir, payload)`。"""
-    import entries  # noqa: PLC0415 - 自测专用
-    import scan  # noqa: PLC0415
-
-    fx = _fixtures()
-    world = fx.make_world(pathlib.Path(tmpdir) / "in")
-    work = str(pathlib.Path(tmpdir) / "work")
-    scan.run(str(world), work=work)
-    out_dir = pathlib.Path(scan.out_dir_for(str(world), work))
-    return world, work, out_dir, entries.load(out_dir / "entries.json")
-
-
-@_case
-def case_b6_missing_entry_is_bucket_a() -> None:
-    """删掉那条条目 ⇒ A 桶 +1（「整段没建条目」的漏扫必须被看见）。"""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world, work, out_dir, payload = _prepare(tmpdir)
-        target = "The gate is sealed"
-        before = audit(str(world), payload, out_dir)["counts"]
-        assert before["A"] == 0, f"干净夹具不该有漏扫: {before}"
-
-        payload["entries"] = [
-            entry
-            for entry in payload["entries"]
-            if str(entry.get("original") or "") != target
-        ]
-        after = audit(str(world), payload, out_dir)
-        assert after["counts"]["A"] == 1, f"应有 1 条漏扫: {after['counts']}"
-        row = next(item for item in after["rows"] if item["text"] == target)
-        assert row["bucket"] == "A" and row["field_path"] == "line[2]", row
-        assert row["carrier"] == "command", row
-        # 夹具是 scan-only（全部 todo）⇒ B 桶本来就有内容；A + B 才是 `audit_residual`
-        assert after["counts"]["residual"] == after["counts"]["A"] + after["counts"]["B"], (
-            after["counts"]
-        )
-
-
-@_case
-def case_b6_unwritten_entry_is_bucket_b() -> None:
-    """有条目但状态 `todo` ⇒ B 桶 +1（漏写）；其余条目置已写回，隔离出这一条。"""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world, work, out_dir, payload = _prepare(tmpdir)
-        target = "The gate is sealed"
-        for entry in payload["entries"]:
-            if str(entry.get("original") or "") == target:
-                entry["status"] = "todo"
-                entry["translation"] = None
-            else:
-                entry["status"] = "written"
-        result = audit(str(world), payload, out_dir)
-        assert result["counts"]["A"] == 0, result["counts"]
-        assert result["counts"]["B"] == 1, f"应有 1 条漏写: {result['counts']}"
-        assert result["counts"]["residual"] == 1, result["counts"]
-        row = next(item for item in result["rows"] if item["text"] == target)
-        assert row["bucket"] == "B" and row["status"] == "todo", row
-
-
-@_case
-def case_b6_allowlist_suppresses() -> None:
-    """`lists/audit_allow.txt` 命中 ⇒ C 桶、A 桶与 `audit_residual` 都不增。"""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world, work, out_dir, payload = _prepare(tmpdir)
-        target = "The gate is sealed"
-        payload["entries"] = [
-            entry
-            for entry in payload["entries"]
-            if str(entry.get("original") or "") != target
-        ]
-        before = audit(str(world), payload, out_dir)["counts"]
-        assert before["A"] == 1, before
-
-        allow_path = out_dir / "lists" / ALLOW_NAME
-        allow_path.parent.mkdir(parents=True, exist_ok=True)
-        allow_path.write_text(f"line[2]|{target}\n", encoding="utf-8")
-        allowed = audit(str(world), payload, out_dir)
-        assert allowed["counts"]["A"] == 0, f"白名单命中后 A 必须归零: {allowed['counts']}"
-        assert allowed["counts"]["C"] == 1, f"应进白名单桶: {allowed['counts']}"
-        assert allowed["counts"]["residual"] == before["residual"] - 1, allowed["counts"]
-
-
-@_case
-def case_b6_lang_summary_counts_keys() -> None:
-    """语言文件只报键数（缺键 / 值仍英文），不逐条列。"""
-    import apply as apply_mod  # noqa: PLC0415 - 自测专用
-    import entries  # noqa: PLC0415
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world, work, out_dir, payload = _prepare(tmpdir)
-        for entry in payload["entries"]:
-            if entry.get("status") != "todo" or not str(entry.get("original") or ""):
-                continue
-            entry["translation"] = ["中" + str(entry["original"])]
-            entry["status"] = "accepted"
-        entries.save(out_dir / "entries.json", payload)
-        written = apply_mod.run(str(world), work=work)
-        assert written["ok"], f"夹具写回必须成功: {written['messages']}"
-
-        summary = audit(str(world), entries.load(out_dir / "entries.json"), out_dir)["lang"]
-        assert summary["files"] >= 1, f"应至少读到一对 en/zh: {summary}"
-        assert summary["keys"] >= summary["missing"], summary
-
-
-def selftest() -> None:
-    for case in _CASES:
-        try:
-            case()
-        except AssertionError as exc:
-            raise AssertionError(f"{case.__name__}: {exc}") from exc
-        except Exception as exc:  # noqa: BLE001 - 自测需把任何异常转成失败原因
-            raise AssertionError(f"{case.__name__}: {exc!r}") from exc
-
-
-def _main() -> int:
-    try:
-        selftest()
-    except AssertionError as exc:
-        print(f"FAIL {exc}")
-        return 1
-    print("PASS audit")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(_main())

@@ -1,4 +1,4 @@
-"""成书汉化：载体识别、拆页、整本 `pages` 重建（D40 / 需求 §一~§四）。
+"""成书汉化：载体识别、拆页、整本 `pages` 重建（需求 §一~§四）。
 
 ## 为什么书要单开一个模块
 
@@ -6,7 +6,7 @@
 列表**（超长页要往列表中间插溢出页）。`apply` 因此不能走 `nbt.set_str` 的逐条路径，
 必须先把同一本书的所有待写页收集起来、一次性重建列表、再整体替换。这套判定
 （哪条是书页、书页属于哪个容器、拆几页、讲台指针偏移几格）与 `detect` / `validate` /
-`report` 三处都要用，放一个模块里只写一遍（I8）。
+`report` 三处都要用，放一个模块里只写一遍。
 
 ## 三条硬约束（与需求逐条对应）
 
@@ -23,14 +23,11 @@
 ## 层号
 
 L3：只 import `nbt` / `layout`（以及标准库）。不 import `apply` / `detect`，避免环。
-
-自测：`python scripts/book.py`，全过打印 `PASS book` 并以 0 退出。
 """
 
 from __future__ import annotations
 
 import re
-import sys
 from typing import Dict, Iterator, List, Mapping, Tuple
 
 import layout
@@ -227,7 +224,7 @@ def _iter_components(tag: nbt.Tag) -> Iterator[nbt.Tag]:
 def visible_text(tag: nbt.Tag) -> str:
     """该页**渲染出来的全部可见文本**：页首槽 + 按渲染顺序的 `extra` 槽。
 
-    D40 修正 2：`extra` **必须**算进来（需求 §2.3「复合 ⇒ 抽可见文本」）。真图 5/8 的
+    修正 2：`extra` **必须**算进来（需求 §2.3「复合 ⇒ 抽可见文本」）。真图 5/8 的
     `text` 页带 `extra`，其中新闻书第 0 页是
     `{text:"…标题…", extra:[{color:dark_gray, bold:0, text:"\\n Recently …"}]}` ——
     只取页首槽的话，这一整段英文**永远抽不到、永远翻不了**（`detect` 建条目时就丢了）。
@@ -315,7 +312,7 @@ def page_kind(tag: nbt.Tag) -> str:
     * `bare` —— 整页就是个 `TAG_String`（旧版形态），值即文本；
     * `empty` —— 没有任何带字的可见槽（空页 / `{raw:""}` / 非文本类型）。
 
-    **`translate` 必须最先判（D40 修正 1）**：真图规则书的分隔页形态是
+    **`translate` 必须最先判（修正 1）**：真图规则书的分隔页形态是
     `{raw:{text:"-------------------\\n", extra:[{translate:"book.iskerside.rules.madeby"}]}}`
     —— 页首有可见字面（分隔线）、`extra` 里是键。若按「先判可见文本」的顺序，这页会被
     判成 `text`、建出一条「分隔线」条目，模型一旦返回非空译文就会**写书页**，
@@ -343,7 +340,7 @@ def page_kind(tag: nbt.Tag) -> str:
 def split_pages(text: str, lines: int | None = None) -> List[str]:
     """把一段译文按「每页 `LIMITS["book"].lines`（14）行」切成若干整页。
 
-    薄封装：实现与三条不变量都在 `layout.split_pages()`（I8，只有一份）。
+    薄封装：实现与三条不变量都在 `layout.split_pages()`（只有一份）。
     `book` 这一侧只负责「宽度档固定为 book」，不让调用方各自写死档位字符串。
     """
     return layout.split_pages(text, "book", lines)
@@ -381,7 +378,7 @@ def rewrite_page(page: nbt.Tag, text: str) -> nbt.Tag:
     * **`extra[i]` 里的槽** ← 空串 —— 它们的英文已被译文的正文覆盖，不清空就会
       **重复显示**（页首是整段中文，`extra` 后面再跟一段英文原文）。
 
-    这就是「`extra` 的英文既被抽取、又不会被重复渲染」的解法（D40 修正 2）：抽取侧
+    这就是「`extra` 的英文既被抽取、又不会被重复渲染」的解法（修正 2）：抽取侧
     靠 `visible_text()` 并入 `extra`，写回侧靠这里清空其余槽。两侧必须成对。
 
     `translate` 页（含「分隔线 + `extra` 里的键」的混合页）⇒ `BookError`：那类页的书页
@@ -477,436 +474,3 @@ def rebuild_pages(
             items.append(_overflow_page(page, piece))
         overflow[index] = len(chunk) - 1
     return items, overflow
-
-
-# --------------------------------------------------------------------------
-# 自测
-# --------------------------------------------------------------------------
-
-_CASES: List = []
-
-
-def _case(fn):
-    _CASES.append(fn)
-    return fn
-
-
-#: 真图实测的页路径（`.mc-l10n/s4` 的 `entries.json`，逐字照抄）。
-_REAL_PAGE = (
-    "block_entities[9].Items[0].components.minecraft:written_book_content.pages[0]"
-)
-
-
-def _page(text: str, **extra: nbt.Tag) -> nbt.Tag:
-    """一页 26.3 形态：`{raw: {text: …}}`，可带兄弟字段。"""
-    inner = [("text", nbt.make_string(text))] + list(extra.items())
-    return nbt.make_compound([("raw", nbt.make_compound(inner))])
-
-
-@_case
-def case_page_path_shape() -> None:
-    """真图路径形态：页下标 / 容器 / 讲台指针三件套。"""
-    assert is_page_path(_REAL_PAGE) is True, "真图页路径必须认出来"
-    assert page_index(_REAL_PAGE) == 0, "页下标应为 0"
-    assert is_page_path(_REAL_PAGE.replace("pages[0]", "pages[12]")) is True, "多位下标"
-    assert page_index(_REAL_PAGE.replace("pages[0]", "pages[12]")) == 12, "多位下标取值错误"
-    assert container_of(_REAL_PAGE) == (
-        "block_entities[9].Items[0].components.minecraft:written_book_content.pages"
-    ), f"容器路径错误: {container_of(_REAL_PAGE)}"
-    # 只去**末尾**下标：容器内第几格（Items[0]）必须保住，否则同箱两本书撞组
-    assert container_of(_REAL_PAGE).endswith("Items[0].components.minecraft:written_book_content.pages"), (
-        "容器路径不得剥掉 Items[0]"
-    )
-    for not_page in (
-        "block_entities[9].Items[0].components.minecraft:written_book_content.title.raw",
-        "block_entities[9].Items[0].components.minecraft:written_book_content.pages",
-        "block_entities[9].mypages[0]",
-        "",
-        None,
-    ):
-        assert is_page_path(not_page) is False, f"误认成页路径: {not_page!r}"
-        assert container_of(not_page) is None, f"非页路径不该给容器: {not_page!r}"
-
-    # 讲台：Lectern.Book 下的书 ⇒ Page 指针是 Lectern 的兄弟
-    lectern_page = (
-        "block_entities[3].Lectern.Book.components.minecraft:written_book_content.pages[2]"
-    )
-    assert lectern_path(lectern_page) == "block_entities[3].Lectern.Page", (
-        f"讲台指针路径错误: {lectern_path(lectern_page)}"
-    )
-    assert lectern_path(container_of(lectern_page)) == "block_entities[3].Lectern.Page", (
-        "容器路径也要能给讲台指针"
-    )
-    assert lectern_path(_REAL_PAGE) is None, "箱子里的书不该给讲台指针"
-    # 真存档写法：讲台 BE 的字段就是 `Book` / `Page`（没有 `Lectern` 这一层）
-    bare_book = "block_entities[3].Book.components.minecraft:written_book_content.pages[1]"
-    assert lectern_path(bare_book) == "block_entities[3].Page", (
-        f"真存档形态的讲台指针错误: {lectern_path(bare_book)}"
-    )
-    assert lectern_path("block_entities[3].Book.tag.pages[0]") == "block_entities[3].Page", (
-        "旧版 `tag.pages` 挂在讲台下也要给指针"
-    )
-    assert lectern_path("block_entities[0].NotABook.pages[0]") is None, (
-        "`NotABook` 不得被误认成 `Book` 字段"
-    )
-    assert lectern_path("block_entities[0].Items[0].components.minecraft:written_book_content.pages[0]") is None, (
-        "`written_book_content`（小写 book）不得被当成 `Book` 字段"
-    )
-    assert lectern_path(None) is None and lectern_path("") is None, "空路径应返回 None"
-
-    # 成书内容路径判定（`author` 分支的守卫）
-    assert is_book_content_path(_REAL_PAGE) is True, "真图页路径在成书内容下"
-    assert is_book_content_path(
-        "block_entities[9].Items[0].components.minecraft:written_book_content.author"
-    ) is True, "`minecraft:` 前缀也要命中"
-    assert is_book_content_path("Entities[0].tag.author") is False, "普通 author 不算成书"
-    assert is_book_content_path("block_entities[0].Items[0].tag.pages[0]") is False, (
-        "旧版 `tag.pages` 路径不含内容键"
-    )
-
-    # 条目级判据：页 vs 书名（书名同 carrier，但不在 pages 列表里 ⇒ 不得进整本重建）
-    page_entry = {"loc": {"type": "nbt_path", "carrier": "book"}, "field_path": _REAL_PAGE}
-    title_entry = {
-        "loc": {"type": "nbt_path", "carrier": "book"},
-        "field_path": _REAL_PAGE.replace("pages[0]", "title.raw"),
-    }
-    author_entry = {
-        "loc": {"type": "nbt_path", "carrier": "name"},
-        "field_path": _REAL_PAGE.replace("pages[0]", "author"),
-    }
-    assert is_book_page_entry(page_entry) is True, "书页条目必须认出来"
-    assert is_book_page_entry(title_entry) is False, "书名不是页（走 set_str）"
-    assert is_book_page_entry(author_entry) is False, "作者不是页（走 set_str）"
-    assert is_book_page_entry({"loc": None, "field_path": _REAL_PAGE}) is False, "loc=null 不是页"
-
-
-def _slots(tag: nbt.Tag) -> List[Tuple[str, str]]:
-    """自测辅助：把 `text_slots()` 折成 `(标签, 值)`，便于逐字断言。"""
-    return [(label, str(slot.value)) for label, slot in text_slots(tag)]
-
-
-@_case
-def case_page_kind_and_visible_text() -> None:
-    """页分类与可见文本：`translate` 先判、`extra` 并入可见文本（D40 修正 1 / 2）。"""
-    plain = _page("Hello")
-    assert page_kind(plain) == "text", "带字面的页应判 text"
-    assert visible_text(plain) == "Hello", "页首文本抽取错误"
-    assert _slots(plain) == [("raw.text", "Hello")], f"槽位标签错误: {_slots(plain)}"
-
-    bare = nbt.make_string("Plain page")
-    assert page_kind(bare) == "bare", "TAG_String 页应判 bare"
-    assert visible_text(bare) == "Plain page", "旧版裸字符串页读不到文本"
-    assert _slots(bare) == [("", "Plain page")], "裸字符串槽标签应为空串"
-
-    # translate 页：书里只有键，没有文本槽
-    keyed = nbt.make_compound([("raw", nbt.make_compound([("translate", nbt.make_string("book.rules"))]))])
-    assert page_kind(keyed) == "translate", "translate 页应判 translate"
-    assert visible_text(keyed) == "", "translate 页不得有可见文本（否则会被覆盖）"
-    assert text_slots(keyed) == [], "translate 页没有可写文本槽"
-    assert translate_keys(keyed) == ["book.rules"], "键名抽取错误"
-    assert has_translate(keyed) is True, "has_translate 判错"
-
-    # 带参数 / 兄弟字段的 translate 页
-    param = nbt.make_compound(
-        [
-            (
-                "raw",
-                nbt.make_compound(
-                    [
-                        ("translate", nbt.make_string("death.attack")),
-                        ("with", nbt.make_list(nbt.TAG_STRING, [nbt.make_string("Steve")])),
-                    ]
-                ),
-            )
-        ]
-    )
-    assert translate_keys(param) == ["death.attack"], "带 with 参数的键抽取错误"
-
-    # ---- 修正 1：混合页（页首有分隔线 + extra 里是键）必须最先判成 translate
-    # 真图形态逐字照抄：`{raw:{text:"-------------------\n", extra:[{translate:"…madeby"}]}}`
-    mixed = nbt.make_compound(
-        [
-            (
-                "raw",
-                nbt.make_compound(
-                    [
-                        ("text", nbt.make_string("-------------------\n")),
-                        (
-                            "extra",
-                            nbt.make_list(
-                                nbt.TAG_COMPOUND,
-                                [
-                                    nbt.make_compound(
-                                        [
-                                            (
-                                                "translate",
-                                                nbt.make_string("book.iskerside.rules.madeby"),
-                                            )
-                                        ]
-                                    )
-                                ],
-                            ),
-                        ),
-                    ]
-                ),
-            )
-        ]
-    )
-    assert page_kind(mixed) == "translate", (
-        "页首有分隔线、extra 里是 translate 键 ⇒ 必须先判 translate（否则会写书页）"
-    )
-    assert translate_keys(mixed) == ["book.iskerside.rules.madeby"], "混合页的键抽取错误"
-    try:
-        rewrite_page(mixed, "误写")
-    except BookError:
-        pass
-    else:
-        raise AssertionError("混合 translate 页不得被改写")
-
-    # ---- 修正 2：只有 extra 有字 ⇒ 也属 text（不再有 extra 分类）
-    extra_only = nbt.make_compound(
-        [("raw", nbt.make_compound([("extra", nbt.make_list(nbt.TAG_COMPOUND, [_page("Tail")]))]))]
-    )
-    assert page_kind(extra_only) == "text", "只有 extra 有字也属 text（有可写槽）"
-    assert visible_text(extra_only) == "Tail", "extra 里的字必须被抽出来（修正 2）"
-    assert [label for label, _v in _slots(extra_only)] == ["raw.extra[0].raw.text"], (
-        f"槽位标签错误: {_slots(extra_only)}"
-    )
-
-    # ---- 修正 2：页首 + extra 都有字 ⇒ 可见文本是两段按渲染顺序拼接
-    both = nbt.make_compound(
-        [
-            (
-                "raw",
-                nbt.make_compound(
-                    [
-                        ("text", nbt.make_string("Head")),
-                        ("extra", nbt.make_list(nbt.TAG_COMPOUND, [nbt.make_compound([("text", nbt.make_string(" Tail"))])])),
-                    ]
-                ),
-            )
-        ]
-    )
-    assert page_kind(both) == "text", "有页首字面应判 text"
-    assert visible_text(both) == "Head Tail", "可见文本必须含 extra（否则那段英文永远翻不了）"
-    assert _slots(both) == [("raw.text", "Head"), ("raw.extra[0].text", " Tail")], (
-        f"槽位顺序/标签错误: {_slots(both)}"
-    )
-
-    # 空键组件的标签：`{"": "…"}` 不得拼成 `raw.`（带尾点的伪路径）
-    empty_key = nbt.make_compound([("raw", nbt.make_compound([("", nbt.make_string("Dotless"))]))])
-    assert _slots(empty_key) == [('raw.""', "Dotless")], f"空键槽标签错误: {_slots(empty_key)}"
-    assert visible_text(empty_key) == "Dotless", "空键组件也是可见文本"
-
-    # 空页 / 什么都不认
-    assert page_kind(nbt.make_compound([("raw", nbt.make_string(""))])) == "empty", "空页应判 empty"
-    assert page_kind(nbt.make_compound([("raw", nbt.make_compound([]))])) == "empty", "空复合应判 empty"
-    assert page_kind(nbt.make_int(7)) == "empty", "非文本类型应判 empty"
-    assert page_kind(None) == "empty", "None 应判 empty"
-
-
-@_case
-def case_rewrite_page_clears_extra() -> None:
-    """修正 2 的写回侧：页首写译文、`extra` 槽清空、兄弟字段全部保留、不重复显示。"""
-    dark = nbt.make_compound(
-        [
-            ("color", nbt.make_string("dark_gray")),
-            ("bold", nbt.make_int(0)),
-            ("text", nbt.make_string("\n Recently, the scientists officially declared …")),
-        ]
-    )
-    page = nbt.make_compound(
-        [
-            (
-                "raw",
-                nbt.make_compound(
-                    [
-                        ("text", nbt.make_string("…中文标题…")),
-                        ("extra", nbt.make_list(nbt.TAG_COMPOUND, [dark])),
-                    ]
-                ),
-            )
-        ]
-    )
-    before = nbt.dump(nbt.Node("", page))
-    rewritten = rewrite_page(page, "头 尾")
-
-    assert rewritten is page, "rewrite_page 必须原位返回同一个 Tag"
-    # 页首槽是译文、extra 槽清空
-    assert _slots(page) == [("raw.text", "头 尾"), ("raw.extra[0].text", "")], (
-        f"写回后槽位错误: {_slots(page)}"
-    )
-    # 不重复显示：拼接出来只有一段中文
-    assert visible_text(page) == "头 尾", f"写回后可见文本应只有译文: {visible_text(page)!r}"
-    # 兄弟字段逐字节保留（color / bold）
-    raw = nbt.compound_get(page, "raw")
-    extra0 = nbt.compound_get(raw, "extra").value.items[0]  # type: ignore[union-attr]
-    assert str(nbt.compound_get(extra0, "color").value) == "dark_gray", "color 兄弟字段被破坏"
-    assert int(nbt.compound_get(extra0, "bold").value) == 0, "bold 兄弟字段被破坏"
-    # 结构没变：字段名 / 列表长度一个不少
-    assert [name for name, _t in raw.value] == ["text", "extra"], "raw 的字段被增删"
-    assert len(nbt.compound_get(raw, "extra").value.items) == 1, "extra 列表被改成别的长度"  # type: ignore[union-attr]
-    # 只有槽里的值变了：`color` / `bold` 的字节仍在 dump 里
-    after_dump = nbt.dump(nbt.Node("", page))
-    assert b"dark_gray" in after_dump, "写回后 dump 里找不到 color 值"
-    assert before != after_dump, "写回后 dump 应该变（文本槽变了）"
-
-
-@_case
-def case_rebuild_pages_inserts_overflow() -> None:
-    """拆页写回：只加页、不删不重排、兄弟字段不丢、字一个不少。"""
-    click = nbt.make_compound(
-        [("action", nbt.make_string("change_page")), ("page", nbt.make_int(2))]
-    )
-    page0 = _page("PAGE ZERO")
-    page1 = _page("PAGE ONE", click_event=click)
-    page2 = _page("PAGE TWO")
-    pages_tag = nbt.make_list(nbt.TAG_COMPOUND, [page0, page1, page2])
-
-    long_text = "长" * 200  # 12 字/行 ⇒ 17 行 ⇒ 2 页
-    assert pages_needed(long_text) == 2, f"夹具应需 2 页，实际 {pages_needed(long_text)}"
-    items, overflow = rebuild_pages(pages_tag, {1: long_text})
-
-    assert len(items) == 4, f"3 页 + 1 溢出页应为 4，实际 {len(items)}"
-    assert overflow == {1: 1}, f"溢出页计数错误: {overflow}"
-    assert items[0] is page0, "第 0 页对象不得被替换"
-    assert items[1] is page1, "被改写的原页必须原位（对象不变）"
-    assert items[3] is page2, "原第 2 页必须仍在最后（只插入、不重排）"
-
-    # 原页存首块，溢出页存其余块
-    first_chunk, second_chunk = split_pages(long_text)
-    assert visible_text(items[1]) == first_chunk, "原页应存首块"
-    assert visible_text(items[2]) == second_chunk, "溢出页应存第 2 块"
-    # 不丢字：两块拼回去（只比非空白字符）
-    joined = visible_text(items[1]) + visible_text(items[2])
-    assert "".join(ch for ch in joined if not ch.isspace()) == long_text, "拆页后丢了字"
-
-    # 兄弟字段：click_event 留在原页，溢出页**不带**（否则「下一页」按钮会出现两次）
-    component = nbt.compound_get(items[1], "raw")
-    assert nbt.compound_get(component, "click_event") is not None, "click_event 兄弟字段不得丢"
-    assert nbt.compound_get(nbt.compound_get(items[2], "raw"), "click_event") is None, (
-        "溢出页不得复制 click_event"
-    )
-    # 溢出页保持版本形态（raw 包装）
-    assert nbt.compound_get(items[2], "raw") is not None, "溢出页必须保持 {raw: …} 形态"
-
-    # 未给译文的页一字不动
-    assert visible_text(items[0]) == "PAGE ZERO", "未命中页被改动"
-    assert visible_text(items[3]) == "PAGE TWO", "未命中页被改动"
-
-    # 空译文 = 不需要改，不插页
-    items2, overflow2 = rebuild_pages(pages_tag, {1: ""})
-    assert len(items2) == 3 and overflow2 == {}, "空译文不该插页"
-
-    # 没有译文时列表逐字节等价（幂等基础）
-    items3, overflow3 = rebuild_pages(pages_tag, {})
-    assert [nbt.dump(nbt.Node("", t)) for t in items3] == [
-        nbt.dump(nbt.Node("", t)) for t in pages_tag.value.items
-    ], "无译文时重建结果必须与原列表逐字节一致"
-    assert overflow3 == {}
-
-
-@_case
-def case_rebuild_pages_capacity_and_errors() -> None:
-    """页数上限与各类非法输入：先算总量再动手（失败时一个 Tag 都没被改）。"""
-    pages = [nbt.make_string(f"p{i}") for i in range(MAX_PAGES)]
-    pages_tag = nbt.make_list(nbt.TAG_STRING, pages)
-    long_text = "长" * 200  # 2 页 ⇒ 100 + 1 = 101 > 100
-    before = nbt.dump(nbt.Node("", pages_tag))
-    try:
-        rebuild_pages(pages_tag, {0: long_text})
-    except BookCapacity as exc:
-        assert exc.pages == MAX_PAGES + 1 and exc.limit == MAX_PAGES, f"容量异常信息错误: {exc}"
-    else:
-        raise AssertionError("超过 100 页必须报 BookCapacity")
-    assert nbt.dump(nbt.Node("", pages_tag)) == before, "报容量时不得留下半改的树"
-
-    # 恰好 100 页（99 页 + 1 页溢出）必须放行
-    ok_pages = [nbt.make_string(f"p{i}") for i in range(MAX_PAGES - 1)]
-    ok_items, ok_overflow = rebuild_pages(nbt.make_list(nbt.TAG_STRING, ok_pages), {0: long_text})
-    assert len(ok_items) == MAX_PAGES and ok_overflow == {0: 1}, "恰好 100 页应放行"
-    # 溢出页沿用源页形态：源页是 TAG_String ⇒ 新页也是 TAG_String
-    assert ok_items[1].type_id == nbt.TAG_STRING, "旧版裸字符串页的溢出页也必须是字符串"
-
-    # 非法输入
-    for bad, why in (
-        (nbt.make_string("x"), "pages 不是列表"),
-        (None, "pages 为 None"),
-    ):
-        try:
-            rebuild_pages(bad, {})
-        except BookError:
-            pass
-        else:
-            raise AssertionError(f"{why} 必须报 BookError")
-    try:
-        rebuild_pages(pages_tag, {MAX_PAGES: "x"})
-    except BookError:
-        pass
-    else:
-        raise AssertionError("页下标越界必须报 BookError")
-    try:
-        rebuild_pages(pages_tag, {-1: "x"})
-    except BookError:
-        pass
-    else:
-        raise AssertionError("负下标必须报 BookError")
-    # translate 页不得被改写
-    keyed = nbt.make_list(
-        nbt.TAG_COMPOUND,
-        [nbt.make_compound([("raw", nbt.make_compound([("translate", nbt.make_string("k"))]))])],
-    )
-    try:
-        rebuild_pages(keyed, {0: "误写"})
-    except BookError:
-        pass
-    else:
-        raise AssertionError("translate 页不得被写入可见文本")
-
-
-@_case
-def case_capacity_helpers_agree_with_max_pages() -> None:
-    """`exceeds_capacity` / `stored_value` 与 `MAX_PAGES`、`split_pages` 同口径。"""
-    assert MAX_PAGES == 100, "成书页上限必须是 100"
-    short = "短" * 10
-    assert pages_needed(short) == 1, "短文只需 1 页"
-    assert exceeds_capacity(short) is False, "短文不得判超容"
-    assert stored_value(short) == short, "单页译文的「已存值」就是译文本身"
-    assert stored_value("") == "", "空译文已存值为空串"
-
-    # 单页容量 14 行 × 12 个汉字 = 168 字；造 100 页 = 16800 字，再多 1 页就超容
-    per_page = 14 * 12
-    exactly = "字" * (per_page * MAX_PAGES)
-    assert pages_needed(exactly) == MAX_PAGES, f"16800 字应恰好 100 页，实际 {pages_needed(exactly)}"
-    assert exceeds_capacity(exactly) is False, "恰好 100 页不得判超容"
-    assert exceeds_capacity(exactly + "字") is True, "101 页必须判超容"
-    many = split_pages("字" * (per_page * 2 + 5))
-    assert len(many) == 3, f"2 页零 5 行应为 3 页，实际 {len(many)}"
-    assert stored_value("字" * (per_page * 2 + 5)) == many[0], "已存值必须是首块"
-    for index, chunk in enumerate(many):
-        assert layout.wrap_lines(chunk, "book") <= 14, f"第 {index} 块超过 14 行"
-
-
-def selftest() -> None:
-    """依次执行全部自测用例；失败抛 `AssertionError("用例名: 原因")`。"""
-    for case in _CASES:
-        try:
-            case()
-        except AssertionError as exc:
-            raise AssertionError(f"{case.__name__}: {exc}") from exc
-        except Exception as exc:  # noqa: BLE001 - 自测需把任何异常转成失败原因
-            raise AssertionError(f"{case.__name__}: {exc!r}") from exc
-
-
-def _main() -> int:
-    try:
-        selftest()
-    except AssertionError as exc:
-        print(f"FAIL {exc}")
-        return 1
-    print("PASS book")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(_main())

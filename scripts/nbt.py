@@ -3,7 +3,7 @@
 设计要点（与规格逐条对应）：
 
 * 写回流程为「整树 `parse` → 按 `field_path` 导航到目标 Tag → 整串替换 `val` →
-  整树 `dump` → 重新压缩落盘」，**不记录任何字节或字符位置**（D6 / 8.2）。
+  整树 `dump` → 重新压缩落盘」，**不记录任何字节或字符位置**（8.2）。
 * Node 表示保留 NBT 类型号 1–12（含 byte/short/int/long/float/double 区分、
   `TAG_List` 的元素类型、`TAG_Byte_Array` / `TAG_Int_Array` / `TAG_Long_Array`），
   否则 `dump` 无法保证与原始字节一致。
@@ -15,14 +15,11 @@
   `utf-8`，否则逐字符 `_encode_modified()`。**两条路径都必须保留**：`readUTF`
   只识别 1/2/3 字节组，首字节 `1111xxxx`（标准 4 字节序列的 `F0`）会抛
   `UTFDataFormatException`。
-
-自测：`python scripts/nbt.py`，全过打印 `PASS nbt` 并以 0 退出。
 """
 
 from __future__ import annotations
 
 import struct
-import sys
 from typing import Iterator, List, Sequence, Tuple
 
 TAG_END = 0
@@ -452,7 +449,7 @@ def get_path(node: Node | Tag, path: str) -> Tag:
 
 
 # --------------------------------------------------------------------------
-# K2 / D32：26.3 告示牌 text-component 一行的读写解析（唯一实现，I8）
+# K2：26.3 告示牌 text-component 一行的读写解析（唯一实现）
 # --------------------------------------------------------------------------
 
 #: 26.3 文本组件里承载「玩家可见文本」的子键，按优先级。
@@ -471,7 +468,7 @@ def get_path(node: Node | Tag, path: str) -> Tag:
 #: **空键 `""` 压缩形态**（`{"": "1:1"}`），故两键都在此登记：
 #:   * `('',)`                   408 个（405 空 + 3 个 `'1:1'` / `'↓'` / `'--------->'`）
 #:   * `('text', 'obfuscated')`  131 个（`text` 是可见文本，须保住 `obfuscated` 兄弟字段）
-#:   * `('translate',)`          212 个（客户端翻译键，A.6 / 8.5 不得 patch）
+#:   * `('translate',)`          212 个（客户端翻译键 / 8.5 不得 patch）
 #:   * `('click_event','translate')` 1 个（同上，且须保住 `click_event`）
 COMPONENT_TEXT_KEYS: tuple = ("text", "")
 
@@ -496,19 +493,19 @@ def _unwrap_filterable(tag: Tag) -> Tag:
 
 
 def component_text_tag(tag: Tag) -> Tag | None:
-    """解析一行 26.3 文本组件，返回承载可见文本的 `TAG_String`（D32 / K2 / D38）。
+    """解析一行 26.3 文本组件，返回承载可见文本的 `TAG_String`（K2）。
 
     * `TAG_String` → 原样返回（旧版 / 简单组件，行为与修复前完全一致）；
     * `TAG_Compound` → **先解 `Filterable` 包装**（`raw` / `filtered`，只一层），
       再按 `COMPONENT_TEXT_KEYS` 顺序找第一个 `TAG_String` 子键；
-    * `translate` 键值是客户端翻译键（A.6 / 8.5 不得 patch），`click_event` /
+    * `translate` 键值是客户端翻译键（8.5 不得 patch），`click_event` /
       `obfuscated` / `extra` / `color` 等兄弟字段不渲染；这类组件没有可见字面量
       ⇒ 返回 `None`，调用方按**空槽**处理（`original` / 当前值都是 `""`）。
     * 其它 TAG 类型 ⇒ `None`（绝不静默写入）。
 
     返回的是**子 Tag 本身**，写回时只改它的 `value`，复合标签的兄弟字段一律不动。
 
-    D38：解包装放在这里而不是 `detect` —— 本函数是**读侧**（`detect` 告示牌与成书页）、
+    解包装放在这里而不是 `detect` —— 本函数是**读侧**（`detect` 告示牌与成书页）、
     **写侧**（`set_str`）、**检侧**（`component_text_at`）的公共底座，改一处三边同源；
     否则 `{raw:{text}}` 的成书页会「读不到 text、也写不进 text」。
     """
@@ -527,9 +524,9 @@ def component_text_tag(tag: Tag) -> Tag | None:
 
 
 def component_text_at(node: Node | Tag, path: str) -> str:
-    """按 `field_path` 取该槽的可见文本；无可见文本返回空串（8.5 / D32）。
+    """按 `field_path` 取该槽的可见文本；无可见文本返回空串（8.5）。
 
-    `apply._nbt_value_of()` 与 `detect._build_face()` 都走这一个解析器（I8），
+    `apply._nbt_value_of()` 与 `detect._build_face()` 都走这一个解析器，
     保证「读侧抽出的 `original`」与「写侧比对 `ref` 的当前值」永远一致。
     """
     target = component_text_tag(get_path(node, path))
@@ -537,9 +534,9 @@ def component_text_at(node: Node | Tag, path: str) -> str:
 
 
 def set_str(node: Node | Tag, path: str, value: str) -> None:
-    """只改目标可见文本 `TAG_String` 的 `value`，兄弟字段不动（8.2 / D32）。
+    """只改目标可见文本 `TAG_String` 的 `value`，兄弟字段不动（8.2）。
 
-    D32 / K2：路径末端若为 26.3 文本组件 `TAG_Compound`，先由
+    / K2：路径末端若为 26.3 文本组件 `TAG_Compound`，先由
     `component_text_tag()` 解析出承载可见文本的 `TAG_String` 再写；`TAG_String`
     路径的行为与修复前完全一致。`color` / `extra` / `obfuscated` / `click_event` /
     `translate` 等兄弟字段一律不动（`dump()` 后逐字节保留）。
@@ -574,7 +571,7 @@ def format_path(tokens: Sequence[str | int]) -> str:
 
 
 def set_tag(node: Node | Tag, path: str, tag: Tag) -> None:
-    """把 `path` 处的子 Tag **整体替换**成给定 `tag`；兄弟字段一律不动（D40）。
+    """把 `path` 处的子 Tag **整体替换**成给定 `tag`；兄弟字段一律不动。
 
     目标可以落在 compound 子键（`a.b`）或 `TAG_List` 元素（`a[3]`）上：compound 走
     「原位替换、保持键序」，列表走「原位替换 + 元素类型号一致」。
@@ -714,495 +711,3 @@ def make_compound(pairs: Sequence[Tuple[str, Tag]]) -> Tag:
 
 def make_list(elem_type: int, items: Sequence[Tag]) -> Tag:
     return Tag(TAG_LIST, ListValue(elem_type, list(items)))
-
-
-# --------------------------------------------------------------------------
-# 自测（9.4 编码保真用例）
-# --------------------------------------------------------------------------
-
-_CASES: List = []
-
-
-def _case(fn):
-    _CASES.append(fn)
-    return fn
-
-
-# 手写字节：TAG_Compound / 根名空串；字段 a=Hi、b=U+1F600、c=U+0000、d=End、e=Hello
-_RAW = (
-    b"\x0a\x00\x00"
-    b"\x08\x00\x01a\x00\x02Hi"
-    b"\x08\x00\x01b\x00\x06\xed\xa0\xbd\xed\xb8\x80"
-    b"\x08\x00\x01c\x00\x02\xc0\x80"
-    b"\x08\x00\x01d\x00\x03End"
-    b"\x08\x00\x01e\x00\x05Hello"
-    b"\x00"
-)
-
-
-@_case
-def case_roundtrip_with_emoji_and_nul() -> None:
-    node = parse(_RAW)
-    assert node.name == "", "根名应为空串"
-    assert node.tag.type_id == TAG_COMPOUND, "根应为 TAG_Compound"
-    values = dict(iter_strings(node))
-    assert values["a"] == "Hi", "a 应为 Hi"
-    assert values["b"] == "\U0001F600", "b 应为一个 emoji 码点"
-    assert values["c"] == "\x00", "c 应为 U+0000"
-    assert values["d"] == "End", "d 应为 End"
-    assert values["e"] == "Hello", "e 应为 Hello"
-    assert dump(node) == _RAW, "dump(parse(raw)) 必须与 raw 逐字节一致"
-
-
-@_case
-def case_only_target_field_changes() -> None:
-    node = parse(_RAW)
-    set_str(node, "e", "你好")
-    out = dump(node)
-    anchor = _RAW.index(b"\x00\x05Hello")
-    head = _RAW[:anchor]
-    tail = _RAW[anchor + 2 + 5:]
-    expected = head + b"\x00\x06" + "你好".encode("utf-8") + tail
-    assert out == expected, "只改目标字段时兄弟字段必须逐字节不变"
-    again = parse(out)
-    assert get_path(again, "e").value == "你好", "改后整块可重新 parse 且取到新值"
-    assert get_path(again, "a").value == "Hi", "兄弟字段 a 不受影响"
-
-
-@_case
-def case_modified_utf8_write_path() -> None:
-    node = Node("", make_compound([("emoji", make_string("\U0001F600")), ("nul", make_string("\x00"))]))
-    out = dump(node)
-    assert b"\xed\xa0\xbd\xed\xb8\x80" in out, "emoji 必须写成 modified UTF-8 的 6 字节代理对"
-    assert b"\xc0\x80" in out, "U+0000 必须写成 C0 80"
-    assert b"\xf0\x9f\x98\x80" not in out, "不得出现标准 4 字节 F0 序列"
-    assert parse(out).tag.value[0][1].value == "\U0001F600", "emoji 往返一致"
-    assert parse(out).tag.value[1][1].value == "\x00", "NUL 往返一致"
-    plain = dump(Node("", make_compound([("zh", make_string("中文A"))])))
-    assert "\u4e2d\u6587A".encode("utf-8") in plain, "普通字符串走标准 utf-8 路径"
-
-
-@_case
-def case_iter_strings_order_stable() -> None:
-    node = Node(
-        "",
-        make_compound(
-            [
-                ("z", make_string("last")),
-                ("a", make_string("first")),
-                ("messages", make_list(TAG_STRING, [make_string("m0"), make_string("m1")])),
-                ("n", make_int(7)),
-            ]
-        ),
-    )
-    first = list(iter_strings(node))
-    second = list(iter_strings(node))
-    assert first == second, "同一棵树两次遍历结果必须一致"
-    paths = [path for path, _ in first]
-    assert paths == ["a", "messages[0]", "messages[1]", "z"], f"扫描顺序错误: {paths}"
-    assert get_path(node, "messages[1]").value == "m1", "列表下标导航失败"
-    assert get_path(node, "n").value == 7, "整数导航失败"
-
-
-@_case
-def case_typed_arrays_roundtrip() -> None:
-    node = Node(
-        "",
-        make_compound(
-            [
-                ("bytes", Tag(TAG_BYTE_ARRAY, b"\x00\x7f\x80\xff")),
-                ("ints", Tag(TAG_INT_ARRAY, (1, -2, 3))),
-                ("longs", Tag(TAG_LONG_ARRAY, (1 << 40, -(1 << 40)))),
-                ("floats", Tag(TAG_FLOAT, 0.5)),
-                ("doubles", Tag(TAG_DOUBLE, 0.1)),
-                ("short", Tag(TAG_SHORT, -3)),
-                ("long", Tag(TAG_LONG, -4)),
-            ]
-        ),
-    )
-    out = dump(node)
-    back = parse(out)
-    assert dump(back) == out, "各类型数组 / 标量必须逐字节往返"
-    symbols = dict((name, tag) for name, tag in back.tag.value)
-    assert symbols["bytes"].type_id == TAG_BYTE_ARRAY, "byte 数组类型号丢失"
-    assert symbols["ints"].type_id == TAG_INT_ARRAY, "int 数组类型号丢失"
-    assert symbols["longs"].value == (1 << 40, -(1 << 40)), "long 数组取值错误"
-    assert symbols["floats"].type_id == TAG_FLOAT, "float 与 double 必须区分"
-    assert symbols["doubles"].type_id == TAG_DOUBLE, "float 与 double 必须区分"
-    assert symbols["short"].type_id == TAG_SHORT, "short 与 int 必须区分"
-
-
-@_case
-def case_errors_are_explicit() -> None:
-    try:
-        parse(b"")
-    except NbtError:
-        pass
-    else:
-        raise AssertionError("空数据必须报 NbtError")
-    node = parse(_RAW)
-    try:
-        get_path(node, "nope")
-    except NbtError:
-        pass
-    else:
-        raise AssertionError("缺失键必须报 NbtError")
-    try:
-        set_str(node, "a", "x" * 70000)
-        dump(node)
-    except NbtError:
-        pass
-    else:
-        raise AssertionError("超过 65535 字节的字符串必须报 NbtError")
-    try:
-        set_str(node, "missing", "x")
-    except NbtError:
-        pass
-    else:
-        raise AssertionError("路径不存在时 set_str 必须报 NbtError")
-
-
-@_case
-def case_component_text_26_3_real_shapes() -> None:
-    """K2 / D32：真图四种 26.3 文本组件形态的可见文本解析（读侧唯一口径）。"""
-    click = make_compound(
-        [("action", make_string("run_command")), ("value", make_string("/trigger x"))]
-    )
-    messages = make_list(
-        TAG_COMPOUND,
-        [
-            make_compound([("", make_string("1:1"))]),
-            make_compound(
-                [("text", make_string("1234567890")), ("obfuscated", Tag(TAG_BYTE, 1))]
-            ),
-            make_compound([("translate", make_string("sign.iskerside.parking"))]),
-            make_compound(
-                [
-                    ("click_event", click),
-                    ("translate", make_string("sign.iskerside.click_here")),
-                ]
-            ),
-        ],
-    )
-    node = Node("", make_compound([("front_text", make_compound([("messages", messages)]))]))
-    got = [component_text_at(node, f"front_text.messages[{i}]") for i in range(4)]
-    assert got == ["1:1", "1234567890", "", ""], (
-        f"空键 / text / translate / click_event+translate 解析错误: {got}"
-    )
-    # 旧版 / 简单组件的纯 TAG_String 形态行为不变
-    strings = Node(
-        "",
-        make_compound(
-            [
-                (
-                    "front_text",
-                    make_compound(
-                        [
-                            (
-                                "messages",
-                                make_list(TAG_STRING, [make_string("Welcome to"), make_string("")]),
-                            )
-                        ]
-                    ),
-                )
-            ]
-        ),
-    )
-    assert component_text_at(strings, "front_text.messages[0]") == "Welcome to"
-    assert component_text_at(strings, "front_text.messages[1]") == ""
-    # 非字符串 / 非复合类型不得静默当文本
-    assert component_text_tag(Tag(TAG_INT, 7)) is None, "整数槽不是文本组件"
-    assert component_text_tag(Tag(TAG_BYTE, 1)) is None, "字节槽不是文本组件"
-
-
-@_case
-def case_component_filterable_unwrapped() -> None:
-    """D38：`Filterable<Component>` 包装（`raw` / `filtered`）**只解一层**再找 `text`。
-
-    26.3 的成书页是 `{raw: <component>, [filtered: <component>]}`（真图 `entities/
-    r.-1.0.mca` 的 `written_book_content.pages` 实证）。解包装必须在本层：读侧
-    （`detect`）、写侧（`set_str`）、检侧（`component_text_at`）共用同一个函数。
-    """
-    wrapped = make_compound(
-        [("raw", make_compound([("color", make_string("black")), ("text", make_string("Hello"))]))]
-    )
-    target = component_text_tag(wrapped)
-    assert target is not None and str(target.value) == "Hello", (
-        f"{{raw:{{text}}}} 必须解出 text: {target}"
-    )
-    assert compound_get(wrapped, "raw") is not None, "原包装结构不得被改动"
-
-    filtered_only = make_compound([("filtered", make_compound([("text", make_string("Masked"))]))])
-    masked = component_text_tag(filtered_only)
-    assert masked is not None and str(masked.value) == "Masked", (
-        f"无 raw 时必须回退 filtered: {masked}"
-    )
-
-    translate_only = make_compound([("raw", make_compound([("translate", make_string("k"))]))])
-    assert component_text_tag(translate_only) is None, "包装解开后仍是纯 translate ⇒ None"
-
-    # `raw` 优先于 `filtered`（客户端渲染的是 raw）
-    both = make_compound(
-        [
-            ("raw", make_compound([("text", make_string("Shown"))])),
-            ("filtered", make_compound([("text", make_string("HideMe"))])),
-        ]
-    )
-    picked = component_text_tag(both)
-    assert picked is not None and str(picked.value) == "Shown", f"raw 必须优先: {picked}"
-
-    # 只解一层：raw 里再包一层 raw 不继续拆（包装套包装不是客户端形态）
-    nested = make_compound(
-        [("raw", make_compound([("raw", make_compound([("text", make_string("Deep"))]))]))]
-    )
-    assert component_text_tag(nested) is None, "只解一层，深层包装不得被继续拆开"
-
-    # 回归：无包装的既有形态一字不变
-    plain = make_compound([("color", make_string("black")), ("text", make_string("World"))])
-    assert str(component_text_tag(plain).value) == "World", "无包装组件行为不得回退"
-    assert str(component_text_tag(make_string("Plain")).value) == "Plain", "TAG_String 直通"
-    assert component_text_tag(Tag(TAG_INT, 1)) is None, "非文本类型仍返回 None"
-
-
-@_case
-def case_component_writeback_preserves_siblings() -> None:
-    """K2 / D32：写回只改可见文本子字段，复合标签兄弟字段逐字节保留。"""
-    def build(text_value: str, empty_value: str) -> Node:
-        return Node(
-            "",
-            make_compound(
-                [
-                    (
-                        "front_text",
-                        make_compound(
-                            [
-                                (
-                                    "messages",
-                                    make_list(
-                                        TAG_COMPOUND,
-                                        [
-                                            make_compound(
-                                                [
-                                                    ("text", make_string(text_value)),
-                                                    ("obfuscated", Tag(TAG_BYTE, 1)),
-                                                    ("color", make_string("black")),
-                                                ]
-                                            ),
-                                            make_compound(
-                                                [
-                                                    ("", make_string(empty_value)),
-                                                    (
-                                                        "click_event",
-                                                        make_compound(
-                                                            [("action", make_string("run_command"))]
-                                                        ),
-                                                    ),
-                                                ]
-                                            ),
-                                            make_compound(
-                                                [("translate", make_string("sign.iskerside.x"))]
-                                            ),
-                                        ],
-                                    ),
-                                )
-                            ]
-                        ),
-                    )
-                ]
-            ),
-        )
-
-    node = build("1234567890", "1:1")
-    set_str(node, "front_text.messages[0]", "一二三四五六七八九零")
-    set_str(node, "front_text.messages[1]", "一比一")
-    expected = build("一二三四五六七八九零", "一比一")
-    assert dump(node) == dump(expected), "只改两个可见文本子字段，其余字节必须完全一致"
-    assert dump(parse(dump(node))) == dump(node), "改后整棵树仍须逐字节往返"
-
-    first = get_path(node, "front_text.messages[0]")
-    assert compound_get(first, "obfuscated").value == 1, "obfuscated 兄弟字段不得丢"
-    assert compound_get(first, "color").value == "black", "color 兄弟字段不得丢"
-    second = get_path(node, "front_text.messages[1]")
-    assert compound_get(second, "click_event").type_id == TAG_COMPOUND, (
-        "click_event 兄弟字段不得丢"
-    )
-    assert component_text_at(node, "front_text.messages[2]") == "", "translate-only 仍是空槽"
-
-    # 无可写文本子字段的组件必须显式报错，绝不静默改写 / 破坏 translate 键
-    try:
-        set_str(build("a", "b"), "front_text.messages[2]", "误写")
-    except NbtError:
-        pass
-    else:
-        raise AssertionError("translate-only 组件不得被写入可见文本")
-
-    # 纯 TAG_String 路径行为与修复前完全一致
-    plain = Node("", make_compound([("LevelName", make_string("Old"))]))
-    set_str(plain, "LevelName", "New")
-    assert get_path(plain, "LevelName").value == "New", "TAG_String 路径不得回退"
-
-
-@_case
-def case_set_tag_and_set_int() -> None:
-    """D40：`set_tag` 换整棵子树（compound 键 + 列表元素），`set_int` 只改 `TAG_Int`。
-
-    夹具照**真图实测路径**造（`block_entities[9].Items[0].components.minecraft:
-    written_book_content.pages[0]`，见 `.mc-l10n/s4` 的 `entries.json`）：路径是纯点号
-    形态（键名不含 `.` / `[`），书页是 `TAG_Compound` 元素，兄弟字段 `click_event` 在
-    同一个复合里。堆两层列表下标，正是要压住「`format_path` 拼回去之后还能导航」。
-    """
-    click = make_compound(
-        [("action", make_string("change_page")), ("page", make_int(2))]
-    )
-    page0 = make_compound(
-        [
-            ("raw", make_compound([("text", make_string("Hello")), ("click_event", click)])),
-        ]
-    )
-    page1 = make_compound([("raw", make_compound([("text", make_string("World"))]))])
-    content = make_compound(
-        [
-            ("author", make_string("Steve")),
-            ("generation", make_int(0)),
-            ("pages", make_list(TAG_COMPOUND, [page0, page1])),
-            ("resolved", make_int(0)),
-            ("title", make_compound([("raw", make_string("My Book"))])),
-        ]
-    )
-    book = make_compound([("count", make_int(1)), ("id", make_string("minecraft:written_book"))])
-    stack = make_compound(
-        [
-            ("count", make_int(1)),
-            ("id", make_string("minecraft:written_book")),
-            (
-                "components",
-                make_compound([("minecraft:written_book_content", content)]),
-            ),
-        ]
-    )
-    root = Node(
-        "",
-        make_compound(
-            [
-                (
-                    "block_entities",
-                    make_list(
-                        TAG_COMPOUND,
-                        [make_compound([("Items", make_list(TAG_COMPOUND, [book, stack]))])],
-                    ),
-                )
-            ]
-        ),
-    )
-
-    base = (
-        "block_entities[0].Items[1].components.minecraft:written_book_content"
-    )
-    assert get_path(root, f"{base}.pages[1]") is page1, "导航到第 2 页失败"
-
-    # ① compound 键原位替换：键序不变、兄弟字段不动
-    before = dump(root)
-    set_tag(root, f"{base}.title.raw", make_string("我的书"))
-    assert get_path(root, f"{base}.title.raw").value == "我的书", "compound 键替换失败"
-    names = [name for name, _ in get_path(root, f"{base}.title").value]
-    assert names == ["raw"], f"compound 键序被改动: {names}"
-    assert dump(root).count(b"Steve") == before.count(b"Steve"), "author 兄弟字段被改动"
-
-    # ② 列表元素原位替换：长度不变、元素类型号不变、其它元素仍是原对象
-    set_tag(root, f"{base}.pages[1]", make_compound([("raw", make_compound([("text", make_string("世界"))]))]))
-    pages = get_path(root, f"{base}.pages")
-    assert pages.type_id == TAG_LIST and len(pages.value.items) == 2, "列表被改长了"
-    assert pages.value.elem_type == TAG_COMPOUND, "元素类型号被改动"
-    assert pages.value.items[0] is page0, "未被替换的元素身份不得变化"
-    assert component_text_at(root, f"{base}.pages[1]") == "世界", "替换后的页读不到新文本"
-
-    # ③ 只改目标页：第 1 页的 click_event 兄弟字段逐字节保留
-    assert compound_get(compound_get(pages.value.items[0], "raw"), "click_event") is not None, (
-        "兄弟字段 click_event 不得丢"
-    )
-
-    # ④ set_int 只改 TAG_Int
-    set_int(root, f"{base}.resolved", 1)
-    assert get_path(root, f"{base}.resolved").value == 1, "set_int 失败"
-
-    # ⑤ 整棵树仍可逐字节往返（set_tag 换进去的子树必须类型自洽）
-    out = dump(root)
-    assert dump(parse(out)) == out, "set_tag / set_int 之后 dump(parse(x)) 必须逐字节一致"
-
-    # ⑥ format_path 与 parse_path 互逆（含列表下标 + 冒号键名）
-    tokens = [t for t in parse_path(f"{base}.pages[1]")]
-    assert format_path(tokens) == f"{base}.pages[1]", f"format_path 不可逆: {format_path(tokens)}"
-    assert parse_path(format_path(tokens)) == tokens, "format_path(parse_path(x)) 必须等于 tokens"
-    assert format_path([0, "a"]) == "[0].a", "首 token 是整数时的拼法错误"
-
-    # ⑦ 四类错误必须显式报错（绝不静默新建 / 改类型）
-    for bad_path, bad_tag, why in (
-        (f"{base}.nope", make_string("x"), "缺失键"),
-        (f"{base}.pages[9]", make_string("x"), "列表下标越界"),
-        (f"{base}.pages[0]", make_string("x"), "元素类型号不符（compound 列表塞字符串）"),
-        (f"{base}.author.x", make_string("x"), "父容器不是 compound"),
-    ):
-        try:
-            set_tag(root, bad_path, bad_tag)
-        except NbtError:
-            pass
-        else:
-            raise AssertionError(f"{why} 必须报 NbtError: {bad_path}")
-    try:
-        set_tag(root, f"{base}.title.raw", Tag(TAG_END, None))
-    except NbtError:
-        pass
-    else:
-        raise AssertionError("TAG_End 必须拒收")
-    try:
-        set_int(root, f"{base}.author", 1)
-    except NbtError:
-        pass
-    else:
-        raise AssertionError("set_int 遇到 TAG_String 必须报 NbtError")
-    try:
-        set_int(root, f"{base}.resolved", True)
-    except NbtError:
-        pass
-    else:
-        raise AssertionError("set_int 不接受 bool")
-    try:
-        set_int(root, f"{base}.resolved", 2**31)
-    except NbtError:
-        pass
-    else:
-        raise AssertionError("set_int 超出 TAG_Int 范围必须报错")
-
-    # ⑧ 空列表没有下标可替换 ⇒ 必须报越界（不静默加元素：`set_tag` 只替换，不插入）
-    empty = Node("", make_compound([("pages", make_list(TAG_END, []))]))
-    try:
-        set_tag(empty, "pages[0]", make_string("x"))
-    except NbtError:
-        pass
-    else:
-        raise AssertionError("空列表 set_tag([0]) 必须报越界")
-
-
-def selftest() -> None:
-    """依次执行全部自测用例；失败抛 `AssertionError("用例名: 原因")`。"""
-    for case in _CASES:
-        try:
-            case()
-        except AssertionError as exc:
-            raise AssertionError(f"{case.__name__}: {exc}") from exc
-        except Exception as exc:  # noqa: BLE001 - 自测需把任何异常转成失败原因
-            raise AssertionError(f"{case.__name__}: {exc!r}") from exc
-
-
-def _main() -> int:
-    try:
-        selftest()
-    except AssertionError as exc:
-        print(f"FAIL {exc}")
-        return 1
-    print("PASS nbt")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(_main())

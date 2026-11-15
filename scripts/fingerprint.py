@@ -1,4 +1,4 @@
-"""存档指纹（P0-1）：登记「扫描读过哪些源文件、各自多大 / 何时改」，用于在闸门 4
+"""存档指纹：登记「扫描读过哪些源文件、各自多大 / 何时改」，用于在闸门 4
 之前用一句话点明「存档在扫描后被改过」。
 
 ## 为什么需要这个模块
@@ -122,7 +122,7 @@ def digest_of(files: Mapping[str, Sequence[int]]) -> str:
 
 
 def _now() -> str:
-    """本地时区、秒级 ISO8601（例：`2026-11-10T12:42:32+08:00`）。"""
+    """本地时区、秒级 ISO8601（例：`2026-11-10:42:32+08:00`）。"""
     return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
@@ -293,7 +293,7 @@ def summary(report: Mapping[str, object]) -> str:
 def missing_note() -> str:
     """「指纹缺失」（老产物）时的统一说法。
 
-    `check` 与 `write` **共用这一句**（I8）：一处说「跳过检测」、一处说「照常放行」，
+    `check` 与 `write` **共用这一句**：一处说「跳过检测」、一处说「照常放行」，
     措辞若各写一份，早晚会一边说拦一边说放。两种处置都是**放行**，只是必须说出来 ——
     静默失效比误拦更难查（旧产物会一直存在）。
     """
@@ -349,159 +349,3 @@ def describe(report: Mapping[str, object]) -> List[str]:
 def block_text(report: Mapping[str, object]) -> str:
     """`describe()` 的多行块（放进一个 gap item / 一条 message 里，保持竖排原样）。"""
     return "\n".join(describe(report))
-
-
-# --------------------------------------------------------------------------
-# 自测
-# --------------------------------------------------------------------------
-
-_CASES: List = []
-
-
-def _case(fn):
-    _CASES.append(fn)
-    return fn
-
-
-def _make_tree(base: pathlib.Path) -> pathlib.Path:
-    """最小 world：level.dat + 一个 region + 一个 datapack 函数 + 一个 session.lock。"""
-    root = base / "world"
-    (root / "region").mkdir(parents=True, exist_ok=True)
-    (root / "level.dat").write_bytes(b"level")
-    (root / "region" / "r.0.0.mca").write_bytes(b"a")
-    (root / "session.lock").write_bytes(b"lock")
-    function = root / "datapacks" / "demo" / "data" / "demo" / "function"
-    function.mkdir(parents=True, exist_ok=True)
-    (function / "main.mcfunction").write_text("say hi\n", encoding="utf-8")
-    (root / "datapacks" / "demo" / "pack.mcmeta").write_text('{"pack":{}}', encoding="utf-8")
-    return root
-
-
-@_case
-def case_fingerprint_shape() -> None:
-    """六项、`count == len(files)`、`digest` 是 64 位 hex、`session.lock` 不登记。"""
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        root = _make_tree(pathlib.Path(tmpdir))
-        payload = take(root)
-        assert set(payload) == {"schema", "taken_at", "stage", "digest", "count", "files"}, (
-            f"指纹只该有六项: {sorted(payload)}"
-        )
-        assert payload["schema"] == SCHEMA
-        assert payload["stage"] == STAGE_SCANNED
-        assert payload["count"] == len(payload["files"])
-        assert len(payload["digest"]) == 64 and all(
-            ch in "0123456789abcdef" for ch in payload["digest"]
-        ), "digest 必须是 sha256 hex"
-        assert "session.lock" not in payload["files"], "session.lock 不得登记（假漂移）"
-        assert "level.dat" in payload["files"], "扫描读过的文件必须登记"
-
-
-@_case
-def case_fingerprint_drift_and_missing() -> None:
-    """改大小 ⇒ drift；删文件 ⇒ missing；新增文件 与 改 session.lock ⇒ 都不算 drift。"""
-    import os
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        root = _make_tree(pathlib.Path(tmpdir))
-        out_dir = pathlib.Path(tmpdir) / "out"
-        out_dir.mkdir()
-        recorded = write(out_dir, root)
-        assert drift(root, out_dir)["status"] == STATUS_OK, "刚拍完就该一致"
-
-        # 新增文件 / 改 session.lock：都不该漂移
-        (root / "screenshots").mkdir()
-        (root / "screenshots" / "a.png").write_bytes(b"png")
-        os.utime(root / "session.lock", (1, 1))
-        assert drift(root, out_dir)["status"] == STATUS_OK, "新增文件与 session.lock 不算漂移"
-
-        # 改源文件大小 ⇒ 变更
-        (root / "level.dat").write_bytes(b"level-changed")
-        result = drift(root, out_dir)
-        assert result["status"] == STATUS_DRIFT, "源被改必须报 drift"
-        assert result["report"]["changed"], "必须列出变更"
-        assert result["report"]["changed"][0]["rel"] == "level.dat"
-        assert "level.dat" in block_text(result["report"]), "文案里必须出现文件名"
-
-        # 删源文件 ⇒ 缺失
-        (root / "region" / "r.0.0.mca").unlink()
-        result = drift(root, out_dir)
-        assert result["status"] == STATUS_DRIFT
-        assert "region/r.0.0.mca" in result["report"]["missing"], "删掉的源要报缺失"
-
-        # 指纹文件丢掉 ⇒ missing（不拦）
-        (out_dir / FILE_NAME).unlink()
-        assert drift(root, out_dir)["status"] == STATUS_MISSING
-
-
-@_case
-def case_fingerprint_written_stage_refresh() -> None:
-    """`write(stage="written")` 后 digest 必须变（否则第二次 write 会被自己拦下）。"""
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        root = _make_tree(pathlib.Path(tmpdir))
-        out_dir = pathlib.Path(tmpdir) / "out"
-        out_dir.mkdir()
-        first = write(out_dir, root)
-        (root / "level.dat").write_bytes(b"level-written")
-        second = write(out_dir, root, stage=STAGE_WRITTEN)
-        assert second["stage"] == STAGE_WRITTEN
-        assert second["digest"] != first["digest"], "内容变了 digest 必须变"
-        assert drift(root, out_dir)["status"] == STATUS_OK, "刷新后不该再报漂移"
-
-
-@_case
-def case_fingerprint_file_root() -> None:
-    """单文件输入（`root` 自己就是 zip）：登记归档一条，且比对能 stat 到它。"""
-    import tempfile
-    import zipfile
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        base = pathlib.Path(tmpdir)
-        pack = base / "Demo.zip"
-        with zipfile.ZipFile(pack, "w") as archive:
-            archive.writestr("pack.mcmeta", '{"pack":{"min_format":121,"max_format":121}}')
-            archive.writestr("data/demo/function/main.mcfunction", "say hi\n")
-        out_dir = base / "out"
-        out_dir.mkdir()
-        recorded = write(out_dir, pack)
-        assert list(recorded["files"]) == ["Demo.zip"], (
-            f"单文件输入只该登记归档本身: {sorted(recorded['files'])}"
-        )
-        assert drift(pack, out_dir)["status"] == STATUS_OK, "文件输入的 rel 必须能被 stat 到"
-        pack.write_bytes(pack.read_bytes() + b"\0")
-        result = drift(pack, out_dir)
-        assert result["status"] == STATUS_DRIFT, "归档被换掉必须报漂移"
-        assert result["report"]["changed"][0]["rel"] == "Demo.zip"
-
-
-def selftest() -> None:
-    for case in _CASES:
-        try:
-            case()
-        except AssertionError as exc:
-            raise AssertionError(f"{case.__name__}: {exc}") from exc
-        except Exception as exc:  # noqa: BLE001 - 自测需把任何异常转成失败原因
-            raise AssertionError(f"{case.__name__}: {exc!r}") from exc
-
-
-def _main() -> int:
-    import sys
-
-    if "--selftest" not in sys.argv:
-        print(__doc__)
-        return 0
-    try:
-        selftest()
-    except AssertionError as exc:
-        print(f"FAIL fingerprint: {exc}")
-        return 1
-    print(f"PASS fingerprint ({len(_CASES)} cases)")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(_main())

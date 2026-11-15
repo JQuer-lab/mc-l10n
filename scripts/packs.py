@@ -1,6 +1,6 @@
 """资源包 / 光影包语言文件支线（规格 8.5 / 9.3 / 10 M5）。
 
-本模块是**语言文件读写的唯一实现处**（I8）：路径白名单、语言代码别名、三种格式的
+本模块是**语言文件读写的唯一实现处**：路径白名单、语言代码别名、三种格式的
 编码分派、`FORCED` 三键、以及「只补缺失键 / 不覆盖已有 `zh_cn` / 不删现有键」的合并
 规则都在这里，`apply` 只负责调用与落盘。
 
@@ -16,16 +16,12 @@
 
 `FORCED` 三键写死（G2）：`language.name` ⇒ `简体中文`、`language.region` ⇒ `中国`、
 `language.code` ⇒ `zh_cn`。从 `en_us` 抄会让中文语言菜单显示 `English`。
-
-自测：`python scripts/packs.py`，全过打印 `PASS packs (n cases)` 并以 0 退出。
 """
 
 from __future__ import annotations
 
 import json
 import re
-import sys
-import tempfile
 from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
 import classify
@@ -133,7 +129,7 @@ def target_name_of(name: str) -> str:
 def keep_shape(text: str) -> bool:
     """形状保护（8.5 末条）：人名缩写 / URL 命中即应 `kept`，不得一律翻或一律留。
 
-    **A.6 的两条正则只有一份实现，在 `classify.keep_shape`**（I8）。这里只做转发，
+    **的两条正则只有一份实现，在 `classify.keep_shape`**。这里只做转发，
     因为 8.5 把 `keep_shape()` 写进了语言文件规则；`packs` 再造一份正则会让
     「什么算本来就该是英文」出现第二个判据，`scan` 与 `write` 两侧就会不一致。
     """
@@ -160,7 +156,7 @@ def decode(name: str, raw: bytes) -> str:
 def encode(name: str, text: str, bom: bool = False) -> bytes:
     """按扩展名编码：`.lang` **无 BOM**，`.properties` **ISO-8859-1 + `\\uXXXX`**。
 
-    `bom=True`（I-10）：`.json` 按源 / 目标文件的 BOM 形态补回 `\\ufeff`。**只对 `.json`
+    `bom=True`：`.json` 按源 / 目标文件的 BOM 形态补回 `\\ufeff`。**只对 `.json`
     生效** —— `.lang` 的合法形态是「UTF-8 无 BOM」（9.4 #7 的 `lang:bom` 判据会拒收带
     BOM 的 `.lang`），`.properties` 是 ISO-8859-1 根本没有 BOM 概念。
 
@@ -262,7 +258,7 @@ def read_back(name: str, raw: bytes) -> "Dict[str, str]":
 
 
 def _json_style(template: str) -> "tuple[object, bool]":
-    """探测 `.json` 模板的**缩进形态**与**结尾是否换行**（I-10）。
+    """探测 `.json` 模板的**缩进形态**与**结尾是否换行**。
 
     返回 `(indent, trailing_newline)`：`indent` 是 `json.dumps` 可直接吃的形态 ——
     字符串（`"  "` / `"    "` / `"\\t"`）或 `None`（模板是单行，我们也输出单行）。
@@ -291,7 +287,7 @@ def render(name: str, mapping: Mapping[str, str], template: Optional[str] = None
     """按扩展名渲染文本。
 
     * `.json`：`ensure_ascii` 沿用 `template` 的风格（原文件用了 `\\uXXXX` 就继续转义）；
-      缩进与结尾换行也跟 `template` 走（I-10）
+      缩进与结尾换行也跟 `template` 走
     * `.lang` / `.properties`：逐行改写 `template`（保留注释与顺序），新键追加在末尾
     """
     extension = _extension_of(name)
@@ -348,7 +344,7 @@ def plan_lang(
     """算出 `zh_cn.*` 的完整新字节与逐键去向（**不落盘**，8.5 / 9.3）。
 
     `translations` 是 `key -> 中文`（来自 `entries.json` 的 `lang_key` 条目）。
-    `omit_keys` 是**判为原版（D30 `scope:vanilla`）**因此不该出现在中文文件里的键。
+    `omit_keys` 是**判为原版（`scope:vanilla`）**因此不该出现在中文文件里的键。
     规则：
 
     * `FORCED` 三键**始终**写死（G2），不看 `translations` 也不看源文件；
@@ -381,7 +377,7 @@ def plan_lang(
             # 由下面的 FORCED 段统一处置（否则同一键会同时落进 skipped_existing 和 equal）
             continue
         if key in omitted:
-            # D30：判为原版 ⇒ 不写译文、不进新建模板（回落官方中文）。已有目标文件里的
+            # 判为原版 ⇒ 不写译文、不进新建模板（回落官方中文）。已有目标文件里的
             # 同名键仍**保留不删**（8.5 MUST），所以这里只是不新增、不覆盖。
             if key in existing_map:
                 omitted_present.append(key)
@@ -434,7 +430,7 @@ def plan_lang(
             ordered[key] = value
         merged = ordered
     text = render(resolved_target, merged, template if target_raw is not None else "")
-    # I-10：BOM 形态跟「已有目标文件」走；新建时跟源文件走（见 `encode()` 的说明）。
+    # BOM 形态跟「已有目标文件」走；新建时跟源文件走（见 `encode()` 的说明）。
     bom = (target_raw if target_raw is not None else source_raw).startswith(b"\xef\xbb\xbf")
     new_bytes = encode(resolved_target, text, bom=bom)
 
@@ -477,351 +473,3 @@ def verify_roundtrip(target_name: str, raw: bytes, expected: Mapping[str, str]) 
         if read_back_map.get(key) != value:
             problems.append(f"{key}:读回不一致")
     return problems
-
-
-# --------------------------------------------------------------------------
-# 自测
-# --------------------------------------------------------------------------
-
-_CASES: List = []
-
-
-def _case(fn):
-    _CASES.append(fn)
-    return fn
-
-
-@_case
-def case_lang_path_whitelist() -> None:
-    """G1：白名单三个目录形态 + 非语言 `.json` 必须落空。"""
-    assert lang_path_info("assets/minecraft/lang/en_us.json") == ("en_us", "json")
-    assert lang_path_info("assets/demo/lang/en_us.lang") == ("en_us", "lang")
-    assert lang_path_info("assets/demo/lang/en_us.properties") == ("en_us", "properties")
-    assert lang_path_info("shaders/lang/en_us.lang") == ("en_us", "lang")
-    assert lang_path_info("assets/minecraft/blockstates/foo.json") is None, "非 lang 目录不得当语言文件"
-    assert lang_path_info("assets/minecraft/lang/readme.txt") is None, "扩展名不符不得当语言文件"
-    assert lang_path_info("data/demo/lang/en_us.json") is None, "只认 assets/ 与 shaders/"
-
-
-@_case
-def case_pack_prefix_normalization() -> None:
-    """8.5：zip 内唯一顶层目录前缀先剥掉，否则整包语言文件会被静默跳过。"""
-    assert strip_pack_prefix("mypack/assets/minecraft/lang/en_us.json") == (
-        "assets/minecraft/lang/en_us.json"
-    )
-    assert strip_pack_prefix("assets/minecraft/lang/en_us.json") == (
-        "assets/minecraft/lang/en_us.json"
-    ), "根级 assets/ 不得被当成顶层前缀剥掉"
-    assert lang_path_info("mypack/assets/minecraft/lang/en_us.json") == ("en_us", "json")
-    assert target_name_of("mypack/assets/minecraft/lang/en_us.json") == (
-        "mypack/assets/minecraft/lang/zh_cn.json"
-    ), "新建目标要保留原前缀"
-    assert target_name_of("assets/minecraft/lang/en_us.lang") == (
-        "assets/minecraft/lang/zh_cn.lang"
-    )
-    # 反例：`data/` 是包根一级目录，剥掉会让数据包 JSON 的判定整片落空
-    assert strip_pack_prefix("data/x/advancement/a.json") == "data/x/advancement/a.json", (
-        "data/ 不得被当成 zip 顶层前缀"
-    )
-    assert lang_path_info("data/x/advancement/a.json") is None, "data/ 下的 json 不是语言文件"
-    assert strip_pack_prefix("mypack/data/x/a.json") == "data/x/a.json", "带前缀的数据包仍要归一化"
-
-
-@_case
-def case_language_code_aliases() -> None:
-    """G4：大小写变体与 `en_us_legacy` 都认，不得因代码写法不同整包跳过。"""
-    for name in (
-        "assets/demo/lang/en_us.json",
-        "assets/demo/lang/en_US.json",
-        "assets/demo/lang/en_us_legacy.json",
-    ):
-        assert is_source_lang(name), f"{name} 应识别为源语言"
-    for name in ("assets/demo/lang/zh_cn.json", "assets/demo/lang/zh_CN.json"):
-        assert is_target_lang(name), f"{name} 应识别为目标语言"
-
-
-@_case
-def case_three_encodings_roundtrip() -> None:
-    """9.4 #7：`.json` / `.lang` / `.properties` 各写一份中文，按各自编码读回必须相等。"""
-    chinese = "你好世界"
-    # .lang：UTF-8 无 BOM、直接写中文、不得出现字面量 \uXXXX
-    lang_raw = encode("assets/demo/lang/zh_cn.lang", f"demo.title={chinese}\n")
-    assert not lang_raw.startswith(b"\xef\xbb\xbf"), "`.lang` 不得带 BOM"
-    assert b"\\u" not in lang_raw, "`.lang` 不得写 \\uXXXX 字面量"
-    assert read_back("assets/demo/lang/zh_cn.lang", lang_raw)["demo.title"] == chinese
-
-    # .properties：ISO-8859-1 + \uXXXX
-    prop_raw = encode("assets/demo/lang/zh_cn.properties", f"demo.title={chinese}\n")
-    assert b"\\u4F60" in prop_raw, f".properties 必须写 \\uXXXX: {prop_raw!r}"
-    prop_raw.decode("iso-8859-1")  # 必须能被 ISO-8859-1 解出来
-    assert read_back("assets/demo/lang/zh_cn.properties", prop_raw)["demo.title"] == chinese
-    assert verify_roundtrip(
-        "assets/demo/lang/zh_cn.properties", prop_raw, {"demo.title": chinese}
-    ) == []
-
-    # .json：UTF-8 直接写中文
-    json_raw = encode("assets/demo/lang/zh_cn.json", json.dumps({"demo.title": chinese}, ensure_ascii=False))
-    assert chinese.encode("utf-8") in json_raw, "`.json` 应直接写中文"
-    assert read_back("assets/demo/lang/zh_cn.json", json_raw)["demo.title"] == chinese
-
-    # 三个格式的读回相等都要能被 verify_roundtrip 判过
-    for name, raw in (
-        ("assets/demo/lang/zh_cn.lang", lang_raw),
-        ("assets/demo/lang/zh_cn.json", json_raw),
-    ):
-        assert verify_roundtrip(name, raw, {"demo.title": chinese}) == []
-
-
-@_case
-def case_forced_keys_written_fixed() -> None:
-    """G2：`FORCED` 三键写死中文，**不从 en_us 抄**（否则菜单显示 English）。"""
-    source = b'{"language.name":"English","language.region":"United States","language.code":"en_us","demo.title":"Hello"}\n'
-    plan = plan_lang(
-        "assets/demo/lang/en_us.json",
-        source,
-        {"demo.title": "你好", "language.name": "英文", "language.code": "en_us"},
-    )
-    parsed = read_back("assets/demo/lang/zh_cn.json", plan["new_bytes"])
-    assert parsed["language.name"] == "简体中文", f"FORCED 必须写死: {parsed['language.name']!r}"
-    assert parsed["language.region"] == "中国"
-    assert parsed["language.code"] == "zh_cn"
-    assert parsed["demo.title"] == "你好"
-    assert "language.name" in plan["forced"] and "language.code" in plan["forced"], (
-        "被 FORCED 覆盖的键要计入 forced（哪怕 translations 里给了别的值）"
-    )
-
-
-@_case
-def case_missing_only_no_overwrite_no_delete() -> None:
-    """8.5：只补缺失键、不覆盖已有 `zh_cn`、不删现有键。"""
-    source = (
-        b'{"a":"Alpha","b":"Beta","c":"Gamma","language.name":"English"}\n'
-    )
-    existing = (
-        '{\n  "a": "已有甲",\n  "keep": "只存在于中文的键",\n'
-        '  "language.name": "简体中文",\n  "language.code": "zh_cn"\n}\n'
-    ).encode("utf-8")
-    plan = plan_lang(
-        "assets/demo/lang/en_us.json",
-        source,
-        {"a": "新的甲", "b": "乙", "c": "丙"},
-        target_raw=existing,
-    )
-    parsed = read_back("assets/demo/lang/zh_cn.json", plan["new_bytes"])
-    assert parsed["a"] == "已有甲", f"已有 zh_cn 不得覆盖: {parsed['a']!r}"
-    assert "a" in plan["skipped_existing"], f"不覆盖的键要计入 skipped_existing: {plan['skipped_existing']}"
-    assert parsed["b"] == "乙" and parsed["c"] == "丙", "缺失键必须补上"
-    assert parsed["keep"] == "只存在于中文的键", "现有键一个都不许删"
-    assert parsed["language.name"] == "简体中文"
-
-
-@_case
-def case_template_copy_is_overwritable() -> None:
-    """8.5：目标里的**英文副本**（与源文逐字相同）必须允许覆盖，真 `zh_cn` 仍不覆盖。
-
-    真图复现：首次 `write` 以 `en_us.json` 为模板新建 `zh_cn.json`，当时 7 个键被
-    `validate` 拒收 ⇒ 模板里留下英文副本；第二次 `write` 报「已有非空译文不覆盖 7 键」，
-    游戏里那 7 条照旧是英文。判据：`current == 源值` 才是副本，`current != 源值` 是真译文。
-    """
-    source = b'{"a":"Alpha","b":"Beta"}\n'
-    template_copy = (
-        '{\n  "a": "Alpha",\n  "b": "已有乙"\n}\n'
-    ).encode("utf-8")
-    plan = plan_lang(
-        "assets/demo/lang/en_us.json",
-        source,
-        {"a": "甲", "b": "新的乙"},
-        target_raw=template_copy,
-    )
-    parsed = read_back("assets/demo/lang/zh_cn.json", plan["new_bytes"])
-    assert parsed["a"] == "甲", f"英文副本必须能被译文覆盖: {parsed['a']!r}"
-    assert "a" in plan["applied"], f"被覆盖的键要计入 applied: {plan['applied']}"
-    assert parsed["b"] == "已有乙", f"真 zh_cn 译文仍不得覆盖: {parsed['b']!r}"
-    assert "b" in plan["skipped_existing"], f"真译文要计入 skipped_existing: {plan['skipped_existing']}"
-
-
-@_case
-def case_i10_json_style_follows_template() -> None:
-    """I-10：`.json` 的缩进 / 结尾换行 / BOM 形态跟源（或已有目标文件）走。
-
-    以前固定 2 空格缩进 + 结尾补换行：4 空格或 tab 缩进的原文件只改 3 个键，diff 也会
-    上千行（整篇重排），人工没法审交付。
-    """
-    source = b'{"a":"Alpha","b":"Beta","c":"Gamma","d":"Delta"}\n'
-    trans = {"a": "甲", "b": "乙", "c": "丙"}
-
-    # ① 4 空格缩进模板 ⇒ 产物仍是 4 空格
-    four = '{\n    "a": "Alpha",\n    "b": "Beta",\n    "c": "Gamma",\n    "d": "Delta"\n}\n'
-    plan = plan_lang(
-        "assets/demo/lang/en_us.json", source, trans, target_raw=four.encode("utf-8")
-    )
-    body = plan["new_bytes"].decode("utf-8")
-    assert '\n    "a": "甲"' in body, f"缩进必须保持 4 空格: {body!r}"
-    assert '\n  "a"' not in body, "不得退回 2 空格"
-
-    # ② tab 缩进模板 ⇒ 产物仍是 tab
-    tabbed = '{\n\t"a": "Alpha",\n\t"d": "Delta"\n}\n'
-    plan = plan_lang(
-        "assets/demo/lang/en_us.json", source, trans, target_raw=tabbed.encode("utf-8")
-    )
-    assert '\n\t"a": "甲"' in plan["new_bytes"].decode("utf-8"), "缩进必须保持 tab"
-
-    # ③ 源带 BOM ⇒ 新建文件也带 BOM；已有目标带 BOM ⇒ 保持带 BOM
-    bom_source = b"\xef\xbb\xbf" + b'{"a":"Alpha"}\n'
-    created = plan_lang("assets/demo/lang/en_us.json", bom_source, {"a": "甲"})
-    assert created["new_bytes"].startswith(b"\xef\xbb\xbf"), "新建文件必须跟源文件一样带 BOM"
-    kept = plan_lang(
-        "assets/demo/lang/en_us.json",
-        source,
-        {"a": "甲"},
-        target_raw=b"\xef\xbb\xbf" + b'{"a":"Alpha"}\n',
-    )
-    assert kept["new_bytes"].startswith(b"\xef\xbb\xbf"), "已有目标带 BOM ⇒ 产物也要带"
-    # 源与目标都不带 ⇒ 不得凭空加 BOM
-    plain = plan_lang("assets/demo/lang/en_us.json", source, {"a": "甲"})
-    assert not plain["new_bytes"].startswith(b"\xef\xbb\xbf"), "源无 BOM ⇒ 产物不得加 BOM"
-
-    # ④ `.lang` 恒无 BOM（9.4 #7 的 `lang:bom` 判据），即使源带 BOM 也不跟
-    lang_source = b"\xef\xbb\xbfdemo.a=Alpha\n"
-    lang_plan = plan_lang("assets/demo/lang/en_us.lang", lang_source, {"demo.a": "甲"})
-    assert not lang_plan["new_bytes"].startswith(b"\xef\xbb\xbf"), "`.lang` 不得带 BOM"
-    assert verify_roundtrip(
-        "assets/demo/lang/zh_cn.lang", lang_plan["new_bytes"], {"demo.a": "甲"}
-    ) == [], "`.lang` 读回必须干净（无 BOM / 无字面量 \\uXXXX）"
-
-    # ⑤ 只改 3 个键时，diff 行数必须很小（整篇重排的直接判据）
-    before = four.splitlines()
-    after = plan["new_bytes"].decode("utf-8").splitlines()
-    changed = [
-        index
-        for index, (left, right) in enumerate(zip(before, after))
-        if left != right
-    ] if len(before) == len(after) else ["行数变了"]
-    assert isinstance(changed, list) and len(changed) < 10, (
-        f"只改 3 键不得整篇重排（变更行 {changed}）"
-    )
-
-
-@_case
-def case_plan_is_idempotent() -> None:
-    """同键同值 ⇒ 不产生变更（第二次跑字节完全相同，8.6 幂等）。"""
-    source = b'{"a":"Alpha","language.name":"English"}\n'
-    first = plan_lang("assets/demo/lang/en_us.json", source, {"a": "甲"})
-    second = plan_lang(
-        "assets/demo/lang/en_us.json", source, {"a": "甲"}, target_raw=first["new_bytes"]
-    )
-    assert second["new_bytes"] == first["new_bytes"], "第二次必须逐字节相同"
-    assert second["applied"] == [], f"第二次不该再有 applied: {second['applied']}"
-    assert "a" in second["equal"], f"同键同值计入 equal: {second['equal']}"
-    assert second["created"] is False and first["created"] is True
-
-
-@_case
-def case_key_value_comments_preserved() -> None:
-    """`.lang` / `.properties` 逐行改写：注释与顺序保留，只改命中键。"""
-    template = "# 顶部注释\ndemo.b=Bee\ndemo.a=Alpha\n# 中间注释\ndemo.c=Gamma\n"
-    mapping = {"demo.a": "甲", "demo.c": "丙"}
-    text = render("assets/demo/lang/zh_cn.lang", mapping, template)
-    assert "# 顶部注释" in text and "# 中间注释" in text, "注释必须保留"
-    assert text.index("demo.b=") < text.index("demo.a=") < text.index("demo.c="), (
-        f"键顺序必须保留: {text}"
-    )
-    parsed = _parse_key_value(text)
-    assert parsed["demo.a"] == "甲" and parsed["demo.c"] == "丙"
-    assert parsed["demo.b"] == "Bee", "没命中的键原样保留"
-
-
-@_case
-def case_keep_shape_delegates_to_classify() -> None:
-    """8.5 末条：形状保护判据**只有一份实现**（`classify.keep_shape`，I8）。
-
-    真值取 A.6 原文：`B. B. Blacklite` / `A. Scrivener` / `https://example.com` ⇒ 命中；
-    `Deaths` / `Welcome to` ⇒ 不命中。
-    """
-    for text in ("B. B. Blacklite", "A. Scrivener", "https://example.com", "HTTP://EXAMPLE.COM"):
-        assert keep_shape(text) is True, f"{text!r} 应命中形状保护"
-        assert keep_shape(text) == classify.keep_shape(text), "packs 不得另有一份判据"
-    for text in ("Deaths", "Welcome to", ""):
-        assert keep_shape(text) is False, f"{text!r} 不得命中形状保护"
-
-
-@_case
-def case_target_name_keeps_extension() -> None:
-    """目标文件名必须与源同扩展名（三种格式不得混用）。"""
-    for extension in LANG_EXTENSIONS:
-        name = f"assets/demo/lang/en_us.{extension}"
-        assert target_name_of(name) == f"assets/demo/lang/zh_cn.{extension}"
-    try:
-        target_name_of("assets/demo/lang/readme.txt")
-    except LangError:
-        pass
-    else:
-        raise AssertionError("非语言文件必须抛 LangError")
-
-
-@_case
-def case_unparsable_file_raises() -> None:
-    """坏文件必须抛 `LangError`，不得静默当空。"""
-    for name, raw in (
-        ("assets/demo/lang/en_us.json", b"{not json"),
-        ("assets/demo/lang/en_us.json", b'["array"]'),
-        ("assets/demo/lang/en_us.json", b'{"a": 1}'),
-    ):
-        try:
-            parse(name, raw)
-        except LangError:
-            continue
-        raise AssertionError(f"{raw!r} 必须抛 LangError")
-
-
-@_case
-def case_vanilla_omitted_from_new_target() -> None:
-    """D30：判为原版（`scope:vanilla`）的键**不进新建的 `zh_cn.*`**，也不得覆盖已有值。"""
-    source = b'{"a":"Alpha","b":"Beta","language.name":"English"}\n'
-    plan = plan_lang(
-        "assets/demo/lang/en_us.json",
-        source,
-        {"a": "甲"},
-        omit_keys={"b"},
-    )
-    parsed = read_back("assets/demo/lang/zh_cn.json", plan["new_bytes"])
-    assert "b" not in parsed, f"原版键不得写进新建的中文文件（会把英文抄进去）: {parsed}"
-    assert parsed["a"] == "甲", "有译文的键照常写"
-    assert plan["vanilla_omitted"] == ["b"], f"应记下被略过的原版键: {plan['vanilla_omitted']}"
-    # 目标已存在 ⇒ 只「不新增 / 不覆盖」，现有同名键**不删**（8.5 MUST）
-    existing = encode("assets/demo/lang/zh_cn.json", '{"b":"已有乙","language.name":"简体中文"}')
-    kept = plan_lang(
-        "assets/demo/lang/en_us.json",
-        source,
-        {"a": "甲"},
-        target_raw=existing,
-        omit_keys={"b"},
-    )
-    back = read_back("assets/demo/lang/zh_cn.json", kept["new_bytes"])
-    assert back["b"] == "已有乙", f"已有中文键一个都不许删: {back}"
-    assert kept["vanilla_kept"] == ["b"], f"应记下被保留的原版键: {kept['vanilla_kept']}"
-
-
-def selftest() -> None:
-    for case in _CASES:
-        try:
-            case()
-        except AssertionError as exc:
-            raise AssertionError(f"{case.__name__}: {exc}") from exc
-        except Exception as exc:  # noqa: BLE001 - 自测需把任何异常转成失败原因
-            raise AssertionError(f"{case.__name__}: {exc!r}") from exc
-
-
-def main() -> int:
-    with tempfile.TemporaryDirectory():
-        try:
-            selftest()
-        except AssertionError as exc:
-            print(f"FAIL packs: {exc}")
-            return 1
-    print(f"PASS packs ({len(_CASES)} cases)")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

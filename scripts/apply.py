@@ -16,7 +16,7 @@
 
 职责边界：
 
-* `ref_current()` 是 8.6「三接受」的**全项目唯一实现**（I8），幂等性的实现前提：
+* `ref_current()` 是 8.6「三接受」的**全项目唯一实现**，幂等性的实现前提：
   第一次写完后源里已是中文，二次写靠第 2 条命中；刻意清空槽靠第 3 条命中。
 * `apply_one()` 是**纯函数**：不给 `current_value` 之外的输入，不改条目、不读文件。
 * 单文件事务：临时文件（`sources.TMP_SUFFIX`）→ `fsync` → 读回比对 → `os.replace`
@@ -27,26 +27,21 @@
   数据源，只能退化成「只有条数」。这两项由 `write` 每次重写（幂等）。
 * 一律**整文件重建 + `os.replace`**，不用 `r+b` 就地覆写；未参与写回的 chunk 由
   `region.rebuild` 原样保留其压缩字节。
-* **P0-1 前置比对**：动第一个字节之前，先拿 `scan` 落下的存档指纹比一次；存档在扫描后
+* **前置比对**：动第一个字节之前，先拿 `scan` 落下的存档指纹比一次；存档在扫描后
   被改写（典型：用户开过游戏）就**整轮拒绝**，`counts` 全零、`ok=False`、一个文件都不写。
   写回成功后把指纹刷新到 `stage="written"`（否则下一次 `write` 会被自己刚才的写回拦住）。
-  与 `check` 第 0 道共用 `fingerprint.drift()` 与同一段文案（I8：一份判定，两个调用方）。
+  与 `check` 第 0 道共用 `fingerprint.drift()` 与同一段文案（一份判定，两个调用方）。
 * **不做备份**（10 M5 硬约束）。
-
-自测：`python scripts/apply.py`，全过打印 `PASS apply` 并以 0 退出。
 """
 
 from __future__ import annotations
 
 import gzip
-import hashlib
 import io
 import json
 import os
 import pathlib
 import re
-import sys
-import tempfile
 import zipfile
 from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 
@@ -67,7 +62,7 @@ import stats as stats_mod
 
 #: 4.6 `manifest.stage` 的写回完成值。
 STAGE_WRITTEN = "written"
-#: `rejects.json` 行里的阶段名（D29：各阶段只替换自己阶段的旧行）。
+#: `rejects.json` 行里的阶段名（各阶段只替换自己阶段的旧行）。
 REJECT_STAGE = "write"
 
 #: 8.6 / 4.7：本阶段会用到的两个 `rejects.json` 规则码。
@@ -75,7 +70,7 @@ RULE_NBT_LEN = "NBT_LEN"
 RULE_CHUNK_SECTORS = "CHUNK_SECTORS"
 #: 8.4 行级体检不过时的规则码（`rejects.json` 的 `rule`；`why` 见下面三档）。
 RULE_H1_LINE = "H1_LINE"
-#: T01：行级体检（H1）的三档归因码，与 `classify.WHY_CODES` 同名同义。
+#: 行级体检（H1）的三档归因码，与 `classify.WHY_CODES` 同名同义。
 #: * `H1_LINE_BAD_TRANSLATION` —— 单点修补定位到真凶槽：译文自己把结构弄坏了
 #: * `H1_LINE_UNLOCALIZED`     —— 定位不到真凶槽（多槽相互作用）⇒ 整行退回英文
 #: * `H1_CHECKER_MISJUDGE`     —— 原行本来就有同样的结构问题（不是本次译文引入）
@@ -84,7 +79,7 @@ H1_WHY_BAD_TRANSLATION = "H1_LINE_BAD_TRANSLATION"
 H1_WHY_UNLOCALIZED = "H1_LINE_UNLOCALIZED"
 H1_WHY_MISJUDGE = "H1_CHECKER_MISJUDGE"
 
-#: T02（issue 13）：`equal` 条目的 `why` —— 「译文与原文逐字相同，源文件零字节变更」。
+#: `equal` 条目的 `why` —— 「译文与原文逐字相同，源文件零字节变更」。
 #: 与 `classify.WHY_CODES` 同名同义（那边登记了同一个串，写 `why` 前要过封闭枚举校验）。
 NOOP_SAME_BYTES = "NOOP_SAME_BYTES"
 
@@ -148,7 +143,7 @@ class FileFailure(Exception):
 
 
 class RefMismatch(Exception):
-    """条目级：源里的当前值与 `original` / 已写译文 / 刻意清空三态都不符（I4）。"""
+    """条目级：源里的当前值与 `original` / 已写译文 / 刻意清空三态都不符。"""
 
     def __init__(self, detail: str) -> None:
         self.detail = detail
@@ -170,7 +165,7 @@ def _translation_list(entry: Mapping[str, object]) -> List[object] | None:
 def ref_current(entry: Mapping[str, object], source_value: object) -> bool:
     """8.6 三接受：`original` / 已写译文 / `face` 刻意清空，三者之一即幂等命中。
 
-    **不按 status 分支、不额外放宽**（I4）：`accepted` 与 `written` 走同一判据，
+    **不按 status 分支、不额外放宽**：`accepted` 与 `written` 走同一判据，
     否则第一次写完后重跑会把已写条目全判成 `ref_mismatch`。
     """
     value = source_value if isinstance(source_value, str) else str(source_value)
@@ -184,7 +179,7 @@ def ref_current(entry: Mapping[str, object], source_value: object) -> bool:
     if entries.is_face_entry(entry) and translation[0] is None and value == "":
         return True
     if isinstance(translation[0], str) and _is_book_page(entry):
-        # D40：书页写回的是**首块**（其余块在紧跟其后的溢出页里）⇒ 二次写时必须拿
+        # 书页写回的是**首块**（其余块在紧跟其后的溢出页里）⇒ 二次写时必须拿
         # 首块比，否则每一条多页译文都会被判 `ref_mismatch`（破坏 8.6 幂等）。
         head = translation[0]
         if head and value == book.stored_value(head):
@@ -206,7 +201,7 @@ def apply_one(entry: Mapping[str, object], current_value: str) -> str | None:
         )
     translation = _translation_list(entry)
     if translation is None or len(translation) != 1:
-        # D4 / E2：`len(translation) == len(parts) == 1`；`null` 列表表示未翻译、无可写目标
+        # `len(translation) == len(parts) == 1`；`null` 列表表示未翻译、无可写目标
         raise ApplyError("translation 必须是长度 1 的数组（D4 / E2）")
     target = translation[0]
     if target is None:
@@ -218,7 +213,7 @@ def apply_one(entry: Mapping[str, object], current_value: str) -> str | None:
     if target == current_value:
         return None
     if _is_book_page(entry) and target and current_value == book.stored_value(target):
-        # D40：书页已经存着这块译文的**首块** ⇒ 本页已按拆页写回过，再走一次重建会
+        # 书页已经存着这块译文的**首块** ⇒ 本页已按拆页写回过，再走一次重建会
         # 在它后面**再插一遍**溢出页（列表越跑越长）。这一步是二次写的幂等闸门。
         return None
     return target
@@ -240,7 +235,7 @@ def _chunk_index(chunk: object) -> int | None:
 
 
 def _string_at(node: nbt.Node, path: str) -> str:
-    """按 `field_path` 取当前可见字符串值（8.2 / D32 / I8）。
+    """按 `field_path` 取当前可见字符串值（8.2）。
 
     26.3 的 `front_text.messages[n]` / `back_text.messages[n]` 可以是
     `TAG_Compound` 文本组件；此时返回组件内 `text` 或空键 `""` 的
@@ -249,14 +244,6 @@ def _string_at(node: nbt.Node, path: str) -> str:
     `cmdkit.scan_line()` 后按 `slot` 取字面量。
     """
     return nbt.component_text_at(node, path)
-
-
-def _loc_type(entry: Mapping[str, object]) -> str:
-    """`loc.type`；`loc = null` 返回 `"null"`（E5：`unsupported` 条目）。"""
-    loc = entry.get("loc")
-    if isinstance(loc, Mapping) and loc.get("type"):
-        return str(loc["type"])
-    return "null"
 
 
 def _line_no_of(entry: Mapping[str, object]) -> int | None:
@@ -286,7 +273,7 @@ def _nbt_value_of(node: nbt.Node, entry: Mapping[str, object]) -> str:
     `line_key` / `cmd_component` / `cmd_snbt` 的字段存的是**整行命令**，条目值是该行
     第 `slot` 个字面量，必须先整行解析再取槽（8.4：字面量值只作 `ref` 比对）。
 
-    D40：书页先按内容锚**重新对齐页下标** —— 写回会往列表中间插溢出页，`field_path`
+    书页先按内容锚**重新对齐页下标** —— 写回会往列表中间插溢出页，`field_path`
     记的是扫描时的下标，二次写时它已不是那一页（详见 `_book_page_index()`）。
     """
     if _is_book_page(entry):
@@ -294,20 +281,20 @@ def _nbt_value_of(node: nbt.Node, entry: Mapping[str, object]) -> str:
         index = _book_page_index(pages_tag, entry)
         return book.visible_text(pages_tag.value.items[index])  # type: ignore[union-attr]
     raw = _string_at(node, str(entry.get("field_path") or ""))
-    if _loc_type(entry) in LINE_LOCS:
+    if entries.loc_type(entry) in LINE_LOCS:
         return _line_literal(entry, raw)
     return raw
 
 
 # --------------------------------------------------------------------------
-# D40：成书页的定位、整本重建与讲台指针
+# 成书页的定位、整本重建与讲台指针
 # --------------------------------------------------------------------------
 
 
 def _is_book_page(entry: Mapping[str, object]) -> bool:
     """该条是否「成书的一页」（`loc.carrier == "book"` 且 `field_path` 以 `pages[N]` 结尾）。
 
-    判据本体在 `book.is_book_page_entry()`（I8，`report` 也用它），这里只是本模块的
+    判据本体在 `book.is_book_page_entry()`（`report` 也用它），这里只是本模块的
     短名字。它**排除书名**（`…title.raw` 同 carrier 但不在 `pages` 列表里，走 `set_str`）。
     """
     return book.is_book_page_entry(entry)
@@ -409,7 +396,7 @@ def _shift_lectern_page(
 def _apply_books(
     node: nbt.Node, targets: Sequence[dict]
 ) -> Tuple[List[dict], List[dict]]:
-    """D40：按书分组、**整本**重建 `pages` 列表（拆溢出页 + 修讲台指针）。
+    """按书分组、**整本**重建 `pages` 列表（拆溢出页 + 修讲台指针）。
 
     返回 `(已写入, 因拆页后超容而整本拒收)`。同一本书要么整本写、要么整本不写 ——
     重建是列表级操作，写一半会让溢出页与源页错位成「别人的第 3 页」。
@@ -663,7 +650,7 @@ def _rebuild_lines(
     """
     groups: Dict[Tuple[str, str, str], List[dict]] = {}
     for item in verdicts:
-        if _loc_type(item["entry"]) in LINE_LOCS:
+        if entries.loc_type(item["entry"]) in LINE_LOCS:
             groups.setdefault(_line_identity(item["entry"]), []).append(item)
 
     rebuilt_lines: Dict[Tuple[str, str, str], str] = {}
@@ -786,7 +773,7 @@ class Reader:
         source = self.source_map.get(rel)
         if source is None:
             raise ApplyError(f"entries.json 引用的源文件不在输入中: {rel}")
-        loc_type = _loc_type(entry)
+        loc_type = entries.loc_type(entry)
         if loc_type == "lang_key":
             return self.lang_value(entry)
         path = str(entry.get("field_path") or "")
@@ -1052,7 +1039,7 @@ def plan_file(
     与 `.properties` 都映射到 `file_kind == "lang"`，只有 `loc.type == "lang_key"`
     能确定「这条走 8.5 的 `zh_cn.*` 生成路径」。
     """
-    if any(_loc_type(entry) == "lang_key" for entry in file_entries):
+    if any(entries.loc_type(entry) == "lang_key" for entry in file_entries):
         # 语言文件**不写源文件**：它的 `writes` 指向同目录的 `zh_cn.*`，由 plan_lang_file 给
         return plan_lang_file(source, file_entries, reader, vanilla_keys)
     plan = _plan_single(source, file_entries, reader)
@@ -1193,7 +1180,7 @@ def plan_mca(
             continue
         # 只克隆要改的那一份：`base` 是缓存模板（或本次独立解析的树），都不能原地改
         node = nbt.clone(base)
-        # D40：普通字段逐条写、书页整本重建（`_write_node` 一次分派，两处调用点同源）。
+        # 普通字段逐条写、书页整本重建（`_write_node` 一次分派，两处调用点同源）。
         done, refused = _write_node(node, targets, rebuilt_lines)
         if refused:
             # 整本超容 ⇒ 该组其余条目也不写（8.2 整组不写）；主循环后统一翻状态
@@ -1271,7 +1258,7 @@ def _field_writes(
     for item in targets:
         entry = item["entry"]
         path = str(entry.get("field_path") or "")
-        if _loc_type(entry) in LINE_LOCS:
+        if entries.loc_type(entry) in LINE_LOCS:
             writes[path] = rebuilt_lines[_line_identity(entry)]
         else:
             writes[path] = str(item["target"])
@@ -1305,7 +1292,7 @@ def plan_nbt(
     applies = [item for item in verdicts if item["kind"] == "apply"]
     # 没有 apply 就不克隆（大 `level.dat` 克隆一次也不便宜）
     node = nbt.clone(base) if applies else base
-    # D40：书页整本重建（会插溢出页），普通字段逐条 `set_str` —— 同一处分派。
+    # 书页整本重建（会插溢出页），普通字段逐条 `set_str` —— 同一处分派。
     applied: List[dict] = []
     if applies:
         applied, refused = _write_node(node, applies, rebuilt_lines)
@@ -1347,11 +1334,11 @@ def check_line(
     `line` 为整行原文。单条 `Entry` 拿不到同组其它条目的原文与整行骨架，因此
     写回侧（`plan_text`）必须显式传入；缺参时抛 `ApplyError` 而不是猜一个行为。
 
-    **基线差分（T01）**：先把原行自己的体检结果当基线，只把「换了这个槽之后**新增**的
+    **基线差分**：先把原行自己的体检结果当基线，只把「换了这个槽之后**新增**的
     问题」算到这条译文头上。否则原行本来就有的结构问题（作者写坏的行）会让每一版译文
     都被判死。整行级的同一口径在 `_rebuild_lines()`。
     """
-    if _loc_type(entry) not in LINE_LOCS:
+    if entries.loc_type(entry) not in LINE_LOCS:
         return []
     if line is None:
         raise ApplyError(
@@ -1556,16 +1543,6 @@ def _json_set(document: object, path: str, value: str) -> None:
     raise ApplyError(f"JSON 里定位不到 {path!r}")
 
 
-def _json_style(text: str) -> Tuple[int, str]:
-    """沿用原文件的缩进宽度与末尾换行（8.1 同口径：风格不改，只改值）。"""
-    indent = 2
-    match = re.search(r"\n([ \t]+)\S", text)
-    if match:
-        indent = len(match.group(1))
-    trailing = "\n" if text.endswith("\n") else ""
-    return indent, trailing
-
-
 def plan_json(
     source: sources.Source, file_entries: List[dict], reader: "Reader | None" = None
 ) -> dict:
@@ -1573,7 +1550,7 @@ def plan_json(
 
     **不做字符偏移 splice**：JSON 重新序列化后字节位置全变，偏移必然过期；整份文档
     重新 `dumps` 才能保证「只有目标值变、兄弟字段的值不变」。缩进与末尾换行沿用原
-    文件（`_json_style`），中文直接写（`ensure_ascii=False`）。
+    文件（`packs._json_style`，与语言文件同口径），中文直接写（`ensure_ascii=False`）。
     """
     raw = source.read_bytes()
     text = reader.text_of(source) if reader is not None else decode_text(raw)
@@ -1604,9 +1581,11 @@ def plan_json(
         for item in applied:
             entry = item["entry"]
             _json_set(working, str(entry.get("field_path") or ""), str(item["target"]))
-        indent, trailing = _json_style(text)
+        indent, trailing_newline = packs._json_style(text)
         new_bytes = encode_text(
-            raw, json.dumps(working, ensure_ascii=False, indent=indent) + trailing
+            raw,
+            json.dumps(working, ensure_ascii=False, indent=indent)
+            + ("\n" if trailing_newline else ""),
         )
 
     return {
@@ -1661,7 +1640,7 @@ def plan_lang_file(
         translations[key] = str(item["target"])
 
     target_raw = _lang_target_raw(source) if file_entries else None
-    # D30：判为原版的键（`scope:vanilla`）没有译文，**不得进新建的目标文件** ——
+    # 判为原版的键（`scope:vanilla`）没有译文，**不得进新建的目标文件** ——
     # 以源文件为模板会把英文抄进 `zh_cn.*`，那比不写更差（8.5 交付目标）。
     # 这些条目是 `skipped`，不参与本次写回、因此不在 `file_entries` 里，
     # 由 `run` 按 `source_file` 预先汇总后传进来。
@@ -1849,7 +1828,7 @@ def _load_stats(path: pathlib.Path) -> dict:
 
 
 def _refused_counts() -> dict:
-    """P0-1 整轮拒绝时的计数：**全零**，键集合与正常返回完全一致。
+    """整轮拒绝时的计数：**全零**，键集合与正常返回完全一致。
 
     键集合一致是有意的：调用方（`cli` / 测试 / `report.md`）不必为「被拒绝」分叉一套
     分支，读到 0 就是 0，真相在那段 message 里。
@@ -1872,7 +1851,7 @@ def _refused_counts() -> dict:
 def _refuse_if_save_changed(
     root: str, out_dir: pathlib.Path, dry_run: bool, messages: List[str]
 ) -> dict | None:
-    """P0-1：**动第一个文件之前**比一次存档指纹；不一致就整轮拒绝（返回结果字典）。
+    """**动第一个文件之前**比一次存档指纹；不一致就整轮拒绝（返回结果字典）。
 
     这是 `check` 第 0 道的写回侧孪生：同一份 `fingerprint.drift()` 口径、同一段文案
     （`fingerprint.describe()`），只是这次的意义更硬 —— 一边是「别往下走」，另一边是
@@ -1937,7 +1916,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
     """执行 `write`；返回 `{"ok", "out_dir", "counts", "messages"}`。"""
     messages: List[str] = []
     try:
-        # I-02：`write` 也要认配置追加的 structural 词 —— 整行重建时 `_detect` 与本轮
+        # `write` 也要认配置追加的 structural 词 —— 整行重建时 `_detect` 与本轮
         # `scan` 必须同口径，否则同一行会算出不同的字面量集合（H1 体检会整行退回英文）。
         registry.apply_config(config.load(require_key=False))
     except config.ConfigError as exc:
@@ -1947,7 +1926,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
     entries_path = out_dir / "entries.json"
     if not entries_path.is_file():
         raise ApplyError(f"缺少 {entries_path.name}，请先跑 scan")
-    # T06/R4：旧产物（schema 1）拒跑 —— 阶段链与 `attempts` 在旧结构里不存在。
+    # R4：旧产物（schema 1）拒跑 —— 阶段链与 `attempts` 在旧结构里不存在。
     schema_problem = scan.schema_error(scan.read_manifest(out_dir))
     if schema_problem:
         raise ApplyError(schema_problem)
@@ -1960,14 +1939,14 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
     except sources.SourcesError as exc:
         raise ApplyError(str(exc)) from exc
 
-    # P0-1：**先比指纹，再算任何计划**。放在最前面是刻意的 —— 拒绝时不该先吐五条
+    # **先比指纹，再算任何计划**。放在最前面是刻意的 —— 拒绝时不该先吐五条
     # 「低置信 / 保护集 / 组内混排」之类的过程消息，那段话就是结论。
     refused = _refuse_if_save_changed(root, out_dir, dry_run, messages)
     if refused is not None:
         return refused
 
     # B1-2：`conf == "low"` 不写回（保持 `accepted` 等人工确认），口径统一取
-    # `entries.conf_of()`，与 `translate` 的派发口径同源（I8）。
+    # `entries.conf_of()`，与 `translate` 的派发口径同源。
     write_set = [
         item
         for item in payload["entries"]
@@ -2007,7 +1986,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         messages.append(f"保护集再查命中 {len(protected)} 条，已跳过（不改状态）")
     candidates = [item for item in supported if item not in protected]
 
-    # B5 / I-12：**不再按组连坐**。判据（V1–V5）是对**单条译文**下的结论，同组另一条被
+    # **不再按组连坐**。判据（V1–V5）是对**单条译文**下的结论，同组另一条被
     # 拒收不代表这条也翻坏了 —— 旧逻辑按 `group_id` 把整组从 `candidates` 剔除，真图
     # 因此白丢 12 条好译文。`write_set` 只收 `accepted`，`rejected` 本身进不来，无需过滤。
     # 容量类（`NBT_LEN` / `CHUNK_SECTORS` / 整本超容）的「整组不写」规则**保持原样**：
@@ -2039,7 +2018,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         unit = str(source.container) if source.is_zip_member else source.rel
         by_unit.setdefault(unit, []).append(item)
 
-    # D30：`scope:vanilla` 的键没有译文、也不该进新建的 `zh_cn.*`（见 plan_lang_file）
+    # `scope:vanilla` 的键没有译文、也不该进新建的 `zh_cn.*`（见 plan_lang_file）
     vanilla_by_rel: Dict[str, set] = {}
     for entry in payload["entries"]:
         loc = entry.get("loc")
@@ -2079,7 +2058,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
     equal: List[dict] = []
     mismatched: List[dict] = []
     syntax_bad: List[dict] = []
-    #: T01：体检器误判（原行本来就有同样问题）⇒ 已放行写回，只进 `rejects.json` 留痕。
+    #: 体检器误判（原行本来就有同样问题）⇒ 已放行写回，只进 `rejects.json` 留痕。
     #: **不计入** `syntax_bad`、不改 `status`、不进五类失败态。
     line_warnings: List[dict] = []
     lang_summaries: List[dict] = []
@@ -2094,11 +2073,11 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
                 rejects.append(_reject_row(item["entry"], RULE_NBT_LEN, item["detail"]))
         for summary in plan["chunk_rejects"]:
             rejects.append(_chunk_reject_row(summary))
-        # 8.4：行级体检不过 ⇒ 真凶槽 / 整行 `syntax_bad`（`why` 见 T01 三档）
+        # 8.4：行级体检不过 ⇒ 真凶槽 / 整行 `syntax_bad`（`why` 见 三档）
         for summary in plan.get("syntax_bad", []):
             rejects.append(_line_reject_row(summary))
             syntax_bad.extend(summary["entries"])
-        # T01：原行本来就有同样的结构问题 ⇒ 已放行写回，只留痕（不进五类失败态）
+        # 原行本来就有同样的结构问题 ⇒ 已放行写回，只留痕（不进五类失败态）
         for summary in plan.get("warnings", []):
             line_warnings.append(summary)
             rejects.append(_line_reject_row(summary))
@@ -2157,7 +2136,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         for plan in plans:
             if plan["source_file"] not in reached:
                 continue
-            # T02（issue 13）：`applied` 与 `equal` **分状态** ——
+            # `applied` 与 `equal` **分状态** ——
             # `equal` 是「译文与原文逐字相同 / 源里本来就是它」，一个字节都没变；
             # 以前两者共用 `written`，于是 6,673 条空转被算成「已翻」，
             # `stats.write.written` 这个覆盖率轴虚高 +48%。
@@ -2175,7 +2154,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
                     item["entry"]["status"] = "capacity_rejected"
                     item["entry"]["why"] = RULE_NBT_LEN
                 elif item["kind"] == "skipped_existing":
-                    # B8 / I-11：目标语言文件里该键已有非空译文（8.5 不覆盖）⇒ 这条**已经
+                    # 目标语言文件里该键已有非空译文（8.5 不覆盖）⇒ 这条**已经
                     # 处理完了**，但一个字节都没改。以前它停在 `accepted`，于是「accepted 却
                     # 永远不变成 written」在报告里既不算完成也不算失败，看起来像漏写。
                     # 复用既有终态 `written_noop`（「已处理、零字节变更」），不新增状态。
@@ -2227,27 +2206,27 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         # 8.5 的两个口径：新建了几个 `zh_cn.*`、有多少键因已有译文而不覆盖
         "lang_created": created_files,
         "lang_kept_existing": kept_existing,
-        # B5 / I-12：组内混排的组数（有 rejected 也有写回的组）
+        # 组内混排的组数（有 rejected 也有写回的组）
         "mixed_groups": mixed_groups,
     }
 
     if not dry_run:
         entries.save(entries_path, payload)
-        # D29：不再整体覆盖 —— 只替换 `stage=="write"` 的行，`translate` 的
+        # 不再整体覆盖 —— 只替换 `stage=="write"` 的行，`translate` 的
         # RESP_TRUNCATED 与 `validate` 的 V1–V4 行原样保留（以前这里会把它们全抹掉，
         # 导致补表导出缺料）。
         entries.write_stage_rejects(out_dir / "rejects.json", rejects, REJECT_STAGE)
         stats_payload = _load_stats(out_dir / "stats.json")
         counter = stats_mod.Stats()
         counter.set("write", "written", counts["written"])
-        # T02：`accepted_noop` 以前只算进返回值的 counts、**没落盘**（`stats.write` 只有
+        # `accepted_noop` 以前只算进返回值的 counts、**没落盘**（`stats.write` 只有
         # `written`），报告于是分不清「真写回了」与「零字节空转」。补上这一键，
         # `stats.write` 才是「written + accepted_noop」的两栏口径。
         counter.set("write", "accepted_noop", counts["accepted_noop"])
         counter.set("write", "ref_mismatch", counts["ref_mismatch"])
         counter.set("write", "syntax_bad", counts["syntax_bad"])
         counter.set("write", "capacity_rejected", counts["capacity_rejected"])
-        # B5 / I-12：组内混排（有 rejected 也有写回）—— 旧「整组不写」连坐的对照数
+        # 组内混排（有 rejected 也有写回）—— 旧「整组不写」连坐的对照数
         counter.set("write", "mixed_groups", counts["mixed_groups"])
         counter.set("write", "protected_skipped", counts["protected_skipped"])
         counter.set("write", "file_failed", counts["file_failed"])
@@ -2255,7 +2234,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         (out_dir / "stats.json").write_text(
             json.dumps(stats_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
-        # B8 / I-08：阶段收尾追加一行快照（`stats.write.jsonl`）
+        # 阶段收尾追加一行快照（`stats.write.jsonl`）
         stats_mod.snapshot(out_dir, "write", stats_payload)
         manifest_path = out_dir / "manifest.json"
         if manifest_path.is_file():
@@ -2271,7 +2250,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
                 }
                 for label, detail in failed
             ]
-            # T06：`stage` 由阶段链派生。真正的产出是「有文件被替换」且整轮没中断 ——
+            # `stage` 由阶段链派生。真正的产出是「有文件被替换」且整轮没中断 ——
             # 全命中（一个字节都不用改）或中断都只记 `attempts`，不推进阶段链。
             scan.record_stage(
                 manifest,
@@ -2280,7 +2259,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
             )
             scan.write_manifest(manifest_path, manifest)
 
-        # P0-1：全部替换成功 ⇒ 刷新指纹到「写回后」；部分失败 ⇒ 保持扫描时那份，
+        # 全部替换成功 ⇒ 刷新指纹到「写回后」；部分失败 ⇒ 保持扫描时那份，
         # 让下一次 write 被拦住而不是踩在半新半旧的存档上继续写。
         if halted:
             if replaced_files:
@@ -2305,1279 +2284,3 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         "counts": counts,
         "messages": messages,
     }
-
-
-# --------------------------------------------------------------------------
-# 自测
-# --------------------------------------------------------------------------
-
-_CASES: List = []
-_FIXTURES: object | None = None
-
-
-def _fixtures():
-    """惰性导入 `fixtures.py`（自测专用，**生产路径永不调用**）。
-
-    测试不在 skill 里（项目约定：skill 只放本体、测试放工作区），所以路径不能靠
-    `<skill>/tests` 推断 —— skill 也不该去猜开发者的测试放在哪。只认一个环境变量：
-
-        MC_L10N_TESTS=<工作区>/mc-l10n-tests
-
-    没设就抛一句明确的话。这条分支只在跑自测时才走得到，不影响任何生产行为。
-    """
-    global _FIXTURES
-    if _FIXTURES is None:
-        raw = os.environ.get("MC_L10N_TESTS")
-        if not raw:
-            raise RuntimeError(
-                "跑自测需要先设 MC_L10N_TESTS=<测试目录>（里面要有 fixtures.py）。"
-                "生产路径不需要它；这只是开发期跑自测用的。"
-            )
-        tests_dir = pathlib.Path(raw).expanduser()
-        if not (tests_dir / "fixtures.py").is_file():
-            raise RuntimeError(f"MC_L10N_TESTS={tests_dir} 下没有 fixtures.py")
-        if str(tests_dir) not in sys.path:
-            sys.path.insert(0, str(tests_dir))
-        import fixtures as module  # noqa: PLC0415 - 故意延迟到自测
-
-        _FIXTURES = module
-    return _FIXTURES
-
-
-def _case(fn):
-    _CASES.append(fn)
-    return fn
-
-
-# -- 自测辅助 ---------------------------------------------------------------
-
-
-def _digest(path: pathlib.Path) -> str:
-    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
-
-
-def _tree_digest(root: pathlib.Path) -> Dict[str, str]:
-    return {
-        item.relative_to(root).as_posix(): _digest(item)
-        for item in sorted(root.rglob("*"))
-        if item.is_file()
-    }
-
-
-@_case
-def case_t02_written_noop_split_and_counted() -> None:
-    """T02 C：`equal` ⇒ `written_noop`（`why=NOOP_SAME_BYTES`），并与 `written` 分账落盘。
-
-    真图 6,673 条「译文==原文」以前和真写回共用 `written`，于是覆盖率虚高 +48%
-    （issue 13）。本用例把三件事钉住：① 状态不再冒充 `written`；② `counts` 两栏分开；
-    ③ `stats.write.accepted_noop` 真的落盘（以前算了不写）。
-    """
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world, work = _prepare(tmpdir)
-        out_dir, payload = _scan_and_load(world, work)
-        picks = _nbt_picks(payload)[:2]
-        assert len(picks) == 2, f"夹具里应有两条 todo nbt_path: {len(picks)}"
-        # 一条原样返回（零字节空转），一条真翻（真实字节变更）
-        _accept(payload, picks[:1], picks[0]["original"])
-        _accept(payload, picks[1:2], "中文丙")
-        _save(out_dir, payload)
-
-        region_path = world / "region" / "r.0.0.mca"
-        digest_before = _digest(region_path)
-        result = run(str(world), work=work)
-        assert result["ok"] is True, result["messages"]
-        assert result["counts"]["written"] == 1, f"只有真翻的那条算 written: {result['counts']}"
-        assert result["counts"]["accepted_noop"] == 1, f"空转单独计数: {result['counts']}"
-
-        after = _reload(out_dir)
-        noop = _by_uid(after, picks[0]["uid"])
-        real = _by_uid(after, picks[1]["uid"])
-        assert noop["status"] == "written_noop", f"空转状态: {noop['status']}"
-        assert noop["why"] == NOOP_SAME_BYTES, noop["why"]
-        assert real["status"] == "written", f"真写回状态: {real['status']}"
-        assert real["why"] is None, real["why"]
-        assert _digest(region_path) != digest_before, "真翻的那条必须产生字节变更"
-
-        stats_payload = json.loads((out_dir / "stats.json").read_text(encoding="utf-8"))
-        group = stats_payload["write"]
-        assert group["written"] == 1, f"stats.write.written 只算真写回: {group}"
-        assert group["accepted_noop"] == 1, f"stats.write.accepted_noop 必须落盘: {group}"
-
-        # 新状态不得进重放白名单（否则 `run --only` 会重写已 noop 的条目）
-        assert "written_noop" not in entries.REPLAY_STATUSES, "written_noop 不得进重放集合"
-        # I-09 改口：`idle_pending` 反而**必须**在集合里 —— 它是「没得出结论」，
-        # 不进集合就等于永久卡死（真图 12 条）。它与 noop 的语义正好相反。
-        assert "idle_pending" in entries.REPLAY_STATUSES, "I-09：idle_pending 必须可重放"
-
-
-def _prepare(tmpdir: str, second_chunk: bool = False) -> Tuple[pathlib.Path, str]:
-    """造一个 world 夹具，返回 `(world, work)`；`second_chunk` 追加一个未参与写回的 chunk。"""
-    fx = _fixtures()
-    world = fx.make_world(pathlib.Path(tmpdir) / "in")
-    if second_chunk:
-        region_path = world / "region" / "r.0.0.mca"
-        region_path.write_bytes(
-            fx.build_mca({0: nbt.dump(fx.chunk_nbt(0, 0)), 1: nbt.dump(fx.chunk_nbt(1, 0))})
-        )
-    return world, str(pathlib.Path(tmpdir) / "work")
-
-
-def _scan_and_load(world: pathlib.Path, work: str) -> Tuple[pathlib.Path, dict]:
-    scan.run(str(world), work=work)
-    out_dir = pathlib.Path(scan.out_dir_for(str(world), work))
-    return out_dir, entries.load(out_dir / "entries.json")
-
-
-def _nbt_picks(payload: Mapping[str, object], chunk: List[int] | None = None) -> List[dict]:
-    picked = []
-    for entry in payload["entries"]:  # type: ignore[index]
-        loc = entry.get("loc")
-        if entry.get("status") != "todo" or not isinstance(loc, Mapping):
-            continue
-        if loc.get("type") != "nbt_path":
-            continue
-        if chunk is not None and list(entry.get("chunk") or []) != chunk:
-            continue
-        picked.append(entry)
-    return picked
-
-
-def _accept(payload: dict, picks: List[dict], translation: str = "中文") -> None:
-    for entry in picks:
-        entry["translation"] = [translation]
-        entry["status"] = "accepted"
-
-
-def _sign_pick(payload: Mapping[str, object], text: str = "Welcome to") -> dict:
-    """取一块告示牌面上的指定槽（`.mca` 侧的代表性条目）。"""
-    for entry in payload["entries"]:  # type: ignore[index]
-        if entries.is_face_entry(entry) and entry["original"] == text:
-            return entry
-    raise AssertionError(f"夹具里找不到原文为 {text!r} 的告示牌槽")
-
-
-def _save(out_dir: pathlib.Path, payload: dict) -> None:
-    entries.save(out_dir / "entries.json", payload)
-
-
-def _reload(out_dir: pathlib.Path) -> dict:
-    return entries.load(out_dir / "entries.json")
-
-
-def _by_uid(payload: Mapping[str, object], uid: str) -> dict:
-    for entry in payload["entries"]:  # type: ignore[index]
-        if entry["uid"] == uid:
-            return entry
-    raise AssertionError(f"找不到条目 {uid}")
-
-
-def _value_in_chunk(path: pathlib.Path, index: int, field_path: str) -> str:
-    plane = region.read(path)
-    node = nbt.parse(plane.chunks[index].nbt_bytes)
-    return str(nbt.get_path(node, field_path).value)
-
-
-@_case
-def case_write_world_nbt_path() -> None:
-    """① world：`nbt_path` 真写中文、未参与 chunk / timestamp 表逐字节不变。"""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world, work = _prepare(tmpdir, second_chunk=True)
-        out_dir, payload = _scan_and_load(world, work)
-        picks = _nbt_picks(payload, [0, 0])[:3]
-        assert len(picks) == 3, f"chunk 0 的 todo nbt_path 条目不足: {len(picks)}"
-        _accept(payload, picks, "中文甲")
-        _save(out_dir, payload)
-
-        region_path = world / "region" / "r.0.0.mca"
-        raw_before = region_path.read_bytes()
-        plane_before = region.read(region_path)
-        result = run(str(world), work=work)
-        assert result["ok"] is True, f"写回应成功: {result['messages']}"
-        assert result["counts"]["written"] == 3, f"应写 3 条: {result['counts']}"
-
-        after = _reload(out_dir)
-        for entry in picks:
-            now = _by_uid(after, entry["uid"])
-            assert now["status"] == "written", f"状态应为 written: {now['status']}"
-            assert now["why"] is None, f"written 的 why 必须为 null: {now['why']}"
-            assert _value_in_chunk(region_path, 0, now["field_path"]) == "中文甲", (
-                f"{now['field_path']} 未写成中文"
-            )
-        raw_after = region_path.read_bytes()
-        assert raw_after[region.SECTOR_BYTES:region.HEADER_BYTES] == raw_before[
-            region.SECTOR_BYTES:region.HEADER_BYTES
-        ], "header 的 timestamp 表必须逐字节不变"
-        plane_after = region.read(region_path)
-        assert plane_after.chunks[1].raw_payload == plane_before.chunks[1].raw_payload, (
-            "未参与写回的 chunk 压缩载荷必须逐字节不变"
-        )
-        assert plane_after.chunks[1].nbt_bytes == plane_before.chunks[1].nbt_bytes, (
-            "未参与写回的 chunk 内容必须不变"
-        )
-        print(f"  world 写回 {result['counts']['written']} 条，替换 {result['counts']['files_replaced']} 个文件")
-
-
-@_case
-def case_write_is_idempotent() -> None:
-    """② 二次写：文件字节完全一致、0 条 ref_mismatch、0 条新 written 增量。"""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world, work = _prepare(tmpdir)
-        out_dir, payload = _scan_and_load(world, work)
-        picks = _nbt_picks(payload)[:2]
-        _accept(payload, picks, "中文乙")
-        _save(out_dir, payload)
-        first = run(str(world), work=work)
-        assert first["counts"]["written"] == 2, f"首写应 2 条: {first['counts']}"
-        region_path = world / "region" / "r.0.0.mca"
-        digest_first = _digest(region_path)
-
-        again = _reload(out_dir)
-        for entry in picks:
-            now = _by_uid(again, entry["uid"])
-            now["status"] = "accepted"
-        _save(out_dir, again)
-        second = run(str(world), work=work)
-        assert _digest(region_path) == digest_first, "二次写必须字节完全一致（幂等）"
-        assert second["counts"]["written"] == 0, f"0 条新 written 增量: {second['counts']}"
-        assert second["counts"]["ref_mismatch"] == 0, f"0 条 ref_mismatch: {second['counts']}"
-        final = _reload(out_dir)
-        for entry in picks:
-            # T02：第二次写一个字节都没改（译文已在源里）⇒ `written_noop`。
-            # 断言点从「written」改成更精确的「written_noop」（加严：空转不再冒充已翻）。
-            now = _by_uid(final, entry["uid"])
-            assert now["status"] == "written_noop", (
-                f"已正确写入的条目二次写必须 written_noop: {now['status']}"
-            )
-            assert now["why"] == NOOP_SAME_BYTES, now["why"]
-        assert second["counts"]["accepted_noop"] == 2, second["counts"]
-        assert second["counts"]["written"] == 0, second["counts"]
-        stats_payload = json.loads((out_dir / "stats.json").read_text(encoding="utf-8"))
-        assert "accepted_noop" in stats_payload["write"], (
-            f"`stats.write.accepted_noop` 必须落盘（T02 C）: {stats_payload['write']}"
-        )
-
-
-@_case
-def case_write_face_clears_null_slot() -> None:
-    """③ `face` 组的 `translation=[None]` ⇒ 源里变空串 + 清空告警；重写仍幂等。"""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world, work = _prepare(tmpdir)
-        out_dir, payload = _scan_and_load(world, work)
-        target = next(
-            entry
-            for entry in payload["entries"]
-            if entries.is_face_entry(entry) and entry["original"] == "Welcome to"
-        )
-        target["translation"] = [None]
-        target["status"] = "accepted"
-        _save(out_dir, payload)
-
-        region_path = world / "region" / "r.0.0.mca"
-        result = run(str(world), work=work)
-        assert result["ok"] is True, result["messages"]
-        assert _value_in_chunk(region_path, 0, target["field_path"]) == "", "刻意清空槽必须写成空串"
-        assert _reload(out_dir)["entries"] and any(
-            "原文被清空" in item for item in result["messages"]
-        ), f"必须有清空告警: {result['messages']}"
-
-        cleared = _reload(out_dir)
-        now = _by_uid(cleared, target["uid"])
-        assert now["status"] == "written", f"清空槽应 written: {now['status']}"
-        now["status"] = "accepted"
-        _save(out_dir, cleared)
-        digest = _digest(region_path)
-        again = run(str(world), work=work)
-        assert again["counts"]["ref_mismatch"] == 0, f"二次写不得 ref_mismatch: {again['counts']}"
-        assert _digest(region_path) == digest, "二次写不得改动文件"
-        # T02：二次写时源里已是空串 ⇒ 零字节变更 ⇒ `written_noop`（断言更精确，不是放松）
-        assert _by_uid(_reload(out_dir), target["uid"])["status"] == "written_noop", (
-            "二次写零字节变更必须是 written_noop"
-        )
-        assert _value_in_chunk(region_path, 0, target["field_path"]) == "", "槽仍是空串"
-
-
-@_case
-def case_i12_mixed_group_writes_rest() -> None:
-    """③c B5 / I-12：同组一条 `rejected` **不得连坐** —— 其余槽照写、`mixed_groups == 1`。
-
-    改口前（E4）这里会把整组 4 槽一起剔除，真图白丢 12 条好译文。判据（V1–V5）只对单条
-    下结论，同组另一条被拒收不代表这条也翻坏了。
-    """
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world, work = _prepare(tmpdir)
-        out_dir, payload = _scan_and_load(world, work)
-        target = _sign_pick(payload, "Welcome to")
-        group = [
-            entry
-            for entry in payload["entries"]
-            if entry.get("group_id") == target["group_id"] and entries.is_face_entry(entry)
-        ]
-        assert len(group) == 4, f"告示牌面应是 4 槽，实际 {len(group)}"
-        for entry in group:
-            entry["translation"] = ["中" + (entry["original"] or "空")]
-            entry["status"] = "accepted"
-        group[0]["status"] = "rejected"
-        group[0]["why"] = "V4"
-        _save(out_dir, payload)
-
-        result = run(str(world), work=work)
-        assert result["ok"] is True, result["messages"]
-        assert result["counts"]["written"] == 3, f"其余 3 槽应照常写回: {result['counts']}"
-        assert result["counts"]["mixed_groups"] == 1, (
-            f"混排组数应为 1: {result['counts']}"
-        )
-        assert any("组内混排 1 组" in item for item in result["messages"]), (
-            f"必须把混排组数说出来: {result['messages']}"
-        )
-
-        after = _reload(out_dir)
-        assert _by_uid(after, group[0]["uid"])["status"] == "rejected", "被拒收的那条状态不得改"
-        for entry in group[1:]:
-            assert _by_uid(after, entry["uid"])["status"] == "written", (
-                f"{entry['field_path']} 应写回: {_by_uid(after, entry['uid'])['status']}"
-            )
-        stats_payload = json.loads((out_dir / "stats.json").read_text(encoding="utf-8"))
-        assert stats_payload["write"]["mixed_groups"] == 1, (
-            f"`stats.write.mixed_groups` 必须落盘: {stats_payload['write']}"
-        )
-
-
-@_case
-def case_apply_one_rejects_null_outside_face() -> None:
-    """③b 4.3 #2 / 6.4 V1：`[null]` 只在 `face` 组合法，非 `face` 组必须拒收、不得清空。"""
-    def bare(**over: object) -> dict:
-        entry: dict = {
-            "uid": "0" * 16,
-            "group_id": "single",
-            "slot": 0,
-            "source_file": "level.dat",
-            "chunk": None,
-            "block_pos": None,
-            "field_path": "Data.LevelName",
-            "loc": {"type": "nbt_path", "carrier": "text"},
-            "ref": "Old",
-            "original": "Old",
-            "original_component": None,
-            "parts": ["Old"],
-            "translation": [None],
-            "hints": {"segments": 1, "width": "none", "terms": [], "context": ""},
-            "status": "accepted",
-            "why": None,
-        }
-        entry.update(over)
-        return entry
-
-    # 1) 普通 TAG_String（`carrier=text`）的 `[null]` ⇒ ApplyError，绝不能折成 ""
-    text_entry = bare()
-    assert not entries.is_face_entry(text_entry), "夹具前提：text 载体不是 face 组"
-    try:
-        apply_one(text_entry, "Old")
-    except ApplyError as exc:
-        assert "face" in str(exc), f"报错需点明 face 归属: {exc}"
-    else:
-        raise AssertionError("非 face 组的 [null] 必须抛 ApplyError，不得清空原文")
-
-    # 2) `book` 载体同理（`carrier=book` + `pages[n]`，不是 face）
-    book_entry = bare(
-        source_file="region/r.0.0.mca",
-        chunk=[0, 0],
-        block_pos=[0, 64, 0],
-        field_path="components.minecraft:written_book_content.pages[0]",
-        loc={"type": "nbt_path", "carrier": "book"},
-    )
-    assert not entries.is_face_entry(book_entry), "夹具前提：book 不是 face 组"
-    try:
-        apply_one(book_entry, "Old")
-    except ApplyError:
-        pass
-    else:
-        raise AssertionError("book 组的 [null] 必须抛 ApplyError")
-
-    # 3) 真 face 组 ⇒ `[null]` 合法，写空串
-    face_entry = bare(
-        source_file="region/r.0.0.mca",
-        chunk=[0, 0],
-        block_pos=[0, 64, 0],
-        field_path="front_text.messages[0]",
-        loc={"type": "nbt_path", "carrier": "sign"},
-    )
-    assert entries.is_face_entry(face_entry), "夹具前提：front_text.messages[n] 是 face 组"
-    assert apply_one(face_entry, "Old") == "", "face 组 [null] 必须写成空串"
-
-    # 4) 长度不为 1 的 translation ⇒ E2 拒收（D4 逐行建模：len(translation) == len(parts) == 1）
-    for bad in ([], ["甲", "乙"], None):
-        broken = bare(translation=bad, loc={"type": "nbt_path", "carrier": "sign"},
-                      field_path="front_text.messages[0]")
-        try:
-            apply_one(broken, "Old")
-        except ApplyError:
-            pass
-        else:
-            raise AssertionError(f"translation={bad!r} 必须抛 ApplyError（D4 / E2）")
-
-    # 5) 非 str 非 null 的元素同样拒收
-    try:
-        apply_one(bare(translation=[123]), "Old")
-    except ApplyError:
-        pass
-    else:
-        raise AssertionError("translation[0]=123 必须抛 ApplyError")
-
-
-@_case
-def case_write_ref_changed() -> None:
-    """④ 源里原文被改 ⇒ 该条 `ref_mismatch` / `why=ref:changed`，文件不动、其它照常写。"""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world, work = _prepare(tmpdir)
-        out_dir, payload = _scan_and_load(world, work)
-        level_entry = next(
-            entry for entry in payload["entries"] if entry["field_path"] == "Data.LevelName"
-        )
-        sign_entry = _sign_pick(payload)
-        _accept(payload, [level_entry], "新世界名")
-        _accept(payload, [sign_entry], "中文丙")
-        _save(out_dir, payload)
-
-        level_path = world / "level.dat"
-        node = nbt.parse(gzip.decompress(level_path.read_bytes()))
-        nbt.set_str(node, "Data.LevelName", "Renamed")
-        level_path.write_bytes(gzip.compress(nbt.dump(node), 9, mtime=0))
-        digest_level = _digest(level_path)
-        # P0-1：改动发生在 scan 之后 ⇒ 真机上 `run()` 会在协议层整轮拒绝（那条由
-        # `case_p0_write_refuses_on_drift` 钉）。本用例要验的是**指纹放行之后**的逐条
-        # `ref_current` 判定 —— 也就是「size 与 mtime 恰好都没变」这种 stat 看不出来的
-        # 漏网改写（`touch -r` 之类）。第二道防线必须还在，所以这里把指纹对齐到当前磁盘。
-        fingerprint.write(out_dir, world)
-
-        result = run(str(world), work=work)
-        assert result["counts"]["ref_mismatch"] == 1, f"应 1 条 ref_mismatch: {result['counts']}"
-        after = _reload(out_dir)
-        broken = _by_uid(after, level_entry["uid"])
-        assert broken["status"] == "ref_mismatch", f"状态不符: {broken['status']}"
-        assert broken["why"] == "ref:changed", f"why 不符: {broken['why']}"
-        assert _digest(level_path) == digest_level, "ref 不符的文件必须一个字节不动"
-        assert _by_uid(after, sign_entry["uid"])["status"] == "written", "其它条目必须照常写"
-
-
-@_case
-def case_write_transaction_aborts_on_failure() -> None:
-    """⑤ 注入 `os.replace` 失败 ⇒ 前序文件已替换、该文件及其后未动、中止后续文件。"""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world, work = _prepare(tmpdir)
-        out_dir, payload = _scan_and_load(world, work)
-        level_entry = next(
-            entry for entry in payload["entries"] if entry["field_path"] == "Data.LevelName"
-        )
-        sign_entry = _sign_pick(payload, "the gate")
-        _accept(payload, [level_entry], "测试世界")
-        _accept(payload, [sign_entry], "中文丁")
-        _save(out_dir, payload)
-
-        level_path = world / "level.dat"
-        region_path = world / "region" / "r.0.0.mca"
-        level_before = level_path.read_bytes()
-        region_before = region_path.read_bytes()
-
-        real_replace = os.replace
-        calls = {"n": 0}
-
-        def failing_replace(src, dst):
-            calls["n"] += 1
-            if calls["n"] >= 2:
-                raise PermissionError("injected")
-            return real_replace(src, dst)
-
-        os.replace = failing_replace
-        try:
-            result = run(str(world), work=work)
-        finally:
-            os.replace = real_replace
-
-        assert result["ok"] is False, "注入失败后 ok 必须为 False"
-        assert result["counts"]["file_failed"] == 1, f"file_failed 必须为 1: {result['counts']}"
-        assert level_path.read_bytes() != level_before, "前序文件（level.dat）应已替换"
-        assert region_path.read_bytes() == region_before, "失败文件（.mca）必须未动"
-        assert any("已替换" in item for item in result["messages"]), f"应输出已替换清单: {result['messages']}"
-        assert not list(world.rglob("*.mcl10n.tmp")), "不得残留临时文件"
-        after = _reload(out_dir)
-        assert _by_uid(after, level_entry["uid"])["status"] == "written", "前序条目应 written"
-        assert _by_uid(after, sign_entry["uid"])["status"] == "accepted", (
-            "失败文件及其后的条目状态必须不动"
-        )
-
-
-@_case
-def case_write_dry_run_touches_nothing() -> None:
-    """⑥ `dry_run` ⇒ 源树与 `entries.json` 不变，但计划条数与真写一致。"""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world, work = _prepare(tmpdir)
-        out_dir, payload = _scan_and_load(world, work)
-        picks = _nbt_picks(payload)[:2]
-        _accept(payload, picks, "中文戊")
-        _save(out_dir, payload)
-
-        tree_before = _tree_digest(world)
-        entries_before = _digest(out_dir / "entries.json")
-        planned = run(str(world), work=work, dry_run=True)
-        assert _tree_digest(world) == tree_before, "dry-run 不得改动任何源文件"
-        assert _digest(out_dir / "entries.json") == entries_before, "dry-run 不得回写 entries.json"
-        assert planned["counts"]["written"] == 2, f"计划条数不符: {planned['counts']}"
-        assert any("[dry-run]" in item for item in planned["messages"]), "应输出计划"
-        assert planned["counts"]["files_replaced"] >= 1, (
-            f"dry-run 也要报计划替换文件数（6.5「输出与真写一致」）: {planned['counts']}"
-        )
-        assert any("计划替换：" in item for item in planned["messages"]), (
-            f"dry-run 的应用「计划替换」前缀: {planned['messages']}"
-        )
-        assert not any("已替换：" in item for item in planned["messages"]), (
-            "dry-run 不得出现「已替换」"
-        )
-
-        real = run(str(world), work=work)
-        assert real["counts"]["written"] == planned["counts"]["written"], "计划与真写必须一致"
-        assert real["counts"]["files_replaced"] == planned["counts"]["files_replaced"], (
-            f"files_replaced 计划 {planned['counts']['files_replaced']}"
-            f" 与真写 {real['counts']['files_replaced']} 必须相等（6.5）"
-        )
-        assert _tree_digest(world) != tree_before, "真写必须改动源文件"
-
-
-@_case
-def case_write_chunk_sectors_rejected() -> None:
-    """⑦ `OversizedChunk` ⇒ 该 chunk 全部条目 capacity_rejected、载荷不变、其它 chunk 照写。"""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world, work = _prepare(tmpdir, second_chunk=True)
-        out_dir, payload = _scan_and_load(world, work)
-        chunk0 = _nbt_picks(payload, [0, 0])[0]
-        chunk1_picks = _nbt_picks(payload, [1, 0])
-        assert chunk1_picks, "缺少 chunk 1 的条目"
-        chunk1 = chunk1_picks[0]
-        _accept(payload, [chunk0, chunk1], "中文己")
-        _save(out_dir, payload)
-
-        region_path = world / "region" / "r.0.0.mca"
-        plane_before = region.read(region_path)
-        real_rebuild = region.rebuild
-        state = {"fired": False}
-
-        def fake_rebuild(plane, changed):
-            if 0 in changed and not state["fired"]:
-                state["fired"] = True
-                raise region.OversizedChunk(0, 300)
-            return real_rebuild(plane, changed)
-
-        region.rebuild = fake_rebuild
-        try:
-            result = run(str(world), work=work)
-        finally:
-            region.rebuild = real_rebuild
-
-        assert result["ok"] is True, f"chunk 级拒收不得中止整个文件: {result['messages']}"
-        after = _reload(out_dir)
-        rejected = _by_uid(after, chunk0["uid"])
-        assert rejected["status"] == "capacity_rejected", f"状态不符: {rejected['status']}"
-        assert rejected["why"] == RULE_CHUNK_SECTORS, f"why 不符: {rejected['why']}"
-        assert _by_uid(after, chunk1["uid"])["status"] == "written", "同文件其它 chunk 应照常写入"
-        plane_after = region.read(region_path)
-        assert plane_after.chunks[0].raw_payload == plane_before.chunks[0].raw_payload, (
-            "被拒 chunk 的载荷必须原样保留"
-        )
-        rows = json.loads((out_dir / "rejects.json").read_text(encoding="utf-8"))
-        chunk_rows = [row for row in rows if row["rule"] == RULE_CHUNK_SECTORS]
-        assert len(chunk_rows) == 1, f"按 chunk 只写一条汇总: {rows}"
-        assert isinstance(chunk_rows[0]["uid"], list) and chunk_rows[0]["uid"] == [chunk0["uid"]], (
-            f"汇总的 uid 必须是列表: {chunk_rows[0]}"
-        )
-        assert "> 255" in chunk_rows[0]["reason"], f"reason 应说明扇区超限: {chunk_rows[0]}"
-
-
-@_case
-def case_write_nbt_len_rejected() -> None:
-    """⑧ 译文 > 65535 字节 ⇒ `NBT_LEN`、整组不写、`Source` 不变。"""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world, work = _prepare(tmpdir)
-        out_dir, payload = _scan_and_load(world, work)
-        face = [
-            entry
-            for entry in payload["entries"]
-            if entries.is_face_entry(entry)
-            and entry["field_path"].startswith("block_entities[0].front_text")
-        ]
-        face.sort(key=lambda entry: entry["slot"])
-        assert len(face) == 4, "一面应有 4 条"
-        face[0]["translation"] = ["长" * 70000]
-        face[0]["status"] = "accepted"
-        face[1]["translation"] = ["短译"]
-        face[1]["status"] = "accepted"
-        _save(out_dir, payload)
-
-        region_path = world / "region" / "r.0.0.mca"
-        before = region_path.read_bytes()
-        result = run(str(world), work=work)
-        assert result["counts"]["capacity_rejected"] == 1, f"应 1 条容量拒收: {result['counts']}"
-        after = _reload(out_dir)
-        assert _by_uid(after, face[0]["uid"])["status"] == "capacity_rejected", "超长条目应拒收"
-        assert _by_uid(after, face[0]["uid"])["why"] == RULE_NBT_LEN, "why 应为 NBT_LEN"
-        assert _by_uid(after, face[1]["uid"])["status"] == "accepted", "同组其它条必须保持 accepted"
-        assert region_path.read_bytes() == before, "整组不写 ⇒ Source 一个字节不动"
-        rows = json.loads((out_dir / "rejects.json").read_text(encoding="utf-8"))
-        assert [row["rule"] for row in rows] == [RULE_NBT_LEN], f"rejects 规则码不符: {rows}"
-
-
-@_case
-def case_write_level_dat_and_dat() -> None:
-    """⑨ `level.dat` 与 `data/*.dat` 各写一条；gzip 连压两次字节一致。"""
-    fx = _fixtures()
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world = fx.make_world(pathlib.Path(tmpdir) / "in")
-        dat_path = world / "data" / "custom.dat"
-        dat_path.parent.mkdir(parents=True, exist_ok=True)
-        dat_path.write_bytes(
-            gzip.compress(
-                nbt.dump(
-                    nbt.Node(
-                        "",
-                        nbt.make_compound([("text", nbt.make_string("Old Map"))]),
-                    )
-                ),
-                9,
-                mtime=0,
-            )
-        )
-        work = str(pathlib.Path(tmpdir) / "work")
-        out_dir, payload = _scan_and_load(world, work)
-        level_entry = next(
-            entry for entry in payload["entries"] if entry["field_path"] == "Data.LevelName"
-        )
-        dat_entry = next(
-            entry for entry in payload["entries"] if entry["source_file"] == "data/custom.dat"
-        )
-        _accept(payload, [level_entry], "测试世界")
-        _accept(payload, [dat_entry], "旧地图")
-        _save(out_dir, payload)
-
-        result = run(str(world), work=work)
-        assert result["counts"]["written"] == 2, f"应写 2 条: {result['counts']}"
-        level_node = nbt.parse(gzip.decompress((world / "level.dat").read_bytes()))
-        assert nbt.get_path(level_node, "Data.LevelName").value == "测试世界", "level.dat 未写入"
-        dat_node = nbt.parse(gzip.decompress(dat_path.read_bytes()))
-        assert nbt.get_path(dat_node, "text").value == "旧地图", ".dat 未写入"
-        assert dat_path.read_bytes()[4:8] == b"\x00\x00\x00\x00", "gzip mtime 必须为 0（8.2）"
-
-        digest_level = _digest(world / "level.dat")
-        digest_dat = _digest(dat_path)
-        again = _reload(out_dir)
-        for entry in (level_entry, dat_entry):
-            _by_uid(again, entry["uid"])["status"] = "accepted"
-        _save(out_dir, again)
-        run(str(world), work=work)
-        assert _digest(world / "level.dat") == digest_level, "level.dat 二次写必须字节一致"
-        assert _digest(dat_path) == digest_dat, ".dat 二次写必须字节一致"
-
-
-def _accept_all(payload: dict, translation: str = "中文庚") -> List[dict]:
-    """把全部 `todo` 条目置 `accepted` 并给同一句译文（夹具译文，不走模型）。
-
-    B3 / I-05：`conf == "low"` 的条目**跳过** —— 真实流水线里 `translate` 不会派发它们、
-    `write` 也不会写回，夹具若照样置 accepted 就会造出「永远停在 accepted」的假现场。
-    """
-    picked: List[dict] = []
-    for entry in payload["entries"]:
-        if entry.get("status") != "todo" or entries.conf_of(entry) == "low":
-            continue
-        entry["translation"] = [translation]
-        entry["status"] = "accepted"
-        picked.append(entry)
-    return picked
-
-
-def _accept_loc(payload: dict, loc_type: str, translation: str = "中文庚") -> List[dict]:
-    """只接受某一类载体的 `todo` 条目（M5 各载体分别验）。"""
-    picked: List[dict] = []
-    for entry in payload["entries"]:
-        loc = entry.get("loc")
-        if entry.get("status") != "todo" or not isinstance(loc, Mapping):
-            continue
-        if str(loc.get("type")) != loc_type:
-            continue
-        if entries.conf_of(entry) == "low":
-            continue  # I-05：低置信条目不派发、不写回
-        entry["translation"] = [translation]
-        entry["status"] = "accepted"
-        picked.append(entry)
-    return picked
-
-
-@_case
-def case_write_line_key_rebuilds_line_once() -> None:
-    """⑬ `.mcfunction`（`line_key`）：整行重建 + 行级体检，且**一行只重建一次**。"""
-    fx = _fixtures()
-    with tempfile.TemporaryDirectory() as tmpdir:
-        pack = fx.make_datapack(pathlib.Path(tmpdir) / "in")
-        work = str(pathlib.Path(tmpdir) / "work")
-        out_dir, payload = _scan_and_load(pack, work)
-        func_rel = "data/x/function/a.mcfunction"
-        picks = [
-            entry
-            for entry in _accept_loc(payload, "line_key", "中文辛")
-            if entry["source_file"] == func_rel
-        ]
-        assert picks, "夹具里应有 .mcfunction 条目"
-        lines = len({entry["field_path"] for entry in picks})
-        _save(out_dir, payload)
-
-        calls = {"n": 0}
-        real = globals()["_rebuilt_line"]
-
-        def counting(*args, **kwargs):
-            calls["n"] += 1
-            return real(*args, **kwargs)
-
-        globals()["_rebuilt_line"] = counting
-        try:
-            result = run(str(pack), work=work)
-        finally:
-            globals()["_rebuilt_line"] = real
-        assert result["ok"] is True, result["messages"]
-        assert calls["n"] == lines, (
-            f"整行重建次数应为行数 {lines}，实际 {calls['n']}（8.4 不得逐条重建）"
-        )
-
-        text = (pack / func_rel).read_text(encoding="utf-8")
-        assert "中文辛" in text, "译文未写入 .mcfunction"
-        for line in text.splitlines():
-            if not line.strip():
-                continue
-            assert cmdkit.cmd_issue(line) == [], f"重建后整行语法必须合法: {line}"
-        after = _reload(out_dir)
-        for entry in picks:
-            assert _by_uid(after, entry["uid"])["status"] == "written", "行载体条目应 written"
-
-
-@_case
-def case_write_line_syntax_bad_reverts_whole_line() -> None:
-    """⑭ 行级体检的三档（T01 原行基线差分）：真坏译文退回，原行已有的问题放行。
-
-    用 `say` 这一类行做靶子：`say` 的实参是**裸文本**，重建时不会替译文加引号或转义，
-    所以「译文里多一个 `{`」这种结构破坏拦得到（`tellraw` 那类组件行由 `rebuild_line`
-    负责转义，一般拦不到，属正常）。
-
-    * 第一段（本用例原名覆盖的判据）：译文引入新问题、且单点修补能定位到真凶槽
-      ⇒ 该条 `syntax_bad` / `why = H1_LINE_BAD_TRANSLATION`，**整行退回英文**；
-    * 第二段（T01 的主症状）：原行**本来**就带同一个结构问题（作者写坏了行尾的引号），
-      译文照原样保留它 ⇒ 不是这一版译文的账 ⇒ **放行写回** + `why = H1_CHECKER_MISJUDGE`
-      的 warning 行（`status` 照常 `written`）。
-    """
-    fx = _fixtures()
-    with tempfile.TemporaryDirectory() as tmpdir:
-        pack = fx.make_datapack(pathlib.Path(tmpdir) / "in")
-        work = str(pathlib.Path(tmpdir) / "work")
-        func_rel = "data/x/function/a.mcfunction"
-        # 第一段：译文里多一个大括号 ⇒ 括号不配对 ⇒ `cmd_issue` 必须报（8.4 五项之一）
-        out_dir, payload = _scan_and_load(pack, work)
-        victim = [
-            entry
-            for entry in payload["entries"]
-            if entry["source_file"] == func_rel
-            and entry.get("status") == "todo"
-            and entry.get("original") == "Hello brave adventurer"
-        ]
-        assert len(victim) == 1, f"夹具里应有一条 say 字面量: {len(victim)}"
-        victim[0]["translation"] = ["未闭合的 { 大括号"]
-        victim[0]["status"] = "accepted"
-        _save(out_dir, payload)
-
-        before = (pack / func_rel).read_bytes()
-        result = run(str(pack), work=work)
-        assert result["ok"] is True, "行级体检不过属预期内的局部跳过，不得中止"
-        assert (pack / func_rel).read_bytes() == before, "整行退回英文 ⇒ 该文件一个字节不动"
-        after = _reload(out_dir)
-        now = _by_uid(after, victim[0]["uid"])
-        assert now["status"] == "syntax_bad", f"状态应为 syntax_bad: {now['status']}"
-        assert now["why"] == H1_WHY_BAD_TRANSLATION, (
-            f"真坏译文的 why 应为 {H1_WHY_BAD_TRANSLATION}: {now['why']}"
-        )
-        rows = json.loads((out_dir / "rejects.json").read_text(encoding="utf-8"))
-        assert [row["rule"] for row in rows] == [RULE_H1_LINE], f"rejects 规则码不符: {rows}"
-        assert isinstance(rows[0]["uid"], list), "按组写一条，uid 必须是列表"
-        assert rows[0]["why"] == H1_WHY_BAD_TRANSLATION, f"rejects 的 why 不符: {rows[0]}"
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        # 第二段：原行自己就有一个未闭合的引号（作者写坏的行）
-        pack = fx.make_datapack(pathlib.Path(tmpdir) / "in")
-        broken = 'say He said "hello\n'
-        target = pack / "data" / "x" / "function" / "a.mcfunction"
-        target.write_text(target.read_text(encoding="utf-8") + broken, encoding="utf-8")
-        work = str(pathlib.Path(tmpdir) / "work")
-        out_dir, payload = _scan_and_load(pack, work)
-        func_rel = "data/x/function/a.mcfunction"
-        victim = [
-            entry
-            for entry in payload["entries"]
-            if entry["source_file"] == func_rel
-            and entry.get("status") == "todo"
-            and entry.get("original") == 'He said "hello'
-        ]
-        assert len(victim) == 1, f"夹具里应有一条坏引号的 say 字面量: {len(victim)}"
-        baseline_issues = cmdkit.cmd_issue(broken.rstrip("\n"))
-        assert any(item.startswith("Q:") for item in baseline_issues), (
-            f"夹具前提：原行必须自带未闭合引号：{baseline_issues}"
-        )
-        # 译文保留同一个未闭合引号 ⇒ 重建行的体检结果与原行**逐字相同**
-        victim[0]["translation"] = ['他说 "你好']
-        victim[0]["status"] = "accepted"
-        _save(out_dir, payload)
-
-        result = run(str(pack), work=work)
-        assert result["ok"] is True, result["messages"]
-        after = _reload(out_dir)
-        now = _by_uid(after, victim[0]["uid"])
-        assert now["status"] == "written", f"同因必须放行写回，实际 {now['status']}"
-        assert now["why"] is None, f"放行写回不得留 why: {now['why']}"
-        assert '他说 "你好' in target.read_text(encoding="utf-8"), "译文必须真的写回文件"
-        rows = [
-            row
-            for row in json.loads((out_dir / "rejects.json").read_text(encoding="utf-8"))
-            if row["rule"] == RULE_H1_LINE
-        ]
-        assert len(rows) == 1, f"放行也要留一条痕: {rows}"
-        assert rows[0]["why"] == H1_WHY_MISJUDGE, f"warning 的 why 不符: {rows[0]}"
-        assert rows[0].get("baseline_issues") == sorted(baseline_issues), (
-            f"rejects 行必须带原行基线问题: {rows[0]}"
-        )
-
-
-@_case
-def case_write_json_string_serializes_document() -> None:
-    """⑮ 数据包 JSON（`json_string`）：真序列化、只改目标值、缩进与换行沿用原文件。"""
-    fx = _fixtures()
-    with tempfile.TemporaryDirectory() as tmpdir:
-        pack = fx.make_datapack(pathlib.Path(tmpdir) / "in")
-        work = str(pathlib.Path(tmpdir) / "work")
-        out_dir, payload = _scan_and_load(pack, work)
-        picks = _accept_loc(payload, "json_string", "中文壬")
-        assert len(picks) >= 4, f"夹具应有 4 条以上 json_string 条目: {len(picks)}"
-        _save(out_dir, payload)
-
-        adv_path = pack / "data" / "x" / "advancement" / "a.json"
-        before = json.loads(adv_path.read_text(encoding="utf-8"))
-        result = run(str(pack), work=work)
-        assert result["ok"] is True, result["messages"]
-        raw = adv_path.read_text(encoding="utf-8")
-        assert raw.endswith("\n"), "末尾换行必须沿用原文件"
-        assert '\n  "display"' in raw, f"缩进必须沿用原文件（2 空格）: {raw[:40]!r}"
-        after_json = json.loads(raw)
-        assert after_json["display"]["title"]["text"] == "中文壬", "title 未写入"
-        assert after_json["display"]["description"]["text"] == "中文壬", "description 未写入"
-        assert after_json["display"]["icon"] == before["display"]["icon"], "兄弟字段必须不变"
-        assert after_json["criteria"] == before["criteria"], "非目标字段必须不变"
-
-        lore_path = pack / "data" / "x" / "item_modifier" / "lore.json"
-        lore = json.loads(lore_path.read_text(encoding="utf-8"))
-        assert [item["text"] for item in lore["lore"]] == ["中文壬", "中文壬"], (
-            f"数组元素（lore[i].text）必须逐条写入: {lore['lore']}"
-        )
-        assert lore["function"] == "minecraft:set_lore", "非文本字段不得改动"
-
-        after = _reload(out_dir)
-        for entry in picks:
-            assert _by_uid(after, entry["uid"])["status"] == "written", "json_string 条目应 written"
-
-        digest = _digest(adv_path)
-        again = _reload(out_dir)
-        for entry in picks:
-            _by_uid(again, entry["uid"])["status"] = "accepted"
-        _save(out_dir, again)
-        second = run(str(pack), work=work)
-        assert _digest(adv_path) == digest, "二次写必须字节一致（8.6 幂等）"
-        assert second["counts"]["written"] == 0, f"0 条新 written 增量: {second['counts']}"
-
-
-@_case
-def case_write_lang_creates_zh_cn_in_zip() -> None:
-    """⑯ 资源包 zip：新建 `zh_cn.*`、`FORCED` 三键写死、非目标条目原样、二次写字节一致。"""
-    fx = _fixtures()
-    with tempfile.TemporaryDirectory() as tmpdir:
-        pack = fx.make_resourcepack(pathlib.Path(tmpdir) / "in")
-        work = str(pathlib.Path(tmpdir) / "work")
-        out_dir, payload = _scan_and_load(pack, work)
-        picks = _accept_loc(payload, "lang_key", "中文癸")
-        assert picks, "资源包夹具应有 lang_key 条目"
-        _save(out_dir, payload)
-
-        with zipfile.ZipFile(pack, "r") as archive:
-            before_infos = {info.filename: info for info in archive.infolist()}
-            before_bytes = {name: archive.read(name) for name in before_infos}
-
-        result = run(str(pack), work=work)
-        assert result["ok"] is True, result["messages"]
-        assert result["counts"]["lang_created"] == 3, (
-            f"三个语言文件各新建一个 zh_cn: {result['counts']}"
-        )
-
-        with zipfile.ZipFile(pack, "r") as archive:
-            names = archive.namelist()
-            after_infos = {info.filename: info for info in archive.infolist()}
-            after_bytes = {name: archive.read(name) for name in names}
-        created = [name for name in names if "/zh_cn." in name]
-        assert len(created) == 3, f"应新建 3 个 zh_cn.*: {created}"
-        for name, info in before_infos.items():
-            assert after_infos[name].date_time == info.date_time, f"{name} 时间戳被改动"
-            assert after_infos[name].compress_type == info.compress_type, f"{name} 压缩方式被改动"
-            assert after_infos[name].external_attr == info.external_attr, f"{name} 属性被改动"
-        for name in before_bytes:
-            if not name.endswith(("en_us.json", "en_US.lang", "en_us.properties")):
-                continue
-            assert after_bytes[name] == before_bytes[name], f"源语言文件不得改动: {name}"
-
-        for name in created:
-            raw = after_bytes[name]
-            parsed = packs.read_back(name, raw)
-            assert parsed["language.name"] == "简体中文", f"FORCED language.name 不符: {name}"
-            assert parsed["language.region"] == "中国"
-            assert parsed["language.code"] == "zh_cn"
-            assert parsed["item.minecraft.stick"] == "中文癸", f"{name} 译文未写入"
-            if name.endswith(".lang"):
-                assert not raw.startswith(b"\xef\xbb\xbf"), "`.lang` 不得带 BOM"
-                assert b"\\u" not in raw, "`.lang` 不得写 \\uXXXX 字面量"
-            if name.endswith(".properties"):
-                assert b"\\u4E2D" in raw or b"\\u4e2d" in raw, ".properties 必须写 \\uXXXX"
-                assert packs.verify_roundtrip(name, raw, parsed) == [], "读回必须与译文相等"
-
-        digest = _digest(pack)
-        again = _reload(out_dir)
-        for entry in picks:
-            _by_uid(again, entry["uid"])["status"] = "accepted"
-        _save(out_dir, again)
-        second = run(str(pack), work=work)
-        assert second["counts"]["written"] == 0, f"0 条新 written 增量: {second['counts']}"
-        assert _digest(pack) == digest, "二次写必须字节一致（8.1 固定时间戳 + 8.6 幂等）"
-
-
-@_case
-def case_write_lang_keeps_existing_zh_cn() -> None:
-    """⑰ 已有 `zh_cn.json`：不覆盖已有译文、不删现有键、缺失键补上（8.5 MUST）。"""
-    fx = _fixtures()
-    with tempfile.TemporaryDirectory() as tmpdir:
-        pack = fx.make_localized_resourcepack(pathlib.Path(tmpdir) / "in")
-        work = str(pathlib.Path(tmpdir) / "work")
-        out_dir, payload = _scan_and_load(pack, work)
-        picks = _accept_loc(payload, "lang_key", "石头甲")
-        assert picks, "夹具应有 lang_key 条目"
-        _save(out_dir, payload)
-
-        target = pack / "assets" / "minecraft" / "lang" / "zh_cn.json"
-        before = json.loads(target.read_text(encoding="utf-8"))
-        result = run(str(pack), work=work)
-        assert result["ok"] is True, result["messages"]
-        after = json.loads(target.read_text(encoding="utf-8"))
-
-        assert after["item.minecraft.stick"] == before["item.minecraft.stick"], (
-            f"已有译文不得覆盖，实际 {after['item.minecraft.stick']!r}"
-        )
-        assert after["block.minecraft.stone"] == "石头甲", "空值属缺失，必须补上"
-        assert after["custom.only_in_zh"] == before["custom.only_in_zh"], "现有键一个都不许删"
-        assert set(before) <= set(after), "不得删键"
-        # I-05 之后这条数字恒为 0：`item.minecraft.stick` 在 **scan** 阶段就已经是
-        # `skipped / target:exists`，根本进不了 write。`plan_lang.skipped_existing`
-        # 仍在（`packs` 自测钉着），只是正常流程下不再有条目走到那一支。
-        assert result["counts"]["lang_kept_existing"] == 0, (
-            f"scan 已提前跳过，write 侧不该再有 kept_existing: {result['counts']}"
-        )
-        kept = [
-            entry
-            for entry in _reload(out_dir)["entries"]
-            if str((entry.get("loc") or {}).get("key")) == "item.minecraft.stick"
-        ]
-        assert kept and kept[0]["status"] == "skipped", "不覆盖的条目应在 scan 阶段就 skipped"
-        assert kept[0]["why"] == "target:exists", f"原因码必须是 target:exists: {kept[0]['why']!r}"
-
-
-@_case
-def case_b8_kept_existing_lands_written_noop() -> None:
-    """I-11：目标语言文件里该键已有非空译文（8.5 不覆盖）⇒ 落 `written_noop`。
-
-    8.5（不覆盖已有非空译文）这一支以前**什么都不写状态**：条目停在 `accepted`，
-    报告里既不算完成也不算失败，看起来像漏写。现在落既有终态 `written_noop` +
-    `NOOP_SAME_BYTES`（「已处理、零字节变更」），不新增状态。
-
-    构造方式：`item.minecraft.stick` 在 **scan** 就是 `skipped / target:exists`（I-05），
-    这里把它人工改回 `accepted`（等价于「上一轮 scan 之后目标文件才被补上这一键」），
-    文件本身一个字节都不动 —— R10 的存档指纹门照旧通过，走的正是 write 侧的 kept 分支。
-    """
-    fx = _fixtures()
-    with tempfile.TemporaryDirectory() as tmpdir:
-        pack = fx.make_localized_resourcepack(pathlib.Path(tmpdir) / "in")
-        work = str(pathlib.Path(tmpdir) / "work")
-        out_dir, payload = _scan_and_load(pack, work)
-        target = pack / "assets" / "minecraft" / "lang" / "zh_cn.json"
-        before = json.loads(target.read_text(encoding="utf-8"))
-        assert before["item.minecraft.stick"], "夹具前提：该键本来就有非空译文"
-        picks = [
-            entry
-            for entry in payload["entries"]
-            if str((entry.get("loc") or {}).get("key")) == "item.minecraft.stick"
-        ]
-        assert len(picks) == 1, f"夹具应有 item.minecraft.stick 一条: {picks}"
-        picks[0]["translation"] = ["石头乙"]
-        picks[0]["status"] = "accepted"
-        picks[0]["why"] = None
-        _save(out_dir, payload)
-
-        result = run(str(pack), work=work)
-        assert result["ok"] is True, result["messages"]
-        assert result["counts"]["lang_kept_existing"] == 1, result["counts"]
-        now = _by_uid(_reload(out_dir), picks[0]["uid"])
-        assert now["status"] == "written_noop", f"必须落终态 written_noop: {now['status']}"
-        assert now["why"] == NOOP_SAME_BYTES, f"why 必须是 NOOP_SAME_BYTES: {now['why']}"
-        assert now["translation"] == ["石头乙"], "译文本身不改（只是没写进文件）"
-        after = json.loads(target.read_text(encoding="utf-8"))
-        assert after["item.minecraft.stick"] == before["item.minecraft.stick"], (
-            "8.5：已有非空译文不得覆盖"
-        )
-
-
-@_case
-def case_four_file_shapes_no_corruption() -> None:
-    """⑱ 四类文件形态各跑一遍 `scan → write → verify`，按载体报数。"""
-    fx = _fixtures()
-    with tempfile.TemporaryDirectory() as tmpdir:
-        # 惰性导入：`report` 依赖 `apply`，模块级互导会成环
-        import report as report_mod  # noqa: PLC0415 - 只在自测里用
-
-        base = pathlib.Path(tmpdir)
-        shapes = [
-            ("world", fx.make_world(base / "a"), None),
-            ("datapack", fx.make_datapack(base / "b"), None),
-            ("resourcepack", fx.make_resourcepack(base / "c"), None),
-            ("shaderpack", fx.make_shaderpack(base / "d"), "26.3"),
-        ]
-        summary: List[str] = []
-        for name, target, mcver in shapes:
-            work = str(base / f"work_{name}")
-            scan.run(str(target), work=work, mcver=mcver)
-            out_dir = pathlib.Path(scan.out_dir_for(str(target), work))
-            payload = entries.load(out_dir / "entries.json")
-            picks = _accept_all(payload, "中文子")
-            assert picks, f"{name}: 夹具应有可写条目"
-            _save(out_dir, payload)
-
-            result = run(str(target), work=work)
-            assert result["ok"] is True, f"{name} 写回失败: {result['messages']}"
-            after_payload = _reload(out_dir)
-            left = [
-                entry
-                for entry in after_payload["entries"]
-                if entry["uid"] in {item["uid"] for item in picks}
-                and entry["status"] == "accepted"
-            ]
-            assert not left, f"{name}: 仍有条目停在 accepted（{len(left)} 条）"
-            verify = report_mod.run(str(target), work=work)
-            assert verify["ok"] is True, f"{name} verify 应通过: {verify['messages']}"
-            assert verify["counts"]["missing"] == 0, (
-                f"{name} 该翻未翻必须为 0: {verify['counts']}"
-            )
-            kinds = sorted({str((entry.get("loc") or {}).get("type")) for entry in picks})
-            summary.append(
-                f"{name}: 条目 {len(payload['entries'])} / 写回 {result['counts']['written']}"
-                f" / 载体 {'+'.join(kinds)} / 读回相等 {verify['counts']['missing'] == 0}"
-            )
-        for line in summary:
-            print(f"  {line}")
-
-
-@_case
-def case_bom_json_roundtrip_preserves_bom() -> None:
-    """⑳ 带 UTF-8 BOM 的 JSON（真图 `resourcepacks/resources.zip` 的 `en_us.json`）。
-
-    读侧必须剥掉 BOM —— `json.loads()` 见到 U+FEFF 直接抛
-    `Unexpected UTF-8 BOM (decode using utf-8-sig)`，`check` 第 4 道与 `write`
-    会整片失败（真图 1159 条语言键全被拦在这里）。写侧必须按源字节还原 BOM 形态，
-    否则「写回 original 时源逐字节不变」这条闸门就是假通过（BOM 被静默吃掉）。
-    """
-    document = '{\n  "a": {\n    "b": "Hello"\n  },\n  "c": {\n    "d": "World"\n  }\n}\n'
-    raw = BOM_BYTES + document.encode("utf-8")
-    assert decode_text(raw) == document, "读侧必须剥掉 BOM"
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        path = pathlib.Path(tmpdir) / "en_us.json"
-        path.write_bytes(raw)
-        source = sources.Source(
-            "resourcepacks/resources.zip::assets/minecraft/lang/en_us.json",
-            path,
-            None,
-            None,
-            "json",
-        )
-        entry = {
-            "uid": "u1",
-            "loc": {"type": "json_string", "carrier": "json"},
-            "field_path": "a.b",
-            "slot": 0,
-            "chunk": None,
-            "block_pos": None,
-            "original": "Hello",
-            "group_id": "g1",
-        }
-        same = plan_json(source, [dict(entry, translation=["Hello"], status="accepted")])
-        assert [item["kind"] for item in same["verdicts"]] == ["equal"], same["verdicts"]
-        assert same["new_bytes"] == raw, "取回 original 必须逐字节不动（含 BOM）"
-
-        changed = plan_json(source, [dict(entry, translation=["你好"], status="accepted")])
-        assert changed["new_bytes"].startswith(BOM_BYTES), "写回必须保留源的 BOM 形态"
-        after = json.loads(changed["new_bytes"].decode("utf-8-sig"))
-        assert after["a"]["b"] == "你好", f"目标值未写入: {after}"
-        assert after["c"]["d"] == "World", f"兄弟键必须不变: {after}"
-
-
-@_case
-def case_b1_low_conf_not_written() -> None:
-    """B1-2：`conf == "low"` 的 `accepted` 条目**不写回**，保持 `accepted` 等人工确认。
-
-    与 `translate` 的派发口径同源（都取 `entries.conf_of()`）：不派发的条目不写回，
-    否则「没翻过的英文译文」会被写进存档。被排除的必须可见（`messages` 里报数），
-    不许静默漏写。
-    """
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world, work = _prepare(tmpdir)
-        out_dir, payload = _scan_and_load(world, work)
-        picks = _nbt_picks(payload, [0, 0])[:2]
-        assert len(picks) == 2, f"chunk 0 的 todo nbt_path 条目不足: {len(picks)}"
-        _accept(payload, picks, "中文甲")
-        picks[0]["conf"] = "low"
-        _save(out_dir, payload)
-
-        region_path = world / "region" / "r.0.0.mca"
-        result = run(str(world), work=work)
-        assert result["ok"] is True, f"写回应成功: {result['messages']}"
-        assert result["counts"]["written"] == 1, f"只该写 1 条: {result['counts']}"
-        assert any("低置信 1 条不写回" in message for message in result["messages"]), (
-            f"必须报出被排除的条数: {result['messages']}"
-        )
-
-        after = _reload(out_dir)
-        low = _by_uid(after, str(picks[0]["uid"]))
-        high = _by_uid(after, str(picks[1]["uid"]))
-        assert low["status"] == "accepted", f"低置信必须保持 accepted: {low['status']}"
-        assert high["status"] == "written", f"高置信必须写回: {high['status']}"
-        assert _value_in_chunk(region_path, 0, str(low["field_path"])) == str(
-            low["original"]
-        ), "低置信那一条的源文件必须仍是英文（一个字节都没改）"
-        assert _value_in_chunk(region_path, 0, str(high["field_path"])) == "中文甲", (
-            "高置信那一条必须已写中文"
-        )
-
-
-@_case
-def case_p0_write_refuses_on_drift() -> None:
-    """P0-1：`scan` 之后存档被改写 ⇒ 整轮拒绝，**一个文件都不许写**。
-
-    真事故的写回侧：存档被游戏重写后逐条报 1,159 条 `ref_mismatch`，而那时前面的文件
-    已经 `os.replace` 过了 —— 留下一个掺了半截译文的存档。所以这条检查必须跑在
-    「算计划之前、写第一个字节之前」，并且 `dry_run` 也只报告、同样不写。
-    """
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world, work = _prepare(tmpdir)
-        out_dir, payload = _scan_and_load(world, work)
-        _accept(payload, _nbt_picks(payload)[:2], "中文P一")
-        _save(out_dir, payload)
-        entries_before = _digest(out_dir / "entries.json")
-
-        # 模拟「scan 之后又开了一局」：源被整体重写（内容 + 大小 + mtime 全变）
-        (world / "region" / "r.0.0.mca").write_bytes(b"rewritten-by-the-game")
-        broken_tree = _tree_digest(world)
-
-        result = run(str(world), work=work)
-        assert result["ok"] is False, "存档被改写后必须拒绝写回"
-        assert all(value == 0 for value in result["counts"].values()), (
-            f"拒绝时计数必须全零: {result['counts']}"
-        )
-        assert _tree_digest(world) == broken_tree, "拒绝后存档必须一个字节都没被改（含临时文件）"
-        assert _digest(out_dir / "entries.json") == entries_before, "条目状态一个都不许动"
-        text = " ".join(result["messages"])
-        assert "write 已拒绝，存档未被改动" in text, f"必须逐字给出这句话: {text}"
-        assert "第0道：存档在扫描后被修改" in text, f"必须说明根因: {text}"
-        assert "region/r.0.0.mca" in text, f"必须点名被改的文件: {text}"
-
-        # dry-run 同样报、同样不写（3.6）
-        planned = run(str(world), work=work, dry_run=True)
-        assert planned["ok"] is False, "dry-run 也要如实报「会拒绝」"
-        assert _tree_digest(world) == broken_tree, "dry-run 更是不得动存档"
-        assert any("[dry-run]" in item for item in planned["messages"]), "dry-run 必须带前缀"
-
-
-@_case
-def case_p0_write_refreshes_fingerprint() -> None:
-    """P0-1：写回成功后指纹刷到 `stage=written`，**下一次 write 不能拒绝自己**。"""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world, work = _prepare(tmpdir)
-        out_dir, payload = _scan_and_load(world, work)
-        _accept(payload, _nbt_picks(payload)[:2], "中文P二")
-        _save(out_dir, payload)
-
-        scanned = fingerprint.load(out_dir)
-        assert scanned is not None and scanned["stage"] == fingerprint.STAGE_SCANNED
-
-        first = run(str(world), work=work)
-        assert first["ok"] is True, f"首次写回应成功: {first['messages']}"
-        assert first["counts"]["files_replaced"] >= 1
-        written = fingerprint.load(out_dir)
-        assert written is not None
-        assert written["stage"] == fingerprint.STAGE_WRITTEN, f"必须刷新 stage: {written['stage']}"
-        assert written["digest"] != scanned["digest"], "源已被写回，指纹必须跟着变"
-        assert fingerprint.drift(str(world), out_dir)["status"] == fingerprint.STATUS_OK
-        assert any("存档指纹已刷新" in item for item in first["messages"]), (
-            f"必须告知指纹已刷新: {first['messages']}"
-        )
-
-        # 第二次 write：幂等，且**不得**被自己刚才的写回判成「存档被改过」
-        second = run(str(world), work=work)
-        assert not any("write 已拒绝" in item for item in second["messages"]), (
-            f"写回后必须刷新指纹，否则第二次会被自己拦住: {second['messages']}"
-        )
-
-
-@_case
-def case_p0_write_allows_missing_fingerprint() -> None:
-    """P0-1：旧产物没有指纹 ⇒ **照常写回**，但 message 里要说清「这次没做前置比对」。
-
-    放行与告知缺一不可：老 work 目录不该因为缺一个文件就再也写不了，而「静默放行」
-    会让「检测不存在」和「检测通过」在界面上长得一模一样。
-    """
-    with tempfile.TemporaryDirectory() as tmpdir:
-        world, work = _prepare(tmpdir)
-        out_dir, payload = _scan_and_load(world, work)
-        _accept(payload, _nbt_picks(payload)[:2], "中文P三")
-        _save(out_dir, payload)
-        (out_dir / fingerprint.FILE_NAME).unlink()
-
-        result = run(str(world), work=work)
-        assert result["ok"] is True, f"旧产物必须还能写: {result['messages']}"
-        assert result["counts"]["written"] == 2, f"该写的照写: {result['counts']}"
-        text = " ".join(result["messages"])
-        assert "指纹缺失" in text, f"必须告知前置比对没做: {result['messages']}"
-        assert "本次照常 write" in text, f"必须说明放行了: {text}"
-
-
-def selftest() -> None:
-    for case in _CASES:
-        try:
-            case()
-        except AssertionError as exc:
-            raise AssertionError(f"{case.__name__}: {exc}") from exc
-        except Exception as exc:  # noqa: BLE001 - 自测需把任何异常转成失败原因
-            raise AssertionError(f"{case.__name__}: {exc!r}") from exc
-
-
-def _main() -> int:
-    try:
-        selftest()
-    except AssertionError as exc:
-        print(f"FAIL {exc}")
-        return 1
-    print(f"PASS apply ({len(_CASES)} cases)")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(_main())

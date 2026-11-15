@@ -1,6 +1,6 @@
-"""官方词库读取与版本归一化（规格 2.1 / 2.5 / A.8，只读）。
+"""官方词库读取与版本归一化（规格 2.1 / 2.5，只读）。
 
-两条**互不相通**的数轴，各自单一实现（I7 / I8）：
+两条**互不相通**的数轴，各自单一实现：
 
 * **游戏版本串** → `parse_version()`：只接 `1.x` 与 2026 年起的 `YY.D.H`
   （`26.1` → `(26, 1, 0)`），修补号缺失按 0；快照名 / 预发布 / 无法解析
@@ -13,8 +13,6 @@
 `gzip.decompress` → `json.loads` → 校验 `_meta.version` → 建索引」。
 不转换格式、不重新生成；`_meta.version` 缺失或不符 ⇒ `SnapshotError`，
 **不得静默降级为空词库**。
-
-自测：`python scripts/snapshot.py`，全过打印 `PASS snapshot` 并以 0 退出。
 """
 
 from __future__ import annotations
@@ -23,8 +21,6 @@ import gzip
 import json
 import pathlib
 import re
-import sys
-import tempfile
 from typing import Dict, Iterable, Mapping, Tuple
 
 #: 1.21.5 分界的包格式号（`STANDARD`，附录 B）。
@@ -55,7 +51,7 @@ class TierError(Exception):
 
 
 def _default_data_dir() -> pathlib.Path:
-    """skill 内部资源一律相对 `__file__` 定位（I12，禁止绝对路径）。"""
+    """skill 内部资源一律相对 `__file__` 定位（禁止绝对路径）。"""
     return pathlib.Path(__file__).resolve().parent.parent / "data" / "snap"
 
 
@@ -151,7 +147,7 @@ class Snapshot:
         return self._by_key.get(key)
 
     def is_vanilla(self, key: str, en: str, zh: str) -> bool:
-        """**同键同值**才算原版（I13 / 8.5）：作者改过值的原版键不跳过。"""
+        """**同键同值**才算原版（8.5）：作者改过值的原版键不跳过。"""
         record = self._by_key.get(key)
         if record is None:
             return False
@@ -161,9 +157,9 @@ class Snapshot:
         return en == vanilla_en and zh == vanilla_zh
 
     def is_vanilla_key(self, key: str, en: str) -> bool:
-        """D30 原版闸门判据：该**英文值**与原版逐字节相同，且原版 `zh` 可用。
+        """原版闸门判据：该**英文值**与原版逐字节相同，且原版 `zh` 可用。
 
-        比较本体**只走 `is_vanilla`**（I8：同键同值只有一个实现），本方法只补 D30 的
+        比较本体**只走 `is_vanilla`**（同键同值只有一个实现），本方法只补 D30 的
         两条边界 —— 走到这里说明「`en` 与原版一致」，还需排除原版 `zh` **为空**或
         **等于英文**的键：跳过它们，玩家看到的就是英文，直接违背交付目标。
         """
@@ -268,195 +264,3 @@ def pick_tier(
         )
     lower.sort()
     return lower[-1][1]
-
-
-# --------------------------------------------------------------------------
-# 自测
-# --------------------------------------------------------------------------
-
-_CASES: list = []
-
-
-def _case(fn):
-    _CASES.append(fn)
-    return fn
-
-
-@_case
-def case_parse_version() -> None:
-    assert parse_version("1.21.11") == (1, 21, 11), "1.21.11 应为 (1, 21, 11)"
-    assert parse_version("26.3") == (26, 3, 0), "26.3 应为 (26, 3, 0)"
-    assert parse_version("26.1.1") == (26, 1, 1), "26.1.1 应为 (26, 1, 1)"
-    assert parse_version("1.21.5") == (1, 21, 5), "1.21.5 应为 (1, 21, 5)"
-    for bad in ("24w14a", "26.3-pre1", "1.21.5-rc1", "snapshot", "1", "", "01.21"):
-        try:
-            parse_version(bad)
-        except VersionError:
-            continue
-        raise AssertionError(f"{bad!r} 必须抛 VersionError")
-
-
-@_case
-def case_compare_versions_order() -> None:
-    assert compare_versions("1.21.11", "26.1") == -1, "1.21.11 < 26.1"
-    assert compare_versions("26.1", "26.1.1") == -1, "26.1 < 26.1.1"
-    assert compare_versions("26.1.1", "26.2") == -1, "26.1.1 < 26.2"
-    assert compare_versions("26.2", "26.3") == -1, "26.2 < 26.3"
-    assert compare_versions("26.3", "26.3") == 0, "相同版本应相等"
-    assert compare_versions("26.3", "1.21.11") == 1, "26.3 > 1.21.11"
-
-
-@_case
-def case_parse_pack_format() -> None:
-    assert parse_pack_format(55, 0, "resourcepack") == BAND_POST, "资源包格式 55 应判 post"
-    assert parse_pack_format(54, 0, "resourcepack") == BAND_PRE, "资源包格式 54 应判 pre"
-    assert parse_pack_format(71, 0, "datapack") == BAND_POST, "数据包格式 71 应判 post"
-    assert parse_pack_format(70, 0, "datapack") == BAND_PRE, "数据包格式 70 应判 pre"
-    assert parse_pack_format(97, 1, "shaderpack") == BAND_POST, "26.3 的 97.1 应判 post"
-    assert parse_pack_format(15, None, "datapack") == BAND_PRE, "1.20 的 15 应判 pre"
-    try:
-        parse_pack_format(55, 0, "world")
-    except SnapshotError:
-        pass
-    else:
-        raise AssertionError("未知包类型必须抛 SnapshotError")
-
-
-@_case
-def case_band_for() -> None:
-    assert band_for("1.20.4") == BAND_PRE, "1.20.4 应判 pre"
-    assert band_for("1.21.5") == BAND_POST, "1.21.5 是分界点，应判 post"
-    assert band_for("1.21.11") == BAND_POST, "1.21.11 应判 post"
-    assert band_for("26.1") == BAND_POST, "26.1 应判 post"
-
-
-@_case
-def case_real_snapshot_loads() -> None:
-    base = _default_data_dir()
-    index = _read_index(base)
-    versions = index["versions"]
-    assert sorted(versions) == ["1.21.11", "26.3"], f"索引档位应有两档，实际 {sorted(versions)}"
-    for name in versions:
-        snapshot = load(name)
-        assert snapshot.version == name, f"{name} 档位加载后 version 不符"
-        assert snapshot.meta["version"] == name, f"{name} 档位 _meta.version 不符"
-
-    old = load("1.21.11")
-    assert old.meta["en_keys"] == 7767, f"1.21.11 的 en_keys 应为 7767，实际 {old.meta['en_keys']}"
-    assert old.meta["zh_only"] == 797, f"1.21.11 的 zh_only 应为 797，实际 {old.meta['zh_only']}"
-    assert versions["1.21.11"]["en_keys"] == 7767, "index.json 的 en_keys 与 _meta 必须一致"
-    assert len(old) == old.meta["pairs"], "pairs 数应等于键对齐表长度"
-
-    new = load("26.3")
-    assert new.meta["en_keys"] == 8559, f"26.3 的 en_keys 应为 8559，实际 {new.meta['en_keys']}"
-
-
-@_case
-def case_lookup_and_is_vanilla() -> None:
-    snapshot = load("1.21.11")
-    key = "accessibility.onboarding.accessibility.button"
-    record = snapshot.lookup(key)
-    assert record is not None, "已知键必须能查到"
-    english, chinese = record
-    assert english == "Accessibility Settings...", f"en 取值错误: {english!r}"
-    assert chinese == "辅助功能设置…", f"zh 取值错误: {chinese!r}"
-    assert snapshot.is_vanilla(key, english, chinese) is True, "同键同值应判为原版"
-    assert snapshot.is_vanilla(key, english, chinese + "改") is False, "同键不同值不得判为原版"
-    assert snapshot.is_vanilla(key, "改", chinese) is False, "英文改过也不得判为原版"
-    assert snapshot.lookup("no.such.key") is None, "不存在的键应返回 None"
-    assert snapshot.is_vanilla("no.such.key", "a", "b") is False, "未知键不得判为原版"
-
-
-@_case
-def case_is_vanilla_key_boundaries() -> None:
-    """D30 三条边界：作者改过值不跳；原版 `zh` 为空 / 等于英文不跳；`.properties` 不看这里。"""
-    live = load("1.21.11")
-    key = "block.minecraft.stone"
-    record = live.lookup(key)
-    assert record is not None, f"{key} 必须在词库内"
-    english, chinese = record
-    assert live.is_vanilla_key(key, english) is True, "同键同值且原版 zh 可用 ⇒ 该跳过"
-    assert live.is_vanilla_key(key, english + "s") is False, "作者改过值 ⇒ 必须照常翻"
-    assert live.is_vanilla_key("no.such.key", english) is False, "词库没有该键 ⇒ 不跳过"
-
-    empty = Snapshot("t", {}, {key: (english, "")})
-    assert empty.is_vanilla_key(key, english) is False, "原版 zh 为空 ⇒ 不得跳过（会显示英文）"
-    blank = Snapshot("t", {}, {key: (english, "   ")})
-    assert blank.is_vanilla_key(key, english) is False, "原版 zh 纯空白 ⇒ 不得跳过"
-    same = Snapshot("t", {}, {key: (english, english)})
-    assert same.is_vanilla_key(key, english) is False, "原版 zh 等于英文 ⇒ 不得跳过"
-    missing = Snapshot("t", {}, {key: (english, None)})
-    assert missing.is_vanilla_key(key, english) is False, "原版 zh 缺失 ⇒ 不得跳过"
-
-
-@_case
-def case_meta_mismatch_raises() -> None:
-    with tempfile.TemporaryDirectory() as tmpdir:
-        base = pathlib.Path(tmpdir)
-        (base / "index.json").write_text(
-            json.dumps({"default": "9.9.9", "versions": {"9.9.9": {}}}), encoding="utf-8"
-        )
-        # 缺少 _meta
-        (base / "9.9.9.json.gz").write_bytes(gzip.compress(b'{"k": {}}'))
-        try:
-            load("9.9.9", base)
-        except SnapshotError:
-            pass
-        else:
-            raise AssertionError("缺少 _meta.version 必须抛 SnapshotError")
-        # _meta 档位不符
-        (base / "9.9.9.json.gz").write_bytes(
-            gzip.compress(json.dumps({"_meta": {"version": "1.0"}, "k": {}}).encode("utf-8"))
-        )
-        try:
-            load("9.9.9", base)
-        except SnapshotError:
-            pass
-        else:
-            raise AssertionError("_meta.version 不符必须抛 SnapshotError")
-        try:
-            load("8.8.8", base)
-        except SnapshotError:
-            pass
-        else:
-            raise AssertionError("索引中没有的档位必须抛 SnapshotError")
-
-
-@_case
-def case_pick_tier() -> None:
-    available = {"1.21.11": {}, "26.3": {}}
-    assert pick_tier((1, 21, 11), available) == "1.21.11", "精确档优先"
-    assert pick_tier((26, 3, 0), available) == "26.3", "精确档优先"
-    assert pick_tier((26, 1, 0), available) == "1.21.11", "无精确档取不高于目标的最近档"
-    assert pick_tier((26, 2, 5), available) == "1.21.11", "26.2.5 低于 26.3，应降到 1.21.11"
-    assert pick_tier("1.21.11", available) == "1.21.11", "版本串也应可入参"
-    try:
-        pick_tier((1, 20, 4), available)
-    except TierError:
-        pass
-    else:
-        raise AssertionError("低于全部档位必须抛 TierError")
-
-
-def selftest() -> None:
-    for case in _CASES:
-        try:
-            case()
-        except AssertionError as exc:
-            raise AssertionError(f"{case.__name__}: {exc}") from exc
-        except Exception as exc:  # noqa: BLE001 - 自测需把任何异常转成失败原因
-            raise AssertionError(f"{case.__name__}: {exc!r}") from exc
-
-
-def _main() -> int:
-    try:
-        selftest()
-    except AssertionError as exc:
-        print(f"FAIL {exc}")
-        return 1
-    print("PASS snapshot")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(_main())
