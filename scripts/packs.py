@@ -157,12 +157,22 @@ def decode(name: str, raw: bytes) -> str:
     return text[1:] if text.startswith(_BOM) else text
 
 
-def encode(name: str, text: str) -> bytes:
-    """按扩展名编码：`.lang` **无 BOM**，`.properties` **ISO-8859-1 + `\\uXXXX`**。"""
+def encode(name: str, text: str, bom: bool = False) -> bytes:
+    """按扩展名编码：`.lang` **无 BOM**，`.properties` **ISO-8859-1 + `\\uXXXX`**。
+
+    `bom=True`（I-10）：`.json` 按源 / 目标文件的 BOM 形态补回 `\\ufeff`。**只对 `.json`
+    生效** —— `.lang` 的合法形态是「UTF-8 无 BOM」（9.4 #7 的 `lang:bom` 判据会拒收带
+    BOM 的 `.lang`），`.properties` 是 ISO-8859-1 根本没有 BOM 概念。
+
+    为什么 `.json` 要跟着源走：目标文件若带 BOM 而我们写成无 BOM，整文件 diff 会多出
+    首行一处改动（人工 review 时最容易误判成「写坏了」）；源带 BOM 而新建文件不带，
+    则与作者工具链不一致。形态跟源走，字节变更才只剩下真正的译文改动。
+    """
     extension = _extension_of(name)
     if extension == "properties":
         return _escape_properties(text).encode("iso-8859-1")
-    return text.encode("utf-8")
+    prefix = b"\xef\xbb\xbf" if bom and extension == "json" else b""
+    return prefix + text.encode("utf-8")
 
 
 def _extension_of(name: str) -> str:
@@ -251,10 +261,37 @@ def read_back(name: str, raw: bytes) -> "Dict[str, str]":
     return _parse_key_value(text)
 
 
+def _json_style(template: str) -> "tuple[object, bool]":
+    """探测 `.json` 模板的**缩进形态**与**结尾是否换行**（I-10）。
+
+    返回 `(indent, trailing_newline)`：`indent` 是 `json.dumps` 可直接吃的形态 ——
+    字符串（`"  "` / `"    "` / `"\\t"`）或 `None`（模板是单行，我们也输出单行）。
+
+    动机：以前固定 `indent=2` + 结尾补换行，于是「4 空格缩进」或「tab 缩进」的原文件
+    只改 3 个键也会整篇重排 —— 交付时 diff 上千行，人工没法审（这也是 R38「不虚报
+    改动」在文件层面的延伸）。
+    """
+    text = str(template or "")
+    if not text:
+        return 2, True  # 新建文件：保持既有出厂形态
+    trailing = text.endswith("\n")
+    for line in text.lstrip(_BOM).splitlines()[1:]:
+        if not line.strip():
+            continue
+        lead = line[: len(line) - len(line.lstrip(" \t"))]
+        if not lead:
+            return None, trailing  # 单行 JSON：不缩进
+        if lead[0] == "\t":
+            return "\t", trailing
+        return " " * min(len(lead), 8), trailing
+    return None, trailing
+
+
 def render(name: str, mapping: Mapping[str, str], template: Optional[str] = None) -> str:
     """按扩展名渲染文本。
 
-    * `.json`：`ensure_ascii` 沿用 `template` 的风格（原文件用了 `\\uXXXX` 就继续转义）
+    * `.json`：`ensure_ascii` 沿用 `template` 的风格（原文件用了 `\\uXXXX` 就继续转义）；
+      缩进与结尾换行也跟 `template` 走（I-10）
     * `.lang` / `.properties`：逐行改写 `template`（保留注释与顺序），新键追加在末尾
     """
     extension = _extension_of(name)
@@ -262,7 +299,9 @@ def render(name: str, mapping: Mapping[str, str], template: Optional[str] = None
         ensure_ascii = bool(template) and ("\\u" in str(template)) and all(
             ord(char) < 128 for char in str(template)
         )
-        return json.dumps(dict(mapping), ensure_ascii=ensure_ascii, indent=2) + "\n"
+        indent, trailing = _json_style(str(template or ""))
+        body = json.dumps(dict(mapping), ensure_ascii=ensure_ascii, indent=indent)  # type: ignore[arg-type]
+        return body + ("\n" if trailing else "")
 
     lines = _rewrite_lines(str(template or ""), mapping)
     body = "\n".join(lines)
@@ -395,7 +434,9 @@ def plan_lang(
             ordered[key] = value
         merged = ordered
     text = render(resolved_target, merged, template if target_raw is not None else "")
-    new_bytes = encode(resolved_target, text)
+    # I-10：BOM 形态跟「已有目标文件」走；新建时跟源文件走（见 `encode()` 的说明）。
+    bom = (target_raw if target_raw is not None else source_raw).startswith(b"\xef\xbb\xbf")
+    new_bytes = encode(resolved_target, text, bom=bom)
 
     return {
         "target_name": resolved_target,
@@ -597,6 +638,68 @@ def case_template_copy_is_overwritable() -> None:
     assert "a" in plan["applied"], f"被覆盖的键要计入 applied: {plan['applied']}"
     assert parsed["b"] == "已有乙", f"真 zh_cn 译文仍不得覆盖: {parsed['b']!r}"
     assert "b" in plan["skipped_existing"], f"真译文要计入 skipped_existing: {plan['skipped_existing']}"
+
+
+@_case
+def case_i10_json_style_follows_template() -> None:
+    """I-10：`.json` 的缩进 / 结尾换行 / BOM 形态跟源（或已有目标文件）走。
+
+    以前固定 2 空格缩进 + 结尾补换行：4 空格或 tab 缩进的原文件只改 3 个键，diff 也会
+    上千行（整篇重排），人工没法审交付。
+    """
+    source = b'{"a":"Alpha","b":"Beta","c":"Gamma","d":"Delta"}\n'
+    trans = {"a": "甲", "b": "乙", "c": "丙"}
+
+    # ① 4 空格缩进模板 ⇒ 产物仍是 4 空格
+    four = '{\n    "a": "Alpha",\n    "b": "Beta",\n    "c": "Gamma",\n    "d": "Delta"\n}\n'
+    plan = plan_lang(
+        "assets/demo/lang/en_us.json", source, trans, target_raw=four.encode("utf-8")
+    )
+    body = plan["new_bytes"].decode("utf-8")
+    assert '\n    "a": "甲"' in body, f"缩进必须保持 4 空格: {body!r}"
+    assert '\n  "a"' not in body, "不得退回 2 空格"
+
+    # ② tab 缩进模板 ⇒ 产物仍是 tab
+    tabbed = '{\n\t"a": "Alpha",\n\t"d": "Delta"\n}\n'
+    plan = plan_lang(
+        "assets/demo/lang/en_us.json", source, trans, target_raw=tabbed.encode("utf-8")
+    )
+    assert '\n\t"a": "甲"' in plan["new_bytes"].decode("utf-8"), "缩进必须保持 tab"
+
+    # ③ 源带 BOM ⇒ 新建文件也带 BOM；已有目标带 BOM ⇒ 保持带 BOM
+    bom_source = b"\xef\xbb\xbf" + b'{"a":"Alpha"}\n'
+    created = plan_lang("assets/demo/lang/en_us.json", bom_source, {"a": "甲"})
+    assert created["new_bytes"].startswith(b"\xef\xbb\xbf"), "新建文件必须跟源文件一样带 BOM"
+    kept = plan_lang(
+        "assets/demo/lang/en_us.json",
+        source,
+        {"a": "甲"},
+        target_raw=b"\xef\xbb\xbf" + b'{"a":"Alpha"}\n',
+    )
+    assert kept["new_bytes"].startswith(b"\xef\xbb\xbf"), "已有目标带 BOM ⇒ 产物也要带"
+    # 源与目标都不带 ⇒ 不得凭空加 BOM
+    plain = plan_lang("assets/demo/lang/en_us.json", source, {"a": "甲"})
+    assert not plain["new_bytes"].startswith(b"\xef\xbb\xbf"), "源无 BOM ⇒ 产物不得加 BOM"
+
+    # ④ `.lang` 恒无 BOM（9.4 #7 的 `lang:bom` 判据），即使源带 BOM 也不跟
+    lang_source = b"\xef\xbb\xbfdemo.a=Alpha\n"
+    lang_plan = plan_lang("assets/demo/lang/en_us.lang", lang_source, {"demo.a": "甲"})
+    assert not lang_plan["new_bytes"].startswith(b"\xef\xbb\xbf"), "`.lang` 不得带 BOM"
+    assert verify_roundtrip(
+        "assets/demo/lang/zh_cn.lang", lang_plan["new_bytes"], {"demo.a": "甲"}
+    ) == [], "`.lang` 读回必须干净（无 BOM / 无字面量 \\uXXXX）"
+
+    # ⑤ 只改 3 个键时，diff 行数必须很小（整篇重排的直接判据）
+    before = four.splitlines()
+    after = plan["new_bytes"].decode("utf-8").splitlines()
+    changed = [
+        index
+        for index, (left, right) in enumerate(zip(before, after))
+        if left != right
+    ] if len(before) == len(after) else ["行数变了"]
+    assert isinstance(changed, list) and len(changed) < 10, (
+        f"只改 3 键不得整篇重排（变更行 {changed}）"
+    )
 
 
 @_case

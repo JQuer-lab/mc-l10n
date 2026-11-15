@@ -9,7 +9,8 @@
 * `load_overrides()` 只读 `overrides.tsv`，**永不改写**该文件（4.7 / 8.6）；
   文件不存在或显式空文件均视为空，不阻断首次 `scan`。
 * 判定优先级（4.4 / A.6 / A.7）：人工 override → 保护集 → `scope_exempt` →
-  `scope:vanilla`（D30 原版闸门）→ `exempt` → 边框 → 选择器耦合 → 固定槽 →
+  `scope:vanilla`（D30 原版闸门）→ `exempt` → 边框 → 选择器耦合 → **编码载荷**
+  （I-03a `is_blob`）→ **纯 `translate` 组件**（I-03d）→ 固定槽 →
   `idle_shape()` 的 (a) 档（键位确认的内部 ID / `LastOutput` / 形状；2026-11-11
   用户裁决后缩写品牌档废除）→ `auto_skip` →
   `dispatchable`。
@@ -27,12 +28,15 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import os
 import pathlib
 import re
 import sys
 from typing import Dict, List, Mapping, Tuple
 
+import cmdkit
 import entries
 import registry
 
@@ -72,6 +76,12 @@ _ID_WORDS = frozenset(
 _IDENT_LIKE = re.compile(r"[a-z0-9_.\-/:]+")
 #: A.7 末段：含 2 个以上连续 ASCII 字母才算文本。
 _LETTERS2 = re.compile(r"[A-Za-z]{2,}")
+#: I-04②：点分隔缩写（`R.I.P` / `U.S.A` / `R.I.P.`）。每个字母单独成段 ⇒ `_LETTERS2`
+#: 的「2 个连续字母」永远不命中，会掉进 `skip:nontext`。它不是任何形式的标识符
+#:（标识符不会逐字母加点、再逐字母大写），故**任何键位**都判文本。
+#: 计划给的正则 `^[A-Z]\.(?:[A-Z]\.)+$` 只覆盖带尾点的 `R.I.P.`，真图两例都无尾点，
+#: 这里放宽成 `\.?` 结尾。
+_DOTTED_ABBR = re.compile(r"[A-Z](?:\.[A-Z])+\.?")
 #: A.7 扩充（B3 / D42）：非拉丁字母表（希腊 / 西里尔）。中文由 `_CJK_A7` 先行拦截，
 #: 这里只收「有字母表、需要翻译」的文字；不要写成「任意非 ASCII」—— 那会把
 #: 全角标点、制表符、私用区符号一起判成文本。依据是真图 31 条纯俄文串被漏翻。
@@ -111,6 +121,18 @@ WHY_CODES: frozenset = frozenset(
         # D45：成书页里存的是命令（WorldEdit `//set …` / 原版 `/give …`）。翻成中文
         # 命令就废了 —— 这类页是地图作者的**搭建说明**，必须原样留在英文/命令形态。
         "skip:command",
+        # I-05：目标语言（`zh_cn`）里**已经有非空译文**，且与源英文不同 ⇒ 这条不该重翻。
+        # 与 `packs.plan_lang` 的 `skipped_existing` 同义，但判据在 scan 阶段就要生效
+        #（等到 write 才跳，check 与报告仍把它算成待翻，`--only` 也会白跑一遍）。
+        "target:exists",
+        # B6 / I-03b：`Objectives[i].DisplayName` 既没被 `scoreboard objectives setdisplay`
+        # 引用、全图也没有 `objectives list` ⇒ 玩家在游戏里根本看不到这个名字，翻了也没人
+        # 看得见（真图 15 条里 14 条属此类）。判据在 `scan` 里做（要看全图并集），
+        # `classify()` 的全局链不含它 —— 单条文本判不出可见性。
+        "scoreboard:unreferenced",
+        # B7 / I-06：`validate` 把「同原文多种译法」收敛到基准译文后留下的痕迹。
+        # 状态仍是 `accepted`（不是失败态），只为可追溯（R38：不虚报覆盖）。
+        "consistency:normalized",
         "protect:border",
         "override:KEEP",
         "override:SKIP",
@@ -218,7 +240,7 @@ def _spaced_letters(text: str) -> bool:
     return all(len(token) == 1 and token.isalpha() for token in tokens)
 
 
-def looks_text(text: str) -> bool:
+def looks_text(text: str, display: bool = False) -> bool:
     """A.7 `looks_text` 精确规则（逐字照伪代码，不得自行放宽）。
 
     D42 显式放宽了「拉丁」这一条：A.7 原文写「逐字照伪代码」，但真图有 31 条纯俄文串
@@ -226,6 +248,17 @@ def looks_text(text: str) -> bool:
     `skip:nontext` 永远进不了翻译队列。故末段从「只认 `[A-Za-z]{2,}`」扩成
     「ASCII 字母**或**希腊 / 西里尔字母」，其余判据（CJK 拦截、`spaced_letters`、
     标识符形状、`_ID_WORDS`）一个字未动。
+
+    I-04 另加 `display` 与两处形态修正（只动「该不该翻」的召回，不放宽保护集）：
+
+    * `display=True`（告示牌 / 成书 / 物品名 / 文本展示实体 / 语言键位）：跳过
+      `len<3` 这一条 —— 这些位置是玩家**逐字阅读**的短文本，`to` / `of` / `in`
+      是真英文而非标识符。`_ID_WORDS`、CJK 拦截与标识符的**其它**特征（数字 / 点 /
+      下划线 / 连字符 / 冒号）一律不动，`my_ident` 在显示位仍不是文本。
+    * `_DOTTED_ABBR` 与「先剥尾部标点再判标识符」对**所有**键位生效（`anymore...`
+      剥成 `anymore` 后不再命中「含点 ⇒ 标识符」）。
+
+    反过来收紧的地方一条没有：`minecraft:villager` / `12345` / `true` 在原键位仍不是文本。
     """
     s = (text or "").strip()
     if len(s) < 2:
@@ -234,10 +267,102 @@ def looks_text(text: str) -> bool:
         return False
     if _spaced_letters(s):
         return True
-    if _IDENT_LIKE.fullmatch(s):
-        if s in _ID_WORDS or len(s) < 3 or re.search(r"[0-9_.\-/:]", s):
+    if _DOTTED_ABBR.fullmatch(s):
+        return True
+    # I-04③：尾部标点（`anymore...` / `wait...`）不该把整串变成标识符形状；只剥尾部，
+    # 中间的 `-` / `:` / `.` 照旧算标识符特征。
+    probe = s.rstrip(".-_:")
+    if _IDENT_LIKE.fullmatch(probe):
+        # I-04① 只放宽「短词」这一条：显示位上的 `to` / `of` / `in` 是正文。标识符的
+        # 其它特征（数字 / 点 / 下划线 / 连字符 / 斜杠 / 冒号）**照旧**拦 —— 放宽它们
+        # 会让告示牌上的 `my_ident` / `minecraft:villager` 一起进翻译队列，白花 token。
+        if probe in _ID_WORDS or (len(probe) < 3 and not display) or re.search(r"[0-9_.\-/:]", probe):
             return False
     return _LETTERS2.search(s) is not None or _LETTERS_OTHER.search(s) is not None
+
+
+#: I-04①：玩家**逐字阅读**的显示位载体。`command` / `nbt_text` / `json` / `text` 不算 ——
+#: 命令与通用 NBT 文本里 `name=` / 参数值与正文混排，放宽 `len<3` 会把标识符一起放进来。
+DISPLAY_CARRIERS: frozenset = frozenset({"sign", "book", "name", "text_display"})
+
+
+#: I-03a：base64 载荷的形状（单 token，≥32 字符）。真图命中的是盔甲架
+#: `properties[{name:"textures", value:"eyJ0ZXh0dXJlcyI6…"}]` 里的皮肤值。
+#: `looks_text` 对它必然为真（一串连续字母），不拦就会以「英文句子」身份进翻译队列，
+#: 模型原样抄回、V5 判空转，白花 token 又污染报告。
+_B64_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{32,}")
+
+
+def is_blob(text: str) -> bool:
+    """I-03a：这段文本是不是**编码载荷**（base64 串），而不是给人看的文本。
+
+    判据刻意做窄，三条同时成立才算：
+
+    1. 单 token（无空白）且 ≥32 字符 —— 短 base64（`dGVzdA==`）可能真是文本；
+    2. 能按标准 / URL-safe 字母表解出**可打印**字节（不含控制字符）；
+    3. 解出的内容像结构化数据 —— 以 `{` / `[` 开头，或含 `://`。
+
+    第 3 条是关键：只判「能解 base64」会把大量普通长单词误杀（英文单词本身常是合法
+    base64，解出来全是乱码字节；乱码过不了「可打印」这一关，但 `Data` 这类短串能过）。
+    真图的皮肤值解出 `{"textures":{"SKIN":{"url":"http://textures.minecraft.net/…"}}}`，
+    三条全中。
+
+    `audit.judge()` 与本模块 `dispatchable()` 共用本函数（I8：判据只有一份），
+    两处都必须拦，否则 scan 侧跳过、审计侧却报成 A 漏扫。
+    """
+    s = (text or "").strip()
+    if len(s) < 32 or _B64_TOKEN.fullmatch(s) is None:
+        return False
+    padded = s + "=" * (-len(s) % 4)
+    try:
+        raw = base64.b64decode(padded, altchars=b"-_", validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    if not raw:
+        return False
+    if any(byte < 0x20 and byte not in (0x09, 0x0A, 0x0D) or byte >= 0x7F for byte in raw):
+        return False
+    return raw.lstrip()[:1] in (b"{", b"[") or b"://" in raw
+
+
+#: I-03e：非拉丁字母表（希腊 / 西里尔 / 假名 / 谚文）。与 `_LETTERS_OTHER` 的区别只在
+#: 覆盖面 —— 后者的适用面是 `looks_text`（判「像不像文本」），这里还要回答「源语言
+#: 是不是非英文」，日文 / 韩文地图同样会出现。
+_LETTERS_NONLATIN = re.compile(
+    r"[\u0370-\u03ff\u0400-\u04ff\u3040-\u30ff\uac00-\ud7af\u1100-\u11ff]{2,}"
+)
+
+
+def is_non_english_source(text: str) -> bool:
+    """I-03e：这段原文是不是**非英文源语言**（西里尔 / 希腊 / 假名 / 谚文）。
+
+    用作 `validate._v4()` 数字判据的适用条件：这类原文里的数字多半是日期 / 时刻
+    （`Успей до 1400!` → 「在 14:00 之前赶到！」），阿拉伯数字会被**形态改写**
+    （`1400` 拆成 `14` + `00`），按位相等的守恒判据必然误拒。
+
+    三条同时成立：不含汉字（汉字源已是中文，`is_fixed_slot` 会先跳过）；含 ≥2 个
+    非拉丁字母；**一个 ASCII 字母都没有**（中英混排的原文仍走原判据，别给混写开口子）。
+    """
+    s = (text or "").strip()
+    if not s or _CJK_A7.search(s):
+        return False
+    if _LETTERS_NONLATIN.search(s) is None:
+        return False
+    return re.search(r"[A-Za-z]", s) is None
+
+
+def is_display_slot(entry: Mapping[str, object]) -> bool:
+    """I-04：该条是否落在「玩家直接看到的一小块显示位」（`looks_text` 放宽的适用域）。
+
+    语言键位（`loc.type == "lang_key"`）一律算：`en_us.json` 的值就是玩家看到的成句
+    文本，短词是 `to` / `of` 这类虚词的正常用法。`cmd_*` 不算（那里 `name=` 与文本混排）。
+    """
+    loc = entry.get("loc")
+    if not isinstance(loc, Mapping):
+        return False
+    if str(loc.get("type") or "") == "lang_key":
+        return True
+    return str(loc.get("carrier") or "") in DISPLAY_CARRIERS
 
 
 def auto_skip(text: str, path: str) -> str | None:
@@ -390,6 +515,12 @@ def internal_id_shape(text: str, path: str) -> bool:
     )
 
 
+#: I-03c：成书模板的**占位词**。`written_book_content` 的 `pages` 里写着 `Book Title`
+#: / `Book Author` 时，玩家看到的是这本书自己的书名与作者（由 `title` / `author` 字段
+#: 渲染），占位词本身不显示 —— 翻了只会把「空位」变成正文。小写精确匹配，不做形态推断。
+_BOOK_PLACEHOLDER = frozenset({"book title", "book author"})
+
+
 def keep_shape(text: str) -> bool:
     """A.6 `keep_shape`（G3）：西文人名缩写与网址本来就该是英文。
 
@@ -397,10 +528,14 @@ def keep_shape(text: str) -> bool:
     既有正则是 `[a-z]+://`（只看带协议的），于是告示牌上写个裸域名会被当成要翻的
     英文句子。判据刻意做窄 —— 无空格 + 末段是 2+ 字母的 TLD —— 不碰 `26.3` 这类
     数字、也不碰 `J. R. R. Tolkien`（那档由 `_NAME_ABBR` 负责）。
+
+    I-03c 补**成书占位词**（`Book Title` / `Book Author`）：见 `_BOOK_PLACEHOLDER`。
     """
     s = (text or "").strip()
     if not s:
         return False
+    if s.lower() in _BOOK_PLACEHOLDER:
+        return True
     if re.fullmatch(_NAME_ABBR, s):
         return True
     if re.search(_URL, s, re.IGNORECASE) is not None:
@@ -573,7 +708,13 @@ def idle_shape(
         return IDLE_KEPT, fixed_slot_why(raw)
     if keep_shape(raw):
         return IDLE_KEPT, "shape"
-    if _ASCII_WORD.search(value) is None and _LETTERS_OTHER.search(value) is None:
+    if (
+        _ASCII_WORD.search(value) is None
+        and _LETTERS_OTHER.search(value) is None
+        # I-04②：点分隔缩写逐字母成段，`_ASCII_WORD`（2 连续字母）永远不命中。不补这条
+        # 就会被判「没有词可翻」⇒ (a) 档 kept，`looks_text` 那边改得再对也到不了。
+        and _DOTTED_ABBR.fullmatch(value) is None
+    ):
         # 纯符号 / 数字 / 单字母（`X        X`）：没有词可翻。
         return IDLE_KEPT, "skip:nontext"
 
@@ -624,7 +765,11 @@ def vanilla_skip(entry: Mapping[str, object], vanilla: object | None = None) -> 
 
 
 def dispatchable(entry: Mapping[str, object]) -> bool:
-    """A.7 `dispatchable`：一条文本成为 `todo` 当且仅当四条全部成立。"""
+    """A.7 `dispatchable`：一条文本成为 `todo` 当且仅当五条全部成立。
+
+    第 3 条（不是编码载荷）是 I-03a 补的：`looks_text` 对 base64 串必然为真，
+    不加这一条它们会以「英文句子」身份进队列。
+    """
     text = str(entry.get("original") or "")
     path = str(entry.get("field_path") or "")
     # 1 need：无已有译文、无人工 skip
@@ -635,10 +780,13 @@ def dispatchable(entry: Mapping[str, object]) -> bool:
     # 2 非空
     if not text.strip():
         return False
-    # 3 像文本
-    if not looks_text(text):
+    # 3 不是编码载荷（I-03a）
+    if is_blob(text):
         return False
-    # 4 无自动跳过
+    # 4 像文本
+    if not looks_text(text, is_display_slot(entry)):
+        return False
+    # 5 无自动跳过
     if auto_skip(text, path) is not None:
         return False
     return True
@@ -794,6 +942,14 @@ def classify(
         # 形态判定之前 —— 它是**硬约束**（翻了功能就断），必须压过 keep_shape / auto_skip
         # 那些「大概率的启发式」，但不得压过作者的人工 override。
         status, why = "kept", "coupled"
+    elif is_blob(text):
+        # I-03a：base64 载荷（皮肤 `properties.value`）。走 `skip:nontext` —— 它确实
+        # 不是待翻文本，不新造原因码（4.4 封闭枚举）。
+        status, why = "skipped", "skip:nontext"
+    elif cmdkit.is_translate_only_component(text):
+        # I-03d：**纯** `translate` 组件（`{"italic":false,"translate":"tool.x"}`）。
+        # 可见文本由语言文件决定，改它没有意义；不挡就会送翻、被原样抄回、判 V5 空转。
+        status, why = "skipped", registry.EXEMPT_KEYS["translate"]["why"]
     elif is_fixed_slot(text):
         status, why = "skipped", fixed_slot_why(text)
     elif (idle := idle_shape(text, str(path), _loc_type_of(entry)))[0] == IDLE_KEPT:
@@ -985,6 +1141,50 @@ def case_looks_text_rules() -> None:
 
 
 @_case
+def case_i04_display_slot_short_text() -> None:
+    """I-04：显示位上的短词 / 点缩写 / 尾部省略号都必须可翻，原键位一个字不放宽。"""
+    # ① 2 字母虚词：告示牌是玩家逐字读的正文，命令键位仍是标识符
+    assert looks_text("to") is False, "原键位：2 字母纯小写仍按标识符拦（A.7 不变）"
+    assert looks_text("to", display=True) is True, "显示位：to 是正文"
+    board = _sign_entry(1, "to")
+    assert classify(board) == ("todo", None), f"告示牌上的 to 必须可翻: {classify(board)}"
+    command = _sign_entry(
+        1,
+        "to",
+        field_path="block_entities[0].Command",
+        loc={"type": "cmd_component", "carrier": "command"},
+    )
+    assert classify(command) == ("skipped", "skip:nontext"), (
+        f"命令键位上的同一串仍是标识符: {classify(command)}"
+    )
+
+    # ② 点分隔缩写：两个以上「大写字母 + 点」段，逐字母不成词，只可能是显示文本
+    for abbr in ("R.I.P", "U.S.A", "R.I.P.", "U.S.A."):
+        assert looks_text(abbr) is True, f"点分隔缩写 {abbr!r} 必须判文本"
+    assert looks_text("R.I.P") and not keep_shape("R.I.P"), "缩写不该被 keep_shape 抢走"
+    assert classify(_sign_entry(2, "R.I.P")) == ("todo", None), "R.I.P 告示牌必须可翻"
+
+    # ③ 尾部省略号：剥掉尾部标点后不再命中「含点 ⇒ 标识符」
+    for prose_tail in ("anymore...", "wait...", "Hold on..."):
+        assert looks_text(prose_tail) is True, f"{prose_tail!r} 必须判文本"
+    assert classify(_sign_entry(3, "anymore...")) == ("todo", None), "尾部省略号必须可翻"
+
+    # ④ 收紧面一条没动：标识符 / 纯数字 / 下划线 / 中间点号仍然不是文本
+    for ident in ("minecraft:villager", "item.minecraft.stick", "a_b_c", "12345", "500"):
+        assert looks_text(ident) is False, f"{ident!r} 仍须按标识符拦"
+        assert looks_text(ident, display=True) is False, (
+            f"{ident!r} 在显示位也不是正文（display 只跳过 len<3，标识符的其它特征照旧）"
+        )
+
+    # ⑤ is_display_slot 的适用域：显示位载体 + lang_key 算，命令载体不算
+    assert is_display_slot(board) is True, "告示牌 face 是显示位"
+    assert is_display_slot(command) is False, "command 载体不是显示位"
+    lang = _lang_entry("menu.to", "to")
+    assert is_display_slot(lang) is True, "语言键位一律算显示位"
+    assert classify(lang) == ("todo", None), f"语言键位上的 to 必须可翻: {classify(lang)}"
+
+
+@_case
 def case_a7_nonlatin_scripts_are_text() -> None:
     """A.7 扩充（B3 / D42）：希腊 / 西里尔字母必须判文本，中文与标识符仍拦。
 
@@ -1017,6 +1217,85 @@ def case_a7_nonlatin_scripts_are_text() -> None:
         hints={"segments": 1, "width": "name", "terms": [], "context": ""},
     )
     assert classify(name) == ("todo", None), f"西里尔村民名必须可翻: {classify(name)}"
+
+
+@_case
+def case_i03a_base64_blob_is_not_text() -> None:
+    """I-03a：base64 载荷（盔甲架 `properties.value`）不得进翻译队列。
+
+    真图形态：`{properties:[{name:"textures",value:"eyJ0ZXh0dXJlcyI6…"}]}`，解出
+    `{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/…"}}}`。
+    """
+    skin = (
+        "eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0"
+        "L3RleHR1cmUvYWJjZGVmIn19fQ=="
+    )
+    assert is_blob(skin) is True, "真图皮肤值必须判载荷"
+    # 三条判据缺一不可：普通长单词 / 句子 / 短 base64 都不算
+    assert is_blob("Supercalifragilisticexpialidocious") is False, "长单词不是载荷"
+    assert is_blob("This is a normal English sentence") is False, "带空白不是单 token"
+    assert is_blob("dGVzdA==") is False, "短串不是载荷（<32）"
+    assert is_blob("eyJhIjoxfQ==") is False, "短 JSON 载荷也 <32，按文本走"
+    # 端到端：scan 侧跳过、`why` 复用 `skip:nontext`（不新增原因码）
+    blob_entry = {
+        "original": skin,
+        "field_path": "block_entities[0].nbt.Properties.value",
+        "status": "todo",
+    }
+    assert dispatchable(blob_entry) is False, "载荷不可派发"
+    assert classify(blob_entry) == ("skipped", "skip:nontext"), (
+        f"载荷必须 skipped / skip:nontext: {classify(blob_entry)}"
+    )
+
+
+@_case
+def case_i03c_book_placeholder_kept() -> None:
+    """I-03c：成书模板占位词 `Book Title` / `Book Author` 判 kept / shape。
+
+    玩家看到的是这本书自己的书名与作者（`title` / `author` 字段），占位词本身不显示。
+    判据是**小写精确匹配**，不做形态推断 —— 别的书名不能被它带走。
+    """
+    assert keep_shape("Book Title") is True, "占位词书名应判 kept"
+    assert keep_shape("book title") is True, "大小写不敏感"
+    assert keep_shape("Book Author") is True, "占位词作者应判 kept"
+    assert keep_shape("Book Shelf") is False, "普通书名不得被占位词规则带走"
+    assert keep_shape("Title") is False, "单词不带 Book 前缀不算占位词"
+
+
+@_case
+def case_i03d_translate_only_component_skipped() -> None:
+    """I-03d：**纯** `translate` 组件跳过（可见文本由语言文件决定）。
+
+    混写形态（`translate` + `with:[{"text":…}]`）不在此拦：那种参数里确实有要翻的串。
+    """
+    assert cmdkit.is_translate_only_component('{"italic":false,"translate":"tool.x"}') is True
+    assert cmdkit.is_translate_only_component('{"translate":"book.page"}') is True
+    assert (
+        cmdkit.is_translate_only_component('{"translate":"tool.x","with":[{"text":"A"}]}') is False
+    ), "带 text 参数的不算纯 translate"
+    assert cmdkit.is_translate_only_component('{"text":"Fishing Net"}') is False
+    assert cmdkit.is_translate_only_component("plain text") is False
+    entry = {
+        "original": '{"italic":false,"translate":"tool.x"}',
+        "field_path": "block_entities[0].Command",
+        "status": "todo",
+    }
+    assert classify(entry) == ("skipped", "exempt:translate"), (
+        f"纯 translate 组件必须 skipped / exempt:translate: {classify(entry)}"
+    )
+
+
+@_case
+def case_i03e_non_english_source() -> None:
+    """I-03e：非英文源语言判定（数字判据放宽的适用域，见 `validate._v4`）。"""
+    assert is_non_english_source("Успей до 1400!") is True, "西里尔源"
+    assert is_non_english_source("ΥΛΗ") is True, "希腊源"
+    assert is_non_english_source("まにあえ") is True, "假名源"
+    assert is_non_english_source("서두르세요") is True, "谚文源"
+    assert is_non_english_source("Hurry to 1400!") is False, "英文源"
+    assert is_non_english_source("Успей hurry до 1400!") is False, "中英混排不给豁免"
+    assert is_non_english_source("赶在 1400 前") is False, "汉字源（已是中文）"
+    assert is_non_english_source("Успей 1400 до") is True, "数字与西里尔混排仍是非英文源"
 
 
 @_case

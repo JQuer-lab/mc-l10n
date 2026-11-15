@@ -14,8 +14,11 @@
 
 from __future__ import annotations
 
+import datetime
+import json
+import pathlib
 import sys
-from typing import Dict, List
+from typing import Dict, List, Mapping
 
 #: 4.7 规定的计数口径键（顺序即输出顺序）。
 #:
@@ -131,10 +134,19 @@ class Stats:
 
     @staticmethod
     def _dump(source: Dict[str, Dict[str, int]]) -> Dict[str, Dict[str, int]]:
-        return {
-            phase: {key: source[phase][key] for key in COUNT_KEYS if source[phase].get(key)}
-            for phase in PHASES
-        }
+        """按白名单顺序输出，只列非零项 —— **`verify.audit_residual` 例外，恒写**。
+
+        B8 / I-08：残留审计是「第二条读档路径」的独立观测值，0 也是有意义的结论
+        （= 读档路径与 `entries.json` 完全一致）。以前 0 被 `if ... .get(key)` 吃掉，
+        `stats.json` 里整键消失，读的人分不清「这轮没跑审计」和「审了、结论是 0」。
+        """
+        dumped: Dict[str, Dict[str, int]] = {}
+        for phase in PHASES:
+            group = {key: source[phase][key] for key in COUNT_KEYS if source[phase].get(key)}
+            if phase == "verify":
+                group.setdefault("audit_residual", 0)
+            dumped[phase] = group
+        return dumped
 
     def to_dict(self) -> Dict[str, Dict[str, int]]:
         """按阶段名分组的全量计数（结构稳定，只列非零项）。"""
@@ -155,6 +167,42 @@ class Stats:
 
     def __repr__(self) -> str:
         return f"Stats({self.to_dict()!r})"
+
+
+#: B8 / I-08 阶段快照文件名（`stats.<phase>.jsonl`，一行一次阶段收尾）。
+#: 与 `stats.json` 并列放在产物目录里；**只追加、不覆盖**，用来比对「这一轮 vs 上一轮」
+#: 各阶段计数的变化（`stats.json` 会被下一轮覆盖，历史留不下来）。
+SNAPSHOT_TEMPLATE = "stats.{phase}.jsonl"
+
+
+def snapshot(
+    out_dir: pathlib.Path | str, phase: str, payload: Mapping[str, Mapping[str, int]]
+) -> pathlib.Path:
+    """阶段收尾追加一行：`{"at": ISO 时间, "phase": 阶段名, "counts": 全量计数}`。
+
+    参数 `payload` 就是该阶段刚写进 `stats.json` 的那份合并结果（六阶段分组），所以一行
+    里既有本阶段的结论，也能看到之前各阶段的数字 —— 比对两轮差异时不必再翻别的文件。
+
+    写失败（只读产物目录 / 磁盘满）**不抛异常**：快照是诊断用的旁路产物，不该因为它
+    写不进去就把一个已经跑完的阶段判失败。
+    """
+    target = pathlib.Path(out_dir) / SNAPSHOT_TEMPLATE.format(phase=phase)
+    line = json.dumps(
+        {
+            "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "phase": phase,
+            "counts": {name: dict(group) for name, group in payload.items()},
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except OSError:
+        pass
+    return target
 
 
 # --------------------------------------------------------------------------
@@ -269,7 +317,10 @@ def case_to_dict_structure_stable() -> None:
     assert list(first) == list(PHASES), "阶段分组顺序必须稳定"
     assert list(first["scan"]) == ["entries", "todo"], f"键顺序必须按白名单: {first['scan']}"
     assert first["check"] == {}, "无计数的阶段应为空对象"
-    assert first["verify"] == {"ref_mismatch": 1}, f"verify 分组错误: {first['verify']}"
+    # B8 / I-08：`verify.audit_residual` 恒写（0 也要留痕），故不再是空对象
+    assert first["verify"] == {"ref_mismatch": 1, "audit_residual": 0}, (
+        f"verify 分组错误: {first['verify']}"
+    )
 
 
 @_case
@@ -284,7 +335,9 @@ def case_increment_mode() -> None:
     assert stats.increments()["write"] == {"written": 2}, "重放只记本次增量"
     assert stats.to_dict()["write"] == {"written": 7}, "总量应继续累加"
     stats.reset()
-    assert stats.to_dict() == {phase: {} for phase in PHASES}, "reset 应清空全部"
+    cleared = {phase: {} for phase in PHASES}
+    cleared["verify"] = {"audit_residual": 0}  # I-08：verify 的残留审计键恒写
+    assert stats.to_dict() == cleared, "reset 应清空全部（verify.audit_residual 恒写除外）"
 
 
 @_case
@@ -300,6 +353,42 @@ def case_every_count_key_has_producer() -> None:
         assert not unknown, f"{key} 的产出方不是阶段名: {unknown}"
     covered = {name for phases in COUNT_PRODUCERS.values() for name in phases}
     assert covered == set(PHASES), f"有阶段一个键都不写: {set(PHASES) - covered}"
+
+
+@_case
+def case_b8_audit_residual_always_written() -> None:
+    """I-08：`verify.audit_residual` = 0 也必须出现在 `to_dict()` 里。
+
+    0 是有意义的结论（「读档路径与 entries.json 完全一致」）；整键消失会让人分不清
+    「没跑审计」与「审了、结论是 0」。其余阶段的空分组仍是 `{}`（口径不变）。
+    """
+    stats = Stats()
+    stats.set("verify", "entries", 10)
+    dumped = stats.to_dict()
+    assert dumped["verify"].get("audit_residual") == 0, f"0 必须写出来: {dumped['verify']}"
+    assert dumped["scan"] == {} and dumped["write"] == {}, "其它阶段的空分组不得凭空出现键"
+    # 白名单顺序不因这条例外被打乱（`audit_residual` 本来就在末尾）
+    assert list(dumped["verify"]) == ["entries", "audit_residual"], list(dumped["verify"])
+
+
+@_case
+def case_b8_snapshot_appends_one_line_per_phase() -> None:
+    """I-08：每次阶段收尾**追加**一行 `stats.<phase>.jsonl`（时间戳 + 全量计数）。"""
+    import json as jsonlib
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        payload = {"scan": {"entries": 3}, "verify": {"audit_residual": 0}}
+        path = snapshot(tmpdir, "scan", payload)
+        snapshot(tmpdir, "scan", payload)
+        assert path.name == "stats.scan.jsonl", path.name
+        lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line]
+        assert len(lines) == 2, f"两次收尾必须两行（只追加不覆盖）: {len(lines)}"
+        row = jsonlib.loads(lines[0])
+        assert row["phase"] == "scan" and row["counts"]["verify"]["audit_residual"] == 0, row
+        assert row["at"].endswith("+00:00"), f"时间戳必须是带时区的 ISO: {row['at']}"
+        # 产物目录不可写时只跳过、不抛（快照是旁路诊断产物）
+        assert snapshot(tmpdir, "write", payload).is_file()
 
 
 def selftest() -> None:

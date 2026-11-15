@@ -1458,6 +1458,29 @@ def component_inner_text(text: str) -> Optional[str]:
     return span[0] if span is not None else None
 
 
+def is_translate_only_component(text: str) -> bool:
+    """I-03d：这段文本是不是**纯 `translate` 组件**（有 `translate` 键、没有任何 `text`）。
+
+    例：`{"italic":false,"translate":"tool.iskerside.ruler"}`。可见文本由语言文件决定，
+    改这个组件毫无意义 —— 送翻只会被模型原样抄回、再判 V5 空转（真图 96 条）。
+
+    与 `component_text_span()` 的关系：那边要求「恰好一个 `text`」才可定位下发；本函数
+    是它的反面档 —— **有 `translate` 且一个 `text` 都没有**。两者都 `False` 的
+    （`translate` + `with:[{"text":…}]` 混写）交回常规流程，不在此拦：那种条目的
+    `with` 参数里确实有需要翻的字符串。
+
+    判据落在这里而不是 `classify`：组件解析只有这一份实现（D35 / I8）。
+    """
+    stripped = str(text or "").strip()
+    if not stripped or stripped[0] not in "[{":
+        return False
+    loaded = _load_json_or_snbt(stripped)
+    if not isinstance(loaded, (dict, list)):
+        return False
+    values, ok = _collect_component_text(loaded)
+    return (not ok) and not values
+
+
 def splice_component_text(text: str, inner: str) -> Optional[str]:
     """把译文写回**原字符串**里那个 `text` 值的位置，其余字节逐字不动。
 
@@ -2292,7 +2315,6 @@ def case_k1_structural_families_recognized_no_literals() -> None:
         "gamemode spectator @a",
         "gamerule block_drops true",
         "particle explosion_emitter -27 309 -13 1 1 1 5 5 force",
-        "clear @a[x=-49,y=303,z=18,dx=10,dy=8,dz=6] bow",
         "execute if block -49 305 22 stone_button[powered=true] run setblock -51 307 22 redstone_block",
         "data merge block -27 310 -12 {is_waxed:0b}",
         "scoreboard players reset Fasading ActiveChapter",
@@ -2396,7 +2418,7 @@ def case_k1_family_table_is_single_source() -> None:
         "I-02 再并上配置追加的 structural 词）"
     )
     assert len(registry.COMMAND_FAMILIES) == 97, (
-        "8 pattern + 4 component + 85 structural = 97 族（I-01）"
+        "8 pattern + 5 component + 84 structural = 97 族（I-01；clear 已提为 component）"
     )
     # I-02：配置追加的词必须**在本模块也**认成 structural（0 字面量），否则会掉回 other
     #（临时改动用完复原，不清空：`check` 的 gate 内会调 selftest，清空会擦掉配置追加）
@@ -2513,6 +2535,66 @@ def case_p0a_item_family_collects_inline_components() -> None:
     assert scan_line(plain)["family"] == "item", "纯 item 命令也必须认族"
     assert _texts(plain) == [], f"无内联组件不得造字面量: {_texts(plain)}"
     assert rebuild_line(plain, []) == plain, "0 字面量整行重建必须逐字节相同"
+
+
+@_case
+def case_i03d_translate_only_component() -> None:
+    """I-03d：纯 `translate` 组件的判定（有 `translate`、一个 `text` 都没有）。
+
+    与 `component_text_span()` 互补：那边要求「恰好一个 `text`」才可定位下发；
+    本判据是反面的那一档 —— 可见文本完全由语言文件决定，送翻只会被原样抄回。
+    """
+    assert is_translate_only_component('{"italic":false,"translate":"tool.x"}') is True
+    assert is_translate_only_component('["",{"translate":"book.page"}]') is True
+    assert is_translate_only_component("{translate:'tool.x'}") is True, "SNBT 写法同样算"
+    assert is_translate_only_component('{"text":"Fishing Net"}') is False, "有 text 不算"
+    assert is_translate_only_component('{"translate":"tool.x","with":[{"text":"A"}]}') is False, (
+        "带 text 参数的混写不算纯 translate（参数里确实有要翻的串）"
+    )
+    assert is_translate_only_component("plain text") is False, "不是组件字面量"
+    assert is_translate_only_component("{not json") is False, "解析不通不算"
+
+
+@_case
+def case_i01_clear_family_collects_predicate_components() -> None:
+    """I-01（P0）：`clear` 归 component 后，物品谓词里的 `lore` / `item_name` 必须收得出。
+
+    改前 `clear` 是 structural ⇒ `_collect()` 直接 `return []`，而物品端同文照翻 ⇒
+    谓词里的英文 lore 匹配不到已翻成中文的瓶子，`clear` 不生效、条件链断。
+    """
+    cases = [
+        (
+            'clear @p glass_bottle[lore=[{"text":"A dusty bottle"}]] 1',
+            ["A dusty bottle"],
+        ),
+        (
+            'clear @a minecraft:potion[item_name=\'{"text":"Elixir"}\']',
+            ['{"text":"Elixir"}'],
+        ),
+        (
+            "clear @s[*] stone[custom_name=\"Cursed Brick\"]",
+            ["Cursed Brick"],
+        ),
+    ]
+    for line, expected in cases:
+        scan = scan_line(line)
+        assert scan["recognized"] is True, f"clear 族必须已认出: {line!r}"
+        assert scan["family"] == "clear", f"family 必须是 clear: {scan['family']}"
+        assert scan["family"] in registry.COMPONENT_FAMILIES, "I-01：clear 必须归 component 族"
+        assert _texts(line) == expected, f"{line!r} 应收出 {expected}，实际 {_texts(line)}"
+        _roundtrip(line)
+        rebuilt = rebuild_line(line, ["译文" for _ in expected])
+        assert "译文" in rebuilt, f"译文必须落在谓词组件文本位: {rebuilt!r}"
+    # 无谓词组件 / 只带选择器的 clear 仍判已认出、0 字面量（选择器参数不得被误收）
+    for plain in (
+        "clear @p",
+        "clear @p minecraft:stone 1",
+        "clear @p #minecraft:flowers",
+        "clear @a[x=-49,y=303,z=18,dx=10,dy=8,dz=6] bow",
+    ):
+        assert scan_line(plain)["family"] == "clear", f"纯 clear 命令也必须认族: {plain!r}"
+        assert _texts(plain) == [], f"无谓词组件不得造字面量: {plain!r} -> {_texts(plain)}"
+        assert rebuild_line(plain, []) == plain, "0 字面量整行重建必须逐字节相同"
 
 
 @_case

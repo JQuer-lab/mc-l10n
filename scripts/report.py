@@ -184,6 +184,33 @@ def _payload_text(raw: str) -> str:
     return joined if joined else ""
 
 
+#: 「本来就该留英文」的 `why` 前缀（B8 / I-08）。命中任一即不进残留段。
+#:
+#: * `shape` / `shape:id`：键位是内部 ID（`CustomName` 与 `Name` 逐字相同等）；
+#: * `coupled`：被选择器按名引用，翻了红石 / 交易 / `clear` 会全落空；
+#: * `override:KEEP`：人工判了「保持英文」（人工决定不得被报告当成缺陷）；
+#: * `protect:`：边框 / 标识符等保护集；
+#: * `scoreboard:`：玩家看不见的 objective 显示名。
+_BY_DESIGN_WHY_PREFIX = ("shape", "coupled", "override:KEEP", "protect:", "scoreboard:")
+
+#: 保护终态：这两类状态本身就表示「已判定、正确地留英文」。
+_BY_DESIGN_STATUS = ("kept", "skipped")
+
+
+def _is_by_design(entry: Mapping[str, object]) -> bool:
+    """B8 / I-08：该条是否属于「本来就该留英文」（残留段不该报它）。
+
+    以前只看译文「像不像英文」，于是 `protect:border` 的边框串、`coupled` 的实体名、
+    人工 `override:KEEP` 全被算进「残留英文（需人工确认）」—— 真图上千条正确结果被
+    报成待确认，人工只能一条条对着 `why` 反查。状态与 `why` 本来就是判定结论，
+    这里直接复用，不新增第三套口径。
+    """
+    if str(entry.get("status") or "") in _BY_DESIGN_STATUS:
+        return True
+    why = str(entry.get("why") or "")
+    return why.startswith(_BY_DESIGN_WHY_PREFIX)
+
+
 def _looks_english(text: str) -> bool:
     """单串判据：不含 URL / `"translate"` 字面量 / CJK，且 ASCII 词数 ≥ 门限。"""
     if not text.strip():
@@ -211,6 +238,11 @@ def _residual_text(entry: Mapping[str, object]) -> str | None:
     恰恰是**最该译却没译**的那部分（issue 14）。现在改成「剥前剥后各判一次，
     任一判成英文就入列」：前缀里若还留着 `Caretakerio`，剥前的判据会把它抓住。
     """
+    #: B8 / I-08：`kept` / `skipped` 是 A.6 的保护终态，`why` 又落在几类「本来就该留英文」
+    #: 的成因上 —— 它们进残留段等于把正确结果当成缺陷报（真图 6,000+ 条 `protect:border`）。
+    #: 判据只看状态与本条自己的 `why`，不猜别的条目。
+    if _is_by_design(entry):
+        return None
     translation = entry.get("translation")
     if not isinstance(translation, list) or not translation:
         return None
@@ -715,8 +747,12 @@ def _residual_body(
     others = [entry for entry in residual if str(entry.get("uid")) not in manual_uids]
 
     body: List[str] = [
-        "判据：有译文 && 译文不含中文 && 译文含 ≥3 个 ASCII 单词"
-        "（先剥 `[说话人]` 前缀；排除 URL、`\"translate\"` 组件字面量）。",
+        # B8 / I-08：文案必须**跟着常量走** —— 原来写死「≥3 个」，而 T02 E 已把门限改成 1，
+        # 报告正文与代码判据对不上，读的人按 3 词去核会以为漏了几千条。
+        f"判据：有译文 && 译文不含中文 && 译文含 ≥{RESIDUAL_MIN_WORDS} 个 ASCII 单词"
+        "（先剥 `[说话人]` 前缀；排除 URL、`\"translate\"` 组件字面量；"
+        "`kept` / `skipped` 与 `protect:` / `coupled` / `shape` / `override:KEEP` / "
+        "`scoreboard:` 等「本来就该留英文」的成因不计入）。",
         "",
         "这不是「该翻未翻」：这些条目**有译文**，只是译文本身看着还是英文"
         "（多为 `translation == original` 的模型原样返回）。是否算交付缺陷由 "
@@ -1179,6 +1215,8 @@ def _write_verify_stats(
     path.write_text(
         json.dumps(payload_stats, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
+    # B8 / I-08：阶段收尾追加一行快照（`stats.verify.jsonl`）
+    stats.snapshot(out_dir, "verify", payload_stats)
 
 
 def _count_status(payload: Mapping[str, object], status: str) -> int:
@@ -2056,6 +2094,45 @@ def run(
     by_design = _by_design_rows(payload)
     fixed = _fixed_rows(payload)
     mixed = _mixed_rows(payload)
+    # I-03e：非英文源（照翻）条数 —— 只是报告口径，不新增状态、不进任何闸门。
+    non_english_source = sum(
+        1
+        for entry in payload["entries"]  # type: ignore[index]
+        if classify.is_non_english_source(str(entry.get("original") or ""))
+    )
+    # I-03b：没被 setdisplay / objectives list 引用到的 objective 显示名（不翻）。
+    # 只报数，不新增状态、不进闸门 —— 结论已落在 `why` 上，这里只是让它可见。
+    scoreboard_unreferenced = sum(
+        1
+        for entry in payload["entries"]  # type: ignore[index]
+        if str(entry.get("why") or "") == "scoreboard:unreferenced"
+    )
+    # I-06：被归一化重写过的条目（`why = consistency:normalized`，状态仍 accepted）。
+    # 只报数：改写发生在 validate、write 成功后会清 `why`，所以这一行是「本轮改写过」。
+    normalized_entries = sum(
+        1
+        for entry in payload["entries"]  # type: ignore[index]
+        if str(entry.get("why") or "") == "consistency:normalized"
+    )
+    # B8 / I-08：四槽全空的告示牌面 —— 状态是 `todo` 但没有原文可翻（不是「该翻未翻」）。
+    # 它们不进 R35 门，也不该让人在 `todo` 计数里找不着解释。
+    empty_slots = sum(
+        1
+        for entry in payload["entries"]  # type: ignore[index]
+        if str(entry.get("status") or "") == "todo"
+        and str(entry.get("why") or "") == "face:empty-slot"
+    )
+    # I-12：两类结论单列（人工改判 / 机器耦合），理由见下面的段头
+    keep_override = [
+        entry
+        for entry in payload["entries"]  # type: ignore[index]
+        if str(entry.get("why") or "") == "override:KEEP"
+    ]
+    coupled_rows = [
+        entry
+        for entry in payload["entries"]  # type: ignore[index]
+        if str(entry.get("why") or "") == "coupled"
+    ]
     vanilla_rows = [
         entry
         for entry in payload["entries"]
@@ -2264,8 +2341,38 @@ def run(
         "",
         f"共 {len(by_design)} 条：`kept` / `skipped`，按 A.6 的保护规则本就该留英文。",
         "",
+        f"非英文源（西里尔 / 希腊 / 假名 / 谚文）条目 {non_english_source} 条："
+        "按 I-03e **照翻**，只把数字判据放宽成「个数不得减少」（时刻形态改写不算不守恒）。",
+        "",
+        f"未被引用的 objective 显示名 {scoreboard_unreferenced} 条：全图既没有 "
+        "`scoreboard objectives setdisplay` 指向它、也没有 `objectives list` 会打印它 ⇒ "
+        "玩家看不到，按 I-03b **不翻**。",
+        "",
+        f"归一化重写 {normalized_entries} 条：同一原文在全图出现了多种译法，"
+        "按 I-06 已统一到 uid 最小的那条（`why = consistency:normalized`，状态仍 accepted，"
+        "不拒收）。多义短词（`Set` / `Ready` 等）按语境保留各自译法。",
+        "",
+        f"空槽 todo（`face:empty-slot`）{empty_slots} 条：四槽全空的告示牌面，本来就没有"
+        "原文可翻 —— 它们计入 `todo` 但**不属于**「该翻未翻」，R35 门不计它们。",
+        "",
     ]
     still_body.extend(_section_body(by_design, out_dir, "by-design"))
+    # I-12：两类「人工判过 / 机器判过」的结论单列出来 —— 以前它们混在几千条 by-design
+    # 里，想复核「谁定的保持英文」「哪些名字因为被选择器引用而不翻」只能翻 `entries.json`。
+    if keep_override:
+        still_body.extend(
+            ["", f"### 人工 override:KEEP（{len(keep_override)}）", "",
+             "`overrides.tsv` 明确判了「保持英文」。这是**人工决定**，下面列出以便复核"
+             "（改判就改 `overrides.tsv` 后重跑 scan）：", ""]
+        )
+        still_body.extend(_section_body(keep_override, out_dir, "override-keep"))
+    if coupled_rows:
+        still_body.extend(
+            ["", f"### 选择器耦合 coupled（{len(coupled_rows)}）", "",
+             "这些名字被命令选择器按名引用（`@e[name=…]` / `nbt={CustomName:…}`），"
+             "翻了会让红石 / 交易 / `clear` / `kill` 全部落空 ⇒ **保原样**。", ""]
+        )
+        still_body.extend(_section_body(coupled_rows, out_dir, "coupled"))
     still_body.extend(["", "### 该翻未翻（交付缺陷）", "", f"共 {len(still_english)} 条。", ""])
     still_body.extend(_section_body(still_english, out_dir, "still-english"))
     merge_section(
@@ -3117,6 +3224,38 @@ def case_b1_residual_text_rules() -> None:
         "统计表不排 URL（只有 residual 排）"
     )
     assert _no_cjk_word_count(entry_of("门已封上")) is None, "有中文不进统计表"
+
+
+@_case
+def case_b8_by_design_not_residual() -> None:
+    """I-08：`kept` / `skipped` 与几类保护成因不进残留段（正确结果不许报成缺陷）。
+
+    `RESIDUAL_BLOCKS` 默认 `True`（残留即不达标），所以这几类一旦漏排，一张真图的
+    `protect:border` 边框串就能让整轮「不达标」—— 它们本来就该留英文。
+    """
+    base = {
+        "uid": "u" * 16,
+        "original": "border",
+        "translation": ["Keep out"],  # 纯 ASCII、无 CJK：按文本判据必然「像英文」
+    }
+    for status, why in (
+        ("kept", "protect:border"),
+        ("kept", "shape"),
+        ("skipped", "scope:vanilla"),
+        ("accepted", "coupled"),
+        ("accepted", "override:KEEP"),
+        ("accepted", "protect:ident"),
+        ("skipped", "scoreboard:unreferenced"),
+        ("skipped", "shape:id"),
+    ):
+        entry = dict(base, status=status, why=why)
+        assert _is_by_design(entry), f"{status}/{why} 必须算「本来就该留英文」"
+        assert _residual_text(entry) is None, f"{status}/{why} 不得进残留段"
+
+    # 对照：真的「原样返回英文」仍然要报（这条判据没有放宽任何真缺陷）
+    live = dict(base, status="accepted", why=None)
+    assert _is_by_design(live) is False, "没有保护成因的 accepted 不算 by-design"
+    assert _residual_text(live) is not None, "真残留必须照报"
 
 
 @_case

@@ -27,6 +27,7 @@ import apply
 import book
 import classify
 import cmdkit
+import classify
 import entries
 import glossary
 import layout
@@ -215,7 +216,23 @@ def _v4(entry: Mapping[str, object], frozen: Mapping[str, str]) -> List[dict]:
         for reason in glossary.term_violations(original, head, frozen)
     ]
     if not glossary.digits_preserved(original, head):
-        problems.append({"rule": "V4", "reason": "数字不守恒：原文的阿拉伯数字未按序等量出现在译文"})
+        # I-03e：非英文源（西里尔 / 希腊 / 假名 / 谚文）的数字多会被**形态改写**
+        # （`Успей до 1400!` → 「在 14:00 之前赶到！」），逐位相等的判据必然误拒。
+        # 只对这类条目退到「个数不得减少」，原文是英文的一律仍按原判据。
+        if not (
+            classify.is_non_english_source(original)
+            and glossary.digits_not_reduced(original, head)
+        ):
+            problems.append(
+                {
+                    "rule": "V4",
+                    "reason": "数字不守恒：原文的阿拉伯数字未按序等量出现在译文",
+                    # I-02：face 组的数字守恒改**组级**判定（断点可以在槽间移动），组内逐条
+                    # 判出的数字子项会被 `_group_digits_pass()` 撤掉 —— 用 `kind` 精确区分
+                    # 「数字子项」与「术语子项」（只有前者可撤，术语必须逐条守）。
+                    "kind": "digits",
+                }
+            )
     return problems
 
 
@@ -301,6 +318,153 @@ def _face_groups(
     return groups
 
 
+def _slot_of(entry: Mapping[str, object]) -> int:
+    """条目的槽序（`slot` 缺失 / 非数字 ⇒ 0）；面组的槽序拼接一律走它，保证确定性。"""
+    value = entry.get("slot")
+    return int(value) if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _is_digits_problem(problem: Mapping[str, object]) -> bool:
+    """V4 的**数字**子项（`kind == "digits"`）。术语子项没有这个标记，永远不撤。"""
+    return problem.get("kind") == "digits"
+
+
+def _group_digits_pass(members: Sequence[Mapping[str, object]]) -> bool:
+    """I-02：face 组整面数字守恒 —— 按槽序拼接后比数字序列。
+
+    88px 断行下，同一个数字被断点拆到相邻两槽是**合法**断行（`This is boss` /
+    `number 4`、`on getting all` / `15 plushies!`），逐条比必然误拒。拼接用 `\\n` 作
+    分隔符 —— 它不是数字，相邻槽的 `1` + `5` 不会被拼成 `15` 而与原文对不上。
+    """
+    ordered = sorted(members, key=_slot_of)
+    source = "\n".join(str(entry.get("original") or "") for entry in ordered)
+    target = "\n".join(_head(entry) or "" for entry in ordered)
+    return glossary.digits_preserved(source, target)
+
+
+def _suppress_group_digits(
+    by_group: Mapping[str, Sequence[Mapping[str, object]]],
+    entry_rules: Dict[str, List[dict]],
+) -> None:
+    """I-02：组级数字守恒通过 ⇒ 撤掉组内逐条的**数字**子项（术语子项一个都不动）。
+
+    在 `run()` 的步骤 4b 调用；单独抽出来是为了能直接测「撤什么、不撤什么」，
+    不必跑整个阶段。
+    """
+    for members in by_group.values():
+        if not _group_digits_pass(members):
+            continue
+        for entry in members:
+            uid = str(entry.get("uid"))
+            kept = [item for item in entry_rules.get(uid, []) if not _is_digits_problem(item)]
+            if kept:
+                entry_rules[uid] = kept
+            else:
+                entry_rules.pop(uid, None)
+
+
+def _face_slot_cell(text: object) -> str:
+    """外置清单 / 聚合行里的单槽显示：空原文与未写译文都标出来，不留空白让人猜。"""
+    value = str(text or "")
+    return value if value.strip() else "（空）"
+
+
+def _face_reject_rows(
+    by_group: Mapping[str, Sequence[Mapping[str, object]]],
+    entry_rules: Mapping[str, Sequence[Mapping[str, object]]],
+    group_failures: Sequence[Mapping[str, object]],
+) -> Tuple[List[dict], List[str]]:
+    """I-02 / P-1：face 组的拒收按 `group_id` 聚合成**一条**，附同面各槽原文与译文。
+
+    逐条 reject 行照旧保留（4.7「同一 uid 一条」），这里补的是**组级**那一条：人工不必
+    再从 `block_pos` / `slot` 反推几何，直接看到整面的原文 / 译文对照。规则与理由取组内
+    优先级最高的那条（有组级失败记录时以它为准 —— 那是整组被判死的直接原因）。
+
+    返回 `(rejects.json 行, 外置清单文本行)`；没有面组拒收时返回两个空列表。
+    """
+    failed: Dict[str, Tuple[List[Mapping[str, object]], List[Mapping[str, object]]]] = {}
+    for group_id, members in by_group.items():
+        bad = [entry for entry in members if entry_rules.get(str(entry.get("uid")))]
+        if bad:
+            failed[str(group_id)] = (list(members), bad)
+    if not failed:
+        return [], []
+
+    failure_of = {str(item.get("group_id")): item for item in group_failures}
+    rows: List[dict] = []
+    detail: List[str] = [
+        "# 告示牌面拒收集（同面各槽原文 / 译文，槽序 = messages[0..N]）",
+        "# 逐槽明细看这里；rejects.json 里同组另有一条聚合行（uid 为 list）。",
+        "",
+    ]
+    for group_id, (members, bad) in failed.items():
+        ordered = sorted(members, key=_slot_of)
+        rules = [
+            str(item["rule"])
+            for entry in bad
+            for item in entry_rules.get(str(entry.get("uid")), [])
+        ]
+        failure = failure_of.get(group_id)
+        rule = str(failure["rule"]) if failure else _best_rule(rules)
+        base = (
+            str(failure["reason"])
+            if failure
+            else next(
+                str(item["reason"])
+                for entry in bad
+                for item in entry_rules.get(str(entry.get("uid")), [])
+                if str(item["rule"]) == rule
+            )
+        )
+        slots_original = " / ".join(
+            f"{_slot_of(entry)}:{_face_slot_cell(entry.get('original'))}" for entry in ordered
+        )
+        slots_translation = " / ".join(
+            f"{_slot_of(entry)}:{_face_slot_cell(_head(entry))}" for entry in ordered
+        )
+        rows.append(
+            {
+                "uid": [str(entry.get("uid")) for entry in ordered],
+                "group_id": group_id,
+                "original": slots_original,
+                "translation": slots_translation,
+                "rule": rule,
+                "reason": (
+                    f"同面 {len(ordered)} 槽聚合拒收：{base}"
+                    f"（逐槽明细见 lists/rejects-faces.txt）"
+                ),
+                "stage": STAGE_NAME,
+            }
+        )
+        head = ordered[0]
+        pos = head.get("block_pos")
+        where = f"{head.get('source_file')}"
+        if isinstance(pos, (list, tuple)) and len(pos) == 3:
+            where += f" @ {tuple(pos)}"
+        detail.append(f"[{group_id}] {where}  规则 {rule}")
+        for entry in ordered:
+            detail.append(
+                f"  槽{_slot_of(entry)}  原: {_face_slot_cell(entry.get('original'))}"
+                f"    译: {_face_slot_cell(_head(entry))}"
+            )
+        detail.append(f"  原因: {base}")
+        detail.append("")
+    return rows, detail
+
+
+def _write_face_reject_list(out_dir: pathlib.Path, lines: Sequence[str]) -> pathlib.Path:
+    """写 `lists/rejects-faces.txt`（与 `lists/audit_allow.txt` 同目录）。
+
+    没有面组拒收时也写一份只有表头的文件 —— 否则上一轮的旧内容会留在这里，读的人
+    以为这一轮还有拒收。
+    """
+    path = pathlib.Path(out_dir) / "lists" / "rejects-faces.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = list(lines) or ["# 本轮没有告示牌面拒收", ""]
+    path.write_text("\n".join(body) + "\n", encoding="utf-8")
+    return path
+
+
 def _cross_term_failures(
     candidates: Sequence[Mapping[str, object]], frozen: Mapping[str, str]
 ) -> List[Tuple[str, List[Mapping[str, object]], str]]:
@@ -347,6 +511,172 @@ def _cross_term_failures(
             if len(attempted) > 6:
                 detail += f" …（共 {len(attempted)} 条）"
             failures.append((term, attempted, detail))
+    return failures
+
+
+# --------------------------------------------------------------------------
+# I-06 归一化重写（不拒收）
+# --------------------------------------------------------------------------
+#
+# 背景：同一串英文专名在全图出现多次时，模型会给出「第 6 关」与「第6关」这类**只差
+# 排版**的两种写法，或「死亡数」与「死亡次数」这类真的两种译法。前者不该算不一致
+# （拒收等于白花钱重翻），后者必须收敛成一个。
+#
+# 处置（用户 2026-11-14 裁决）：**重写而不拒收** —— 同 `original` 的多个译文按归一化
+# 后分组，组数 ≥2 时以 **uid 最小的那条**为基准，其余条目逐字改成基准译文，状态仍
+# `accepted`，`why = consistency:normalized` 留痕（R38：不虚报覆盖）。
+#
+# 作用域刻意收窄到「专名候选」：单行、首字母大写、≤4 词、无句末标点、不在冻结表里。
+# `Set` / `Ready` 这类多义词在不同句子里译法不同是**正确**的，硬统一会译错。
+
+#: 归一化时统一成全角→半角（只影响比较，不改写进存档的字节）。
+_HALF_WIDTH_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
+
+#: 专名候选的句末标点集（出现即不是「名字」，不进重写范围）。
+_SENTENCE_END = "。！？；：，、.!?;:,…"
+
+#: 专名候选的词数上限（`Death Counter` = 2 词；更长的当句子处理）。
+_PROPER_NOUN_MAX_WORDS = 4
+
+#: 高频多义短词：同一个原文在不同语境下译法不同是**正确**的（`Set` = 设置 / 一套，
+#: `Ready` = 就绪 / 准备好了）。逐条按语境译才对，硬统一会把它译错，所以整类跳过。
+#:
+#: 这张表只影响「要不要归一化重写」，**不影响该不该翻**：命中它只意味着「保留模型给的
+#: 两种写法」，覆盖率一点不减（R1 / R34）。
+_AMBIGUOUS_WORDS = frozenset(
+    {
+        "set", "ready", "start", "stop", "go", "run", "play", "open", "close",
+        "next", "back", "end", "begin", "left", "right", "up", "down", "on", "off",
+        "yes", "no", "ok", "done", "win", "lose", "check", "point", "score", "level",
+    }
+)
+
+
+def _norm(text: str) -> str:
+    """归一化比较口径：全角数字转半角、**去掉全部空白**。
+
+    「去掉全部空白」是刻意的（比「合并连续空格」更狠）：真图上不一致的两种写法常常只差
+    一个空格（`第 6 关` / `第6关`），而中文排版里空格本就不是语义。副作用只会把「差一个
+    空格」的两种写法判成同一种 —— 那一侧正是我们想要的（不重写、不拒收）。
+    """
+    return "".join(text.translate(_HALF_WIDTH_DIGITS).split())
+
+
+def _is_proper_noun(original: str) -> bool:
+    """专名候选判据（作用于**原文**）：单行、首字母大写、≤4 词、无句末标点、非多义短词。"""
+    text = original.strip()
+    if not text or "\n" in text or text[0] in _SENTENCE_END:
+        return False
+    if not text[0].isupper():
+        return False
+    if text[-1] in _SENTENCE_END:
+        return False
+    if text.lower() in _AMBIGUOUS_WORDS:
+        return False
+    return len(text.split()) <= _PROPER_NOUN_MAX_WORDS
+
+
+def _consistency_normalize(
+    accepted: Sequence[dict], frozen: Mapping[str, str]
+) -> Tuple[int, List[str]]:
+    """I-06：同原文的多种译法收敛到基准译文（就地改写，状态不变）。
+
+    返回 `(重写条数, 明细行)`；明细供 `messages` 与 `report` 计数。
+
+    宽度兜底：基准译文可能比被替换的长，改写后**重跑 V3**，出现硬问题就放弃这一条
+    （宁可留两种写法，也不能写进去撑破告示牌 —— R11 / R19 是硬要求）。
+    """
+    buckets: Dict[str, List[dict]] = {}
+    for entry in accepted:
+        original = str(entry.get("original") or "")
+        if not original or original in frozen:
+            continue  # 冻结表里的专名由 V4 术语子项管，不在这里动
+        if not _is_proper_noun(original):
+            continue
+        head = _head(entry)
+        if head is None or not head.strip() or "\n" in head:
+            continue
+        buckets.setdefault(original, []).append(entry)
+
+    rewritten = 0
+    details: List[str] = []
+    for original, members in buckets.items():
+        if len(members) < 2:
+            continue
+        ordered = sorted(members, key=lambda item: str(item.get("uid")))
+        base = _head(ordered[0]) or ""
+        base_key = _norm(base)
+        others = [
+            entry for entry in ordered[1:] if _norm(_head(entry) or "") != base_key
+        ]
+        if not others:
+            continue
+        for entry in others:
+            before = _head(entry)
+            if not isinstance(entry.get("translation"), list):
+                continue
+            entry["translation"] = [base]
+            if any(not item.get("warning") for item in _v3(entry)):
+                if isinstance(before, str):
+                    entry["translation"] = [before]  # 撑破显示位 ⇒ 不改（R11 / R19）
+                continue
+            entry["why"] = "consistency:normalized"
+            rewritten += 1
+            details.append(f"{original!r}：{before!r} → {base!r}（uid={entry.get('uid')}）")
+    return rewritten, details
+
+
+def _is_clear_predicate(entry: Mapping[str, object]) -> bool:
+    """I-01：该条目是不是 `clear` 命令物品谓词里的文本（`original_component` 是整条命令）。"""
+    command = str(entry.get("original_component") or "").strip().lstrip("/").strip()
+    return command.split(None, 1)[0:1] == ["clear"]
+
+
+def _clear_predicate_failures(
+    candidates: Sequence[Mapping[str, object]],
+) -> List[Tuple[List[Mapping[str, object]], str]]:
+    """I-01（P0）：`clear` 谓词的文本必须与物品端同原文同译法，否则只拒 `clear` 侧。
+
+    为什么必须同侧：`clear … glass_bottle[lore=[{"text":"A dusty bottle"}]]` 是**按文本
+    匹配**的谓词。物品端（`Items[*].components` / `summon` 的 `equipment`）翻了，谓词
+    没翻（或翻成另一个词）⇒ 匹配不上，瓶子不消失、条件链断、关卡卡死。改 `clear` 归
+    component 只保证「它有机会被翻」，能不能**翻成同一句**要靠本条判据。
+
+    基准取**非 clear 侧**的多数译文（物品端才是物品真实属性的来源，平票取先出现者）；
+    `clear` 侧与基准不一致即拒收 —— 只拒 `clear` 条目，不连坐物品端。
+
+    **已知限制**（R54，不展开）：只能挡「同图出现两种译法」。若物品完全由流水线之外
+    生成（战利品表 / 数据包给物），全图没有同原文的物品端条目可比，本判据不触发。
+    """
+    failures: List[Tuple[List[Mapping[str, object]], str]] = []
+    by_original: Dict[str, List[Mapping[str, object]]] = {}
+    for entry in candidates:
+        original = str(entry.get("original") or "").strip()
+        if original:
+            by_original.setdefault(original, []).append(entry)
+    for original, members in by_original.items():
+        if len(members) < 2:
+            continue
+        clear_side = [entry for entry in members if _is_clear_predicate(entry)]
+        item_side = [entry for entry in members if not _is_clear_predicate(entry)]
+        if not clear_side or not item_side:
+            continue
+        counts: Dict[str, int] = {}
+        for entry in item_side:
+            head = _head(entry)
+            if head:
+                counts[head] = counts.get(head, 0) + 1
+        if not counts:
+            continue
+        reference = max(counts, key=lambda head: counts[head])  # 平票取先出现者
+        wrong = [entry for entry in clear_side if (_head(entry) or "") != reference]
+        if not wrong:
+            continue
+        detail = "；".join(
+            f"uid={entry.get('uid')} clear 侧译作 {_head(entry)!r}" for entry in wrong[:4]
+        )
+        detail += f"；物品端译作 {reference!r}（原文 {original[:30]!r}）"
+        failures.append((wrong, detail))
     return failures
 
 
@@ -488,11 +818,22 @@ def run(
             }
         )
 
+    # 步骤 4b（I-02）：face 组数字守恒改**组级** —— 断点可在槽间移动，同一数字被拆到
+    # 相邻两槽（`number 4` / `15 plushies!`）是合法断行，逐条判必然误拒。组级通过就撤掉
+    # 组内逐条的数字子项；**术语子项照旧逐条守**（`kind` 区分，不误撤）。
+    _suppress_group_digits(by_group, entry_rules)
+
     # 步骤 5：跨条目译名一致性
     for term, members, detail in _cross_term_failures(candidates, frozen):
         reason = (
             f"同一专名 {term!r} 在全图出现两种以上定译（跨条目一致性，rule=V4）：{detail}"
         )
+        for entry in members:
+            entry_rules.setdefault(str(entry.get("uid")), []).append({"rule": "V4", "reason": reason})
+
+    # 步骤 6（I-01 / P0）：`clear` 谓词必须与物品端同原文同译法，否则只拒 clear 侧
+    for members, detail in _clear_predicate_failures(candidates):
+        reason = f"`clear` 谓词与物品端同原文两译法，谓词会匹配不上（rule=V4）：{detail}"
         for entry in members:
             entry_rules.setdefault(str(entry.get("uid")), []).append({"rule": "V4", "reason": reason})
 
@@ -534,19 +875,17 @@ def run(
             }
         )
 
-    # 组级失败按组再补一条汇总（4.7：`uid` 为 list[str]）
-    for failure in group_failures:
-        rejects.append(
-            {
-                "uid": [str(entry.get("uid")) for entry in failure["entries"]],
-                "group_id": failure["group_id"],
-                "original": "",
-                "translation": None,
-                "rule": failure["rule"],
-                "reason": failure["reason"],
-                "stage": STAGE_NAME,
-            }
-        )
+    # I-02 / P-1：face 组的拒收按组聚合成一条，附同面各槽原文与译文（`uid` 为 list[str]，
+    # 4.7 既有形态）。明细另落 `lists/rejects-faces.txt` —— 人工不必再从 `block_pos` /
+    # `slot` 反推几何。**同一组只一条**：组级 V1 失败与逐条 V1/V4 都汇总到这一条里。
+    face_rows, face_lines = _face_reject_rows(by_group, entry_rules, group_failures)
+    rejects.extend(face_rows)
+    _write_face_reject_list(out_dir, face_lines)
+
+    # I-06：放行条目里「同原文多种译法」收敛到基准译文（改译文、不改状态）。
+    # 必须在 `entries.save()` 之前、`accepted` 定稿之后 —— 只碰已放行的条目，绝不改写
+    # 被拒收的译文（那属于「补翻」的活，归 translate）。
+    normalized, normalize_details = _consistency_normalize(accepted, frozen)
 
     entries.save(entries_path, payload)
 
@@ -573,6 +912,8 @@ def run(
         previous_stats["validate"] = stats_payload["validate"]
         stats_payload = previous_stats
     _write_json(stats_path, stats_payload)
+    # B8 / I-08：阶段收尾追加一行快照（`stats.validate.jsonl`）
+    stats_mod.snapshot(out_dir, "validate", stats_payload)
 
     _write_report_sections(out_dir, rejects, soft)
 
@@ -590,6 +931,11 @@ def run(
         )
     if soft:
         messages.append(f"V3 soft 告警 {len(soft)} 条（不改状态，见 report.md）")
+    if normalized:
+        messages.append(
+            f"归一化重写 {normalized} 条：同一原文的多种译法已统一到 uid 最小的那条"
+            f"（`why = consistency:normalized`，不拒收）；例：{normalize_details[0]}"
+        )
     messages.append(
         f"validate：{len(candidates)} 条 → accepted {len(accepted)} / rejected {len(rejected)}"
         + (f" / idle_pending {len(idle_pending)}" if idle_pending else "")
@@ -603,6 +949,7 @@ def run(
             "rejected": len(rejected),
             "idle_pending": len(idle_pending),
             "warnings": len(soft),
+            "normalized": normalized,
         },
         "messages": messages,
     }
@@ -1037,6 +1384,24 @@ def case_v4_term_and_digits() -> None:
 
 
 @_case
+def case_i03e_non_english_source_digits() -> None:
+    """I-03e：非英文源的时刻形态改写放行，英文源同形态仍拒。
+
+    真图 H 的 `Успей до 1400!` 现译「在 1400 之前赶到！」本来就过 V4；换成
+    「在 14:00 之前赶到！」（`1400` 拆成 `14` + `00`）会被逐位判据拒 —— 那条误拒是本用例守的。
+    """
+    assert _rules(check(_entry("Успей до 1400!", ("在 14:00 之前赶到！",)), {})) == [], (
+        "非英文源的时刻形态改写必须放行"
+    )
+    assert "V4" in _rules(check(_entry("Hurry to 1400!", ("在 14:00 之前赶到！",)), {})), (
+        "同一译文在**英文源**上仍须拒（豁免只作用于非英文源）"
+    )
+    assert "V4" in _rules(check(_entry("Успей до 1400!", ("十四点前赶到！",)), {})), (
+        "数字个数减少仍拒（原文有数字、译文没有）"
+    )
+
+
+@_case
 def case_v4_cross_entry_two_renderings_rejected() -> None:
     """⑱ `Gate` 分别译成「大门」「城门」⇒ 两条都 rejected（rule=V4）。"""
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -1074,9 +1439,168 @@ def case_v4_cross_entry_two_renderings_rejected() -> None:
             assert row["why"] == "V4", f"why 应为 V4: {row['why']}"
 
         rejects = json.loads((out_dir / "rejects.json").read_text(encoding="utf-8"))
-        hits = [row for row in rejects if row["rule"] == "V4"]
+        # I-02 起，face 组另有一条聚合行（`uid` 为 list）。这里只数**逐条**行。
+        hits = [row for row in rejects if row["rule"] == "V4" and isinstance(row["uid"], str)]
         assert len(hits) == 2, f"两条都应有 V4 reject 行: {len(hits)}"
         assert any("两种以上定译" in row["reason"] for row in hits), "必须点明跨条目不一致"
+
+
+@_case
+def case_i02_face_digits_group_level() -> None:
+    """I-02：face 组数字守恒改**组级** —— 数字随断行挪到别的槽仍算守恒。
+
+    真图样本：原文 `on getting all` / `15 plushies!`，模型把整句译进第一个槽并把 `15`
+    也带过去、第二槽留空 ⇒ 逐条判「槽0 比原文多一个 15」直接拒。组级拼接后数字序列
+    完全一致，就不该拒。反例（组级也少数字）必须仍然拒。
+    """
+
+    def member(slot: int, original: str, head: str | None) -> dict:
+        return {
+            "uid": f"u{slot}",
+            "group_id": "g",
+            "slot": slot,
+            "original": original,
+            "translation": [head],
+            "loc": {"type": "nbt_path", "carrier": "sign"},
+            "field_path": f"front_text.messages[{slot}]",
+        }
+
+    moved = [
+        member(0, "on getting all", "拿全 15 个玩偶！"),
+        member(1, "15 plushies!", None),
+        member(2, "", None),
+        member(3, "", None),
+    ]
+    assert _group_digits_pass(moved) is True, "数字跟着整句挪到槽0 ⇒ 组级守恒"
+    assert _rules(_v4(moved[0], {})) == ["V4"], "逐条判必拒（这正是误拒的来源）"
+    # 组级通过 ⇒ 撤数字子项，术语子项一个字都不许撤
+    rules: Dict[str, List[dict]] = {
+        "u0": [
+            {"rule": "V4", "reason": "数字不守恒：…", "kind": "digits"},
+            {"rule": "V4", "reason": "术语不守恒：…"},
+        ]
+    }
+    _suppress_group_digits({"g": moved}, rules)
+    assert [item["reason"] for item in rules["u0"]] == ["术语不守恒：…"], (
+        f"只撤数字子项，术语必须保留: {rules['u0']}"
+    )
+
+    lost = [
+        member(0, "on getting all", "拿到全部玩偶！"),
+        member(1, "15 plushies!", None),
+        member(2, "", None),
+        member(3, "", None),
+    ]
+    assert _group_digits_pass(lost) is False, "组级也丢了 15 ⇒ 不守恒"
+    rules = {"u0": [{"rule": "V4", "reason": "数字不守恒：…", "kind": "digits"}]}
+    _suppress_group_digits({"g": lost}, rules)
+    assert "u0" in rules, "组级不守恒时不得撤数字子项"
+
+    # 端到端：同一形状走完 `run()` ⇒ 该条 accepted（撤子项的接线在步骤 4b）
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work = _prepare(tmpdir, glossary_lines=[])
+        out_dir = pathlib.Path(scan.out_dir_for(str(world), work))
+        payload = entries.load(out_dir / "entries.json")
+        face = [entry for entry in payload["entries"] if entries.is_face_entry(entry)]
+        group_id = face[0]["group_id"]
+        members = sorted(
+            [entry for entry in face if entry["group_id"] == group_id],
+            key=lambda entry: entry["slot"],
+        )
+        assert len(members) == 4, f"face 组应有 4 条: {len(members)}"
+        for entry, sample in zip(members, moved):
+            entry["original"] = sample["original"]
+            entry["parts"] = [sample["original"]]
+            entry["translation"] = list(sample["translation"])
+            entry["status"] = "translated"
+        entries.save(out_dir / "entries.json", payload)
+
+        run(str(world), work=work)
+        after = entries.load(out_dir / "entries.json")
+        row = next(item for item in after["entries"] if item["uid"] == members[0]["uid"])
+        assert row["status"] == "accepted", (
+            f"数字跨槽位移但组级守恒必须放行: {row['status']} / {row['why']}"
+        )
+
+
+@_case
+def case_i02_face_reject_rows_aggregate() -> None:
+    """I-02 / P-1：面组拒收按 `group_id` 聚合成一条，带同面 4 槽原文 + 外置清单。"""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        world, work = _prepare(tmpdir, glossary_lines=[])
+        out_dir = pathlib.Path(scan.out_dir_for(str(world), work))
+        payload = entries.load(out_dir / "entries.json")
+        face = [entry for entry in payload["entries"] if entries.is_face_entry(entry)]
+        group_id = face[0]["group_id"]
+        members = sorted(
+            [entry for entry in face if entry["group_id"] == group_id],
+            key=lambda entry: entry["slot"],
+        )
+        originals = ["A very long line that will never fit", "Second", "Third", "Fourth"]
+        heads = ["这是一段很长的译文用来触发宽度拒收这是一段很长的译文用来触发宽度拒收", "二", "三", "四"]
+        for entry, original, head in zip(members, originals, heads):
+            entry["original"] = original
+            entry["parts"] = [original]
+            entry["translation"] = [head]
+            entry["status"] = "translated"
+        entries.save(out_dir / "entries.json", payload)
+
+        run(str(world), work=work)
+        rejects = json.loads((out_dir / "rejects.json").read_text(encoding="utf-8"))
+        rows = [row for row in rejects if isinstance(row["uid"], list)]
+        assert len(rows) == 1, f"同面只允许一条聚合行: {len(rows)}"
+        row = rows[0]
+        assert row["group_id"] == group_id, "聚合行的 group_id 不符"
+        assert len(row["uid"]) == 4, "聚合行必须列出组内全部 uid（含未拒的槽）"
+        assert row["rule"] == "V3", f"聚合行 rule 应取组内最高优先级: {row['rule']}"
+        # 同面 4 槽原文都在（空槽标「（空）」，不留空白让人猜）
+        for index, original in enumerate(originals):
+            assert f"{index}:{original}" in row["original"], (
+                f"槽{index} 原文必须出现在聚合行里: {row['original']!r}"
+            )
+        assert "lists/rejects-faces.txt" in row["reason"], "聚合行必须指向外置明细"
+
+        listing = out_dir / "lists" / "rejects-faces.txt"
+        assert listing.is_file(), "必须在 lists/rejects-faces.txt 落明细"
+        text = listing.read_text(encoding="utf-8")
+        assert group_id in text, "明细必须带 group_id"
+        for index, original in enumerate(originals):
+            assert f"槽{index}" in text and original in text, (
+                f"明细缺槽{index} 的原文: {text[:200]!r}"
+            )
+        assert "原因:" in text, "每条聚合必须写出原因"
+
+    # 没有面组拒收时也写一份只有表头的文件（不留上一轮的旧内容）
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = _write_face_reject_list(pathlib.Path(tmpdir), [])
+        assert path.is_file() and "没有告示牌面拒收" in path.read_text(encoding="utf-8")
+
+
+@_case
+def case_i01_clear_predicate_must_match_item_side() -> None:
+    """I-01（P0）：`clear` 谓词与物品端同原文两译法 ⇒ 只拒 clear 侧（rule=V4）。"""
+    original = "A dusty bottle"
+    command = 'clear @p glass_bottle[lore=[{"text":"A dusty bottle"}]] 1'
+    item = _entry(original, ("一只积灰的瓶子",), uid="a" * 16)
+    clear = _entry(original, ("一只蒙尘的瓶子",), uid="b" * 16)
+    clear["original_component"] = command
+
+    failures = _clear_predicate_failures([item, clear])
+    assert len(failures) == 1, f"两译法必须判出一组: {failures}"
+    members, detail = failures[0]
+    assert [entry["uid"] for entry in members] == ["b" * 16], "只拒 clear 侧，不连坐物品端"
+    assert "物品端译作" in detail, "明细必须给出物品端基准译法"
+
+    # 同译法 ⇒ 放行
+    same = _entry(original, ("一只积灰的瓶子",), uid="c" * 16)
+    same["original_component"] = command
+    assert _clear_predicate_failures([item, same]) == [], "译法一致不得拒收"
+    # 只有 clear 侧、全图无物品端同原文 ⇒ 无从比较（已知限制，不拒收）
+    assert _clear_predicate_failures([clear]) == [], "无物品端可比时不得拒收"
+    # 非 clear 命令的条目不受本判据波及
+    other = _entry(original, ("另一译法",), uid="d" * 16)
+    other["original_component"] = 'give @p glass_bottle[lore=[{"text":"A dusty bottle"}]'
+    assert _clear_predicate_failures([item, other]) == [], "非 clear 条目不得被判据波及"
 
 
 @_case
@@ -1393,6 +1917,66 @@ def case_i15_v3_measures_inner_text_of_component() -> None:
     assert all(item.get("warning") for item in problems if item["rule"] == "V3"), (
         "`name` 档是 soft（仅告警）"
     )
+
+
+@_case
+def case_i06_normalized_rewrite() -> None:
+    """I-06：同原文多种译法按 uid 基准归一化重写，不拒收；多义词不动。"""
+    # ① 只差空格 ⇒ 归一化后同一种，不重写
+    same = [
+        _entry("Level 6", ("第 6 关",), uid="a" * 16),
+        _entry("Level 6", ("第6关",), uid="b" * 16),
+    ]
+    rewritten, _details = _consistency_normalize(same, {})
+    assert rewritten == 0, f"只差空格不得重写: {[e['translation'] for e in same]}"
+    assert all(entry["status"] == "translated" for entry in same), "状态不得变"
+
+    # ② 真的两种译法 ⇒ 以 uid 最小的那条为基准，其余逐字改成基准
+    differ = [
+        _entry("Deaths", ("死亡次数",), uid="b" * 16),
+        _entry("Deaths", ("死亡数",), uid="a" * 16),
+    ]
+    rewritten, details = _consistency_normalize(differ, {})
+    assert rewritten == 1, f"应重写 1 条，实际 {rewritten}"
+    by_uid = {entry["uid"]: entry for entry in differ}
+    assert by_uid["a" * 16]["translation"] == ["死亡数"], "基准（uid 最小）不得被改"
+    assert by_uid["b" * 16]["translation"] == ["死亡数"], "其余必须逐字等于基准"
+    assert by_uid["b" * 16]["why"] == "consistency:normalized", by_uid["b" * 16]["why"]
+    assert by_uid["a" * 16]["why"] is None, "基准那条不留 why"
+    assert "Deaths" in details[0], details
+    classify.validate_why(by_uid["b" * 16]["why"])  # 必须在封闭枚举内
+
+    # ③ 多义词 / 句子 / 冻结表 ⇒ 不进重写范围
+    ambiguous = [
+        _entry("Set", ("设置",), uid="c" * 16),
+        _entry("Set", ("一套",), uid="d" * 16),
+    ]
+    assert _consistency_normalize(ambiguous, {})[0] == 0, "`Set` 这类多义词不得硬统一"
+    sentence = [
+        _entry("Ready to go.", ("准备出发。",), uid="e" * 16),
+        _entry("Ready to go.", ("准备好了。",), uid="f" * 16),
+    ]
+    assert _consistency_normalize(sentence, {})[0] == 0, "带句末标点的句子不得重写"
+    lower = [
+        _entry("the gate is open", ("大门开着",), uid="e" * 16),
+        _entry("the gate is open", ("大门已开",), uid="f" * 16),
+    ]
+    assert _consistency_normalize(lower, {})[0] == 0, "小写开头的句子不得重写"
+    frozen = [
+        _entry("Gate", ("大门",), uid="g" * 16),
+        _entry("Gate", ("城门",), uid="h" * 16),
+    ]
+    assert _consistency_normalize(frozen, {"Gate": "大门"})[0] == 0, "冻结表专名由 V4 管"
+
+    # ④ 基准译文撑破显示位 ⇒ 放弃改写（R11 / R19 是硬要求，宁可留两种写法）
+    long_base = "死亡" + "次" * 40
+    tall = [
+        _entry("Deaths", (long_base,), uid="i" * 16, width="sign"),
+        _entry("Deaths", ("死亡数",), uid="j" * 16, width="sign"),
+    ]
+    assert _consistency_normalize(tall, {})[0] == 0, "基准超宽时不得改写到撑破"
+    assert tall[1]["translation"] == ["死亡数"], "超宽侧必须保持原样"
+    assert tall[1]["why"] is None, "没改就不许留 why（R38：不虚报覆盖）"
 
 
 def selftest() -> None:

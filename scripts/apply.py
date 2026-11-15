@@ -2174,6 +2174,13 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
                 elif item["kind"] == "toolong":
                     item["entry"]["status"] = "capacity_rejected"
                     item["entry"]["why"] = RULE_NBT_LEN
+                elif item["kind"] == "skipped_existing":
+                    # B8 / I-11：目标语言文件里该键已有非空译文（8.5 不覆盖）⇒ 这条**已经
+                    # 处理完了**，但一个字节都没改。以前它停在 `accepted`，于是「accepted 却
+                    # 永远不变成 written」在报告里既不算完成也不算失败，看起来像漏写。
+                    # 复用既有终态 `written_noop`（「已处理、零字节变更」），不新增状态。
+                    item["entry"]["status"] = "written_noop"
+                    item["entry"]["why"] = NOOP_SAME_BYTES
             for summary in plan["chunk_rejects"]:
                 for victim in summary["entries"]:
                     victim["status"] = "capacity_rejected"
@@ -2248,6 +2255,8 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         (out_dir / "stats.json").write_text(
             json.dumps(stats_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
+        # B8 / I-08：阶段收尾追加一行快照（`stats.write.jsonl`）
+        stats_mod.snapshot(out_dir, "write", stats_payload)
         manifest_path = out_dir / "manifest.json"
         if manifest_path.is_file():
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -3269,15 +3278,63 @@ def case_write_lang_keeps_existing_zh_cn() -> None:
         assert after["block.minecraft.stone"] == "石头甲", "空值属缺失，必须补上"
         assert after["custom.only_in_zh"] == before["custom.only_in_zh"], "现有键一个都不许删"
         assert set(before) <= set(after), "不得删键"
-        assert result["counts"]["lang_kept_existing"] == 1, (
-            f"不覆盖的键应计 1 个: {result['counts']}"
+        # I-05 之后这条数字恒为 0：`item.minecraft.stick` 在 **scan** 阶段就已经是
+        # `skipped / target:exists`，根本进不了 write。`plan_lang.skipped_existing`
+        # 仍在（`packs` 自测钉着），只是正常流程下不再有条目走到那一支。
+        assert result["counts"]["lang_kept_existing"] == 0, (
+            f"scan 已提前跳过，write 侧不该再有 kept_existing: {result['counts']}"
         )
         kept = [
             entry
             for entry in _reload(out_dir)["entries"]
             if str((entry.get("loc") or {}).get("key")) == "item.minecraft.stick"
         ]
-        assert kept and kept[0]["status"] == "accepted", "不覆盖的条目保持 accepted"
+        assert kept and kept[0]["status"] == "skipped", "不覆盖的条目应在 scan 阶段就 skipped"
+        assert kept[0]["why"] == "target:exists", f"原因码必须是 target:exists: {kept[0]['why']!r}"
+
+
+@_case
+def case_b8_kept_existing_lands_written_noop() -> None:
+    """I-11：目标语言文件里该键已有非空译文（8.5 不覆盖）⇒ 落 `written_noop`。
+
+    8.5（不覆盖已有非空译文）这一支以前**什么都不写状态**：条目停在 `accepted`，
+    报告里既不算完成也不算失败，看起来像漏写。现在落既有终态 `written_noop` +
+    `NOOP_SAME_BYTES`（「已处理、零字节变更」），不新增状态。
+
+    构造方式：`item.minecraft.stick` 在 **scan** 就是 `skipped / target:exists`（I-05），
+    这里把它人工改回 `accepted`（等价于「上一轮 scan 之后目标文件才被补上这一键」），
+    文件本身一个字节都不动 —— R10 的存档指纹门照旧通过，走的正是 write 侧的 kept 分支。
+    """
+    fx = _fixtures()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        pack = fx.make_localized_resourcepack(pathlib.Path(tmpdir) / "in")
+        work = str(pathlib.Path(tmpdir) / "work")
+        out_dir, payload = _scan_and_load(pack, work)
+        target = pack / "assets" / "minecraft" / "lang" / "zh_cn.json"
+        before = json.loads(target.read_text(encoding="utf-8"))
+        assert before["item.minecraft.stick"], "夹具前提：该键本来就有非空译文"
+        picks = [
+            entry
+            for entry in payload["entries"]
+            if str((entry.get("loc") or {}).get("key")) == "item.minecraft.stick"
+        ]
+        assert len(picks) == 1, f"夹具应有 item.minecraft.stick 一条: {picks}"
+        picks[0]["translation"] = ["石头乙"]
+        picks[0]["status"] = "accepted"
+        picks[0]["why"] = None
+        _save(out_dir, payload)
+
+        result = run(str(pack), work=work)
+        assert result["ok"] is True, result["messages"]
+        assert result["counts"]["lang_kept_existing"] == 1, result["counts"]
+        now = _by_uid(_reload(out_dir), picks[0]["uid"])
+        assert now["status"] == "written_noop", f"必须落终态 written_noop: {now['status']}"
+        assert now["why"] == NOOP_SAME_BYTES, f"why 必须是 NOOP_SAME_BYTES: {now['why']}"
+        assert now["translation"] == ["石头乙"], "译文本身不改（只是没写进文件）"
+        after = json.loads(target.read_text(encoding="utf-8"))
+        assert after["item.minecraft.stick"] == before["item.minecraft.stick"], (
+            "8.5：已有非空译文不得覆盖"
+        )
 
 
 @_case

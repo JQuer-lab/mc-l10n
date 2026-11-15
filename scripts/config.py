@@ -624,7 +624,7 @@ def case_default_config_shape() -> None:
         "timeout_oversize": 600,
         "retries": 2,
         "response_format": {"type": "json_object"},
-        "prompt_version": "v4",
+        "prompt_version": "v5",
         # I-02：缺省即「不追加任何表外命令」，出厂值必须是空列表
         "extra_structural_commands": [],
     }, f"config.default.json 与 7.1 不一致: {data}"

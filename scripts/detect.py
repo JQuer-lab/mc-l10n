@@ -117,6 +117,21 @@ _AUX_PARENT = re.compile(r"(?:^|\.)data\.(?:Teams|Objectives)\[\d+\]$")
 #: **只在 scoreboard 辅助键位置**生效，绝不进 `classify()` 的全局链。
 _AUX_IDENT = re.compile(r"^[a-z][a-z0-9_]*$")
 
+#: B6 / I-03b：`Objectives[i]` 的父路径（**不含** Teams —— 队伍显示名的可见性另有
+#: 口径，本条只处理 objective 显示名）。
+_OBJECTIVE_PARENT = re.compile(r"(?:^|\.)data\.Objectives\[\d+\]$")
+
+#: B6 / I-03b：`scoreboard objectives setdisplay <slot> [<objective>]` —— 被引用的
+#: objective，其显示名玩家真的看得到（侧边栏 / 玩家列表 / 名牌下方）。命令可能嵌在
+#: `execute … run` 后面，故只按词边界定位，不锚定行首。
+_OBJ_SETDISPLAY = re.compile(
+    r"(?:^|\s)scoreboard\s+objectives\s+setdisplay\s+(\S+)(?:\s+(\S+))?"
+)
+
+#: B6 / I-03b：`scoreboard objectives list` 会把**全部** objective 的显示名打进聊天栏。
+#: 只要全图出现过一次就把所有显示名当「可见」处理（保守方向：宁可多翻）。
+_OBJ_LISTED = re.compile(r"(?:^|\s)scoreboard\s+objectives\s+list(?:\s|$)")
+
 
 
 #: 语言文件的 `loc.carrier`：A.1 的六个载体都不含语言文件，`packs.py` 自己就是重建器，
@@ -289,6 +304,16 @@ def _aux_scoreboard_key(path: str, name: str) -> bool:
     return name in registry.AUX_TEXT_KEYS["scoreboard"]
 
 
+def _sibling_string(siblings: Mapping[str, nbt.Tag] | None, key: str) -> str | None:
+    """同层 `key` 的字符串值；不是 `TAG_String` 或没有该键 ⇒ `None`。"""
+    if siblings is None:
+        return None
+    tag = siblings.get(key)
+    if tag is None or tag.type_id != nbt.TAG_STRING:
+        return None
+    return str(tag.value)
+
+
 def _aux_id_status(
     siblings: Mapping[str, nbt.Tag] | None, name: str, value: str
 ) -> Tuple[str, str | None]:
@@ -304,11 +329,7 @@ def _aux_id_status(
     """
     if name != "DisplayName":
         return "todo", None
-    internal: str | None = None
-    if siblings is not None:
-        tag = siblings.get("Name")
-        if tag is not None and tag.type_id == nbt.TAG_STRING:
-            internal = str(tag.value)
+    internal = _sibling_string(siblings, "Name")
     if internal is not None:
         if internal == value:
             return "kept", "shape:id"
@@ -379,6 +400,9 @@ _ITEM_FINGERPRINT_KEYS: tuple = (
 #: 真图实测：真物品堆栈是 `{count, Slot, id[, components]}`，实体是 `{id, CustomName, …}`，
 #: 用 `count` 有无区分既准又零成本。
 _ITEM_STACK_COUNT_KEYS: tuple = ("count", "Count")
+
+#: I-13：`item replace <容器> with <id>[组件]` 里的物品 id（第三个语境来源）。
+_ITEM_WITH = re.compile(r"\bitem\s+(?:replace|modify)\b[^\n]*?\bwith\s+(\S+)")
 
 
 #: P1-E：指纹里**必须剔除**的「内容字段」。
@@ -463,6 +487,39 @@ def item_fingerprint(parent: Mapping[str, nbt.Tag] | None) -> str | None:
         json.dumps(picked, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
     ).hexdigest()
     return digest[:12]
+
+
+def _item_id_of(parent: Mapping[str, nbt.Tag] | None) -> str | None:
+    """I-13：物品栈的 `id`（`minecraft:stone_pickaxe`），不是物品栈返回 `None`。
+
+    判据与 `item_fingerprint()` 同源（有字符串 `id` + 有 `count` / `Count`），只是这里
+    要的是**可读的名字**而不是哈希：它要进 `hints.context` 给模型看，模型才能判断
+    「这个名字属于哪件物品」（真图几百条 `minecraft:*` 物品的 `custom_name` / `lore`
+    彼此同名，没有语境时会译出互相冲突的写法）。
+    """
+    if not parent:
+        return None
+    id_tag = parent.get("id")
+    if id_tag is None or id_tag.type_id != nbt.TAG_STRING:
+        return None
+    if not any(key in parent for key in _ITEM_STACK_COUNT_KEYS):
+        return None
+    return str(id_tag.value)
+
+
+def _command_item_id(command: str) -> str | None:
+    """I-13：`item replace … with <id>` / `item modify` 里给出的物品 id。
+
+    只在命令里真的写了 `with <id>` 时返回；`with` 后面跟的是物品谓词（`#tag` / 带 `[`
+    组件）时取到 `[` 之前的部分，取不到返回 `None`（宁可不给语境，也不给假语境）。
+    """
+    matched = _ITEM_WITH.search(command)
+    if not matched:
+        return None
+    token = matched.group(1).strip()
+    if not token or token.startswith("#"):
+        return None
+    return token.split("[", 1)[0].strip() or None
 
 
 def _tag_signature(tag: nbt.Tag) -> object:
@@ -603,9 +660,24 @@ class _Context:
         self.skipped_compression: List[dict] = []
         self.entities: List[Tuple[Tuple[int, int, int], str]] = []
         self.hits: Dict[str, int] = {}
+        #: I-13：当前所在的**物品栈**语境（`item=minecraft:stone_pickaxe`）。
+        #: `walk()` 进到带 `id` + `count` 的 compound 时设上、出栈时还原（按嵌套恢复）；
+        #: `emit()` 把它写进 `hints.context`，模型据此知道「这个名字是什么物品的」。
+        #: 空串 = 不在物品栈里（绝大多数条目），与既有字节一致。
+        self.current_item: str = ""
         #: P1-D：本文件里被选择器按名引用的实体名（`@e[name=…]` / `nbt={CustomName:…}`）。
         #: `scan` 把全图各文件的结果并成一份，交给 `classify` 判 `kept / coupled`。
         self.coupled_names: set = set()
+        #: B6 / I-03b：全图命令里被 `scoreboard objectives setdisplay` 引用的 objective
+        #: 内部名。只有被引用的 objective，其 `DisplayName` 才会显示给玩家；没被引用的
+        #: 那批翻了也没人看见（真图 15 条里 14 条属此类），scan 据此判 `skipped`。
+        self.objective_refs: set = set()
+        #: B6 / I-03b：全图出现过 `scoreboard objectives list` ⇒ 所有显示名都会被打印。
+        self.objectives_listed: bool = False
+        #: B6 / I-03b：`Objectives[i].DisplayName` 条目与它的 objective 内部名的对应关系，
+        #: 每条形如 `{objective, text, field_path, uid}`。交给 `scan` 汇总成
+        #: `manifest.scoreboard`，审计侧按同一份名单跳过（否则会被报成漏扫）。
+        self.objective_displays: List[dict] = []
         #: P1-E：每个物品指纹组已占用的 `slot`（E3 要求组内 slot 唯一）。
         self.item_slots: Dict[str, set] = {}
         #: D40：本书里**靠 `translate` 键显示**的页（书页不动，中文落在语言文件）。
@@ -648,6 +720,21 @@ class _Context:
         for coupled in cmdkit.selector_coupled_names(line):
             self.coupled_names.add(coupled)
 
+    def _collect_objective_refs(self, line: str) -> None:
+        """B6 / I-03b：登记「这条命令让哪个 objective 的显示名变成玩家可见」。
+
+        与 `_collect_coupled()` 同型，两个命令来源都必须走这里（`.mcfunction` 文本行与
+        NBT 的 `Command`）；采集也与「这行有没有产出字面」无关 —— 必须在早退之前。
+        只看 `setdisplay` 的两个位置参数：`<slot>` 后面**没有** objective 名表示清除
+        该槽的显示，不是引用。`objectives list` 单独一档：它会把全部显示名打印出来。
+        """
+        if _OBJ_LISTED.search(line):
+            self.objectives_listed = True
+        for match in _OBJ_SETDISPLAY.finditer(line):
+            name = (match.group(2) or "").strip().strip("\"'")
+            if name:
+                self.objective_refs.add(name)
+
     # -- 条目 ---------------------------------------------------------------
     def _unique_item_slot(self, fingerprint: str, slot: int) -> int:
         """P1-E：在**同一指纹组**内取一个未被占用的 `slot`。
@@ -665,14 +752,21 @@ class _Context:
 
     @staticmethod
     def _hints_of(
-        width: str, width_px: int | None, fingerprint: str | None = None
+        width: str,
+        width_px: int | None,
+        fingerprint: str | None = None,
+        context: str = "",
     ) -> dict:
         """`hints` 四件套（+ P1-C 的 `width_px` / P1-E 的 `item_fingerprint`）。
 
         两个可选字段都只在**真有值**时才写进去 —— 不写 `null`，这样既有条目的 `hints`
         字节不变，`cache_key` / `stable_key` 不被扰动。
+
+        `context`（I-13）：本条文本所在容器的语境。物品 `id` 由 `walk()` 沿子树下传
+        （`item=minecraft:stone_pickaxe`），最终写进 `hints.context`。它进 `cache_key`
+        （4.2 既定口径）⇒ 只让这批物品的组缓存失效；`stable_key` 不含 `hints`，`uid` 不漂。
         """
-        hints: dict = {"segments": 1, "width": width, "terms": [], "context": ""}
+        hints: dict = {"segments": 1, "width": width, "terms": [], "context": context}
         if isinstance(width_px, int) and not isinstance(width_px, bool) and width_px > 0:
             hints["width_px"] = int(width_px)
         if isinstance(fingerprint, str) and fingerprint:
@@ -738,7 +832,7 @@ class _Context:
             "original": original,
             "original_component": original_component,
             "parts": [original],
-            "hints": self._hints_of(width, width_px, fingerprint),
+            "hints": self._hints_of(width, width_px, fingerprint, self.current_item),
             "conf": conf,
             "status": status,
             "why": why,
@@ -780,6 +874,10 @@ class _Context:
             "scan_failures": self.scan_failures,
             "skipped_compression": self.skipped_compression,
             "coupled_names": sorted(self.coupled_names),
+            # B6 / I-03b：objective 可见性三件套（跨文件并集后才判得出「谁没被引用」）。
+            "objective_refs": sorted(self.objective_refs),
+            "objectives_listed": bool(self.objectives_listed),
+            "objective_displays": list(self.objective_displays),
             "book_translate": list(self.book_translate),
             "skipped_empty_faces": self.skipped_empty_faces,
         }
@@ -837,20 +935,29 @@ class _Context:
         # P1-E：把本 compound 的指纹算一次（物品才有），随 `_handle()` 传给子条目。
         # 只在真的有 `id` 时才算 —— 绝大多数 compound 在这里零成本返回 `None`。
         fingerprint = item_fingerprint(dict(tag.value)) or item_fingerprint_of_parent
-        for name, child in sorted(tag.value, key=lambda item: item[0]):  # type: ignore[union-attr]
-            child_path = f"{path}.{name}" if path else name
-            self._handle(
-                name,
-                child,
-                child_path,
-                chunk,
-                own_pos,
-                scope,
-                siblings,
-                kind,
-                fingerprint,
-                line_width,
-            )
+        # I-13：物品 `id` 进 `hints.context`。进出栈成对（`finally` 还原），嵌套物品
+        # （潜影盒 / 收纳袋里还有物品）各自用自己那一层的 `id`。
+        previous_item = self.current_item
+        own_item = _item_id_of(dict(tag.value))
+        if own_item:
+            self.current_item = f"item={own_item}"
+        try:
+            for name, child in sorted(tag.value, key=lambda item: item[0]):  # type: ignore[union-attr]
+                child_path = f"{path}.{name}" if path else name
+                self._handle(
+                    name,
+                    child,
+                    child_path,
+                    chunk,
+                    own_pos,
+                    scope,
+                    siblings,
+                    kind,
+                    fingerprint,
+                    line_width,
+                )
+        finally:
+            self.current_item = previous_item
 
     def _handle(
         self,
@@ -890,7 +997,7 @@ class _Context:
                 # `DisplayName` 等）。必须排在既有链**之前** —— `DisplayName` 不在
                 # `NAME_KEYS` / `TEXT_KEYS` 里，走不到下面任何一条分支（现状 0 条）。
                 status, why = _aux_id_status(siblings, name, value)
-                self._emit_simple(
+                entry = self._emit_simple(
                     value,
                     path,
                     chunk,
@@ -900,6 +1007,22 @@ class _Context:
                     status=status,
                     why=why,
                 )
+                if name == "DisplayName" and _OBJECTIVE_PARENT.search(
+                    path.rsplit(".", 1)[0] if "." in path else ""
+                ):
+                    # B6：objective 显示名要能被「有没有被 setdisplay 引用」这条判据认出来，
+                    # 所以把它的内部名一起带上去 —— 引用写在命令里，命中的是内部名。
+                    internal = _sibling_string(siblings, "Name")
+                    if internal:
+                        self.objective_displays.append(
+                            {
+                                "objective": internal,
+                                "text": value,
+                                "field_path": path,
+                                "uid": str(entry.get("uid") or ""),
+                                "status": status,
+                            }
+                        )
             elif entity_kind == TEXT_DISPLAY_KIND and name in TEXT_KEYS and value:
                 # I-03：文本展示实体单独一档载体；`obfuscated` 是乱码装饰 ⇒ 不翻。
                 # P1-C：渲染预算按**实例**的 `line_width`（26.3 真图实测 200/200/140/
@@ -1322,6 +1445,9 @@ class _Context:
             return
         # P1-D：选择器耦合名与「这行有没有字面」无关，必须在任何早退之前采集。
         self._collect_coupled(value)
+        # B6：objective 引用同理 —— 引用行往往没有可翻字面（`setdisplay sidebar foo`），
+        # 等 `literals` 判完再采就永远采不到。
+        self._collect_objective_refs(value)
         first = self.count_command(value)
         scan = cmdkit.scan_line(value)
 
@@ -1354,20 +1480,29 @@ class _Context:
             "line", source_file=self.source_file, skeleton=pattern_key, hit_no=hit_no
         )
         loc_type = _loc_type_for(str(scan["family"]))
-        for literal in literals:
-            self.emit(
-                original=str(literal["text"]),
-                loc={"type": loc_type, "carrier": "command"},
-                width=str(literal["width"]),
-                field_path=path,
-                slot=int(literal["slot"]),
-                chunk=chunk,
-                block_pos=block_pos,
-                group_id=group_id,
-                pattern_key=pattern_key,
-                hit_no=hit_no,
-                original_component=value,
-            )
+        # I-13 第三个来源：`item replace … with <id>` —— 命令里给的物品名同样要进
+        # `hints.context`（这条命令的 `custom_name` / `lore` 属于哪件物品，只有这里知道）。
+        previous_item = self.current_item
+        command_item = _command_item_id(value)
+        if command_item:
+            self.current_item = f"item={command_item}"
+        try:
+            for literal in literals:
+                self.emit(
+                    original=str(literal["text"]),
+                    loc={"type": loc_type, "carrier": "command"},
+                    width=str(literal["width"]),
+                    field_path=path,
+                    slot=int(literal["slot"]),
+                    chunk=chunk,
+                    block_pos=block_pos,
+                    group_id=group_id,
+                    pattern_key=pattern_key,
+                    hit_no=hit_no,
+                    original_component=value,
+                )
+        finally:
+            self.current_item = previous_item
 
     # -- 命令文本行（`.mcfunction`） ---------------------------------------
     def scan_lines(self, text: str, width_map: Mapping[str, str] | None = None) -> None:
@@ -1381,6 +1516,8 @@ class _Context:
             scan = cmdkit.scan_line(line)
             # P1-D：把这一行选择器里被按名引用的实体名登记下来（`scan` 再交给 `classify`）。
             self._collect_coupled(line)
+            # B6：objective 引用（`setdisplay` / `objectives list`）同样逐行采集。
+            self._collect_objective_refs(line)
 
             if not scan["recognized"]:
                 pattern_key = f"cmd:{first}" if first else "cmd:"
@@ -1967,6 +2104,40 @@ def _emit_json_value(
     _walk_json(value, path, ctx, slot)
 
 
+#: I-02：语言文件里「同一块牌子 / 同一页」的逐行拆分键（`sign.house.x.line_1` …）。
+_LANG_LINE_KEY = re.compile(r"^(?P<stem>.+?[._]line_)(?P<no>\d+)$")
+
+
+def _line_family(mapping: Mapping[str, object]) -> Dict[str, str]:
+    """把 `…line_N` 键族的同组原文拼成一句 `hints.context`（按行号升序，` / ` 分隔）。
+
+    I-02 的 lang 侧：`sign.house.revelation_10.line_1..4` 按「一键一条」下发时，模型
+    只看到半句 ⇒ 真图 7 条返回空串。整族原文拼进 `context` 后模型能先理解整面再断行。
+    只收**同族至少两行**的键 —— 单行键族拼出来就是把原文再抄一遍，纯浪费 token。
+
+    返回 `{键: context}`，只含参与键族的键；其它键不进字典，`hints.context` 保持空串。
+    `context` 进 `cache_key`（4.2 既定口径）⇒ 只让这批键的旧缓存失效。
+    """
+    families: Dict[str, Dict[int, str]] = {}
+    for key, text in mapping.items():
+        matched = _LANG_LINE_KEY.match(str(key))
+        if matched is None:
+            continue
+        number = int(matched.group("no"))
+        if number < 1:
+            continue
+        families.setdefault(str(matched.group("stem")), {})[number] = str(text)
+    contexts: Dict[str, str] = {}
+    for stem, lines in families.items():
+        if len(lines) < 2:
+            continue
+        joined = " / ".join(lines[number] for number in sorted(lines))
+        text = "同一块牌子/同一页的整面原文（按行序）：" + joined
+        for number in lines:
+            contexts[f"{stem}{number}"] = text
+    return contexts
+
+
 def _scan_lang(src: sources.Source, ctx: "_Context") -> None:
     """语言文件：逐键产出 `lang_key` 条目（8.5 / 9.3）。
 
@@ -1992,6 +2163,8 @@ def _scan_lang(src: sources.Source, ctx: "_Context") -> None:
     except packs.LangError as exc:
         raise DetectError(str(exc)) from exc
     slot = 0
+    # I-02：`…line_1..4` 键族把整组原文拼进 `hints.context`（见 `_line_family`）。
+    families = _line_family(mapping)
     for key, text in mapping.items():
         if key in packs.FORCED:
             # 8.5 G2：`FORCED` 三键由 `packs.plan_lang` **无条件写死**（简体中文 / 中国 /
@@ -2000,7 +2173,7 @@ def _scan_lang(src: sources.Source, ctx: "_Context") -> None:
             continue
         if not str(text).strip():
             continue  # 空值不产出条目（没有可翻的字）
-        ctx.emit(
+        entry = ctx.emit(
             original=str(text),
             loc={
                 "type": "lang_key",
@@ -2013,6 +2186,10 @@ def _scan_lang(src: sources.Source, ctx: "_Context") -> None:
             field_path=f"lang:{key}",
             slot=slot,
         )
+        # `context` 只能在 emit 之后补：`_hints_of` 是统一入口（不接语料参数），
+        # 而 `finalize()` 的 schema 自检在本函数返回后才跑，此刻改仍在自检之前。
+        if str(key) in families:
+            entry["hints"]["context"] = families[str(key)]
         slot += 1
 
 
@@ -2650,6 +2827,52 @@ def case_lang_key_entries() -> None:
 
 
 @_case
+def case_i02_lang_line_family_context() -> None:
+    """I-02：`…line_1..4` 键族把整组原文拼进 `hints.context`（单行键族不拼）。
+
+    真图 `sign.house.revelation_10.line_1..4` 按「一键一条」下发时模型只看到半句，
+    7 条返回空串。整族拼进 `context` 后先理解整面再断行。`context` 进 `cache_key`
+    ⇒ 只让这批键失效，其它语言键的缓存不受影响。
+    """
+    mapping = {
+        "sign.house.x.line_1": "Alpha",
+        "sign.house.x.line_2": "Beta",
+        "sign.house.x.line_3": "Gamma",
+        "sign.house.x.line_4": "Delta",
+        "sign.solo.y.line_1": "Only",
+        "plain.key": "Text",
+    }
+    expected = "同一块牌子/同一页的整面原文（按行序）：Alpha / Beta / Gamma / Delta"
+    contexts = _line_family(mapping)
+    assert contexts["sign.house.x.line_1"] == expected, f"行序拼接不符: {contexts!r}"
+    assert contexts["sign.house.x.line_4"] == expected, "同族每一行的 context 必须一致"
+    assert "sign.solo.y.line_1" not in contexts, "单行键族不拼（等于把原文再抄一遍）"
+    assert "plain.key" not in contexts, "非 line_N 键不进 context"
+
+    # 端到端：真语言文件走 `detect_file`，context 必须落到条目上、其它键保持空串
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = pathlib.Path(tmpdir) / "Pack"
+        lang = root / "assets" / "minecraft" / "lang"
+        lang.mkdir(parents=True)
+        (root / "pack.mcmeta").write_text(
+            json.dumps({"pack": {"min_format": 97, "max_format": 97, "description": "t"}}),
+            encoding="utf-8",
+        )
+        (lang / "en_us.json").write_text(
+            json.dumps({**mapping, "plain.other": "More"}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        found: Dict[str, str] = {}
+        for source in sources.iter_sources(root):
+            if not is_lang_source(source):
+                continue
+            for entry in detect_file(source, "any")["entries"]:
+                found[str(entry["loc"]["key"])] = str(entry["hints"]["context"])
+        assert found["sign.house.x.line_2"] == expected, f"条目 context 不符: {found!r}"
+        assert found["plain.other"] == "", "非键族的条目 context 必须保持空串"
+
+
+@_case
 def case_target_lang_produces_no_entries() -> None:
     """⑯ 已带 `zh_cn.json` 的包：**只有 `en_us` 建条目**，中文文件一条都不建。
 
@@ -3242,6 +3465,56 @@ def _scoreboard_node(
 
 def _paths(result: Mapping[str, object]) -> List[str]:
     return [str(entry.get("field_path")) for entry in result["entries"]]  # type: ignore[index]
+
+
+@_case
+def case_i03b_objective_refs_collected() -> None:
+    """B6 / I-03b：`setdisplay` 与 `objectives list` 必须逐行采集到。
+
+    两个命令来源都要走 `_collect_objective_refs()`（`.mcfunction` 文本行与 NBT 的
+    `Command`），且**不能等 `literals` 为空就早退** —— 引用行本身通常没有可翻字面
+    （`setdisplay sidebar foo` 全是结构参数），早退后再采就永远采不到。
+    """
+    ctx = _Context("datapacks/demo/data/demo/function/main.mcfunction", "post-1.21.5")
+    ctx.scan_lines(
+        "scoreboard objectives setdisplay sidebar Arena\n"
+        "scoreboard objectives setdisplay list\n"
+        'execute as @a run scoreboard objectives setdisplay sidebar.team.red "Boss"\n'
+    )
+    assert ctx.objective_refs == {"Arena", "Boss"}, f"引用名单不符: {ctx.objective_refs}"
+    assert ctx.objectives_listed is False, "没出现 objectives list 就不该置位"
+
+    # `objectives list` 会把全部显示名打进聊天栏 ⇒ 只要出现一次就全放行
+    listed = _Context("x.mcfunction", "post-1.21.5")
+    listed.scan_lines("execute as @a run scoreboard objectives list\n")
+    assert listed.objectives_listed is True, "`objectives list` 必须置位（含 execute run 内嵌）"
+
+    # 清除显示（`setdisplay <slot>` 不带 objective）不是引用
+    cleared = _Context("x.mcfunction", "post-1.21.5")
+    cleared.scan_lines("scoreboard objectives setdisplay sidebar\n")
+    assert cleared.objective_refs == set(), f"清除显示不该算引用: {cleared.objective_refs}"
+
+
+@_case
+def case_i03b_objective_displays_collected() -> None:
+    """B6 / I-03b：`Objectives[i].DisplayName` 要带出 objective 内部名，且不混入 Teams。"""
+    node = _scoreboard_node(
+        teams=[("teamIskerside", "Team Display")],
+        objectives=[("killmonster", "Arena 2 Attempts"), ("barrier", "Barrier State")],
+    )
+    result = detect_nbt("data/minecraft/scoreboard.dat", node, kind="dat")
+    rows = result["objective_displays"]
+    assert [row["objective"] for row in rows] == ["killmonster", "barrier"], (
+        f"只收 Objectives 的显示名、且按数组序: {rows}"
+    )
+    assert [row["text"] for row in rows] == ["Arena 2 Attempts", "Barrier State"], rows
+    assert [row["field_path"] for row in rows] == [
+        "data.Objectives[0].DisplayName",
+        "data.Objectives[1].DisplayName",
+    ], rows
+    assert all(row["status"] == "todo" for row in rows), "与 Name 不同的显示名照常待翻"
+    uids = {str(entry["uid"]) for entry in result["entries"]}
+    assert {row["uid"] for row in rows} <= uids, "记录的 uid 必须是真条目 uid"
 
 
 @_case
@@ -4173,6 +4446,91 @@ def case_low_conf_json_component_fallback() -> None:
     assert custom["loc"]["carrier"] == "name", f"载体必须仍是 name: {custom['loc']}"
 
     entries.validate_schema(_payload_of(result))
+
+
+@_case
+def case_i13_item_context() -> None:
+    """I-13：物品 `id` 写进 `hints.context`（模型要据此判断名字属于哪件物品）。
+
+    三个来源各验一条：`Items[*]` 子树、嵌套物品（潜影盒里还有物品）、
+    `item replace … with <id>` 命令。语境**只影响 `hints`**：`stable_key` 不含 hints，
+    `uid` 不得漂（否则已付费的译文全部失联）。
+    """
+    def stack(item_id: str, name: str) -> nbt.Tag:
+        return nbt.make_compound(
+            [
+                ("id", nbt.make_string(item_id)),
+                ("count", nbt.Tag(nbt.TAG_INT, 1)),
+                ("components", nbt.make_compound([("minecraft:custom_name", nbt.make_string(name))])),
+            ]
+        )
+
+    rel = "data/minecraft/demo.dat"
+    plain = nbt.Node(
+        "", nbt.make_compound([("Items", nbt.make_list(nbt.TAG_COMPOUND, [stack("minecraft:stone_pickaxe", "Pick")]))])
+    )
+    entries_of_plain = detect_nbt(rel, plain, kind="dat")["entries"]
+    pick = [e for e in entries_of_plain if e["original"] == "Pick"]
+    assert pick, f"物品名必须建条目: {[e['original'] for e in entries_of_plain]}"
+    assert pick[0]["hints"]["context"] == "item=minecraft:stone_pickaxe", (
+        f"`Items[*].id` 必须进 context: {pick[0]['hints']}"
+    )
+
+    # 嵌套：潜影盒里的物品用自己的 id，出栈后外层恢复（不得串味）
+    nested_item = nbt.make_compound(
+        [
+            ("id", nbt.make_string("minecraft:shulker_box")),
+            ("count", nbt.Tag(nbt.TAG_INT, 1)),
+            (
+                "components",
+                nbt.make_compound(
+                    [
+                        ("minecraft:custom_name", nbt.make_string("Box")),
+                        (
+                            "minecraft:container",
+                            nbt.make_list(nbt.TAG_COMPOUND, [
+                                nbt.make_compound(
+                                    [
+                                        ("slot", nbt.Tag(nbt.TAG_INT, 0)),
+                                        ("item", stack("minecraft:stone_pickaxe", "Inner")),
+                                    ]
+                                )
+                            ]),
+                        ),
+                    ]
+                ),
+            ),
+        ]
+    )
+    nested = nbt.Node("", nbt.make_compound([("Items", nbt.make_list(nbt.TAG_COMPOUND, [nested_item]))]))
+    by_orig = {e["original"]: e["hints"]["context"] for e in detect_nbt(rel, nested, kind="dat")["entries"]}
+    assert by_orig.get("Box") == "item=minecraft:shulker_box", by_orig
+    assert by_orig.get("Inner") == "item=minecraft:stone_pickaxe", (
+        f"嵌套物品必须用自己那层的 id: {by_orig}"
+    )
+
+    # 不在物品栈里的条目：context 必须还是空串（既有字节不变）
+    plain_text = detect_nbt(
+        rel,
+        nbt.Node("", nbt.make_compound([("CustomName", nbt.make_string("Solo"))])),
+        kind="dat",
+    )["entries"]
+    assert plain_text[0]["hints"]["context"] == "", "非物品条目的 context 必须保持空串"
+
+    # 命令来源：`item replace … with <id>[组件]`
+    assert _command_item_id("item replace block ~ ~ ~ container.0 with minecraft:diamond_sword") == (
+        "minecraft:diamond_sword"
+    )
+    assert _command_item_id(
+        "item replace entity @p armor.head with minecraft:iron_helmet[minecraft:custom_name='{\"text\":\"Hat\"}']"
+    ) == "minecraft:iron_helmet", "带组件时取 `[` 之前的部分"
+    assert _command_item_id("item replace block ~ ~ ~ container.0 with #minecraft:swords") is None, (
+        "物品标签（`#`）不是具体物品，不得给假语境"
+    )
+    assert _command_item_id("give @p minecraft:stone") is None, "非 item replace 命令不给语境"
+
+    # uid 不得因语境漂移（`stable_key` 不含 hints）
+    assert pick[0]["uid"] == detect_nbt(rel, plain, kind="dat")["entries"][0]["uid"], "重跑必须同 uid"
 
 
 def selftest() -> None:

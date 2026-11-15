@@ -254,16 +254,21 @@ COMMAND_FAMILIES: Dict[str, str] = {
     "say": "pattern",
     "give": "pattern",
     "setblock": "pattern",
-    # -- 真图实测可携带文本组件（4 族） ---------------------------------------
+    # -- 真图实测可携带文本组件（5 族） ---------------------------------------
     "execute": "component",
     "data": "component",
     "summon": "component",
+    # I-01（P0）：`clear <targets> <item_predicate>` 的谓词里可带 `lore` / `item_name` /
+    # `custom_name` 组件。归 structural 时一条都收不到，而物品端（`Items[*].components`
+    # / `summon` 的 `equipment`）照样翻 ⇒ `clear … glass_bottle[lore=[英文]]` 匹配不上
+    # 中文 lore 的瓶子，条件链断、关卡卡死。判据同 `item`：走通用扫描器按键名抽取。
+    "clear": "component",
     # P0-A：`item … stick[item_name="…"]` / `diamond{custom_name:"…"}` 的内联组件是
     # 真漏点（归 structural 时 `_collect` 直接 return []，一条都收不到）。改归 component
     # 后走既有通用扫描器递归抽取，写回仍由同一条 `rebuild_line()` 整行重建。
     # `loot` 不登记 ⇒ 落 `other`（标准写法不携带玩家可见文本，不构成漏扫）。
     "item": "component",
-    # -- 纯结构命令、无玩家可见文本（85 族，I-01 一次补齐） ---------------------
+    # -- 纯结构命令、无玩家可见文本（84 族，I-01 一次补齐） ---------------------
     #
     # 这张表此前是「真图撞上一个补一个」，于是每遇到没见过的原版命令（`setworldspawn`
     # 就是最新一例）都会整行进 `unsupported`、把第 1 道闸门卡死。I-01 改成**一次性
@@ -280,9 +285,9 @@ COMMAND_FAMILIES: Dict[str, str] = {
     #
     # 归类口径（只按「这条命令自己带不带玩家可见文本」判，不按印象）：
     #   * `pattern` 8 族：显示名/正文是**位置参数**（A.3 七条正则 + `say` 自有前缀）；
-    #   * `component` 4 族：参数里嵌**文本组件 JSON / SNBT**（`execute` / `data` /
-    #     `summon` / `item`，见上方 P0-A 注释）；
-    #   * `structural` 85 族：纯 ID / 坐标 / 数值 / 枚举，无自由文本。
+    #   * `component` 5 族：参数里嵌**文本组件 JSON / SNBT**（`execute` / `data` /
+    #     `summon` / `item`，见上方 P0-A 注释；`clear` 见 I-01 注释）；
+    #   * `structural` 84 族：纯 ID / 坐标 / 数值 / 枚举，无自由文本。
     #     `return run <子命令>` 的已知限制照旧（`return` 归 structural 即 0 字面量）。
     #
     # **故意不入表**：`msg` / `w` / `me` / `tm` / `teammsg` —— 它们的正文是玩家可见聊天
@@ -293,8 +298,7 @@ COMMAND_FAMILIES: Dict[str, str] = {
     # `extra_structural_commands` 放行（`family_class()`，I-02），不必改源码。
     "advancement": "structural",   "attribute": "structural",
     "ban": "structural",           "ban-ip": "structural",
-    "banlist": "structural",       "chase": "structural",
-    "clear": "structural",         "clone": "structural",
+    "banlist": "structural",       "chase": "structural",   "clone": "structural",
     "compute": "structural",       "damage": "structural",
     "datapack": "structural",      "debug": "structural",
     "debugconfig": "structural",   "debugmobspawning": "structural",
@@ -824,11 +828,12 @@ def case_command_family_table() -> None:
     `COMMAND_FAMILIES`，不往 `COMMAND_PATTERNS` 里塞位置型正则（那 7 条只描述
     「显示名是位置参数」的五族，语义不同）。
     """
-    # I-01：8 pattern + 4 component + 85 structural = 97 族（wiki 命令总表 + jar 实证）
+    # I-01：8 pattern + 5 component + 84 structural = 97 族（wiki 命令总表 + jar 实证）
     # 历史：P0-A 把 item 从 structural 提为 component（32 族）；D46 补过 6 个；
-    # I-01 一次补齐到 85（含 `setworldspawn`，它此前让第 1/2 道闸门同时卡死）。
+    # I-01 一次补齐到 85（含 `setworldspawn`，它此前让第 1/2 道闸门同时卡死）；
+    # I-01(P0) 再把 `clear` 提为 component（85 → 84，族总数不变）。
     assert len(COMMAND_FAMILIES) == 97, (
-        f"8 pattern + 4 component + 85 structural = 97 族，实际 {len(COMMAND_FAMILIES)}"
+        f"8 pattern + 5 component + 84 structural = 97 族，实际 {len(COMMAND_FAMILIES)}"
     )
     assert set(COMMAND_FAMILIES.values()) == set(COMMAND_FAMILY_CLASSES), (
         "登记类别必须严格取三值之一"
@@ -837,13 +842,14 @@ def case_command_family_table() -> None:
     assert pattern_families == {
         "tellraw", "title", "scoreboard", "bossbar", "team", "say", "give", "setblock",
     }, f"pattern 八族必须恰是 A.3 + A.4 已有族: {sorted(pattern_families)}"
-    assert COMPONENT_FAMILIES == frozenset({"execute", "data", "summon", "item"}), (
+    assert COMPONENT_FAMILIES == frozenset({"execute", "data", "summon", "item", "clear"}), (
         "component 族须是真图/字节码实测确有非空可收字面量的族；"
-        "P0-A 把 item 从 structural 提为 component（内联 item_name/custom_name 是漏点）"
+        "P0-A 把 item 从 structural 提为 component（内联 item_name/custom_name 是漏点）；"
+        "I-01 把 clear 提为 component（物品谓词的 lore/item_name 必须与物品端同侧）"
     )
-    assert len(STRUCTURAL_FAMILIES) == 85, (
-        f"structural 应为 85 族（I-01 按 wiki 命令总表 + jar 常量池一次补齐），"
-        f"实际 {len(STRUCTURAL_FAMILIES)}"
+    assert len(STRUCTURAL_FAMILIES) == 84, (
+        f"structural 应为 84 族（I-01 按 wiki 命令总表 + jar 常量池一次补齐，"
+        f"再把 clear 提为 component），实际 {len(STRUCTURAL_FAMILIES)}"
     )
     # I-01 的两个关键项：`setworldspawn` 缺席会让 check 第 1/2 道同时卡死（真事故）；
     # 聊天命令故意不入表（正文是纯文本参数，等 `message` 类）。

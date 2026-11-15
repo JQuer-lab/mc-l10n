@@ -39,10 +39,12 @@ import tempfile
 from typing import Dict, Iterable, Iterator, List, Mapping, Sequence, Tuple
 
 import classify
+import cmdkit
 import nbt
 import packs
 import prefilter
 import region
+import registry
 import sources
 
 #: 文本载体的**末段键名**白名单（B6 §7.1 的那张表；键名已剥命名空间与数组下标）。
@@ -124,13 +126,73 @@ def is_text_path(path: str) -> bool:
 # --------------------------------------------------------------------------
 
 
+def is_display_path(path: str) -> bool:
+    """I-04：审计侧的「显示位」判据 —— 与 `classify.is_display_slot()` 同口径。
+
+    审计只有路径、没有 `loc.carrier`，故按路径末键判：命中文本键、且不在命令载体里。
+    `Command` / `command` 排除是硬要求 —— 命令里 `name=` 与正文混排，放宽 `len<3`
+    会把选择器参数与标识符一起放进审计结果。
+    """
+    return is_text_path(path) and last_key(path) not in ("Command", "command")
+
+
+#: B6 / I-03b：未引用的 objective 显示名，`{(field_path, 原文)}`。
+#: 这一条**必须**依赖跨文件上下文（`setdisplay` 引用可能写在别的文件里），路径本身
+#: 判不出来，所以只能走模块级状态：`audit()` 每次入口按 `manifest.scoreboard` 重设，
+#: 自测用 `set_unreferenced_displays()` 直接给。空集 = 没有豁免（默认行为）。
+_UNREFERENCED_DISPLAYS: frozenset = frozenset()
+
+
+def set_unreferenced_displays(rows: Iterable[Mapping[str, object]]) -> None:
+    """设置本轮的「未引用 objective 显示名」名单；传空即清空。"""
+    global _UNREFERENCED_DISPLAYS
+    _UNREFERENCED_DISPLAYS = frozenset(
+        (str(row.get("field_path") or ""), str(row.get("text") or ""))
+        for row in rows
+        if str(row.get("field_path") or "") and str(row.get("text") or "")
+    )
+
+
+def load_unreferenced(out_dir: pathlib.Path | str | None) -> List[Mapping[str, object]]:
+    """从 `manifest.json` 的 `scoreboard.unreferenced_displays` 读名单（读不到 ⇒ 空）。"""
+    if out_dir is None:
+        return []
+    try:
+        manifest = json.loads(
+            (pathlib.Path(out_dir) / "manifest.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return []
+    board = manifest.get("scoreboard") if isinstance(manifest, Mapping) else None
+    rows = (board or {}).get("unreferenced_displays") if isinstance(board, Mapping) else None
+    return [row for row in rows or () if isinstance(row, Mapping)]
+
+
 def judge(text: str, path: str = "") -> str | None:
-    """`None` = 该翻（应进审计结果）；否则返回跳过原因（`skip:*`，与 `classify` 同码）。"""
+    """`None` = 该翻（应进审计结果）；否则返回跳过原因（`skip:*`，与 `classify` 同码）。
+
+    I-04：`display` 由路径自己判（`is_display_path`），不设形参 —— 判据只取决于路径，
+    多一个参数就多一处传错 / 忘传，而 `classify.dispatchable()` 走的是 `is_display_slot()`。
+    两条链必须同结论，否则同一条在 scan 与审计侧会得出相反答案。
+    """
     s = str(text or "").strip()
     if not s:
         return "skip:empty"
-    if not classify.looks_text(s):
+    if classify.is_blob(s):
+        # I-03a：base64 载荷（盔甲架皮肤 `properties.value`）。`command_texts()` 会把
+        # `value` 一并收进来，不拦就成 A 漏扫假缺陷。与 `dispatchable()` 同判据。
+        return "skip:nontext"
+    if not classify.looks_text(s, is_display_path(path)):
         return "skip:looks-text"
+    if (
+        _UNREFERENCED_DISPLAYS
+        and last_key(path) == "DisplayName"
+        and (path, s) in _UNREFERENCED_DISPLAYS
+    ):
+        # B6 / I-03b：没被 `setdisplay` / `objectives list` 引用的 objective 显示名，
+        # 玩家看不到。名单由 `audit()` 入口从 `manifest.scoreboard` 载入 —— 与 `scan`
+        # 判 `skipped / scoreboard:unreferenced` 是同一份名单，两条链同结论。
+        return "scoreboard:unreferenced"
     reason = classify.auto_skip(s, path)
     if reason:
         return reason
@@ -142,6 +204,9 @@ def judge(text: str, path: str = "") -> str | None:
         return "skip:decoration"
     if classify.is_fixed_slot(s):
         return classify.fixed_slot_why(s)
+    if cmdkit.is_translate_only_component(s):
+        # I-03d：纯 `translate` 组件与 scan 侧同结论（可见文本由语言文件决定）。
+        return registry.EXEMPT_KEYS["translate"]["why"]
     if not classify.visible_english(s):
         return "skip:one-word"
     return None
@@ -585,6 +650,8 @@ def audit(root: str, payload: Mapping[str, object], out_dir: pathlib.Path | str 
         raise AuditError(str(exc)) from exc
     index = Index(payload)
     allowed = load_allow(out_dir)
+    # B6：每次入口都重设，避免上一次审计的名单残留（`out_dir` 换了图也不会串）。
+    set_unreferenced_displays(load_unreferenced(out_dir))
     counts = {"A": 0, "B": 0, "C": 0, "D": 0}
     rows: List[dict] = []
     for hit in iter_hits(source_list):
@@ -668,6 +735,82 @@ def case_b6_shape_examples_not_flagged() -> None:
     # 正例：真正的英文句子必须被判为该翻
     assert judge("Oxidizing chamber", "line[3]") is None, "英文句子必须进审计"
     assert judge("Cooking Pot", "line[4]") is None, "两词短语必须进审计"
+
+
+@_case
+def case_i04_display_short_text_not_skipped() -> None:
+    """I-04：显示位上的短词 / 点缩写 / 尾部省略号不再被判「不像文本」。
+
+    注意审计侧的可观测差异只到 `looks-text` 这一层：单词残留随后还会被 B6 的
+    「≥2 个 ASCII 单词」门限单独拦（`skip:one-word`，交给人工）。所以这里同时钉住
+    「不再 skip:looks-text」与「命令键位仍 skip:looks-text」两个方向 —— 前者是 I-04
+    修的点，后者是没被放宽的点。
+    """
+    board = "block_entities[0].front_text.messages[0]"
+    command = "block_entities[0].Command"
+    assert is_display_path(board), "告示牌 messages 是显示位"
+    assert not is_display_path(command), "Command 不是显示位"
+    assert not is_display_path("line[3]"), "mcfunction 行不是显示位"
+    # 短词：显示位过 looks-text（再被 B6 单词门限拦），命令键位仍是标识符
+    assert judge("to", board) == "skip:one-word", "显示位短词不该停在 looks-text"
+    assert judge("to", command) == "skip:looks-text", "命令里的 to 仍是标识符"
+    # 点缩写 / 尾部省略号：形态修正在两种键位都生效（不再走 looks-text）
+    for prose in ("R.I.P", "anymore..."):
+        for path in (board, command):
+            assert judge(prose, path) == "skip:one-word", (
+                f"{prose!r} 在 {path} 不该被判 look-text"
+            )
+    # 收紧面不动：标识符形状在显示位仍不是文本
+    assert judge("my_ident", board) == "skip:looks-text", "显示位上的标识符仍不翻"
+    assert judge("minecraft:villager", board) == "skip:looks-text", "带冒号的 ID 仍不翻"
+
+
+@_case
+def case_i03_blob_and_translate_only_not_audited() -> None:
+    """I-03a / I-03d：编码载荷与纯 `translate` 组件都不得进审计结果。
+
+    这两类是「A 漏扫」的假缺陷来源：`command_texts()` 会把盔甲架 `properties.value`
+    （base64 皮肤）与组件字面量一并收进来，不过滤就会报成「该翻未翻」。
+    """
+    skin = (
+        "eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0"
+        "L3RleHR1cmUvYWJjZGVmIn19fQ=="
+    )
+    assert judge(skin, "block_entities[0].nbt.Properties.value") == "skip:nontext", (
+        "base64 皮肤值必须跳过（与 scan 侧同判据）"
+    )
+    assert judge('{"italic":false,"translate":"tool.x"}', "block_entities[0].Command") == (
+        "exempt:translate"
+    ), "纯 translate 组件必须跳过"
+    # 反面：带 text 的组件仍要进审计（那不是纯 translate）
+    assert judge('{"text":"Fishing Net"}', "block_entities[0].Command") is None, (
+        "带 text 的组件仍该翻"
+    )
+
+
+@_case
+def case_i03b_unreferenced_display_not_audited() -> None:
+    """B6 / I-03b：没被引用的 objective 显示名不进审计（否则必然报成漏扫）。
+
+    名单按 `(field_path, 原文)` 匹配：同一段文字出现在别处（告示牌 / 命令）仍然要审，
+    只有 `manifest.scoreboard.unreferenced_displays` 里那几条才豁免。
+    """
+    path = "data.Objectives[0].DisplayName"
+    set_unreferenced_displays([{"field_path": path, "text": "Arena 2 Attempts"}])
+    try:
+        assert judge("Arena 2 Attempts", path) == "scoreboard:unreferenced", (
+            "名单内的显示名必须跳过"
+        )
+        assert judge("Arena 2 Attempts", "data.Objectives[1].DisplayName") is None, (
+            "同一段文字换个 path 仍要审（名单按路径匹配，不按文本）"
+        )
+        assert judge("Arena 2 Attempts", "block_entities[0].front_text.messages[0]") is None, (
+            "同一段文字出现在告示牌上仍然要审"
+        )
+        assert judge("Side Objective", path) is None, "不在名单里的显示名照常审"
+    finally:
+        set_unreferenced_displays([])
+    assert judge("Arena 2 Attempts", path) is None, "清空名单后不得残留豁免"
 
 
 @_case

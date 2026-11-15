@@ -120,7 +120,10 @@ SAVE_INTERVAL = 30.0
 #: `v4` = I-03：请求体形态变了（整条组件字面量只下发内层文本，见 `_request_text_of`）。
 #: 缓存键只含 `parts`（`entries.json` 里仍是整条 JSON，没变）⇒ **不 bump 就会命中旧译文**
 #: 并把上一次原样抄回的英文原封不动复用一遍。这是「改请求形态必须升版本」的硬约束。
-PROMPT_VERSION = "v4"
+#: `v5` = I-02：规则 12 从「每个非空槽只译自己那段」改成「整面重新断行」——旧译文正是
+#: 那条规则逼出来的半句直译（`are in a year?` / `Back to the`+`Portal`），不 bump 就会
+#: 原样复用。请求体另加 `line_budget`（断行预算，不进缓存键）。
+PROMPT_VERSION = "v5"
 
 SYSTEM_PROMPT = """你是 Minecraft 地图本地化译者。把英文原文逐条译成简体中文，只输出一个 JSON 对象。
 
@@ -139,10 +142,10 @@ SYSTEM_PROMPT = """你是 Minecraft 地图本地化译者。把英文原文逐�
 9. 告示牌面（group 带 slots）：slots 是这一面可写的槽数，原文为空的槽也算可写槽。一句长译文可以分布到多个槽，但 items 条数不得变化、每条仍只给一段；填写必须从原文第一个有字的槽开始，不得整体上移或下移。
 10. 原文为空串的槽：可以返回承接上文的译文，也可以返回空串表示不写。
 11. 成书：整本一次性交付，每页一个 item，条数不变；跨页断句由你决定。每页译文按 hints.limit 折行后不得超过 hints.lines 行；原文页没写满时不要刻意铺满。
-12. 同一 slots 组的多个槽属于同一块牌子/同一面，必须作为版面整体理解后逐槽落字；复合词、房间名、门牌、道具名跨槽时按整体语义拆行（SHOOTING+RANGE(S) 应是「射击」「场」，不是「射击」「范围」）；uid 不得互换。每个原本有字的槽仍是独立的一行：只译它自己的那段文字，并放回同一个槽；不得把一个非空槽的译文整体搬到另一个非空槽。只有当本槽译文放不下、且本面存在原文为空的槽时，才允许把多余的字顺延到紧邻其后的空槽；不是承接关系的空槽返回空串。
+12. 同一 slots 组的多个槽属于同一块牌子/同一面，必须作为版面整体理解后**重新断行**：复合词、房间名、门牌、道具名跨槽时按整体语义拆（SHOOTING+RANGE(S) 应是「射击」「场」，不是「射击」「范围」）。三条硬约束：① 译文占用的槽数必须等于原文非空槽数，uid 不得互换、items 条数不得增减；② 从原文第一个有字的槽起连续填，不跳槽、不整体上移或下移（原文为空的槽可以承接续行）；③ 每个槽只放一行、每行不超过 line_budget.limit_px 像素（中文约 9px 一字），原文一个字都不能丢（R11）：放不下就把整句的断点往后挪，挪空的原非空槽返回 null，不要返回 ""（空串会被拒收）。
 13. [XXX] 说话人前缀：先解析方括号里的人名，人名按规则 5、6 处理后再译；方括号本身与其在行首的位置原样保留，整串（含前缀）不得原样返回。
 14. 同一个 group 内同一英文词只能有一种译法；跨 group 的一致性以术语表为准。
-15. face_text 是该面各槽的完整原文（按槽序排列，空槽为空串），只用于理解整面语义：不得把多槽内容合并塞进一个槽；原文为空的槽不翻（R49），原文一个字都不能丢（R11）。"""
+15. face_text 是该面各槽的完整原文（按槽序排列，空槽为空串），只用于理解整面语义，不是额外条目；line_budget 是断行预算：limit_px 是每个槽单行的像素上限、lines 是每个槽可用行数（告示牌槽为 1）。原文一个字都不能丢（R11）。"""
 
 
 class TranslateError(Exception):
@@ -426,6 +429,13 @@ def build_body(
             payload["face_text"] = [
                 str(entry.get("original") or "") for entry in group["entries"]
             ]
+            # I-02：断行预算。规则 12 现在允许**整面重新断行**（只移动断点、非空槽数不变），
+            # 模型必须知道每槽一行的像素上限才能决定断在哪 —— 只给 `hints.limit` 不够，
+            # 那条是「整条译文」的预算，槽位断行是版面级约束。
+            # 数值唯一来源是 `layout.LIMITS["sign_line"]`（A.5 那七行），提示词里不另写 88。
+            # **只进请求体**：与 `face_text` 同一纪律，不进 `hints` / 不改 `cache_key`。
+            line_px, line_count, _enforce = layout.LIMITS["sign_line"]
+            payload["line_budget"] = {"limit_px": int(line_px), "lines": int(line_count)}
         groups.append(payload)
 
     body: dict = {
@@ -1155,11 +1165,31 @@ _CACHE_DDL = """CREATE TABLE IF NOT EXISTS grp (
   created_at TEXT
 )"""
 
+#: I-06：**原文级**译文表（与组级 `grp` 并存，互不替代）。
+#:
+#: 动机：`grp` 按「整组内容」算键 —— 一组告示牌里换掉一行，整组键就变，剩下三行同原文
+#: 也要重发重付。这张表按 `(原文, 显示位宽档)` 记单条译文，凑满**整组**时直接回填、
+#: 一个请求都不发。
+#:
+#: `prompt_version` / `glossary_hash` **必须**参与命中过滤：这两者变了，旧译文可能违反
+#: 新术语表（V4 会拒收 ⇒ 白跑一整轮），宁可不用。
+_ORIG_DDL = """CREATE TABLE IF NOT EXISTS orig (
+  orig TEXT NOT NULL,
+  width TEXT NOT NULL,
+  prompt_version TEXT,
+  model TEXT,
+  glossary_hash TEXT,
+  translation TEXT NOT NULL,
+  updated_at TEXT,
+  PRIMARY KEY (orig, width)
+)"""
+
 
 def _open_cache(path: pathlib.Path) -> "sqlite3.Connection":
     """打开 / 建表；`cache.sqlite` 是旁路文件（删掉不影响重放）。"""
     connection = sqlite3.connect(str(path))
     connection.execute(_CACHE_DDL)
+    connection.execute(_ORIG_DDL)
     connection.commit()
     return connection
 
@@ -1274,6 +1304,199 @@ def _cache_store(
         ),
     )
     connection.commit()
+
+
+#: I-06：`orig` 表一次 `SELECT` 塞多少对 `(orig, width)`（每对占 2 个变量 ⇒ 500 < 999）。
+_ORIG_SELECT_CHUNK = 200
+
+
+def _orig_width_key(entry: Mapping[str, object]) -> str:
+    """原文表的「显示位宽档」：`hints.width`（+ 逐实例 `hints.width_px`）。
+
+    `width` 已是档位名（`sign` / `book` / `text_display` …），`width_px` 是逐实例像素
+    覆盖，两者一起才能保证「同一串原文放在不同显示位不会串译文」。取不到一律 `none`，
+    与 `_width_issue()` 的口径同源。
+    """
+    hints = entry.get("hints")
+    if not isinstance(hints, Mapping):
+        return "none"
+    width = str(hints.get("width") or "none")
+    px = hints.get("width_px")
+    if isinstance(px, int) and not isinstance(px, bool) and px > 0:
+        return f"{width}|{px}"
+    return width
+
+
+def _orig_prefetch(
+    connection: "sqlite3.Connection",
+    wanted: Sequence[Tuple[str, str]],
+    prompt_version: str,
+    model: str,
+    glossary_hash: str,
+) -> Dict[Tuple[str, str], str]:
+    """一次取回本轮全部原文键的译文（键 = `(原文, 位宽档)`）。
+
+    与 `_cache_prefetch()` 同一纪律：分块一次取回，不在循环里逐条 `SELECT`。
+    只认**当前提示词版本 + 当前模型 + 当前术语表哈希**的行（见 `_ORIG_DDL` 的注释）：
+    换模型是「故意换一种译法」，这时复用旧模型的产出等于让配置变更静默失效。
+    """
+    pairs = list(dict.fromkeys(wanted))
+    if not pairs:
+        return {}
+    found: Dict[Tuple[str, str], str] = {}
+    for start in range(0, len(pairs), _ORIG_SELECT_CHUNK):
+        chunk = pairs[start : start + _ORIG_SELECT_CHUNK]
+        clauses = " OR ".join("(orig = ? AND width = ?)" for _ in chunk)
+        params: List[object] = []
+        for orig, width in chunk:
+            params.extend([orig, width])
+        params.extend([prompt_version, model, glossary_hash])
+        rows = connection.execute(
+            f"SELECT orig, width, translation FROM orig WHERE ({clauses}) "
+            "AND prompt_version = ? AND model = ? AND glossary_hash = ?",
+            params,
+        ).fetchall()
+        for orig, width, translation in rows:
+            found[(str(orig), str(width))] = str(translation)
+    return found
+
+
+def _orig_store(
+    connection: "sqlite3.Connection",
+    group_entries: Sequence[Mapping[str, object]],
+    landed: Mapping[str, Optional[str]],
+    cfg: Mapping[str, object],
+    glossary_hash: str,
+) -> None:
+    """整组校验通过、落 `translated` 时把**单条**译文写进 `orig` 表（I-06）。
+
+    只收 `parts` 长度 1 的条目（D4：`parts` 恒为 1，这里是显式守卫），`None` 的
+    空槽不写 —— 空槽不是「译文」，写进去会让下一轮把空槽误填成有字。
+    """
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    rows: List[Tuple[object, ...]] = []
+    for member in group_entries:
+        if len(member.get("parts") or []) != 1:
+            continue
+        original = str(member.get("original") or "")
+        text = landed.get(str(member.get("uid")))
+        if not original or not isinstance(text, str) or not text:
+            continue
+        rows.append(
+            (
+                original,
+                _orig_width_key(member),
+                str(cfg["prompt_version"]),
+                str(cfg["model"]),
+                glossary_hash,
+                text,
+                now,
+            )
+        )
+    if not rows:
+        return
+    connection.executemany(
+        "INSERT OR REPLACE INTO orig "
+        "(orig, width, prompt_version, model, glossary_hash, translation, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+    connection.commit()
+
+
+def _fill_from_orig(
+    payload: Mapping[str, object],
+    connection: "sqlite3.Connection",
+    cfg: Mapping[str, object],
+    glossary_hash: str,
+) -> Tuple[int, int]:
+    """I-06：**整组**命中 `orig` 表 ⇒ 就地填 `translated`，该组不进待发集合。
+
+    粒度刻意选「整组」而不是「逐条」（这是 I-02 之后唯一安全的粒度）：
+
+    * `_candidate_groups()` 是按 `status == todo` 重新聚组的，逐条填充会让一组告示牌
+      只剩半个面的条目进请求 —— 模型看不到被填掉的那几槽，「非空槽数不变、只改断点」
+      的规则（v5 规则 12）当场失效；
+    * 半组进请求还会按**子集**算缓存键，把 `grp` 表写成组键与子集键混住。
+
+    两条整面判据（不过就整组不发、交给模型）：
+
+    1. 组内**每条有原文**的待翻条目都必须命中；
+    2. 组内译文换行合计必须等于原文换行合计（face 组的 V1 守恒，提前守住，否则
+       填完了也会在 validate 被整组拒收）。
+
+    返回 `(填充条数, 填充组数)`。
+    """
+    prompt_version = str(cfg["prompt_version"])
+    pending_uids = {
+        str(row.get("uid"))
+        for row in payload["entries"]  # type: ignore[index]
+        if row.get("status") == STATUS_TODO
+        and _is_all_null(row.get("translation"))
+        and str(row.get("original") or "")
+        and len(row.get("parts") or []) == 1
+    }
+    if not pending_uids:
+        return 0, 0
+    by_group: Dict[str, List[Mapping[str, object]]] = {}
+    for row in payload["entries"]:  # type: ignore[index]
+        by_group.setdefault(str(row.get("group_id")), []).append(row)  # type: ignore[union-attr]
+    wanted = [
+        (str(row["original"]), _orig_width_key(row))
+        for rows in by_group.values()
+        for row in rows
+        if str(row.get("uid")) in pending_uids
+    ]
+    hits = _orig_prefetch(
+        connection, wanted, prompt_version, str(cfg.get("model") or ""), glossary_hash
+    )
+    if not hits:
+        return 0, 0
+
+    filled = 0
+    done_groups = 0
+    for members in by_group.values():
+        with_text = [row for row in members if str(row.get("original") or "")]
+        pending = [row for row in with_text if str(row.get("uid")) in pending_uids]
+        if not pending:
+            continue
+        keys = [(str(row["original"]), _orig_width_key(row)) for row in pending]
+        if any(key not in hits for key in keys):
+            continue
+        # 整面换行守恒（V1）：把「已翻的用现有译文、待填的用命中译文」一起算合计
+        source_total = 0
+        target_total = 0
+        complete = True
+        for row in with_text:
+            source_total += str(row.get("original") or "").count("\n")
+            key = (str(row["original"]), _orig_width_key(row))
+            text = hits.get(key)
+            if text is None:
+                raw = row.get("translation")
+                text = raw[0] if isinstance(raw, list) and raw else None
+            if not isinstance(text, str):
+                complete = False
+                break
+            target_total += text.count("\n")
+        if not complete or source_total != target_total:
+            continue
+        for row in pending:
+            if isinstance(row, dict):
+                _land_entry(row, hits[(str(row["original"]), _orig_width_key(row))])
+                filled += 1
+        # 同组的空槽跟着整面一起「做完」：与组级缓存命中（`_land_cached`）逐字节同形态，
+        # 写 `[null]`（face 组的刻意清空，4.3 #2）。不写的话这些槽仍停在 `todo`，
+        # 报告里「本轮回填条数」会比同组条目数少，看着像漏了几条。
+        for row in members:
+            if str(row.get("original") or ""):
+                continue
+            if row.get("status") != STATUS_TODO or not _is_all_null(row.get("translation")):
+                continue
+            if isinstance(row, dict):
+                _land_entry(row, None)
+                filled += 1
+        done_groups += 1
+    return filled, done_groups
 
 
 # --------------------------------------------------------------------------
@@ -2265,6 +2488,8 @@ def _write_stats(out_dir: pathlib.Path, counts: Mapping[str, int]) -> None:
     counter.set("translate", "translate_failed", int(counts["translate_failed"]))
     previous["translate"] = counter.to_dict()["translate"]
     _write_json(out_dir / "stats.json", previous)
+    # B8 / I-08：阶段收尾追加一行快照（`stats.translate.jsonl`）
+    stats_mod.snapshot(out_dir, "translate", previous)
 
 
 #: 组的全部条目都在这几个状态里 ⇒ 该组进「已完成组（重发可跳过）」（D28）。
@@ -2829,6 +3054,8 @@ def _land_batch(
         key = str(group.get("cache_key") or "")
         if key:
             _cache_store(connection, key, str(group["group_id"]), texts, cfg, glossary_hash)
+        # I-06：整组校验通过 ⇒ 把单条译文记进原文表，供下次「同原文不同分组」复用。
+        _orig_store(connection, group["entries"], texts, cfg, glossary_hash)
         # D48：同键别名组就地回填（不占请求、不占批次）。切片出的片没有别名表条目，
         # 回调自己会早退；整组 primary 才有。
         if land_aliases is not None and not group.get("split"):
@@ -2968,6 +3195,20 @@ def run(
     # I-02：写回译文时同样要认配置追加的 structural 词，与 `scan` 保持同一份识别口径。
     registry.apply_config(cfg)
 
+    # ---- I-06：原文表预填（必须在 `_select_groups()` **之前**）
+    #
+    # 填完的条目已不是 `todo`，`_candidate_groups()` 天然把它们排除；整组都填满的组
+    # 因此完全不出现在待发集合里 —— 这就是「整组命中不发请求」。
+    connection = _open_cache(out_dir / CACHE_FILE)
+    orig_filled, orig_groups = _fill_from_orig(payload, connection, cfg, digest)
+    if orig_filled:
+        # 立刻落盘：下面「无待翻条目」那条早退路径不写 `entries.json`，不写就等于白填。
+        entries.save(entries_path, payload)
+        messages.append(
+            f"原文表命中：{orig_groups} 组 / {orig_filled} 条按原文+位宽直接复用，"
+            "整组不再发请求（I-06）"
+        )
+
     # ---- 待翻集合
     groups = _select_groups(payload, only)
     counts: Dict[str, int] = {
@@ -2977,7 +3218,11 @@ def run(
         #: D48：同轮去重掉的组数（与 `cache_hit_groups` 分开计 —— 那不是 DB 命中，
         #: 是「本轮 primary 已经翻过一遍、别名直接抄」）。
         "deduped_groups": 0,
-        "translated": 0,
+        #: I-06：原文表（`orig`）整组命中、直接复用而不发请求的组数 / 条目数。
+        "orig_hits": orig_filled,
+        "orig_groups": orig_groups,
+        #: 本轮回填的条目数（原文表复用 + 缓存命中 + 真实翻译三条来源都算）。
+        "translated": orig_filled,
         "translate_failed": 0,
         "batches": 0,
         "re_emit": 0,
@@ -3003,6 +3248,7 @@ def run(
         if manifest:
             manifest["gate_stamp"] = check.refresh_gate_stamp(out_dir, manifest)
             scan.write_manifest(out_dir / "manifest.json", manifest)
+        connection.close()  # I-06：连接开得比原来早了，早退路径必须关（Windows 删目录会失败）
         return {"ok": True, "out_dir": str(out_dir), "counts": counts, "messages": messages}
 
     # ---- 切批阈值（去重与切批都要用，先取出来）
@@ -3028,8 +3274,10 @@ def run(
             # 候选表不可读 / 非 UTF-8：这是**输入坏了**，不是「本图没有专名」——
             # 既不能放行（空表照跑 = R45 违规），也不许把 GlossaryError 原样冒出去
             # （CLI 只会给 traceback）。统一转成 TranslateError，让人看得懂怎么修。
+            connection.close()  # 早退必须关连接（先开 cache 是为了 I-06 的原文预填）
             raise TranslateError(str(exc)) from exc
         if candidates:
+            connection.close()
             raise TranslateError(
                 f"冻结术语表 {glossary_path.name} 是 0 行，但候选表里有 {len(candidates)} 条"
                 f"专名待定稿（{out_dir / 'glossary.candidates.tsv'}）：空表照跑会让术语约束"
@@ -3051,7 +3299,6 @@ def run(
         transport if transport is not None else http_transport(cfg), observe
     )
 
-    connection = _open_cache(out_dir / CACHE_FILE)
     rejects: List[dict] = []
     # D28：`report.md` 两段不再用 `done` / `failed` 累加器，改从 `entries.json` 全量
     # 状态推导（`_report_sections`）；这里只留 `rejects.json` 与计数要用的两个集合。
@@ -3975,18 +4222,18 @@ def case_t03b_hints_terms_reach_body() -> None:
 def case_prompt_v3_rules() -> None:
     """T03c（施工单 §G2）：`PROMPT_VERSION` 升 v3，规则 5/6 按 B1 改写、新增 13/14。
 
-    **函数名保留 v3 历史名**（测试登记表按名引用）；断言已随 I-03 升到 v4 ——
-    I-03 没有改提示词正文，改的是请求体形态（组件字面量只下发内层文本），
-    而缓存键只含 `parts`（未变）⇒ 必须靠版本号让旧译文整体失效。
+    **函数名保留 v3 历史名**（测试登记表按名引用）；断言已随 I-03 升到 v4、随 I-02 升到 v5。
+    v4：I-03 没有改提示词正文，改的是请求体形态（组件字面量只下发内层文本），而缓存键
+    只含 `parts`（未变）⇒ 必须靠版本号让旧译文整体失效。
+    v5：I-02 把规则 12 从「每个非空槽只译自己那段」改成「整面重新断行」——旧译文正是那条
+    规则逼出来的半句直译，不 bump 就会原样复用。
 
     验收三关键句：「音译」（规则 6 纯专名按读音翻译）、「方括号」（规则 13 说话人
     前缀 / 规则 5 方括号 UI 必须译）、「必须译」（规则 5，R42）。
     提示词正文不进 `cache_key` 哈希，版本号漏 bump 会静默复用旧译文 —— 所以版本
-    断言与关键句断言必须在同一处守住。保留 `v` 前缀与 v2 时代的串格式一致
-    （`entries.group_cache_key` 按字符串拼键，`"v3"` / `3` 都会使旧缓存全 miss，
-    这里沿用既有格式，属等价选择）。
+    断言与关键句断言必须在同一处守住。
     """
-    assert PROMPT_VERSION == "v4", f"prompt_version 必须是 v4，实际 {PROMPT_VERSION!r}"
+    assert PROMPT_VERSION == "v5", f"prompt_version 必须是 v5，实际 {PROMPT_VERSION!r}"
 
     prompt = SYSTEM_PROMPT
     # 三处关键句（施工单 T03c 验收原文）
@@ -4006,6 +4253,15 @@ def case_prompt_v3_rules() -> None:
     tail = prompt.split("15. face_text", 1)[1]
     assert "丢（R11）" in tail and tail.rstrip().endswith("（R11）。"), (
         f"规则 15 必须是 SYSTEM_PROMPT 的最后一条: {tail[-40:]!r}"
+    )
+    # I-02（v5）：规则 12 的三条硬约束必须在场 —— 限制「非空槽数不变 / 连续填 / 断点可移」，
+    # 而不是旧版那句「不得把一个非空槽的译文整体搬到另一个非空槽」（正是它逼出半句直译）。
+    assert "译文占用的槽数必须等于原文非空槽数" in prompt, "规则 12 必须钉住非空槽数不变"
+    assert "从原文第一个有字的槽起连续填" in prompt, "规则 12 必须钉住连续填"
+    assert "挪空的原非空槽返回 null" in prompt, "规则 12 必须写明挪空的槽返回 null（V1 不认空串）"
+    assert "line_budget.limit_px" in prompt, "规则 12 必须引用请求体里的断行预算"
+    assert "不得把一个非空槽的译文整体搬到另一个非空槽" not in prompt, (
+        "v5 已废除旧规则 12 的那句（它把整面重排全禁掉，I-02 的根因）"
     )
 
 
@@ -4039,6 +4295,11 @@ def case_t04_face_text_in_request_body() -> None:
         f"face_text 必须按槽序原样进请求体: {group.get('face_text')!r}"
     )
     assert "SHOOTING" in body["messages"][1]["content"], "整面原文必须真的发出去"
+    # I-02（v5）：face 组带断行预算 —— 数值必须与 `layout.LIMITS["sign_line"]` 逐字一致
+    # （提示词里不另写 88；槽位断行是版面级约束，`hints.limit` 管不到）。
+    assert group["line_budget"] == {"limit_px": 88, "lines": 1}, (
+        f"face 组必须带 line_budget（88px / 1 行）: {group.get('line_budget')!r}"
+    )
     # hints 形状不被波及（`{"width","context",...}` 既有键集不变）
     assert set(group["items"][1]["hints"]) >= {"width", "context"}, "hints 键集不得被 face_text 波及"
 
@@ -4050,6 +4311,7 @@ def case_t04_face_text_in_request_body() -> None:
     body = build_body({"groups": [line_group], "oversize": False}, _cfg(), [])
     user = json.loads(body["messages"][1]["content"])
     assert "face_text" not in user["groups"][0], "非 face 组不得带 face_text"
+    assert "line_budget" not in user["groups"][0], "非 face 组也不得带 line_budget"
     assert "slots" not in user["groups"][0], "非 face 组也不得带 slots（既有行为）"
 
     # 反例 ②：单槽 face 组行为不变 —— slots=1、face_text 长度 1
@@ -4461,6 +4723,64 @@ def case_i14_salvage_duplicate_and_all_bad() -> None:
     subset_entries, subset_items, dropped = salvage_group_response(group, garbage)
     assert subset_entries == [] and subset_items == [], "全坏必须救不回任何一条"
     assert dropped == [entry["uid"] for entry in group], f"全坏时三条都算缺: {dropped}"
+
+
+@_case
+def case_i06_orig_cache_skips_request() -> None:
+    """I-06：同原文两条在不同组 ⇒ 第二组不再发请求（原文表整组命中）。
+
+    判据落在「`_select_groups()` 是否还看得见它」—— 那正是「要不要发请求」的唯一开关，
+    比数 transport 调用更靠上游，也不依赖夹具起世界。
+    """
+    import tempfile  # noqa: PLC0415 - 只有本用例需要
+
+    connection = _open_cache(pathlib.Path(tempfile.mkdtemp()) / CACHE_FILE)
+    cfg = _cfg()
+    # 第一组：正常落盘 + 记原文表（模拟上一轮已经翻过）
+    first = [_row("u1", "g" * 16, 0, "Welcome to the gate", "sign")]
+    first[0]["status"] = STATUS_TRANSLATED
+    first[0]["translation"] = ["欢迎来到大门"]
+    _orig_store(connection, first, {"u1": "欢迎来到大门"}, cfg, "h" * 12)
+
+    # 第二组：**同原文同宽度档**但组 id 不同 ⇒ 组级缓存键不同，只有原文表能救它
+    second = [_row("u2", "h" * 16, 0, "Welcome to the gate", "sign")]
+    payload = {"entries": list(first) + second}
+    assert _select_groups(payload, None) != [], "夹具前提：未预填时这组必须待发"
+    filled, groups = _fill_from_orig(payload, connection, cfg, "h" * 12)
+    assert (filled, groups) == (1, 1), f"应填 1 条 1 组，实际 {filled}/{groups}"
+    assert second[0]["status"] == STATUS_TRANSLATED, second[0]["status"]
+    assert second[0]["translation"] == ["欢迎来到大门"], second[0]["translation"]
+    assert _select_groups(payload, None) == [], "整组已填满 ⇒ 不得再进待发集合（不发请求）"
+
+    # 术语表变了 ⇒ 旧译文不认（否则 V4 会拒收，白跑一轮）
+    stale = [_row("u3", "i" * 16, 0, "Welcome to the gate", "sign")]
+    filled, groups = _fill_from_orig({"entries": stale}, connection, cfg, "h" * 12 + "x")
+    assert (filled, groups) == (0, 0), "glossary_hash 不符必须不命中"
+    assert stale[0]["status"] == STATUS_TODO
+
+    # 宽度档变了 ⇒ 不认（同一串放在书页与告示牌，行宽预算不同）
+    narrow = [_row("u4", "j" * 16, 0, "Welcome to the gate", "book")]
+    filled, _groups = _fill_from_orig({"entries": narrow}, connection, cfg, "h" * 12)
+    assert filled == 0, "位宽档不同的同原文不得复用"
+
+    # 半组命中（告示牌 2 行只命中 1 行）⇒ 整组不填，交给模型（否则半组进请求会破 I-02）
+    half = _d34_face(["Welcome to the gate", "Second line", "", ""], "k" * 16)
+    filled, groups = _fill_from_orig({"entries": half}, connection, cfg, "h" * 12)
+    assert (filled, groups) == (0, 0), "半组命中必须整组不填"
+    assert all(row["status"] == STATUS_TODO for row in half)
+
+
+@_case
+def case_i06_orig_store_skips_empty_slots() -> None:
+    """I-06：`orig` 表只收非空译文 —— 空槽写进去下一轮会被误填成有字。"""
+    import tempfile  # noqa: PLC0415 - 只有本用例需要
+
+    connection = _open_cache(pathlib.Path(tempfile.mkdtemp()) / CACHE_FILE)
+    group = _d34_face(["Hello", "", "", "Bye"], "m" * 16)
+    _orig_store(connection, group, {"m" * 16 + "00": "你好", "m" * 16 + "03": None}, _cfg(), "h" * 12)
+    rows = connection.execute("SELECT orig FROM orig ORDER BY orig").fetchall()
+    assert [row[0] for row in rows] == ["Hello"], f"只应记 Hello 一条: {rows}"
+    assert _orig_width_key(group[0]) == "none", _orig_width_key(group[0])
 
 
 def selftest() -> None:

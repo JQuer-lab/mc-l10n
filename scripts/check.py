@@ -80,6 +80,11 @@ GATE_BLOCKED = "blocked"
 #: 4.6 `manifest.stage` 的闸门完成值。
 STAGE_CHECKED = "checked"
 
+#: I-10：第 5 道闸门报「0 行表 + 有候选」时，建议先冻结多少条。
+#: 只是文案里的**起步建议**（候选表按出现次数降序，前 N 行就是最值得先定的），
+#: 不参与任何判据 —— 冻 1 条还是 200 条都能过闸门。
+SUGGEST_FROZEN = 20
+
 
 class CheckError(Exception):
     """阶段前置条件不满足（缺 `entries.json` / 源文件缺失）⇒ CLI 退出码 2。"""
@@ -401,10 +406,15 @@ def _gate_glossary(out_dir: pathlib.Path, bucket: dict, empty_input: bool) -> st
                 f"{row['term']}×{row['count']}" for row in candidates[:20]
             )
             more = f" 等 {len(candidates)} 条" if len(candidates) > 20 else ""
+            # I-10：给一个可执行的起点，别让人对着几十行候选发愣。`SUGGEST_FROZEN` 条
+            # 是「先冻最关键的一批」的经验值，不改变闸门判据（有候选就得给表）。
+            suggest = min(SUGGEST_FROZEN, len(candidates))
             _fail(
                 bucket,
                 f"冻结术语表 {path} 是 0 行，但候选表里有 {len(candidates)} 条专名待定稿："
                 f"{preview}{more}；候选文件 {candidates_path}。"
+                f"建议先冻结前 {suggest} 条（候选表前 {suggest} 行，按出现次数降序）"
+                "打通流程，后续再补；"
                 "0 字节表等于「没建表」——空表照跑会让 V4 术语校验与跨条目一致性"
                 "全部静默失效（R45）。请给候选表定稿后写进 glossary.tsv 再重跑 check",
             )
@@ -947,6 +957,8 @@ def run(root: str, work: str = scan.DEFAULT_WORK) -> dict:
         previous["check"] = stats_payload["check"]
         stats_payload = previous
     _write_json(stats_path, stats_payload)
+    # B8 / I-08：阶段收尾追加一行快照（`stats.check.jsonl`）
+    stats_mod.snapshot(out_dir, "check", stats_payload)
 
     report_path = out_dir / "report.md"
     if not report_path.is_file():
@@ -1337,8 +1349,17 @@ def case_gate_glossary_missing_and_empty() -> None:
 
         # ① 显式空文件 + 候选表非空 ⇒ **blocked**（T03a 的核心：空表不许照跑）
         candidates_path = out_dir / "glossary.candidates.tsv"
+        # I-09 之后小夹具不再自然产出候选（「≥3 个不同句子」的门槛），而本用例要验的是
+        # **第 5 道的三档判定**，不是候选质量 —— 直接写一份确定性候选表，让前置成立。
+        glossary.write_candidates(
+            candidates_path,
+            [
+                {"term": "Gate", "count": 5, "example": "The Gate is sealed"},
+                {"term": "Relic", "count": 3, "example": "Ancient Relic"},
+            ],
+        )
         candidates = glossary.load_candidates(candidates_path)
-        assert candidates, "夹具前提：scan 必须产出非空候选表"
+        assert candidates, "夹具前提：候选表必须可读且非空"
         (out_dir / "glossary.tsv").write_text("", encoding="utf-8")
         blocked = gate(str(world), work=work)
         assert blocked["checks"][5]["ok"] is False, "0 字节表 + 有候选必须 blocked"

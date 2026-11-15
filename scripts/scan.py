@@ -45,6 +45,7 @@ import entries
 import fingerprint
 import glossary
 import nbt
+import packs
 import registry
 import snapshot
 import sources
@@ -357,11 +358,59 @@ def _snapshot_for(tier: str | None) -> object | None:
         return None
 
 
+def _scoreboard_summary(
+    refs: Iterable[str], listed: bool, displays: Sequence[Mapping[str, object]]
+) -> dict:
+    """B6 / I-03b：`manifest.scoreboard` —— objective 显示名的可见性对账。
+
+    * `referenced`：全图被 `scoreboard objectives setdisplay` 引用的 objective 内部名；
+    * `listed`：全图是否出现过 `scoreboard objectives list` —— 它会把**全部** objective
+      的显示名打进聊天栏，所以只要出现一次，所有显示名都算可见（保守方向：宁可多翻）；
+    * `unreferenced_displays`：既没被引用、也没被 `list` 打印的显示名条目（带 `uid` 与
+      `field_path`）。只列 scan 阶段仍是 `todo` 的 —— `DisplayName == Name` 那批已被
+      I-07 判 `kept / shape:id`，不需要这条判据再救一次。
+
+    `entries.json` 里不新增字段：可见性判据的结论只落在 `status` / `why` 上，清单本身
+    是**审计侧**与报告要用的对账信息，故只进 `manifest`。
+    """
+    referenced = sorted({str(name) for name in refs if str(name)})
+    ref_set = set(referenced)
+    unreferenced = [
+        {
+            "objective": str(item.get("objective") or ""),
+            "text": str(item.get("text") or ""),
+            "field_path": str(item.get("field_path") or ""),
+            "uid": str(item.get("uid") or ""),
+        }
+        for item in displays
+        if str(item.get("status") or "") == "todo"
+        and str(item.get("field_path") or "")
+        and not listed
+        and str(item.get("objective") or "") not in ref_set
+    ]
+    return {
+        "referenced": referenced,
+        "listed": bool(listed),
+        "unreferenced_displays": unreferenced,
+    }
+
+
 def _scan_sources(
     source_list: Iterable[sources.Source], mc_band: str
-) -> Tuple[dict, Dict[str, int], List[dict], List[dict], List[str], List[dict], int]:
+) -> Tuple[
+    dict,
+    Dict[str, int],
+    List[dict],
+    List[dict],
+    List[str],
+    List[dict],
+    int,
+    set,
+    bool,
+    List[dict],
+]:
     """逐文件 `detect`；返回 `(payload, census, scan_failures, version_exempt, coupled,
-    book_translate, empty_faces)`。
+    book_translate, empty_faces, objective_refs, objectives_listed, objective_displays)`。
 
     `coupled`（P1-D）是全图「被选择器按名引用的实体名」并集，供 `classify` 判
     `kept / coupled`。跨文件的并集是必须的：引用可能在 `.mcfunction` 里，而被引用的
@@ -369,6 +418,10 @@ def _scan_sources(
 
     `book_translate`（D40）是全图成书里**靠 `translate` 键显示**的页清单。跨文件合并
     同样必须：书在区块里，语言文件在资源包里，两边的键名要在 `manifest` 这一层才对得上。
+
+    `objective_refs` / `objectives_listed` / `objective_displays`（B6 / I-03b）同理：
+    `DisplayName` 在 `scoreboard.dat` 里，`setdisplay` 引用可能写在 `.mcfunction` 或
+    某个区块的命令方块里 —— 只有全图并集才能判出「哪些显示名根本没人引用」。
     """
     payload = entries.new_payload()
     census: Dict[str, int] = {}
@@ -377,6 +430,9 @@ def _scan_sources(
     coupled: set = set()
     book_translate: List[dict] = []
     empty_faces = 0
+    objective_refs: set = set()
+    objectives_listed = False
+    objective_displays: List[dict] = []
 
     for source in source_list:
         if source.file_kind in _NON_TEXT_KINDS and not (
@@ -407,6 +463,9 @@ def _scan_sources(
         coupled.update(result.get("coupled_names") or [])
         book_translate.extend(result.get("book_translate") or [])
         empty_faces += int(result.get("skipped_empty_faces") or 0)
+        objective_refs.update(result.get("objective_refs") or [])
+        objectives_listed = objectives_listed or bool(result.get("objectives_listed"))
+        objective_displays.extend(result.get("objective_displays") or [])
     return (
         payload,
         census,
@@ -415,7 +474,46 @@ def _scan_sources(
         sorted(coupled),
         book_translate,
         empty_faces,
+        objective_refs,
+        objectives_listed,
+        objective_displays,
     )
+
+
+def _target_lang_maps(source_list: Iterable[sources.Source]) -> Dict[str, Dict[str, str]]:
+    """I-05：`rel(源语言文件) → {键: 目标语言（`zh_cn`）已有值}`。
+
+    为什么要在这里读：语言包常常**已经带中文**（作者发布时附了 `zh_cn.json`，或上一轮
+    写过一部分）。以前只在 `write` 阶段判 `skipped_existing`，于是 scan 之后
+    `check` / 报告 / `--only` 全都把它当待翻，白跑一遍 API 再在最后丢掉。
+
+    三条口径与 `packs.plan_lang` 保持一致（判据仍只有 `plan_lang` 一份，这里只做读取）：
+
+    * 目标文件不存在 ⇒ 该源没有映射（空），不建键；
+    * 目标文件解析失败（坏 JSON / 坏编码）⇒ 当空 —— **不阻断 scan**，写回阶段会自己报；
+    * 值的「非空且不等于源值」由 `_classify_all()` 判（R23：等于源值的是上一轮留下的
+      英文副本，必须重写，不能跳）。
+
+    返回的键按 `rel` 归一成 `/` 分隔，与 `entry["source_file"]` 同口径比对。
+    """
+    by_rel = {str(source.rel).replace("\\", "/"): source for source in source_list}
+    maps: Dict[str, Dict[str, str]] = {}
+    for rel, source in by_rel.items():
+        if not packs.is_source_lang(rel):
+            continue
+        try:
+            target_rel = packs.target_name_of(rel)
+        except packs.LangError:
+            continue
+        target = by_rel.get(target_rel.replace("\\", "/"))
+        if target is None:
+            continue
+        try:
+            maps[rel] = packs.parse(target_rel, target.read_bytes())
+        except (packs.LangError, sources.SourcesError, OSError):
+            # 坏文件当空：I-05 是「省一次翻译」，不是校验器。真坏档由 check / write 报。
+            maps[rel] = {}
+    return maps
 
 
 def _classify_all(
@@ -423,17 +521,40 @@ def _classify_all(
     overrides: Mapping[str, dict],
     vanilla: object | None = None,
     coupled_names: Sequence[str] = (),
+    target_maps: Mapping[str, Mapping[str, str]] | None = None,
+    objective_unreferenced: Sequence[str] = (),
 ) -> None:
     """对 `status == "todo"` 的条目调 `classify`；终态条目一律不改写（6.1）。
 
     `vanilla` 是官方词库（`snapshot.Snapshot`）；给定则对资源包语言键执行 D30 原版闸门。
     `coupled_names`（P1-D）是全图被选择器按名引用的实体名集合，交给 `classify` 判
-    `kept / coupled`。
+    `kept / coupled`。`target_maps`（I-05）是 `_target_lang_maps()` 的结果：目标语言里
+    已有**不同**的非空译文 ⇒ 直接 `skipped / target:exists`，不调 `classify`、不送翻。
+    `objective_unreferenced`（B6 / I-03b）是「没有被 `setdisplay` / `objectives list`
+    引用到的 objective 显示名条目 uid」—— 这些名字玩家看不到，翻了也没人看。
     """
     stable_keys = payload["stable_keys"]
     names = set(coupled_names)
+    maps = target_maps or {}
+    unreferenced = {str(uid) for uid in objective_unreferenced}
     for entry in payload["entries"]:
         if entry.get("status") != "todo":
+            continue
+        loc = entry.get("loc")
+        if isinstance(loc, Mapping) and str(loc.get("type") or "") == "lang_key":
+            source_rel = str(entry.get("source_file") or "").replace("\\", "/")
+            existing = maps.get(source_rel, {}).get(str(loc.get("key") or ""))
+            # R23：等于源值的只是上一轮留下的英文副本（`plan_lang` D41 已开口子），
+            # 必须重写；只有**不同的**非空值才算「目标语言已有译文」。
+            if existing is not None and existing.strip() and existing != str(
+                entry.get("original") or ""
+            ):
+                # 走 `classify.set_status()` 而不是直接赋值：状态与原因码都要过封闭枚举
+                # （模块约定「写 `Entry.why` 前必须过 `validate_why()`」）。
+                classify.set_status(entry, "skipped", "target:exists")
+                continue
+        if str(entry.get("uid") or "") in unreferenced:
+            classify.set_status(entry, "skipped", "scoreboard:unreferenced")
             continue
         key_str = str(stable_keys.get(str(entry["uid"])) or "")
         context = {
@@ -922,13 +1043,26 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
         coupled,
         book_translate,
         empty_faces,
+        objective_refs,
+        objectives_listed,
+        objective_displays,
     ) = _scan_sources(source_list, mc_band)
 
     out_dir = out_dir_for(root, work)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     overrides = classify.load_overrides(out_dir / "overrides.tsv")
-    _classify_all(payload, overrides, vanilla, coupled)
+    scoreboard = _scoreboard_summary(objective_refs, objectives_listed, objective_displays)
+    # I-05：目标语言里已有的非空译文由 scan 阶段就跳过（不等到 write）。
+    # B6：没被 setdisplay / objectives list 引用到的 objective 显示名也在这里跳过。
+    _classify_all(
+        payload,
+        overrides,
+        vanilla,
+        coupled,
+        _target_lang_maps(source_list),
+        [str(row["uid"]) for row in scoreboard["unreferenced_displays"]],
+    )
     carried = _carry_previous(out_dir, payload, messages)
     collisions = _apply_group_collisions(payload, scan_failures)
 
@@ -972,6 +1106,11 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
         # 就是「书里引用了、但没有任何 en_us 语言文件提供该键」的键名清单 ——
         # 它非空就意味着玩家切到简体中文仍会看到英文，属交付缺口，必须显形。
         "book_translate": book_summary,
+        # B6 / I-03b：objective 显示名的可见性对账（`referenced` / `listed` /
+        # `unreferenced_displays`）。没被引用的那批已在上面判 `skipped`，审计侧
+        # 按同一份名单跳过 —— 否则它们会以「原文是英文、条目又不该翻」的形态
+        # 出现在残留审计的 D 桶里，把真缺陷埋掉。
+        "scoreboard": scoreboard,
     }
     # T06：`stage` 不是常量，而是 `completed_stages[-1]` 的派生量 —— 唯一入口。
     record_stage(manifest, STAGE_SCANNED, produced=True)
@@ -994,6 +1133,8 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
         if value:
             stats_payload["scan"][key] = value
     _write_json(out_dir / "stats.json", stats_payload)
+    # B8 / I-08：阶段收尾追加一行快照（`stats.scan.jsonl`），供跨轮比对
+    stats_mod.snapshot(out_dir, "scan", stats_payload)
 
     # P0-1：**最后一步**拍存档指纹（放在所有产物写完之后，绝不插在中间 —— 万一落盘
     # 失败也不影响任何既有产物）。只 stat 不读内容，300+ 个 `.mca` 也只是毫秒级。
@@ -1363,6 +1504,9 @@ def case_manifest_key_set() -> None:
         "snapshot_tier",
         "version_exempt",
         "book_translate",
+        # B6 / I-03b：objective 显示名的可见性对账（referenced / listed /
+        # unreferenced_displays）。
+        "scoreboard",
         # T06（schema 2）：阶段链 + 尝试次数。`stage` 是 `completed_stages[-1]` 的派生量。
         "completed_stages",
         "attempts",
@@ -1435,6 +1579,126 @@ def case_p1_todo_split_two_buckets() -> None:
     tally = _counts_of({"entries": items})
     assert (tally["todo"], tally["todo_with_text"], tally["todo_empty"]) == (4, 1, 3), (
         f"_counts_of 的两个派生口径错误: {tally}"
+    )
+
+
+@_case
+def case_i05_target_lang_exists_skipped() -> None:
+    """I-05：目标语言已有非空**且不同**的译文 ⇒ scan 阶段就 `skipped / target:exists`。
+
+    四条边界同时钉住（R23 不覆盖已有中文 / 英文副本必须重写）：
+
+    * `custom.alpha` 中文已有「阿尔法文本」⇒ 跳过，不送翻；
+    * `custom.beta` 中文值是空串 ⇒ 仍 `todo`（属缺失，要补）；
+    * `custom.gamma` 中文值**等于英文**（上一轮留下的副本）⇒ 仍 `todo`；
+    * `custom.delta` 中文文件里没这个键 ⇒ 仍 `todo`。
+
+    用 `custom.*` 而非原版键：原版键会被 D30 闸门先判成 `scope:vanilla`，
+    那样测的就不是本判据了。
+    """
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = pathlib.Path(tmpdir) / "Pack"
+        lang = root / "assets" / "minecraft" / "lang"
+        lang.mkdir(parents=True)
+        (root / "pack.mcmeta").write_text(
+            json.dumps({"pack": {"min_format": 97, "max_format": 97, "description": "t"}}),
+            encoding="utf-8",
+        )
+        (lang / "en_us.json").write_text(
+            json.dumps(
+                {
+                    "custom.alpha": "Alpha Text",
+                    "custom.beta": "Beta Text",
+                    "custom.gamma": "Gamma Text",
+                    "custom.delta": "Delta Text",
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        (lang / "zh_cn.json").write_text(
+            json.dumps(
+                {"custom.alpha": "阿尔法文本", "custom.beta": "", "custom.gamma": "Gamma Text"},
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        result = run(str(root), work=str(pathlib.Path(tmpdir) / "work"), mcver="26.3")
+        payload = entries.load(pathlib.Path(result["out_dir"]) / "entries.json")
+
+    by_key = {str(entry["loc"]["key"]): entry for entry in payload["entries"]}
+    assert set(by_key) == {"custom.alpha", "custom.beta", "custom.gamma", "custom.delta"}, (
+        f"四个键都应建条目: {sorted(by_key)}"
+    )
+    assert by_key["custom.alpha"]["status"] == "skipped", "已有中文译文必须跳过"
+    assert by_key["custom.alpha"]["why"] == "target:exists", (
+        f"跳过原因必须是 target:exists: {by_key['custom.alpha']['why']!r}"
+    )
+    for key in ("custom.beta", "custom.gamma", "custom.delta"):
+        assert by_key[key]["status"] == "todo", (
+            f"{key} 不该被跳过（空串 / 英文副本 / 缺键 都必须重写）: {by_key[key]['status']}"
+        )
+
+
+@_case
+def case_i03b_scoreboard_manifest() -> None:
+    """B6 / I-03b：`manifest.scoreboard` 三键齐全，未引用的 objective 显示名判 `skipped`。
+
+    判据必须看**全图并集**：`DisplayName` 在 `data/minecraft/scoreboard.dat` 里，
+    `setdisplay` 引用写在 `.mcfunction` 里，只看单个文件永远对不上。
+    """
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = _fixtures().make_world(pathlib.Path(tmpdir) / "src")
+        dat = root / "data" / "minecraft"
+        dat.mkdir(parents=True, exist_ok=True)
+        node = detect._scoreboard_node(
+            teams=[("teamIskerside", "Team Display")],
+            objectives=[
+                ("killmonster", "Arena 2 Attempts"),
+                ("barrier", "Barrier State"),
+                ("shown", "Side Objective"),
+            ],
+        )
+        (dat / "scoreboard.dat").write_bytes(nbt.dump(node))
+        function = (
+            root / "datapacks" / "demo" / "data" / "demo" / "function" / "main.mcfunction"
+        )
+        function.write_text(
+            function.read_text(encoding="utf-8")
+            + "scoreboard objectives setdisplay sidebar shown\n",
+            encoding="utf-8",
+        )
+        result = run(str(root), work=str(pathlib.Path(tmpdir) / "work"))
+        out_dir = pathlib.Path(result["out_dir"])
+        manifest = json.loads((out_dir / "manifest.json").read_text("utf-8"))
+        payload = entries.load(out_dir / "entries.json")
+
+    board = manifest["scoreboard"]
+    assert set(board) == {"referenced", "listed", "unreferenced_displays"}, (
+        f"scoreboard 三键不符: {sorted(board)}"
+    )
+    assert board["referenced"] == ["shown"], f"引用名单不符: {board['referenced']}"
+    assert board["listed"] is False, "没写 objectives list 就不该置位"
+    assert [row["objective"] for row in board["unreferenced_displays"]] == [
+        "killmonster",
+        "barrier",
+    ], f"未引用名单不符: {board['unreferenced_displays']}"
+
+    by_path = {str(entry["field_path"]): entry for entry in payload["entries"]}
+    for index, why in ((0, "scoreboard:unreferenced"), (1, "scoreboard:unreferenced")):
+        entry = by_path[f"data.Objectives[{index}].DisplayName"]
+        assert (entry["status"], entry["why"]) == ("skipped", why), (
+            f"Objectives[{index}] 应判 skipped/{why}: {entry['status']}/{entry['why']}"
+        )
+    assert by_path["data.Objectives[2].DisplayName"]["status"] == "todo", (
+        "被 setdisplay 引用的显示名必须照常待翻"
+    )
+    assert by_path["data.Teams[0].DisplayName"]["status"] != "skipped", (
+        "Teams 的显示名不受本条判据影响（I-03b 只管 objective）"
     )
 
 

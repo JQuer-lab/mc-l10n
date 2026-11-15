@@ -22,7 +22,7 @@ import hashlib
 import pathlib
 import re
 import sys
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 #: 4.7 原文给定的候选正则，**不得改**（自测逐字比对）。
 CANDIDATE_RE = r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){0,2}|[A-Z]{3,})\b"
@@ -133,6 +133,21 @@ _ESCAPE = re.compile(r"(?<!\\)\\u([0-9a-fA-F]{4})")
 #: 「缩写 + 点」形状（`B. B. Blacklite` 这类作者名 / 签名），命中其后的词不算专名。
 _ABBR_BEFORE = re.compile(r"(?:[A-Z]\.\s*)+$")
 
+#: I-09 句界：句末标点 + 换行（告示牌 / 书页的每一行都是一句）。
+_SENTENCE_DELIMS = frozenset(".!?;:\n\r")
+
+#: I-09 候选门槛之二：必须在**至少 3 个不同句子**里大写出现。
+_MIN_CANDIDATE_SENTENCES = 3
+
+#: I-12：英文数词表（原文只有数词、译文写阿拉伯数字**不算**不守恒）。
+#: 收「明确是数量」的词 + `quarter`（`Quarter → 25 美分` 是真图被误拒的一条）。
+_NUMBER_WORD = re.compile(
+    r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|"
+    r"fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|"
+    r"sixty|seventy|eighty|ninety|hundred|thousand|dozen|quarter)\b",
+    re.IGNORECASE,
+)
+
 #: 纯 ASCII 字母判定（单字母 / 纯数字 / 占位符片段一律不查，6.4 细则）。
 _HAS_LETTER = re.compile(r"[A-Za-z]")
 
@@ -177,17 +192,44 @@ def _normalize_term(raw: str) -> str | None:
 
 def extract_terms(text: str) -> List[str]:
     """按 4.7 正则抽专名候选，去停用词 / 缩写 / 缩写签名（纯函数、保序、含重复）。"""
-    source = text or ""
-    found: List[str] = []
-    for matched in _CANDIDATE.finditer(source):
+    return [term for term, _start in _term_spans(text or "")]
+
+
+def _term_spans(text: str) -> List[Tuple[str, int]]:
+    """`[(候选词, 起始下标)]` —— `extract_terms` 的唯一实现（带位置，供句首判据）。
+
+    I-09：候选筛选要看「这个词出现在句首还是句中」，所以需要位置；`extract_terms`
+    保留原签名只返回词表，本函数是它的内核（不另写第二份正则）。
+    """
+    found: List[Tuple[str, int]] = []
+    for matched in _CANDIDATE.finditer(text):
         raw = matched.group(1)
         # `B. B. Blacklite` 形态：命中词紧跟在「缩写 + 点」之后 ⇒ 是作者名，不是专名
-        if _ABBR_BEFORE.search(source[: matched.start()]):
+        if _ABBR_BEFORE.search(text[: matched.start()]):
             continue
         term = _normalize_term(raw)
         if term is not None:
-            found.append(term)
+            # 位置取**词本身**的起点：整段匹配合法地含前置停用词（`The Gate`），
+            # `_normalize_term` 会把 `The` 剥掉，位置必须跟着往右挪，否则句首判据会
+            # 把「句中出现的 Gate」误当成句首词。
+            base = matched.start(1)
+            offset = raw.find(term)
+            found.append((term, base + (offset if offset >= 0 else 0)))
     return found
+
+
+def _sentence_spans(text: str) -> List[Tuple[int, int]]:
+    """句区间 `[(start, end)]`：按句末标点 / 换行切，空句不产生区间。"""
+    spans: List[Tuple[int, int]] = []
+    cursor = 0
+    for index, char in enumerate(text):
+        if char in _SENTENCE_DELIMS:
+            if text[cursor:index].strip():
+                spans.append((cursor, index))
+            cursor = index + 1
+    if text[cursor:].strip():
+        spans.append((cursor, len(text)))
+    return spans
 
 
 def _example_of(text: str) -> str:
@@ -200,20 +242,49 @@ def candidates(entries_of_payload: Iterable[Mapping[str, object]]) -> List[dict]
     """只对 `status == "todo"` 的条目提候选（4.7 第 1 条）。
 
     返回 `[{"term", "count", "example"}]`，按频次降序、同频按字母序（确定性）。
+
+    **I-09：噪声过滤（只降噪声，不放松任何闸门）** —— 一个 token 要进候选表，必须同时满足
+
+    1. **至少有一次不在句首**：句首大写的词绝大多数只是句子开头（`Ready` / `Welcome`），
+       不是专名；真正专名总会在句中再出现一次；
+    2. **在 ≥3 个不同句子里出现**：只出现一两次的大写词是自造词 / 一次性道具名，
+       冻进术语表反而会把同形普通词按专名硬译（真图候选表 200+ 行，人工根本读不完）。
+
+    口径注意：候选表**只影响「建议冻结哪些词」**，不影响 `V4` 术语校验 —— 冻结表由人工
+    定稿，`check` 第 5 道仍按「非空候选 ⇒ 必须给冻结表」判，行数变少不会让闸门变松。
     """
     counts: Dict[str, int] = {}
     examples: Dict[str, str] = {}
-    for entry in entries_of_payload:
+    sentences_of: Dict[str, set] = {}
+    non_initial: set = set()
+    for order, entry in enumerate(entries_of_payload):
         if entry.get("status") != "todo":
             continue
         text = str(entry.get("original") or "")
         if not text:
             continue
-        for term in extract_terms(text):
+        spans = _sentence_spans(text)
+        starts = [start for start, _end in spans]
+        for term, position in _term_spans(text):
             counts[term] = counts.get(term, 0) + 1
             examples.setdefault(term, _example_of(text))
+            index = 0
+            for offset, (start, end) in enumerate(spans):
+                if start <= position < end:
+                    index = offset
+                    break
+            else:
+                index = len(spans)  # 落在切分缝隙里（理论上不会）：单独算一句
+            sentences_of.setdefault(term, set()).add((order, index))
+            # 句首判据：词前到句界之间只有空白 / 引号 / 括号
+            sentence_start = starts[index] if index < len(starts) else 0
+            prefix = text[sentence_start:position].strip(" \t\"'“”‘’([{<")
+            if prefix:
+                non_initial.add(term)
     rows = [
-        {"term": term, "count": counts[term], "example": examples[term]} for term in counts
+        {"term": term, "count": counts[term], "example": examples[term]}
+        for term in counts
+        if term in non_initial and len(sentences_of.get(term, ())) >= _MIN_CANDIDATE_SENTENCES
     ]
     rows.sort(key=lambda row: (-int(row["count"]), str(row["term"])))
     return rows
@@ -419,6 +490,37 @@ def _unescape_literal(text: str) -> str:
     return _ESCAPE.sub(lambda match: chr(int(match.group(1), 16)), text or "")
 
 
+def _digit_tokens(text: str) -> List[str]:
+    """I-12：参与数字守恒的阿拉伯数字序列（两侧**同口径**剔除两类噪声）。
+
+    * **紧邻大写字母的单个数字**（`CAS3` / `3D`）：它是标识符的一部分，译文通常原样
+      保留整个标识符，逐位比对必然误判；
+    * 单个数字以外（`1400` / `007`）一律保留 —— 那是真数字，必须守住。
+
+    I-12 的「英文数词不产生约束」在 `digits_preserved()` 里单独处理（那是「原文没有
+    数字、译文写了数字」的场景，不是序列剔除）。
+    """
+    body = _KEEP_TOKEN.sub(" ", _unescape_literal(text))
+    tokens: List[str] = []
+    for matched in _DIGITS.finditer(body):
+        token = matched.group(0)
+        if len(token) == 1:
+            before = body[matched.start() - 1] if matched.start() else ""
+            after = body[matched.end()] if matched.end() < len(body) else ""
+            if (before.isascii() and before.isupper()) or (
+                after.isascii() and after.isupper()
+            ):
+                continue
+        tokens.append(token)
+    return tokens
+
+
+def _has_number_word(text: str) -> bool:
+    """I-12：原文是否含英文数词（`Ten lives` —— 译文写 `10 条命` 不算不守恒）。"""
+    words = _NUMBER_WORD.search(_unescape_literal(text))
+    return words is not None
+
+
 def digits_preserved(original: str, translation: str) -> bool:
     """6.4 V4 数字守恒：原文中**未被占位符保护**的阿拉伯数字序列，按序等量出现在译文。
 
@@ -433,12 +535,19 @@ def digits_preserved(original: str, translation: str) -> bool:
     （反斜杠 + `u` + 四位十六进制，六个字符）本身带数字（`0020`），模型把它还原成
     真空格后数字序列就"少了一段" ⇒ 误判不守恒。只归一原文会制造**反向**误判
     （原文 `\\u0031` 玩家看到 `1`，译文写 `1` 是正确译法），所以必须两侧同归一。
+
+    **I-12 两类豁免**（两侧同口径，见 `_digit_tokens()`）：① 紧邻大写字母的单个数字
+    （`CAS3` 的 `3`）不算数字；② 原文只有英文数词（`Ten lives`）而译文写了阿拉伯数字
+    —— 数词本来就不产生数字约束，不算不守恒。
     """
-    source_numbers = _DIGITS.findall(_KEEP_TOKEN.sub(" ", _unescape_literal(original)))
-    target_numbers = _DIGITS.findall(_KEEP_TOKEN.sub(" ", _unescape_literal(translation)))
+    source_numbers = _digit_tokens(original)
+    target_numbers = _digit_tokens(translation)
     if len(source_numbers) == len(target_numbers) and all(
         left == right for left, right in zip(source_numbers, target_numbers)
     ):
+        return True
+    # I-12 ②：原文没有任何阿拉伯数字、但有英文数词 —— 译文写数字是**正确**译法。
+    if not source_numbers and target_numbers and _has_number_word(original):
         return True
     # I-04：阿拉伯数字逐位相等的判据只认拉丁数字，`Base 10 → 十进制` / `9 → 九` 这种
     # **正确**译法会被判「不守恒」（真图 V4 拒收）。译文里一个阿拉伯数字都没有时，
@@ -447,6 +556,25 @@ def digits_preserved(original: str, translation: str) -> bool:
     if not source_numbers or target_numbers:
         return False
     return _chinese_numbers_in_order(source_numbers, translation)
+
+
+def digits_not_reduced(original: str, translation: str) -> bool:
+    """I-03e：**非英文源**的宽松数字判据 —— 译文里的阿拉伯数字个数不得少于原文。
+
+    用于西里尔 / 希腊 / 假名 / 谚文原文（`classify.is_non_english_source()`）。这类原文
+    的数字多是日期 / 时刻，正确译法会做**形态改写**：
+
+    * `Успей до 1400!` → 「在 14:00 之前赶到！」：`1400` 被拆成 `14` + `00`，个数反增；
+    * 反之 `1400` → 「十四点」个数归零 —— 那种**不该放行**（原文有数字，译文没有）。
+
+    所以判据是「个数不减少」而不是「逐位相等」。**只在原判据（`digits_preserved`）
+    不通过之后才用**，绝不替代它 —— 否则英文源的数字错误会被一起放过。
+
+    两侧同做 `\\uXXXX` 归一与占位符剔除，口径与 `digits_preserved` 一致。
+    """
+    source_numbers = _DIGITS.findall(_KEEP_TOKEN.sub(" ", _unescape_literal(original)))
+    target_numbers = _DIGITS.findall(_KEEP_TOKEN.sub(" ", _unescape_literal(translation)))
+    return len(target_numbers) >= len(source_numbers) and bool(source_numbers)
 
 
 # --------------------------------------------------------------------------
@@ -503,7 +631,11 @@ def case_abbreviation_name_not_candidate() -> None:
 
 @_case
 def case_frequent_term_counted() -> None:
-    """频次降序：`Gate` 出现三次应计数 3，且排在只出现一次的候选前。"""
+    """频次降序：`Gate` 出现三次应计数 3，且排在只出现一次的候选前。
+
+    I-09 之后「只出现一两次」的词不再进候选表（见 `case_i09_candidate_noise_filtered`），
+    所以这里只留 `Gate` 一条 —— 计数与排序口径不变。
+    """
     rows = candidates(
         [
             _entry("The Gate is sealed"),
@@ -514,14 +646,69 @@ def case_frequent_term_counted() -> None:
     )
     counts = {row["term"]: row["count"] for row in rows}
     assert counts.get("Gate") == 3, f"Gate 应计数 3，实际 {counts}"
-    assert counts.get("Ancient Relic") == 1, f"多词专名须整体成条，实际 {counts}"
-    assert counts.get("Doom") == 1, f"Gate 之后的 Doom 应独立计数，实际 {counts}"
+    assert "Ancient Relic" not in counts, f"I-09：只出现一次的词不进候选: {counts}"
+    assert "Doom" not in counts, f"I-09：只出现一次的词不进候选: {counts}"
     assert [row["term"] for row in rows][0] == "Gate", f"频次最高者应排首位: {rows}"
     first = rows[0]
     assert first["example"] == "The Gate is sealed", f"示例应取首次出现的原文: {first}"
     assert len(rows[0]) == 3 and set(rows[0]) == {"term", "count", "example"}, (
         f"候选行只允许三键: {first}"
     )
+    # 多词专名的**抽取**口径（`extract_terms`）不受候选过滤影响
+    assert extract_terms("Ancient Relic") == ["Ancient Relic"], "多词专名须整体成条"
+
+
+@_case
+def case_i09_candidate_noise_filtered() -> None:
+    """I-09：候选表只留「句中至少出现过一次」且「≥3 个不同句子」的词。
+
+    真图候选表 200+ 行、人工读不完；其中绝大多数是句子开头的普通词（`Welcome` /
+    `Ready`）和只出现一次的自造词。这两类冻进术语表反而会让同形普通词被按专名硬译。
+    """
+    # ① 句首一次 + 句中一次 + 另一句句首 ⇒ 句中见过、3 句 ⇒ 保留
+    rows = candidates(
+        [
+            _entry("Castle door is open"),
+            _entry("Enter the Castle now"),
+            _entry("Castle"),
+        ]
+    )
+    assert [row["term"] for row in rows] == ["Castle"], f"3 句且句中出现过 ⇒ 保留: {rows}"
+    assert rows[0]["count"] == 3, rows
+
+    # ② 只在句首出现（`Welcome`）⇒ 不保留（典型句子开头，不是专名）
+    rows = candidates([_entry("Welcome home"), _entry("Welcome back"), _entry("Welcome")])
+    assert rows == [], f"只在句首出现的词不得进候选: {rows}"
+
+    # ③ 句中见过但只有 2 个句子 ⇒ 不保留（一次性道具名的典型形态）
+    rows = candidates([_entry("The Castle is dark"), _entry("Castle gate")])
+    assert rows == [], f"只出现在 2 句里 ⇒ 不保留: {rows}"
+
+    # ④ 同一句里重复只算一句，但次数按出现次数计
+    rows = candidates([_entry("Castle and Castle"), _entry("Enter Castle"), _entry("Castle")])
+    assert [row["term"] for row in rows] == ["Castle"], f"3 句 ⇒ 保留: {rows}"
+    assert rows[0]["count"] == 4, f"次数按出现次数计（2+1+1）: {rows}"
+
+    # ⑤ 换行 = 句界（告示牌 / 书页每行一句）
+    rows = candidates(
+        [
+            _entry("Go north\nthe Castle ahead"),
+            _entry("the Castle up\nClimb now"),
+            _entry("See the Castle"),
+        ]
+    )
+    assert [row["term"] for row in rows] == ["Castle"], f"换行也算句界: {rows}"
+
+
+@_case
+def case_i10_check_gate_suggests_first_n() -> None:
+    """I-10：第 5 道「0 行表 + 有候选」的文案必须给出「先冻多少条」的起步建议。"""
+    import check  # noqa: PLC0415 - 只在本用例里需要（避免模块级循环导入）
+
+    assert check.SUGGEST_FROZEN >= 1, "起步建议必须是正数"
+    source = pathlib.Path(check.__file__).read_text(encoding="utf-8")
+    assert "建议先冻结前 {suggest} 条" in source, "第 5 道文案必须带上起步建议"
+    assert "SUGGEST_FROZEN" in source, "建议值必须取自常量（不得写死数字）"
 
 
 @_case
@@ -536,16 +723,20 @@ def case_stopwords_and_acronyms_excluded() -> None:
 
 @_case
 def case_non_todo_entries_ignored() -> None:
-    """只对 `status == "todo"` 提候选（4.7 第 1 条）。"""
-    rows = candidates(
-        [
-            _entry("The Gate is sealed"),
-            _entry("Gate of Doom", status="kept"),
-            _entry("Gate of Doom", status="skipped"),
-        ]
-    )
+    """只对 `status == "todo"` 提候选（4.7 第 1 条）。
+
+    夹具给足 3 条 todo（I-09 的句数门槛），另外各给 3 条 `kept` / `skipped` ——
+    计数必须是 3 而不是 9，否则「非 todo 不计入」就只是句空话。
+    """
+    todo = [_entry("The Gate is sealed"), _entry("Open Gate now"), _entry("Go to the Gate")]
+    others = [
+        _entry("The Gate is sealed", status="kept"),
+        _entry("Gate of Doom", status="kept"),
+        _entry("Gate of Doom", status="skipped"),
+    ]
+    rows = candidates(todo + others)
     counts = {row["term"]: row["count"] for row in rows}
-    assert counts == {"Gate": 1}, f"kept / skipped 的条目不得计入候选: {counts}"
+    assert counts == {"Gate": 3}, f"kept / skipped 的条目不得计入候选: {counts}"
 
 
 @_case
@@ -770,6 +961,58 @@ def case_i04_chinese_numeral_readings() -> None:
     assert _cn_number("10") == "十" and _cn_number("11") == "十一", "10/11 的读法"
     assert _cn_number("20") == "二十" and _cn_number("101") == "一百零一", "整十与百位带零"
     assert _cn_number("10000") is None, "超千位返回 None（退回原判据）"
+
+
+@_case
+def case_i03e_digits_not_reduced() -> None:
+    """I-03e：非英文源的宽松判据 —— 个数不减少即可（只作 `digits_preserved` 的兜底）。
+
+    真图 `Успей до 1400!` → 「在 14:00 之前赶到！」：`1400` 被拆成 `14` + `00`，
+    逐位相等的判据必然失败，个数却是增加的。反之「十四点」把数字全丢了，必须仍拒。
+    """
+    assert digits_not_reduced("Успей до 1400!", "在 14:00 之前赶到！") is True
+    assert digits_not_reduced("Успей до 1400!", "十四点前赶到！") is False, "数字丢光必须拒"
+    assert digits_not_reduced("Успей до 1400!", "在 1400 之前赶到！") is True, "原样保留也通过"
+    assert digits_not_reduced("Успей до 1400!", "在 14 之前赶到！") is True, (
+        "宽松档只看个数：`1400→14` 也放行（形态改写的极端情形）"
+    )
+    assert digits_not_reduced("no digits here", "没有数字") is False, (
+        "原文无数字时不适用（调用方应走原判据）"
+    )
+
+
+@_case
+def case_i12_digit_exemptions() -> None:
+    """I-12：两类数字豁免 —— `CAS3` 的 `3` 不算数字；英文数词不产生数字约束。
+
+    真图误伤：`CAS3` 这类编号里的单个数字（紧邻大写字母）被算成「数字」，而译文常常
+    整串原样保留、或把它译成 `CAS3 型`，逐位比对必然对不上；`Ten lives` 译成 `10 条命`
+    更会被判「多了一个数字」。
+    """
+    # ① 紧邻大写字母的单个数字：两侧同口径剔除 ⇒ 原样保留与改写都通过
+    assert digits_preserved("CAS3 activated", "CAS3 已启动") is True, "标识符里的数字不算数字"
+    assert digits_preserved("CAS3 activated", "CAS3 型已启动") is True
+    assert _digit_tokens("CAS3") == [] and _digit_tokens("3D") == [], "紧邻大写字母的单个数字剔除"
+    # 真正的数字仍必须守（多位数、以及不与大写字母相邻的单个数字）
+    assert _digit_tokens("Level 3") == ["3"], "空格后的单个数字是数量，不能剔"
+    assert digits_preserved("Level 3", "第 5 关") is False, "真数字仍要逐位相等"
+    assert digits_preserved("1400 gold", "1400 金币") is True
+    assert digits_preserved("1400 gold", "一万金币") is False, "多位数不适用豁免"
+
+    # ② 英文数词：原文没有阿拉伯数字、译文写数字 ⇒ 通过
+    assert _has_number_word("Ten lives") and not _digit_tokens("Ten lives")
+    assert digits_preserved("Ten lives", "10 条命") is True, "数词不产生数字约束"
+    assert digits_preserved("A dozen eggs", "12 个蛋") is True, "`dozen` 同属数词"
+    assert digits_preserved("Quarter", "25 美分") is True, (
+        "`Quarter` 是数量词（真图被误拒的一条），译文写数字不算不守恒"
+    )
+    assert digits_preserved("No eggs here", "这里没有 12 个蛋") is False, (
+        "原文没有数词时，译文凭空加数字仍要拒"
+    )
+    # 原文已经带阿拉伯数字时，数词豁免不得把真错误放过
+    assert digits_preserved("Ten lives, 3 doors", "10 条命，5 扇门") is False, (
+        "有阿拉伯数字时按原判据逐位比"
+    )
 
 
 def selftest() -> None:
