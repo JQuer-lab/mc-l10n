@@ -716,12 +716,32 @@ def _prefix_chains(rows: Sequence[Mapping[str, object]]) -> List[List[Mapping[st
     return chains
 
 
-def _proportional_prefix(base: str, ratio: float) -> str:
-    """按原文长度比例取 `base` 的前缀（至少 1 字）；比例 ≥1 时原样返回 `base`。"""
-    if ratio >= 1.0:
+def _frame_prefix(base: str, index: int, total: int) -> str:
+    """按**帧序**取 `base` 的前缀：第 `index` 帧（从 1 数）显示前 `ceil(len(base)*index/total)` 字。
+
+    为什么不是「按原文长度比例」：原文是**一帧一个字母**推进的（18 字符 / 16 帧，1:1），
+    所以「帧序」与「原文字符数」在英文里等价。中文没有字母这一级、最小单位是汉字，
+    这个等价关系一旦断裂就会失真 —— 汉化后只剩 4 个字时，按原文比例算，
+    `Thanks for Pla`（14/18 = 78%）已经 `ceil` 顶到 4 字上限，四帧全给整句，打字机消失。
+    按帧序均分与原文字符数无关，只由「第几帧 / 共几帧」决定，任何帧数都成立：
+
+    ===== ============================ ====================================
+    帧/字 各帧显示的字数               说明
+    ===== ============================ ====================================
+    16/4  每字 4 帧                    真图形态，均匀推进
+    17/3  5 / 6 / 6                    不整除必然不均，差 ≤1 帧，末帧取满
+    4/4   1 / 2 / 3 / 4                一帧一字
+    4/2   1 / 1 / 2 / 2                每字 2 帧
+    3/7   3 / 5 / 7                    帧少于字数，一帧跳多字（信息量所限）
+    ===== ============================ ====================================
+
+    末帧（`index >= total`）恒取整句，保证「末帧与整句完全一致」。
+    """
+    if total <= 0 or index <= 0:
         return base
-    width = max(1, math.ceil(len(base) * ratio))
-    return base[:width]
+    if index >= total:
+        return base
+    return base[: max(1, math.ceil(len(base) * index / total))]
 
 
 def _align_typewriter_frames(
@@ -734,8 +754,9 @@ def _align_typewriter_frames(
     1. 只在「同一文件 + 严格前缀 + ≥3 个不同原文」这一签名下动作，面组一律不碰；
     2. 改写后**必过 `check()`**：任何非 `warning` 问题就退回模型原值 —— 宁可留着不连贯，
        也不能写进一条撑破显示位的译文（R11 / R19）；
-    3. 长度**单调不减**：模型给的若已经比按比例算出的前缀更短、且确实是 `base` 的前缀，
-       就保留（更保守），但绝不接受比前帧更长的倒退。
+    3. 长度**单调不减**：模型给的若已经比按帧序算出的前缀更短、且确实是 `base` 的前缀，
+       就保留（更保守），但绝不接受比前帧更长的倒退；**空串不算「更短」**（它是任何
+       字符串的前缀，放行就等于让这一帧永久空着）。
     """
     by_file: Dict[str, List[dict]] = {}
     for entry in candidates:
@@ -755,11 +776,13 @@ def _align_typewriter_frames(
         base = _head(chain[-1])
         if not base or not base.strip() or len(sentence) <= 0:
             continue
-        # 整句那几条（含同原文重复帧）基准就是 `base`；其余按长度比例取前缀。
+        # 整句那条（含同原文重复帧）基准就是 `base`；其余按**帧序**取前缀。
+        # `chain` 已按长度升序去重，下标就是帧序、`len(chain)` 就是总帧数 —— 不需要
+        # 识别「这是哪张图的哪个动画」，帧数是链自身的属性（见 `_frame_prefix`）。
         targets: Dict[str, str] = {sentence: base}
-        for entry in chain[:-1]:
-            original = str(entry.get("original") or "")
-            targets[original] = _proportional_prefix(base, len(original) / len(sentence))
+        total = len(chain)
+        for index, entry in enumerate(chain[:-1], start=1):
+            targets[str(entry.get("original") or "")] = _frame_prefix(base, index, total)
         # 同一原文的所有条目（重复帧）一起改；按行号升序保证单调性的比较顺序。
         members = sorted(
             (item for item in by_file[str(chain[0].get("source_file") or "")]
@@ -778,9 +801,10 @@ def _align_typewriter_frames(
             if _norm(current) == _norm(target):
                 running = max(running, len(current))
                 continue
-            # 模型已给 `base` 的前缀且不比按比例算出的更长 ⇒ 保留（更保守），但不得倒退。
+            # 模型已给 `base` 的前缀且不比按帧序算出的更长 ⇒ 保留（更保守），但不得倒退。
+            # `current` 非空是硬前提：空串满足 `startswith`，放行就等于把这一帧清空。
             chosen = target
-            if base.startswith(current) and len(current) <= len(target) and len(current) >= running:
+            if current and base.startswith(current) and len(current) <= len(target) and len(current) >= running:
                 chosen = current
             elif len(target) < running:
                 chosen = base[:running]
