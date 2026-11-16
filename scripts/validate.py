@@ -6,7 +6,10 @@
   只返回问题列表，空列表 = 通过。
 * `run()` 负责阶段入口的三件事：`glossary_hash` 与冻结表一致性、整组（`face` 换行
   合计守恒）、跨条目（同一专名两种以上定译），然后落状态与 `rejects.json`。
-* `validate` **只判不改**：不折行、不改段数、不修正译文（自动折行属 6.5 写回侧）。
+* `validate` **不改译文**（不折行、不改段数、不重译），三处例外都是「同原文/同一条链
+  上的一致性收敛」，且都自带兜底：`_repair_echoes()`（空转条目借用同原文的既有译文）、
+  `_consistency_normalize()`（同原文多种译法归一）、`_align_typewriter_frames()`
+  （逐字帧对齐到整句前缀）。三者在写入前都跑一遍 `check()`，过不了就退回原文。
 * 组级 / 跨条目失败按 E4 整组拒收：同组条目在 `write` 侧一律不写。
 
 `rule` 优先级（同一 `uid` 多条规则合并成一条时取最高）：`V1 > V2 > V3 > V4`。
@@ -15,7 +18,9 @@
 from __future__ import annotations
 
 import json
+import math
 import pathlib
+import re
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import apply
@@ -593,6 +598,31 @@ def _norm(text: str) -> str:
     return "".join(text.translate(_HALF_WIDTH_DIGITS).split())
 
 
+#: 短标签的作用域上限（3b）：字符数与词数。
+_LABEL_MAX_CHARS = 24
+_LABEL_MAX_WORDS = 3
+
+#: 句末终止符（比 `_SENTENCE_END` 窄：**不含** `:，,、`）—— ` | HP : ` / `[ Result :`
+#: 这类 HUD 标签以冒号结尾，那是标签的一部分，不是句子。
+_SENTENCE_TERMINAL = "。！？.!?…"
+
+
+def _is_short_label(original: str) -> bool:
+    """「短标签」判据（3b 的作用域）：≤24 字符、≤3 词、不以句末标点结尾。
+
+    为什么不能对**所有**同原文都硬统一：一句话（`the gate is open` / `Ready to go.`）
+    在同一个文件里可能同时对白、同时是告示牌，两种译法都成立（I-06 的既有裁决）。
+    而 ` | HP : ` / `[ Stage ` 这种短标签没有语境差异 —— 同一文件里出现两种写法
+    只可能是模型在不同批次漂了，玩家看到的就是同一个 HUD 换着叫法。
+    """
+    text = original.strip()
+    if not text or len(text) > _LABEL_MAX_CHARS:
+        return False
+    if text[-1] in _SENTENCE_TERMINAL:
+        return False
+    return len(text.split()) <= _LABEL_MAX_WORDS
+
+
 def _is_proper_noun(original: str) -> bool:
     """专名候选判据（作用于**原文**）：单行、首字母大写、≤4 词、无句末标点、非多义短词。"""
     text = original.strip()
@@ -635,6 +665,155 @@ def _echo_carrier(entry: Mapping[str, object]) -> str:
     """条目的载体名（`loc.carrier`）；只用于 donor 排序。"""
     loc = entry.get("loc")
     return str(loc.get("carrier") or "") if isinstance(loc, Mapping) else ""
+
+
+# --------------------------------------------------------------------------
+# I-02 第 3 层：打字机逐字帧的确定性对齐
+# --------------------------------------------------------------------------
+#
+# 背景（CherryParadise 复盘）：打字机动画把一句英文按「逐字加长」写进 15~20 条
+# `line[N]` 条目，每条各成一个 group ⇒ 请求里彼此不可见，模型只能把碎片当完整句译。
+# `detect` 的 `hints.context`（第 1 层）与请求体的批级 `note`（第 2 层）是「希望它守规矩」，
+# 这里是「不守也一定连贯」：从前缀派生不会引入新语义，只会消除不一致。
+
+#: `.mcfunction` 行身份（`line[59]`）—— 只在这一档上做链识别。
+_LINE_PATH_RE = re.compile(r"^line\[(\d+)\]$")
+
+
+def _line_no_of(entry: Mapping[str, object]) -> int:
+    match = _LINE_PATH_RE.match(str(entry.get("field_path") or ""))
+    return int(match.group(1)) if match else 1 << 30
+
+
+def _prefix_chains(rows: Sequence[Mapping[str, object]]) -> List[List[Mapping[str, object]]]:
+    """同文件内找「逐字加长」链：后一条原文是前一条的前缀、长度差 ≤3、成员 ≥3。
+
+    按长度升序贪心匹配，成员用过即出队 —— 一条 `Th→Thanks for Playing` 的链只应
+    产出**一条**链，而不是它的每个后缀各算一条（真图 15 帧会变 13 条重叠链）。
+    """
+    unique: Dict[str, Mapping[str, object]] = {}
+    for entry in sorted(rows, key=lambda item: (_line_no_of(item), str(item.get("uid")))):
+        unique.setdefault(str(entry.get("original")), entry)
+    ordered = sorted(
+        unique.values(), key=lambda item: (len(str(item.get("original"))), _line_no_of(item))
+    )
+    chains: List[List[Mapping[str, object]]] = []
+    used: set = set()
+    for index, seed in enumerate(ordered):
+        if index in used:
+            continue
+        chain = [seed]
+        for cursor in range(index + 1, len(ordered)):
+            if cursor in used:
+                continue
+            previous = str(chain[-1].get("original"))
+            current = str(ordered[cursor].get("original"))
+            if current.startswith(previous) and len(current) - len(previous) <= 3:
+                chain.append(ordered[cursor])
+                used.add(cursor)
+        if len(chain) >= 3:
+            chains.append(chain)
+    return chains
+
+
+def _proportional_prefix(base: str, ratio: float) -> str:
+    """按原文长度比例取 `base` 的前缀（至少 1 字）；比例 ≥1 时原样返回 `base`。"""
+    if ratio >= 1.0:
+        return base
+    width = max(1, math.ceil(len(base) * ratio))
+    return base[:width]
+
+
+def _align_typewriter_frames(
+    candidates: Sequence[dict], frozen: Mapping[str, str]
+) -> Tuple[int, List[str]]:
+    """把逐字帧的译文对齐到整句译文（**就地改写**，最多只做「取前缀」这一种改写）。
+
+    返回 `(改写条数, 明细行)`。三条硬约束：
+
+    1. 只在「同一文件 + 严格前缀 + ≥3 个不同原文」这一签名下动作，面组一律不碰；
+    2. 改写后**必过 `check()`**：任何非 `warning` 问题就退回模型原值 —— 宁可留着不连贯，
+       也不能写进一条撑破显示位的译文（R11 / R19）；
+    3. 长度**单调不减**：模型给的若已经比按比例算出的前缀更短、且确实是 `base` 的前缀，
+       就保留（更保守），但绝不接受比前帧更长的倒退。
+    """
+    by_file: Dict[str, List[dict]] = {}
+    for entry in candidates:
+        if entries.is_face_entry(entry):
+            continue
+        original = str(entry.get("original") or "")
+        if not original or "\n" in original or not _LINE_PATH_RE.match(
+            str(entry.get("field_path") or "")
+        ):
+            continue
+        by_file.setdefault(str(entry.get("source_file") or ""), []).append(entry)
+
+    aligned = 0
+    details: List[str] = []
+    for chain in (c for rows in by_file.values() for c in _prefix_chains(rows)):
+        sentence = str(chain[-1].get("original") or "")
+        base = _head(chain[-1])
+        if not base or not base.strip() or len(sentence) <= 0:
+            continue
+        # 整句那几条（含同原文重复帧）基准就是 `base`；其余按长度比例取前缀。
+        targets: Dict[str, str] = {sentence: base}
+        for entry in chain[:-1]:
+            original = str(entry.get("original") or "")
+            targets[original] = _proportional_prefix(base, len(original) / len(sentence))
+        # 同一原文的所有条目（重复帧）一起改；按行号升序保证单调性的比较顺序。
+        members = sorted(
+            (item for item in by_file[str(chain[0].get("source_file") or "")]
+             if str(item.get("original")) in targets),
+            key=lambda item: (_line_no_of(item), str(item.get("uid"))),
+        )
+        running = 0
+        for entry in members:
+            original = str(entry.get("original") or "")
+            target = targets[original]
+            current = _head(entry)
+            if current is None:
+                # 没有 `translation[0]`（空槽 / 形状问题）：本条不参与对齐，
+                # 交给 V1 照旧报出来 —— 这里只做「已有译文之间」的一致性。
+                continue
+            if _norm(current) == _norm(target):
+                running = max(running, len(current))
+                continue
+            # 模型已给 `base` 的前缀且不比按比例算出的更长 ⇒ 保留（更保守），但不得倒退。
+            chosen = target
+            if base.startswith(current) and len(current) <= len(target) and len(current) >= running:
+                chosen = current
+            elif len(target) < running:
+                chosen = base[:running]
+            if chosen == current:
+                running = max(running, len(chosen))
+                continue
+            if not isinstance(entry.get("translation"), list):
+                continue
+            entry["translation"] = [chosen]
+            if any(not item.get("warning") for item in check(entry, frozen)):
+                entry["translation"] = [current]
+                continue
+            running = max(running, len(chosen))
+            aligned += 1
+            details.append(f"{original!r} → {chosen!r}（整句 {sentence!r}）")
+    return aligned, details
+
+
+def _align_edge_space(text: str, template: str) -> str:
+    """把 `text` 的首尾空白换成 `template` 的（P2）。
+
+    首尾空白不属于「译文内容」，而属于这条串在原文里的位置：`[ PVP ` 尾部那个空格是
+    与下一片拼接用的，` [Delivery Anywhere]` 前导空格是缩进。模型（或同原文的 donor）
+    给的译文若自带别的空白，写回后**原文形态就变了** —— 第二遍 `write` 按
+    `entries.original` 去源文件里定位会找不到，报 `ref_mismatch`。真图 `[ PVP ` 被写成
+    ` [ PVP ` 正是这条路。所以一律以原文的首尾空白为准，只搬中间的文字。
+    """
+    body = text.strip()
+    if not body:
+        return template  # 纯空白译文没有可搬的内容（调用方已过滤，兜底）
+    lead = template[: len(template) - len(template.lstrip())]
+    tail = template[len(template.rstrip()) :]
+    return f"{lead}{body}{tail}"
 
 
 def _repair_echoes(
@@ -699,6 +878,9 @@ def _repair_echoes(
         head = _head(donor)
         if head is None or not isinstance(entry.get("translation"), list):
             continue
+        # P2：donor 的译文可能自带与目标原文不一致的首尾空白 ⇒ 按原文的空白归一，
+        # 否则写回后原文形态变了，下一轮 `write` 会 ref_mismatch。
+        head = _align_edge_space(head, original)
         entry["translation"] = [head]  # type: ignore[index]
         problems = [item for item in check(entry, frozen) if not item.get("warning")]
         if problems:
@@ -716,31 +898,108 @@ def _consistency_normalize(
 
     返回 `(重写条数, 明细行)`；明细供 `messages` 与 `report` 计数。
 
+    两轮，作用域不同：
+
+    * **① 专名档（原口径）**：同一原文全图归并，基准取 `uid` 最小 —— 专名与载体无关。
+    * **② 同文件档（B 批 I-02 的 3b）**：`(source_file, 原文, 宽度档)` 相同的条目归并。
+      真图 `tick.mcfunction` 里 ` | HP : ` 被译成「生命」×5 /「生命值」×5、` | Score : `
+      被译成「分数」×5 /「得分」×5 —— 同一个 HUD 在不同分支上叫法不同，玩家看得见。
+      这一轮**不要求专名**（`_is_proper_noun` 只用于①），但要同文件 + 同宽度档：
+      跨文件或跨宽度档的同一串可能本来就该译得不一样（`ON` 在按钮上是「开启」、
+      在告示牌上受 88px 限制该写「开」）。
+
     宽度兜底：基准译文可能比被替换的长，改写后**重跑 V3**，出现硬问题就放弃这一条
     （宁可留两种写法，也不能写进去撑破告示牌 —— R11 / R19 是硬要求）。
     """
-    buckets: Dict[str, List[dict]] = {}
+    proper: Dict[str, List[dict]] = {}
+    same_file: Dict[Tuple[str, str, str], List[dict]] = {}
     for entry in accepted:
         original = str(entry.get("original") or "")
-        if not original or original in frozen:
+        if not original or "\n" in original or original in frozen:
             continue  # 冻结表里的专名由 V4 术语子项管，不在这里动
-        if not _is_proper_noun(original):
-            continue
         head = _head(entry)
         if head is None or not head.strip() or "\n" in head:
             continue
-        buckets.setdefault(original, []).append(entry)
+        if _is_proper_noun(original):
+            proper.setdefault(original, []).append(entry)
+            continue
+        if original.strip().lower() in _AMBIGUOUS_WORDS:
+            # 多义短词（`Set` / `Open` / `ON`）在同一个文件里合法地有两种译法：
+            # 一个是动词、一个是状态。I-06 的既有裁决就是「不得硬统一」，这里沿用。
+            continue
+        if not _is_short_label(original):
+            # 句子（`the gate is open` / `Ready to go.`）不进同文件档：语境不同，
+            # 两种译法都可能对 —— 与 I-06 的既定边界一致。
+            continue
+        hints = entry.get("hints")
+        width = str((hints or {}).get("width") or "") if isinstance(hints, Mapping) else ""
+        width_px = str((hints or {}).get("width_px") or "") if isinstance(hints, Mapping) else ""
+        same_file.setdefault(
+            (str(entry.get("source_file") or ""), original, f"{width}|{width_px}"), []
+        ).append(entry)
 
+    rewritten, details = _merge_translations(
+        [(original, members) for original, members in proper.items()],
+        frozen,
+        base_of=_base_by_uid,
+    )
+    more, more_details = _merge_translations(
+        [(key[1], members) for key, members in same_file.items()],
+        frozen,
+        base_of=_base_by_frequency,
+    )
+    return rewritten + more, details + more_details
+
+
+def _base_by_uid(members: Sequence[Mapping[str, object]]) -> str:
+    """专名档基准：`uid` 最小的那条（与既有行为逐字节一致，结果与输入顺序无关）。"""
+    ordered = sorted(members, key=lambda item: str(item.get("uid")))
+    return _head(ordered[0]) or ""
+
+
+def _base_by_frequency(members: Sequence[Mapping[str, object]]) -> str:
+    """同文件档基准：出现次数最多 → `uid` 最小（两条都是确定性的）。
+
+    次数优先：多数批次的译法通常就是对的；平票时退回与①一致的「`uid` 最小」，
+    这样结果与输入顺序无关，也不会因为「谁更短」而选出一条撑破显示位的基准。
+    """
+    counts: Dict[str, int] = {}
+    heads: Dict[str, str] = {}
+    first_uid: Dict[str, str] = {}
+    for entry in members:
+        head = _head(entry)
+        if head is None:
+            continue
+        key = _norm(head)
+        counts[key] = counts.get(key, 0) + 1
+        heads.setdefault(key, head)
+        uid = str(entry.get("uid"))
+        first_uid[key] = min(first_uid.get(key, uid), uid)
+    if not counts:
+        return ""
+    best = min(counts, key=lambda key: (-counts[key], first_uid[key]))
+    return heads[best]
+
+
+def _merge_translations(
+    buckets: Sequence[Tuple[str, Sequence[dict]]],
+    frozen: Mapping[str, str],
+    base_of,
+) -> Tuple[int, List[str]]:
+    """把每个桶里与基准不一致的条目改成基准译文（V3 兜底，过不了就退回）。"""
     rewritten = 0
     details: List[str] = []
-    for original, members in buckets.items():
+    for original, members in buckets:
         if len(members) < 2:
             continue
-        ordered = sorted(members, key=lambda item: str(item.get("uid")))
-        base = _head(ordered[0]) or ""
+        base = base_of(members)
+        if not base.strip():
+            continue
         base_key = _norm(base)
         others = [
-            entry for entry in ordered[1:] if _norm(_head(entry) or "") != base_key
+            entry
+            for entry in sorted(members, key=lambda item: str(item.get("uid")))
+            if _norm(_head(entry) or "") != base_key
         ]
         if not others:
             continue
@@ -748,7 +1007,9 @@ def _consistency_normalize(
             before = _head(entry)
             if not isinstance(entry.get("translation"), list):
                 continue
-            entry["translation"] = [base]
+            # P2：基准译文的文字来自别的条目，首尾空白仍须对回**本条**的原文形态。
+            own = str(entry.get("original") or original)
+            entry["translation"] = [_align_edge_space(base, own)]
             if any(not item.get("warning") for item in _v3(entry)):
                 if isinstance(before, str):
                     entry["translation"] = [before]  # 撑破显示位 ⇒ 不改（R11 / R19）
@@ -918,6 +1179,9 @@ def run(
         raise ValidateError(f"术语表不可用: {exc}") from exc
 
     candidates = [entry for entry in payload["entries"] if entry.get("status") == "translated"]
+    # 打字机逐字帧对齐（I-02 第 3 层）：必须**先于** `_repair_echoes` 与 `check()` ——
+    # 改写后的值要照常过 V1–V5；对不齐的帧留着让 V5 报出来，比写一条断档的动画好。
+    aligned, align_details = _align_typewriter_frames(candidates, frozen)
     # 同原文共识回填：必须在 `entry_rules` 构建**之前** —— 否则 V5 仍按「译文==原文」判，
     # 回填等于没做（I-01 / I-02）。
     repaired, repair_details = _repair_echoes(candidates, frozen)
@@ -1098,6 +1362,11 @@ def run(
             f"同原文共识回填 {len(repaired)} 条（零 API）：译文取自同原文的既译条目"
             f"（`why = {WHY_ECHO_REPAIRED}`，不拒收）；例：{repair_details[0]}"
         )
+    if aligned:
+        messages.append(
+            f"打字机逐字帧对齐 {aligned} 条：按整句译文取前缀（只做取前缀，语义不变）；"
+            f"例：{align_details[0]}"
+        )
     if normalized:
         messages.append(
             f"归一化重写 {normalized} 条：同一原文的多种译法已统一到 uid 最小的那条"
@@ -1118,6 +1387,7 @@ def run(
             "warnings": len(soft),
             "normalized": normalized,
             "repaired": len(repaired),
+            "typewriter_aligned": aligned,
         },
         "messages": messages,
     }

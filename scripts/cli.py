@@ -212,12 +212,24 @@ def _stage_work(args: argparse.Namespace) -> tuple:
 def _run_scan(args: argparse.Namespace) -> int:
     """`scan` 的真实实现：调 `scan.run`，打印一行摘要。"""
     try:
-        result = scan.run(args.path, work=args.work, mcver=args.mcver)
+        work = str(args.work)
+        base = pathlib.Path(work)
+        notes: List[str] = []
+        # 4.9：`--work` 可以指向单图目录。另外五个阶段由 `_stage_work()` 解析，只有
+        # `scan` 是**建目录**的那一步 —— 必须在 `out_dir_for()` 拼层之前归一，否则
+        # `<图名>_<hash>` 会被再套一层（`--work .mc-l10n/<图>_<hash>` ⇒
+        # `.mc-l10n/<图>_<hash>/<图>_<hash>`），与 SKILL.md 的写法不符。
+        # 判据含「只剩 manifest.json 的半成品目录」：首轮 scan 中途失败后重跑，
+        # 若不归一就会又落进一个新子目录，两个半成品并排躺着。
+        if _is_map_dir(base) or (base / "manifest.json").is_file():
+            work = str(base.parent if str(base.parent) else ".")
+            notes.append(f"`--work` 指向单图目录，产物根按 4.9 取父目录：{work}")
+        result = scan.run(args.path, work=work, mcver=args.mcver)
     except scan.ScanError as exc:
         print(f"scan 失败: {exc}", file=sys.stderr)
         return EXIT_USAGE
     counts = result["counts"]
-    for message in result["messages"]:
+    for message in notes + list(result["messages"]):
         print(f"提示: {message}")
     print(
         f"scan 完成：条目 {counts['entries']} / {_todo_summary(counts)}"
@@ -261,12 +273,18 @@ def _run_verify(args: argparse.Namespace) -> int:
     for message in result["messages"]:
         print(f"提示: {message}")
     counts = result["counts"]
-    # 两个数各带名字 —— `missing` 是「已识别未翻明细」，不是 R35 门
+    # 两个数各带名字 —— `missing` 是「已识别未翻明细」，不是 R35 门。
+    # 残留审计（A+B）必须出现在这一行里（I-07）：它同样计入全量达标，只印 R35 门
+    # 会让人读成「该翻未翻 0 ⇒ 翻完了」，而 A 桶恰恰是「R35 门永远看不见」的那一类。
     print(
         f"verify 完成：已翻 {counts['translated']}"
         f" / 该翻未翻(R35 门) {counts['should_translate']}"
         f" / 已识别未翻(明细) {counts['missing']}"
         f" / 仍英文 {counts['still_english']} / 失败态 {counts['failed']}"
+        f" / 残留审计(A+B) {counts['audit_residual']}"
+        f"（A 漏扫 {counts['audit_missing']} / B 漏写 {counts['audit_unwritten']}"
+        f" / C 白名单 {counts['audit_allowed']}）"
+        f" / 全量段 {'达标' if result['ok'] else '不达标'}"
         f" → {result['out_dir']}"
     )
     return EXIT_OK if result["ok"] else EXIT_GATE_FAILED

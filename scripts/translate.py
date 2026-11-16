@@ -121,7 +121,17 @@ SAVE_INTERVAL = 30.0
 #: `v5` = I-02：规则 12 从「每个非空槽只译自己那段」改成「整面重新断行」——旧译文正是
 #: 那条规则逼出来的半句直译（`are in a year?` / `Back to the`+`Portal`），不 bump 就会
 #: 原样复用。请求体另加 `line_budget`（断行预算，不进缓存键）。
-PROMPT_VERSION = "v5"
+#: `v6` = B 批（CherryParadise 复盘）：新增规则 16（`hints.context` 只用于理解；
+#: 打字机帧按整句取前缀；同数组片段按槽位分布）与规则 17（方括号 UI 必须译、原样返回
+#: 视为未完成），请求体另加逐条 `hints.ui_label` 与批级顶层 `note`。这三样**都不进**
+#: `cache_key`，不 bump 就会把上一次「原样回显的英文」原封不动复用一遍。
+#: `v7` = P1（真图回归发现 v6 反而更差）：**删掉** 16/17 —— 它们追加在 17 条规则末尾、
+#: 且是「绝对不要」「即视为未完成」这类否定式禁令，实测让模型大幅收缩输出（同 5 组请求
+#: v6 连续 4 次只回 1 组；同样内容换成 15 条 + 批级 `note` 则 4 次里 3 次回满）。
+#: 同一语义改为 user 消息顶层 `note`（肯定式、只在该批真的有条目需要时拼），另加
+#: `expected`（本批组数 / 条数）作确定性锚点。**这两样都不进 `cache_key`**，
+#: 提示词正文却实实在在变了 ⇒ 必须 bump，否则 v6 那批「少回组」的缓存会被当成有效结果。
+PROMPT_VERSION = "v7"
 
 SYSTEM_PROMPT = """你是 Minecraft 地图本地化译者。把英文原文逐条译成简体中文，只输出一个 JSON 对象。
 
@@ -129,7 +139,7 @@ SYSTEM_PROMPT = """你是 Minecraft 地图本地化译者。把英文原文逐�
 {"groups":[{"group_id":"<原样回传>","items":[{"uid":"<原样回传>","parts":["<译文>"]}]}]}
 
 规则：
-1. 输入的每个 group、每个 item 都必须在输出里出现一次：uid 原样回传，不得缺少、不得多出、不得重复；顺序不限。
+1. 输入的每个 group、每个 item 都必须在输出里出现一次（顶层 `expected` 给出本批的组数与条数，逐组逐条对上）：uid 原样回传，不得缺少、不得多出、不得重复；顺序不限。条目再短、只有一个词、是按钮文案、或带 hints.context，都照常给译文。
 2. 每个 item 的 parts 必须是只含 1 个字符串的数组。逐行翻译：不合并、不拆分、不返回多段。
 3. 只译 parts[0] 的文字。形如 __MC_KEEP_0__ 的占位符是受保护片段，必须原样保留在译文里，出现次数与相对顺序不得改变；不得翻译、不得增删空格、不得改大小写、不得移动。即使中文语序与占位符的自然位置冲突，也只能改写句式去适配占位符顺序，绝不能移动占位符；不得为了让句子通顺而调换 __MC_KEEP_0__ 与 __MC_KEEP_1__ 的先后。
 4. 不输出任何解释、注释、标题、代码围栏或前后缀，只输出那一个 JSON 对象。
@@ -182,6 +192,36 @@ _SELECTOR = re.compile(r"@[aeprs](?:\[[^\]]*\])?")
 
 _OPENERS = {"{": "}", "[": "]"}
 
+#: 方括号块里出现这些字符就说明它**可能**是结构化片段（NBT / JSON / 列表），
+#: 不做「像文本」的例外 —— `[1,2,3]` / `["a","b"]` 必须继续整块保护。
+_STRUCTURAL_CHARS = frozenset('{}[]":,')
+
+
+def _is_ui_label_block(fragment: str) -> bool:
+    """这个 `[...]` 块是不是**方括号 UI 标签**（`[Next]` / `[ Rounds ]`）。
+
+    I-10 的真正根因：`[Next]` 是「成对括号、内部无换行」的 `[...]` 块，被
+    `_json_spans()` 当成 JSON 碎片整块保护 ⇒ 请求里下发的是 `__MC_KEEP_0__`，
+    模型根本看不到原文，只能把 token 原样吐回来（恢复后 = 原文 = V5 空转）。
+    提示词写多少条「方括号 UI 必须译」都没用 —— 模型手里没有那几个字。
+
+    判据只有三条，都是「结构上不可能是 JSON」的硬判：
+    ① 必须 `[` 开头 `]` 结尾；
+    ② `json.loads` 失败（`[1]` / `[true]` / `[1,2,3]` 能解析 ⇒ 仍保护）；
+    ③ 内部不含 `{}[]":,`，且至少有两个英文字母（`[ PVP ]` 这种缩写也算）。
+    """
+    if len(fragment) < 3 or not fragment.startswith("[") or not fragment.endswith("]"):
+        return False
+    try:
+        json.loads(fragment)
+        return False
+    except (ValueError, TypeError):
+        pass
+    inner = fragment[1:-1]
+    if any(char in _STRUCTURAL_CHARS for char in inner):
+        return False
+    return len(re.findall(r"[A-Za-z]", inner)) >= 2
+
 
 def _json_spans(text: str) -> List[Tuple[int, int]]:
     """括号配对取出「成对且内部无换行」的 `{...}` / `[...]` 整块（7.5 第 5 项）。
@@ -217,6 +257,9 @@ def _json_spans(text: str) -> List[Tuple[int, int]]:
                 continue
             fragment = text[start : index + 1]
             if "\n" in fragment:
+                continue
+            # I-10：方括号 UI 标签不是 JSON 碎片 —— 整块保护会让模型看不到原文。
+            if _is_ui_label_block(fragment):
                 continue
             spans.append((start, index + 1))
     spans.sort()
@@ -363,10 +406,50 @@ def _hints_of(entry: Mapping[str, object]) -> dict:
     return payload
 
 
+#: 纯方括号 UI 标签的**上限字符数**（`[ Stage 1 ]` / `[CLICK HERE]` 这类）。
+_UI_LABEL_MAX = 42
+
+#: 批级说明：**只在真的需要时**拼进 user 消息顶层 `note`（与 `groups` 同级）。
+#:
+#: 为什么不写进 `SYSTEM_PROMPT`：v6 曾把这两条作为规则 16/17 追加在 17 条规则末尾，
+#: 实测让模型大幅收缩输出（同 5 组请求连续 4 次只回 1 组，`finish_reason=stop` 非截断）。
+#: 同一语义放在 system 末尾的「否定式禁令」处，模型读成「这批判定有歧义」⇒ 保守少给；
+#: 换成 user 侧、肯定式、逐批按需拼，则 4 次里 3 次回满。改这段文字**必须** bump
+#: `PROMPT_VERSION`（不进 `cache_key`，漏 bump 会静默复用旧译文）。
+_NOTE_CONTEXT = (
+    "hints.context 只用于理解、不进译文：「打字机逐字帧（第 i/n 帧；整句：X）」按整句 X "
+    "译成一句中文，第 i 帧取它的前缀、第 n 帧与整句完全一致；「同一名称/同一行的连续片段"
+    "（按顺序拼接）：X」拼起来才是完整名字/整行，按原槽位分布落字。"
+)
+
+_NOTE_UI_LABEL = (
+    "hints.ui_label=true 的条目是界面按钮/标签文案（方括号 UI）：译成中文并保留方括号，"
+    "单个英文词也照常译。"
+)
+
+
+def _is_ui_label(text: str) -> bool:
+    """这段原文是不是**纯方括号 UI 标签**（`[Next]` / `[ Rounds ]` / `[ Stage `）。
+
+    I-10：这类文案在系统提示里已写了「必须译」，模型仍然整批原样回显（真图 19 条全靠
+    V5 才拦下）。逐条打 `hints.ui_label` + 批级 `note` 是把它从「15 条规则里的第 5 条」
+    抬到模型眼前；判据只有「方括号包裹 + 里面是文字」，不做任何词表（R43/R48）。
+
+    也认**没闭合**的形态（`[ Stage `）——数组把一行标签拆成多个片段时，前半截就是这种，
+    它同样是界面文案。含 `{` / `"` / `:` 的一律不算（那是 JSON / SNBT 片段，不是标签）。
+    """
+    s = str(text or "").strip()
+    if not (2 <= len(s) <= _UI_LABEL_MAX) or not s.startswith("["):
+        return False
+    inner = s[1:-1] if s.endswith("]") else s[1:]
+    if any(char in inner for char in "[]{}\":"):
+        return False
+    return re.search(r"[A-Za-z]", inner) is not None
+
+
 def _masked_of(entry: Mapping[str, object]) -> Tuple[str, List[str]]:
     """该条的 `(挖空串, 片段清单)`；请求与还原共用同一份推导。"""
     return excavate(str(entry.get("original") or ""))
-
 
 def _request_text_of(entry: Mapping[str, object]) -> Tuple[str, List[str]]:
     """**请求侧**的 `(挖空串, 片段清单)`。
@@ -409,13 +492,24 @@ def build_body(
     * 术语表为空 ⇒ system content 就是 `SYSTEM_PROMPT` 本身。
     """
     groups: List[dict] = []
+    has_ui_label = False
+    has_context = False
+    item_count = 0
     for group in batch["groups"]:  # type: ignore[index]
         items: List[dict] = []
         for entry in group["entries"]:
             masked, _fragments = _request_text_of(entry)
-            items.append(
-                {"uid": str(entry.get("uid")), "parts": [masked], "hints": _hints_of(entry)}
-            )
+            hints = _hints_of(entry)
+            if hints.get("context"):
+                has_context = True
+            # I-10：纯方括号 UI 标签逐条打标（`hints.ui_label`），另在批级拼一句 `note`。
+            # 两者**都不进** `entries.hints`、不进 `cache_key`（与 `face_text` /
+            # `line_budget` 同一纪律：请求体专属，既有条目的 `hints` 字节不变）。
+            if _is_ui_label(masked):
+                hints["ui_label"] = True
+                has_ui_label = True
+            items.append({"uid": str(entry.get("uid")), "parts": [masked], "hints": hints})
+        item_count += len(items)
         payload: dict = {"group_id": str(group["group_id"]), "items": items}
         if _is_face_group(group):
             payload["slots"] = len(items)
@@ -436,15 +530,23 @@ def build_body(
             payload["line_budget"] = {"limit_px": int(line_px), "lines": int(line_count)}
         groups.append(payload)
 
+    # `expected` 是完整性锚点（P1）：模型对「本批几组几条」有确切数字时更少漏回。
+    # 与 `note` 一样只进请求体，不进 `entries.hints`、不进 `cache_key`。
+    content: dict = {"expected": {"groups": len(groups), "items": item_count}, "groups": groups}
+    notes = []
+    if has_context:
+        notes.append(_NOTE_CONTEXT)
+    if has_ui_label:
+        notes.append(_NOTE_UI_LABEL)
+    if notes:
+        content["note"] = "".join(notes)
     body: dict = {
         "model": str(cfg["model"]),
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT + glossary_block(glossary_rows)},
             {
                 "role": "user",
-                "content": json.dumps(
-                    {"groups": groups}, ensure_ascii=False, separators=(",", ":")
-                ),
+                "content": json.dumps(content, ensure_ascii=False, separators=(",", ":")),
             },
         ],
         "enable_thinking": bool(cfg["enable_thinking"]),

@@ -83,10 +83,20 @@ TECH_KEYS = frozenset(
     {
         "Tags", "tag", "Team", "team", "id", "uuid", "UUID", "Objective", "criteria", "trigger",
         "color", "font", "insertion", "rotation",
+        # I-09：小写 `objective`（`{"score":{"objective":"playerGameType_result"}}`）与
+        # `action`（`run_command` / `show_text` 这类枚举值）同样是机器标识 —— 只有大写
+        # `Objective` 在册时，前者的名字会被当成「一个英文单词」计入残留。
+        "objective", "action",
     }
 )
 
 _JSON_LEAD = ("[", "{")
+
+#: 方括号 UI 标签的整体形状（`[Next]` / `[ Rounds ]` / `[CLICK HERE]`）。N-01：这类文本
+#: 在 scan 侧本来就会进队列（`dispatchable()` 没有 `visible_english` 那道门），审计侧
+#: 却按默认 `min_words=2` 把单个英文词一律放过 ⇒ 同一个串两条链结论相反。只对**这一种
+#: 形状**把门槛降到 1 个词，其它文本仍要求 ≥2 个（单英文专名 / 缩写照旧交人工）。
+_BRACKET_LABEL = re.compile(r"\[[^\[\]]{1,40}\]")
 
 
 class AuditError(Exception):
@@ -203,7 +213,9 @@ def judge(text: str, path: str = "") -> str | None:
     if cmdkit.is_translate_only_component(s):
         # 纯 `translate` 组件与 scan 侧同结论（可见文本由语言文件决定）。
         return registry.EXEMPT_KEYS["translate"]["why"]
-    if not classify.visible_english(s):
+    if not classify.visible_english(
+        s, 1 if _BRACKET_LABEL.fullmatch(s) else 2
+    ):
         return "skip:one-word"
     return None
 
@@ -254,7 +266,7 @@ def component_texts(text: str) -> List[str] | None:
     return found
 
 
-def command_texts(line: str) -> List[str]:
+def command_texts(line: str, _depth: int = 0) -> List[str]:
     """一行命令里的可见文本（SNBT / JSON 结构里的**值**，不含键名与机器标识）。
 
     为什么不能「把引号串照单全收」：`{"text":"Oxidizing chamber"}` 里 `"text"` 也是
@@ -264,6 +276,9 @@ def command_texts(line: str) -> List[str]:
 
     * `{` 下「引号串 + 冒号」是键名 ⇒ 跳过，记成下一个值的键；
     * 键 ∈ `translate` / `LastOutput`（8.5）或 `TECH_KEYS`（机器标识）⇒ 值跳过；
+    * 键 ∈ `registry.CMD_CARRIER_KEYS`（`Command` / `command` / `CommandBlockOutput`）
+      ⇒ 值是**一条命令**，递归取它自己的可见文本（I-09：整串当文本会把
+      `trigger story_next add 1` / `tellraw @s {…}` 误报成英文残留）；
     * 其余引号串是候选文本；组件 JSON 取内层 `text`。
     """
     body = _SELECTOR.sub(" ", str(line or ""))
@@ -298,7 +313,13 @@ def command_texts(line: str) -> List[str]:
                 # 值的「持有键」：在 `{…}` 里是紧邻的那个键名（`pending`），
                 # 在 `[…]` 里是引入这个数组的键（`keys[-1]`）。
                 holder = pending if (stack and stack[-1] == "{") else (keys[-1] if keys else None)
-                if holder not in ("translate", "LastOutput") and holder not in TECH_KEYS:
+                if holder == "LastOutput":
+                    pass  # 8.5：命令输出快照，工具从不 patch —— 翻它等于伪造输出
+                elif holder in registry.CMD_CARRIER_KEYS and _depth < 2:
+                    # 深度上限 2：`Command` 里套 `click_event.command` 已经是极端写法，
+                    # 再深只会是自引用式垃圾，不追。
+                    out.extend(command_texts(content, _depth + 1))
+                elif holder != "translate" and holder not in TECH_KEYS:
                     _append_text(out, content)
                 pending = None
             index = end
@@ -329,10 +350,16 @@ def _append_text(out: List[str], content: str) -> None:
         return
     if s[0] in _JSON_LEAD:
         inner = component_texts(s)
-        if inner is None:
-            # 结构开头但不是合法 JSON ⇒ 是 NBT 片段，不是可见文本
+        if inner is not None:
+            out.extend(text for text in inner if text.strip())
             return
-        out.extend(text for text in inner if text.strip())
+        # N-01：`[Next]` / `[ Rounds ]` / `[CLICK HERE]` 不是合法 JSON，但确实是玩家
+        # 能看见的方括号 UI 文案（R42 要求必须译）。原先一律按「NBT 碎片」丢弃，于是
+        # 审计这一层天生看不见这类文本（漏扫 + 空转双盲）。真正的 NBT / JSON 碎片里
+        # 一定有 `{` / `:` / `"` 之一（键名冒号、带引号的值、嵌套对象），按这条分开；
+        # 分不出来的（`[1,2,3]` 这类无引号结构）维持丢弃，`{` 开头也维持原判。
+        if s[0] == "[" and not any(char in s for char in '{:"'):
+            out.append(s)
         return
     out.append(s)
 
@@ -568,7 +595,9 @@ def load_allow(out_dir: pathlib.Path | str | None) -> set:
         return set()
     allowed: set = set()
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        # D40：人工维护的清单多半带 BOM；按 `utf-8` 读会让每行路径都带 `\ufeff`，
+        # `_allowed()` 精确比对永远失配 —— 白名单写了等于没写。
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
     except OSError:
         return set()
     for line in lines:
@@ -583,13 +612,24 @@ def load_allow(out_dir: pathlib.Path | str | None) -> set:
 
 
 def _allowed(allowed: set, hit: Mapping[str, object]) -> bool:
+    """白名单命中：路径必须对上，原文要求**完全相同**或**是命中串的前缀**。
+
+    前缀那一档是 I-06：报告内联与 `lists/residual-audit.txt` 都按 120 字符截断，
+    684 字符的 base64 从报告里抄永远拼不全，白名单于是「写了也不生效」。允许抄前
+    40 字即可放行；下限 32 是防「写个 `[` 就放行一片」。
+    """
     if not allowed:
         return False
     text = str(hit.get("text") or "").strip()
-    return (
-        (str(hit.get("source_file") or ""), text) in allowed
-        or (str(hit.get("field_path") or ""), text) in allowed
-    )
+    places = (str(hit.get("source_file") or ""), str(hit.get("field_path") or ""))
+    for where, allowed_text in allowed:
+        if where not in places:
+            continue
+        if allowed_text == text:
+            return True
+        if len(allowed_text) >= 32 and text.startswith(allowed_text):
+            return True
+    return False
 
 
 # --------------------------------------------------------------------------
@@ -697,12 +737,19 @@ def audit(root: str, payload: Mapping[str, object], out_dir: pathlib.Path | str 
     return {"rows": rows, "counts": counts, "lang": lang_summary(source_list)}
 
 
-def row_line(row: Mapping[str, object]) -> str:
-    """`lists/residual-audit.txt` 与报告内联共用的一行（逐字节相同）。"""
+def row_line(row: Mapping[str, object], full: bool = False) -> str:
+    """`lists/residual-audit.txt` 与报告内联共用的一行（逐字节相同）。
+
+    `full=True` 不打码：外置清单的用途就是「照着抄进白名单」，截断 120 字会让长串
+    永远抄不全（I-06）。报告内联仍按 120 字截，体积不变。
+    """
     status = str(row.get("status") or "")
     tail = f" [{status}]" if status else ""
+    text = str(row.get("text") or "")
+    if not full:
+        text = text[:120]
     return (
         f"- [{row.get('bucket')}]{tail} `{row.get('source_file')}` · "
-        f"{row.get('field_path')} · {str(row.get('text') or '')[:120]!r}"
+        f"{row.get('field_path')} · {text!r}"
         f"（{row.get('carrier')}）"
     )

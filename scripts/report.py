@@ -827,7 +827,11 @@ def _audit_body(
     body.extend(_section_body(list(rows), out_dir, "residual-audit", render=audit.row_line))
     # **总是**落一份全量清单（`_section_body` 只在超出内联上限时才写，且只写后半截）。
     # 审计的用途就是「照着这份名单逐条处理」，只给前 200 条等于没给。
-    _write_list(out_dir, "residual-audit", list(rows), render=audit.row_line)
+    # `full=True`（I-06）：外置清单不打码 —— 白名单要能被照抄，而 684 字符的载荷串
+    # 按 120 字截断后永远抄不全（`audit._allowed()` 已同步支持「前缀 32 字」）。
+    _write_list(
+        out_dir, "residual-audit", list(rows), render=lambda row: audit.row_line(row, full=True)
+    )
     body.extend(
         [
             "",

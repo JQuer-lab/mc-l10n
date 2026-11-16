@@ -679,6 +679,10 @@ class _Context:
         #: 交给 `scan` 汇总成 `manifest.book_translate`，供报告审计「有多少 translate 页
         #: 的键在语言文件里查不到」。**不产出条目** —— 它没有可见字面，没东西可写回书页。
         self.book_translate: List[dict] = []
+        #: I-03（B 批）：`(条目, 该条目对应的 cmdkit 字面量)`。只收带 `array_start` 的
+        #: （即命令里的组件数组元素），`finalize()` 靠它把「同一数组的连续片段」归组、
+        #: 把整串写进 `hints.context`。
+        self.array_pairs: List[Tuple[dict, Mapping[str, object]]] = []
 
     # -- 计数器（6.1 #3） ---------------------------------------------------
     def bump(self, pattern_key: str) -> int:
@@ -1154,29 +1158,23 @@ class _Context:
         chunk: Sequence[int] | None,
         block_pos: Sequence[int] | None,
     ) -> None:
-        """`level.dat` 边界（2.3 #8 / 6.1）：`LevelName` 之外一律 skipped 但仍建条目。"""
-        if child.type_id == nbt.TAG_STRING:
-            value = str(child.value)
-            if name == LEVEL_NAME:
-                self._emit_simple(value, path, chunk, block_pos, carrier="text", width="none")
-            elif value:
-                self._emit_simple(
-                    value,
-                    path,
-                    chunk,
-                    block_pos,
-                    carrier="text",
-                    width="none",
-                    status="skipped",
-                    why=registry.SCOPE_EXEMPT_KEYS["level.dat"]["why"],
-                )
+        """`level.dat` 边界（R5 / 6.1）：**只有 `LevelName` 进条目**，其余一概不建。
+
+        早先的实现是「`LevelName` 之外一律 skipped 但仍建条目」，本意是留痕。真图回归
+        （P3）证明这笔留痕只有坏处：`Data.WorldGenSettings` / `Data.Player.attributes[*]`
+        / `*.dimension` 这些纯游戏语义字段在 `entries.json` 里刷出 32 条 skipped，
+        `scan` 计数看着变多、报告里看不出任何有用信息；更要紧的是它们**进了条目表**，
+        哪天 `classify` 的链变了（新增一条「不像 ID ⇒ 待翻」的判据）就会送翻、写回，
+        直接违反 R5「除此之外 `level.dat` 的语义数据不得改」。
+
+        不建条目不等于漏扫：`audit` 是独立再读源文件对账的，它不查条目表，真有可见英文
+        照样进 A 桶。所以这里只需管住「该翻的那一个字段」。
+        """
+        if child.type_id != nbt.TAG_STRING or name != LEVEL_NAME:
             return
-        if child.type_id == nbt.TAG_LIST:
-            for index, item in enumerate(child.value.items):  # type: ignore[union-attr]
-                self.walk(item, f"{path}[{index}]", chunk, block_pos, True)
-            return
-        if child.type_id == nbt.TAG_COMPOUND:
-            self.walk(child, path, chunk, block_pos, True)
+        self._emit_simple(
+            str(child.value), path, chunk, block_pos, carrier="text", width="none"
+        )
 
     # -- 各载体 -------------------------------------------------------------
     def _emit_simple(
@@ -1482,7 +1480,7 @@ class _Context:
             self.current_item = f"item={command_item}"
         try:
             for literal in literals:
-                self.emit(
+                entry = self.emit(
                     original=str(literal["text"]),
                     loc={"type": loc_type, "carrier": "command"},
                     width=str(literal["width"]),
@@ -1495,6 +1493,10 @@ class _Context:
                     hit_no=hit_no,
                     original_component=value,
                 )
+                # I-03：组件数组元素（`custom_name=[…]` / `CustomName:[…]`）记下来，
+                # `finalize()` 按数组归组后把整串写进 `hints.context`。
+                if isinstance(literal.get("array_start"), int):
+                    self.array_pairs.append((entry, literal))
         finally:
             self.current_item = previous_item
 
@@ -1543,7 +1545,7 @@ class _Context:
                 key = str(literal["key"] or "")
                 width = overrides.get(key, str(literal["width"]))
                 # 8.4：`.mcfunction` 一律 line_key（按行身份重建整行）
-                self.emit(
+                entry = self.emit(
                     original=str(literal["text"]),
                     loc={"type": "line_key", "carrier": "command"},
                     width=width,
@@ -1554,12 +1556,107 @@ class _Context:
                     hit_no=hit_no,
                     original_component=stripped,
                 )
+                if isinstance(literal.get("array_start"), int):
+                    self.array_pairs.append((entry, literal))
 
     # -- A.9 语境 -----------------------------------------------------------
     def finalize(self) -> None:
         """收完所有面后统一算 `hints.context`，最后过 `entries` 的 schema 自检。"""
         self._assign_contexts()
+        self._assign_line_contexts()
         entries.validate_schema(self.payload)
+
+    # -- I-02 / I-03：命令行语境（B 批） -------------------------------------
+    def _assign_line_contexts(self) -> None:
+        """给命令族条目补两类语境：同一数组的连续片段（I-03）、打字机逐字帧（I-02）。
+
+        两者都只写 `hints.context`：它进 `cache_key`（换语境自动失效旧译文）、
+        不进 `stable_key`（`uid` 不漂），也不改任何闸门判据。
+        """
+        self._assign_array_contexts()
+        self._assign_typewriter_contexts()
+
+    def _assign_array_contexts(self) -> None:
+        """I-03：同一数组里的多条片段，把「按顺序拼接」的整串告诉每一条。
+
+        形态：`custom_name=[{"text":"Purifying"},{"text":" Cherry"},{"text":" Blossom"},
+        {"text":" Sword"}]` —— 四条各自成条目、请求里互不可见，模型就会把整个名字压进
+        前几条、末条留空（真图 `item/open_box.mcfunction:4`）。拼好的整串一给，模型才
+        知道该按槽位分布落字。串超过 200 字不写（成书页 / 长 lore 拼起来没意义且撑请求）。
+        """
+        groups: Dict[Tuple[object, object], List[Tuple[dict, Mapping[str, object]]]] = {}
+        for entry, literal in self.array_pairs:
+            groups.setdefault((entry.get("field_path"), literal.get("array_start")), []).append(
+                (entry, literal)
+            )
+        for members in groups.values():
+            if len(members) < 2:
+                continue
+            members.sort(
+                key=lambda pair: int(pair[1].get("slot") or 0)  # type: ignore[arg-type]
+            )
+            joined = "".join(str(pair[1].get("text") or "") for pair in members)
+            if not joined.strip() or len(joined) > 200:
+                continue
+            note = f"同一名称/同一行的连续片段（按顺序拼接）：{joined}"
+            for entry, _literal in members:
+                _append_context(entry, note)
+
+    def _assign_typewriter_contexts(self) -> None:
+        """I-02：认出「打字机逐字帧」链，告诉每一帧它只是整句的一个前缀。
+
+        签名：同一文件、`line[N]` 条目、后一条原文是前一条的严格前缀、长度差 ≤3、
+        至少 3 个不同原文。命中后整链成员（含同原文的重复帧）都写同一句语境。
+        真图 `map/tick.mcfunction` 的 `Th` → `Thanks for Playing` 共 15 帧就是这类：
+        以前每帧各成一个 group、彼此不可见，模型只能把碎片当完整句译。
+        """
+        rows: List[dict] = []
+        for entry in self.payload["entries"]:
+            path = entry.get("field_path")
+            original = entry.get("original")
+            if (
+                isinstance(path, str)
+                and _LINE_PATH.match(path)
+                and isinstance(original, str)
+                and original.strip()
+            ):
+                rows.append(entry)
+        if not rows:
+            return
+        unique: Dict[str, dict] = {}
+        for entry in sorted(rows, key=lambda item: (_line_no(item), str(item.get("uid")))):
+            unique.setdefault(str(entry["original"]), entry)
+        ordered = sorted(
+            unique.values(), key=lambda item: (len(str(item["original"])), _line_no(item))
+        )
+        used: set = set()
+        for index, seed in enumerate(ordered):
+            if index in used:
+                continue
+            chain = [seed]
+            for cursor in range(index + 1, len(ordered)):
+                if cursor in used:
+                    continue
+                previous = str(chain[-1]["original"])
+                current = str(ordered[cursor]["original"])
+                if current.startswith(previous) and len(current) - len(previous) <= 3:
+                    chain.append(ordered[cursor])
+                    used.add(cursor)
+            if len(chain) < 3:
+                continue
+            sentence = str(chain[-1]["original"])
+            total = len(chain)
+            frame_of = {str(item["original"]): order for order, item in enumerate(chain, start=1)}
+            for entry in rows:
+                original = str(entry["original"])
+                frame = frame_of.get(original)
+                if frame is None:
+                    continue
+                _append_context(
+                    entry,
+                    f"打字机逐字帧（第 {frame}/{total} 帧；整句：{sentence}）："
+                    "译文必须是整句中文的前缀，末帧与整句一致",
+                )
 
     def _assign_contexts(self) -> None:
         usable = [face for face in self.faces if face["block_pos"] is not None]
@@ -1583,6 +1680,28 @@ class _Context:
                 )
             for entry in links:
                 entry["hints"]["context"] = text
+
+
+#: `line[N]` 形态的 `field_path`（`.mcfunction` 行身份）。
+#:
+#: 打字机帧识别只在这一档上动作：`cmd_*` / NBT 路径上没有「行序」可言，
+#: 硬套前缀链只会把同前缀的无关短串串到一起。
+_LINE_PATH = re.compile(r"^line\[(\d+)\]$")
+
+
+def _line_no(entry: Mapping[str, object]) -> int:
+    """`line[N]` 的 `N`；不是行身份返回一个足够大的数（排在最后）。"""
+    match = _LINE_PATH.match(str(entry.get("field_path") or ""))
+    return int(match.group(1)) if match else 1 << 30
+
+
+def _append_context(entry: dict, note: str) -> None:
+    """把一段语境**追加**到 `hints.context`（已有内容用 `；` 隔开，不覆盖物品 id）。"""
+    hints = entry.get("hints")
+    if not isinstance(hints, dict):
+        return
+    current = str(hints.get("context") or "").strip()
+    hints["context"] = f"{current}；{note}" if current else note
 
 
 # --------------------------------------------------------------------------

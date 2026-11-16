@@ -147,15 +147,24 @@ class Literal:
     outer: str | None = None
     #: 引号是否闭合（8.4 Q：`False` ⇒ 该字面量一路吞到行尾仍未收引号）。
     closed: bool = True
+    #: I-03（B 批）：管着这个字面量的**最近一个带键数组帧**在行内的字符下标。
+    #:
+    #: `custom_name=[{"text":"Purifying"},{"text":" Cherry"},…]` 的四个碎片属于
+    #: 同一个数组（同一个名字），但它们在 `entries` 里是四条互不可见的 `todo`，
+    #: 模型会把这个名字压进前几条、末条留空。`detect` 靠这个下标把同数组成员归到
+    #: 一起、把整串写进 `hints.context`。**只读、只进 `as_public()` 给 detect 用**：
+    #: 不进 `entries.hints` schema、不参与骨架 / 重建（8.4 行为零变化）。
+    array_start: int | None = None
 
     def as_public(self, width: str) -> dict:
-        """对外的 5 键形态（`detect` / `apply` 只依赖这 5 个键）。"""
+        """对外形态（`detect` / `apply` 依赖前 5 个键；第 6 个只给 `detect` 分组用）。"""
         return {
             "slot": self.slot,
             "key": self.key,
             "text": self.text,
             "quote": self.quote,
             "width": width,
+            "array_start": self.array_start,
         }
 
 
@@ -257,7 +266,8 @@ def _scan_literals(
         char = line[index]
 
         if char in "{[":
-            stack.append({"open": char, "key": pending_key})
+            # `at` 只给 `Literal.array_start` 用（同数组成员归组），不参与任何判据。
+            stack.append({"open": char, "key": pending_key, "at": index})
             pending_key = None
             index += 1
             continue
@@ -363,6 +373,54 @@ def _scan_literals(
     return tokens
 
 
+def _keyed_array_frame(stack: Sequence[Dict[str, object]]) -> Dict[str, object] | None:
+    """从栈顶往回找**最近的带键数组帧**；返回该帧（含键名与行内下标），找不到返回 `None`。
+
+    「找到带键数组帧但键不在 `COLLECT_KEYS` 里」也算找到了（调用方按 `None` 键判），
+    因为这时**不能**再往外观望，否则 `{custom_name:[{x:["a"]}]}` 里的 `a` 会被误收。
+
+    取「最近」而不是「栈顶」：`custom_name=[[["a"]]]` 的中间层数组帧没有键，
+    只有再往里一层才能碰到 `custom_name` 那个帧。
+    """
+    for frame in reversed(stack):
+        if frame.get("open") != "[":
+            continue
+        frame_key = frame.get("key")
+        if not isinstance(frame_key, str) or not frame_key:
+            continue
+        return frame
+    return None
+
+
+def _nearest_array_frame(stack: Sequence[Dict[str, object]]) -> Dict[str, object] | None:
+    """从栈顶往回找**最近的数组帧**（`[`），不看它带不带键。
+
+    这是 `Literal.array_start` 的取法：`custom_name=[[["a"],["b"]]]` 里 `a` 与 `b`
+    各自属于一个内层数组，不该被当成同一串的两段；而 `custom_name=[{"text":"A"},
+    {"text":" B"}]` 的复合元素会被跳过，两段都落到 `custom_name` 那一个数组上。
+    """
+    for frame in reversed(stack):
+        if frame.get("open") == "[":
+            return frame
+    return None
+
+
+def _keyed_array_slot(stack: Sequence[Dict[str, object]]) -> str | None:
+    """`_keyed_array_frame()` 的薄封装：键是文本键返回键名，否则返回 `None`。
+
+    返回 `None` 有两种含义（调用方还需再判「全链无键」，不能一律当失败）：
+
+    * 全程没有带键的数组帧 —— `tellraw @a ["",{…},"：…"]`，靠「全链无键」认；
+    * 找到了带键数组帧，但键不在 `COLLECT_KEYS` 里 —— `Tags:[…]` / `id:[…]`。
+    """
+    frame = _keyed_array_frame(stack)
+    if frame is None:
+        return None
+    frame_key = str(frame.get("key"))
+    bare = _NAMESPACE.sub("", frame_key)
+    return frame_key if (frame_key in COLLECT_KEYS or bare in COLLECT_KEYS) else None
+
+
 def _make_token(
     line: str,
     slot: int,
@@ -428,18 +486,29 @@ def _make_token(
     elif effective_key == "value":
         collected = False
 
-    # 组件本体里的**无键引号串**（`tellraw @a ["",{"text":"a"}, "：…"]` 的
-    # 第三个元素）没有键名可继承，只能按「自身与全部祖先帧都无键」认。只认引号串：
-    # `execute` 这类组件族的裸词（`stone` / `0` / `@e`）满地都是，放进来只是噪音。
-    if (
-        not collected
-        and component_root
-        and quote is not None
-        and text.strip()
-        and key is None
-        and all(frame.get("key") is None for frame in stack)
-    ):
-        collected = True
+    # 组件本体里的**无键引号串**有两种形态，都必须收：
+    #
+    # 1. 祖先帧全无键（`tellraw @a ["",{"text":"a"}, "：…"]` 的第三个元素）；
+    # 2. 落在某个**文本键**的数组里（`custom_name=[{"text":"A"}," B"]` /
+    #    `CustomName:["a","b"]` / `text:[…]`）。数组键就是它的键名，只是
+    #    `custom_name` / `CustomName` / `text` 这些只在 `INLINE_TEXT_KEYS` 里，
+    #    不在 `ARRAY_TEXT_KEYS`，上面那步「数组元素继承容器键」接不住 —— 于是
+    #    `give @s clock[custom_name=[{"text":"A"}," B"," C"," D"]]` 只收到 `A`。
+    #
+    # 只认引号串：`execute` 这类组件族的裸词（`stone` / `0` / `@e`）满地都是，
+    # 放进来只是噪音；而带空格的片段（`" B"`）在 SNBT 里本来就必须加引号。
+    if not collected and component_root and quote is not None and text.strip() and key is None:
+        array_key = _keyed_array_slot(stack)
+        if array_key is None:
+            collected = all(frame.get("key") is None for frame in stack)
+        else:
+            collected = True
+            effective_key = array_key
+
+    # I-03：同数组成员归组用。取「最近的数组帧」的行内下标 —— 是不是文本数组由
+    # `detect` 按「成员都是已收字面量」隐式保证（`Tags:[…]` 这类根本不进 literals）。
+    array_frame = _nearest_array_frame(stack)
+    array_start = array_frame.get("at") if array_frame is not None else None
 
     return Literal(
         slot=slot,
@@ -455,6 +524,7 @@ def _make_token(
         outer=outer_key,
         collected=collected,
         closed=closed,
+        array_start=array_start if isinstance(array_start, int) else None,
     )
 
 

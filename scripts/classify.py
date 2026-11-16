@@ -302,16 +302,22 @@ _B64_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{32,}")
 def is_blob(text: str) -> bool:
     """这段文本是不是**编码载荷**（base64 串），而不是给人看的文本。
 
-    判据刻意做窄，三条同时成立才算：
+    判据刻意做窄，四条（第 4 条是 I-08 新增的长串档）：
 
     1. 单 token（无空白）且 ≥32 字符 —— 短 base64（`dGVzdA==`）可能真是文本；
-    2. 能按标准 / URL-safe 字母表解出**可打印**字节（不含控制字符）；
-    3. 解出的内容像结构化数据 —— 以 `{` / `[` 开头，或含 `://`。
+    2. 能按标准 / URL-safe 字母表解出非空字节；
+    3. **≥64 字符**且解码成功 ⇒ 直接判载荷（见下）；
+    4. 32–63 字符这一档，还要求解出的内容**可打印**且像结构化数据 ——
+       以 `{` / `[` 开头，或含 `://`。
 
-    第 3 条是关键：只判「能解 base64」会把大量普通长单词误杀（英文单词本身常是合法
+    第 3 条：64 字符的 base64 解出 ≥48 字节，英文里没有这么长的单词；而真图那三条
+    684 字符的纹理值解出的是**二进制**，过不了「可打印」这一关，只能靠长度这一档拦。
+    代价是「≥64 字符的纯十六进制串」会被一并判成载荷 —— 那种串本来也不该翻译。
+
+    第 2/4 条是关键：只判「能解 base64」会把大量普通长单词误杀（英文单词本身常是合法
     base64，解出来全是乱码字节；乱码过不了「可打印」这一关，但 `Data` 这类短串能过）。
     真图的皮肤值解出 `{"textures":{"SKIN":{"url":"http://textures.minecraft.net/…"}}}`，
-    三条全中。
+    窄档三条全中。
 
     `audit.judge()` 与本模块 `dispatchable()` 共用本函数（判据只有一份），
     两处都必须拦，否则 scan 侧跳过、审计侧却报成 A 漏扫。
@@ -326,6 +332,8 @@ def is_blob(text: str) -> bool:
         return False
     if not raw:
         return False
+    if len(s) >= 64:
+        return True
     if any(byte < 0x20 and byte not in (0x09, 0x0A, 0x0D) or byte >= 0x7F for byte in raw):
         return False
     return raw.lstrip()[:1] in (b"{", b"[") or b"://" in raw
@@ -837,7 +845,10 @@ def load_overrides(path: str | pathlib.Path | None) -> Dict[str, dict]:
     target = pathlib.Path(path)
     if not target.exists():
         return {}
-    text = target.read_text(encoding="utf-8")
+    # D40：表格是人工用记事本 / Excel 维护的，头一行带 BOM 很常见。按 `utf-8` 读会把
+    # `\ufeff` 留在第一列，`text:` 前缀匹配失败 ⇒ 整行退化成 `kind="key"`（永远命中
+    # 不到任何条目），闸门第 6 道再按 stable_key 反查不到 ⇒ 静默 blocked。
+    text = target.read_text(encoding="utf-8-sig")
     if not text.strip():
         return {}
     result: Dict[str, dict] = {}

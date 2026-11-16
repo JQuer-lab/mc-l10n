@@ -21,8 +21,22 @@ import pathlib
 import re
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-#: 4.7 原文给定的候选正则，**不得改**（自测逐字比对）。
-CANDIDATE_RE = r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){0,2}|[A-Z]{3,})\b"
+#: 候选正则。4.7 原文给的是 `{0,2}`（最多 3 个词），I-11 放宽到 `{0,4}`（最多 5 个词）。
+#:
+#: 为什么要放宽：`You obtained the Purifying Cherry Blossom Sword.` 里的剑名是 4 个词，
+#: `{0,2}` 会在第 4 个词处切断，产出 `Purifying Cherry Blossom` + `Sword` 两个残片。
+#: **危害不是噪声**——人工若照着残片冻结 `Purifying Cherry Blossom → 净化樱花`，
+#: V4 会全图强推这个半截译名。候选表只是建议、不进闸门，但「建议错了」代价是真的。
+#:
+#: 词间分隔必须写成 `[ \t]+` 而**不是** `\s+`：`\s` 吃换行，打字机逐字帧 / 多行书页
+#: 的每行首词会连成一个跨行的假专名（真图实测：`Tha\nThan\nThank\nThanks\nThanks`、
+#: `Stage \nPackage Distribution Center`）。放宽到 5 个词后这种拼接会更长，所以在这里
+#: 一并收掉——候选名必须是**一行之内**的连续词。
+#:
+#: 再长的名字（6 个词以上）仍可能被切，属已知边界：`\b` 边界 + `STOPWORDS`（停用词
+#: 不进候选）仍是最终筛子，继续放宽只会把整句当成一个「专名」。
+#: 自测逐字比对在 `cases_glossary.case_candidate_regex_is_verbatim`，改这里必须同步改那里。
+CANDIDATE_RE = r"\b([A-Z][a-z]{2,}(?:[ \t]+[A-Z][a-z]{2,}){0,4}|[A-Z]{3,})\b"
 
 _CANDIDATE = re.compile(CANDIDATE_RE)
 
