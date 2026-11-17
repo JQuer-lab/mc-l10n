@@ -28,6 +28,7 @@ import datetime
 import hashlib
 import http.client
 import json
+import math
 import pathlib
 import re
 import sqlite3
@@ -131,9 +132,14 @@ SAVE_INTERVAL = 30.0
 #: 同一语义改为 user 消息顶层 `note`（肯定式、只在该批真的有条目需要时拼），另加
 #: `expected`（本批组数 / 条数）作确定性锚点。**这两样都不进 `cache_key`**，
 #: 提示词正文却实实在在变了 ⇒ 必须 bump，否则 v6 那批「少回组」的缓存会被当成有效结果。
-PROMPT_VERSION = "v7"
+PROMPT_VERSION = "v8"
 
 SYSTEM_PROMPT = """你是 Minecraft 地图本地化译者。把英文原文逐条译成简体中文，只输出一个 JSON 对象。
+
+译文风格：
+* 标题、按钮、短 UI 标签：大胆意译，追求中文名字的味道（Puzzling Buttons → 百思按钮），不逐字直译。
+* 谜题、剧情、谚语、对话：先保证玩家能靠译文解出谜题、看懂情节，再谈字面忠实。
+* 去掉直译腔；不硬套中文成语或谚语；玩笑与双关用中文读者接得住的方式表达。
 
 输出格式必须严格为：
 {"groups":[{"group_id":"<原样回传>","items":[{"uid":"<原样回传>","parts":["<译文>"]}]}]}
@@ -925,6 +931,20 @@ NET_LOG = "lists/net.jsonl"
 #: 每批 start / land 两行（**追加**），`batch` 字段配对。
 BATCH_LOG = "lists/batches.jsonl"
 
+#: `translate --backend agent` 的派工清单（一行一批：`batch` / `system` / `user`）。
+#: **整文件重写**，不是追加 —— 每一次都必须完全取代上一轮，否则旧组会变成幽灵。
+AGENT_BATCHES_FILE = "lists/agent-batches.jsonl"
+
+#: `translate --backend agent` 的译文清单（一行一条：`uid` / `translation`）。
+#: 主 Agent 只追加写这个文件；同 uid 后写覆盖（补翻就是追加一行，不改旧行）。
+AGENT_TRANSLATIONS_FILE = "lists/agent-translations.jsonl"
+
+#: 派工清单的目标每批组数（估算值 —— 首轮端到端实测后只调这一个数）。
+AGENT_GROUPS_PER_BATCH = 120
+
+#: 派工清单的批数上限（小图自然 1–2 批，不硬凑）。
+AGENT_MAX_BATCHES = 4
+
 #: 并发下 jsonl 追加的互斥锁。
 #:
 #: `_fetch_batch()` 跑在 `ThreadPoolExecutor` 的 worker 线程里，观测行也从那里写；
@@ -1650,7 +1670,7 @@ def _group_has_translatable_text(group: Mapping[str, object]) -> bool:
 
 
 def _candidate_groups(
-    payload: Mapping[str, object], only: Optional[Sequence[str]]
+    payload: Mapping[str, object], only: Optional[Sequence[str]], agent: bool = False
 ) -> List[dict]:
     """前置：聚出「`status == todo` + `translation` 全 null」的候选组（过滤前）。
 
@@ -1658,8 +1678,12 @@ def _candidate_groups(
     口径由 `entries.conf_of()` 统一给出。`_select_groups` 与 `_no_text_hint` 都经本
     函数取候选，故两处自动一致，不另写第二份判定。
 
+    `agent`：候选放宽到 `entries.REPLAY_FROM_TRANSLATE` 五种未完成状态，且**不再要求**
+    `translation` 全 null —— `rejected` / `translate_failed` 的条目本来就带着上一轮译文。
+    没有这两点，API 轮漏下来的条目在 agent 轮根本没有候选可挑（补翻链路会空转）。
+
     `only` 非空 ⇒ 先按 `uid` 找命中条目、**扩展到同 `group_id` 的全部条目**
-    （3.6 / 4.3 重放组扩展），再在扩展后的组里筛 `todo` + 全 null。本函数只
+    （3.6 / 4.3 重放组扩展），再在扩展后的组里筛条件。本函数只
     产出候选集合，整组过滤由 `_select_groups` 完成；`--only` 的「无可译文本」
     回报也复用它，以区分「命中但全空」与「根本没命中」。
     """
@@ -1668,18 +1692,25 @@ def _candidate_groups(
     if only:
         wanted = {str(uid) for uid in only}
         allowed = {str(row.get("group_id")) for row in rows if str(row.get("uid")) in wanted}
+
+    def _wanted(row: Mapping[str, object]) -> bool:
+        if entries.conf_of(row) == "low":
+            return False
+        if agent:
+            return row.get("status") in entries.REPLAY_FROM_TRANSLATE
+        return row.get("status") == STATUS_TODO and _is_all_null(row.get("translation"))
+
     selected = [
         row
         for row in rows
-        if row.get("status") == STATUS_TODO
-        and entries.conf_of(row) != "low"
-        and _is_all_null(row.get("translation"))
-        and (allowed is None or str(row.get("group_id")) in allowed)
+        if _wanted(row) and (allowed is None or str(row.get("group_id")) in allowed)
     ]
     return _group_rows(selected)
 
 
-def _select_groups(payload: Mapping[str, object], only: Optional[Sequence[str]]) -> List[dict]:
+def _select_groups(
+    payload: Mapping[str, object], only: Optional[Sequence[str]], agent: bool = False
+) -> List[dict]:
     """4 节待翻集合：候选组里**过滤掉「组内无任何一条 `original` 非空」的整组**。
 
     4 槽全空的 `face` 组（`why = face:empty-slot`）整组不进结果、不切批、不发请求；
@@ -1688,8 +1719,10 @@ def _select_groups(payload: Mapping[str, object], only: Optional[Sequence[str]])
     且 `original` 非空（6.6），故保持 `todo` 的空槽不计入「该翻未翻」，全量达标
     口径本就干净。混合 `face` 组整组保留，空槽随组参与整组请求与回填
     （4.3 #1 长译文分布）。`only` 的组扩展语义不变（3.6 / 4.3）。
+
+    `agent`：只透传给 `_candidate_groups()`（见那里的状态 / 全 null 差异）。
     """
-    candidates = _candidate_groups(payload, only)
+    candidates = _candidate_groups(payload, only, agent=agent)
     return [group for group in candidates if _group_has_translatable_text(group)]
 
 
@@ -1710,6 +1743,178 @@ def _no_text_hint(
             "（D34 整组过滤），不发请求"
         )
     return None
+
+
+# --------------------------------------------------------------------------
+# agent 后端：读写两个本地清单，不调 API（`translate --backend agent`）
+# --------------------------------------------------------------------------
+#
+# 与 api 路径只差**译文从哪来**：三重校验、占位符还原、宽度自检、按 uid 回填
+# 全部复用既有链路。所以这里的假 sender 只做查表，一行校验都不写 —— 写在这里的
+# 校验会与 `check_group_response()` 形成第二套判据，迟早两边结论相反。
+
+
+def load_agent_translations(path: pathlib.Path) -> Tuple[Dict[str, Optional[str]], int]:
+    """读译文清单，返回 `(uid -> translation, 被覆盖的条数)`。
+
+    * 文件不存在 ⇒ `({}, 0)`：首次跑的常态，不是错误；
+    * 同一 uid 出现多次 ⇒ **后写覆盖**（补翻就是追加一行，不改旧行），第二个返回值
+      就是被覆盖的条数（汇总行用它报「重复覆盖」）；
+    * 多余 uid（清单里有、候选里没有）不算错，忽略 —— 那是上一轮补翻的残留；
+    * 坏行**带行号报错**，不静默跳过：跳过等于假装已翻，`validate` 会把锅算到别处。
+    """
+    if not path.exists():
+        return {}, 0
+    translated: Dict[str, Optional[str]] = {}
+    overridden = 0
+    # `utf-8-sig`：主 Agent 可能用带 BOM 的编辑器写盘，BOM 会让 `json.loads` 整片失败
+    with path.open("r", encoding="utf-8-sig") as handle:
+        for lineno, line in enumerate(handle, 1):
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                record = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise TranslateError(f"译文清单第 {lineno} 行不是合法 JSON：{exc.msg}") from exc
+            if not isinstance(record, Mapping):
+                raise TranslateError(f"译文清单第 {lineno} 行必须是对象")
+            uid = record.get("uid")
+            if not isinstance(uid, str) or not uid:
+                raise TranslateError(f"译文清单第 {lineno} 行缺 uid")
+            value = record.get("translation")
+            if value is not None and not isinstance(value, str):
+                raise TranslateError(f"译文清单第 {lineno} 行的 translation 必须是字符串或 null")
+            if uid in translated:
+                overridden += 1
+            translated[uid] = value
+    return translated, overridden
+
+
+def _agent_ready(
+    groups: Sequence[dict], translations: Mapping[str, Optional[str]]
+) -> Tuple[List[dict], List[dict]]:
+    """按「组内**每个** uid 都已有译文」把候选组分成 `(ready, waiting)`。
+
+    只读译文清单、**不改任何状态**（状态仍由候选判据管）。切在这里而不是让缺条目的组
+    进批，是为了不让「还没翻」被判成 `translate:shape` —— 那会把待翻条目污染成翻坏的。
+    """
+    ready: List[dict] = []
+    waiting: List[dict] = []
+    for group in groups:
+        uids = [str(row.get("uid")) for row in group["entries"]]
+        (ready if all(uid in translations for uid in uids) else waiting).append(group)
+    return ready, waiting
+
+
+def _agent_batch_caps(total: int) -> int:
+    """派工清单的**每批组数上限**：批数 = `min(上限, ceil(总组数 / 目标每批))`。
+
+    举例：90 组 → 1 批（90/批）、300 组 → 3 批（100/批）、1000 组 → 4 批（250/批）。
+    小图自然 1–2 批，不硬凑；只有超过 `AGENT_GROUPS_PER_BATCH * AGENT_MAX_BATCHES`
+    组才撞批数上限。返回值交给 `plan_batches()` 的 `max_groups`。
+    """
+    if total <= 0:
+        return 1
+    batches = min(AGENT_MAX_BATCHES, math.ceil(total / AGENT_GROUPS_PER_BATCH))
+    return max(1, math.ceil(total / batches))
+
+
+def export_agent_batches(
+    batches: Sequence[Mapping[str, object]],
+    out_dir: pathlib.Path,
+    cfg: Mapping[str, object],
+    rows: Sequence[Tuple[str, str]],
+) -> dict:
+    """把切好的批写成派工清单（**整文件重写**），返回 `{"batches": n, "items": m}`。
+
+    **落盘形态 = 首行 meta + 一行一组**（2026-11-17 裁决，issues §5.1）：
+
+    * 第 1 行是 meta：`{meta: 1, system, expected: {groups, items}, note?}`。
+      `system` 逐字节取自 `build_body()`（= `SYSTEM_PROMPT + glossary_block()`），
+      同一份 `rows` / `cfg` 下各批一致，取首批即可（与 API 路线共用同一层规则）。
+      `expected` 的语义是**本文件合计**（组行数 / 组行内 `items` 合计），不是每批。
+    * 之后每行一组：`{batch, group_id, items[, slots, face_text, line_budget]}`，
+      直接展开 `build_body()` 里 user 消息的 `groups[i]`，所以 `face_text` / `slots` /
+      `line_budget` 天然齐全，也天然**不含** `source_file` / `field_path` / `ref` /
+      `status`（主 Agent 只看这一份，不看 `entries.json`）。
+
+    **硬约束（别在下轮被「顺手优化」掉）**：
+
+    * `build_body()` 一个字不改 ⇒ API 请求体逐字节不变、`PROMPT_VERSION` 不必 bump
+      —— 这里改的是**清单落盘形态**，不是提示词或请求体；
+    * 切批算法、三重校验、回填、写回链路全部不动；
+    * `note` 原本是**批级**的（本批有没有 `hints.context` / `ui_label`），一行一组后
+      无处安放。两条 note 都是全局性措辞（「`hints.context` 只用于理解」「`ui_label`
+      要译」），取并集放 meta 行不影响任何一组的判读。
+
+    **不能用 `_append_jsonl()`**：它吞 OSError，写失败时子代理会拿到空清单却毫无提示。
+    本轮没有待导组 ⇒ 删文件，清单必须完全取代上一轮。
+    """
+    path = out_dir / AGENT_BATCHES_FILE
+    if not batches:
+        path.unlink(missing_ok=True)
+        return {"batches": 0, "items": 0}
+    lines: List[str] = []
+    items = 0
+    groups_total = 0
+    system: Optional[str] = None
+    notes: List[str] = []
+    for index, batch in enumerate(batches, 1):
+        body = build_body(batch, cfg, rows)
+        if system is None:
+            system = str(body["messages"][0]["content"])
+        user = json.loads(str(body["messages"][1]["content"]))
+        note = str(user.get("note") or "")
+        if note and note not in notes:
+            notes.append(note)
+        for group in user["groups"]:
+            groups_total += 1
+            items += len(group["items"])
+            lines.append(json.dumps({"batch": index, **group}, ensure_ascii=False))
+    meta: dict = {
+        "meta": 1,
+        "system": system or "",
+        "expected": {"groups": groups_total, "items": items},
+    }
+    if notes:
+        meta["note"] = "".join(notes)
+    payload_lines = [json.dumps(meta, ensure_ascii=False)] + lines
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(payload_lines) + "\n", encoding="utf-8")
+    except OSError as exc:
+        raise TranslateError(f"写派工清单失败：{AGENT_BATCHES_FILE}（{exc.__class__.__name__}）") from exc
+    return {"batches": len(batches), "items": items}
+
+
+def agent_transport(
+    translations: Mapping[str, Optional[str]],
+) -> Callable[[dict, float], dict]:
+    """假 sender：按 uid 从译文清单查表，拼成与真回包同形的响应（`_send` 的 transport）。
+
+    * 线格式必须是 `{uid, parts: [text]}`，**不是** `translation` —— `_items_of_group()`
+      把 `parts` 映射成 `translation`，写成 `translation` 会让整批判「数组形状」失败；
+    * `text` 可为 `None`：`face` 组「刻意挪空的非空槽」就靠它（对应 `[null]`）；
+    * 查不到 uid ⇒ **抛错**，不静默跳过。跳过会走成整组 `translate:shape`，或者让
+      `_repair_missing()` 对永远补不出来的假 sender 空烧几轮预算。
+    """
+
+    def sender(body: dict, _timeout: float) -> dict:
+        request = json.loads(str(body["messages"][1]["content"]))
+        groups: List[dict] = []
+        for group in request.get("groups") or []:
+            items: List[dict] = []
+            for item in group.get("items") or []:
+                uid = str(item.get("uid"))
+                if uid not in translations:
+                    raise TranslateError(f"译文清单缺 uid：{uid}")
+                items.append({"uid": uid, "parts": [translations[uid]]})
+            groups.append({"group_id": group.get("group_id"), "items": items})
+        content = json.dumps({"groups": groups}, ensure_ascii=False)
+        return {"choices": [{"message": {"content": content}, "finish_reason": "stop"}]}
+
+    return sender
 
 
 # --------------------------------------------------------------------------
@@ -2737,6 +2942,9 @@ def _new_outcome(index: int) -> dict:
     * `failures`：`[{"entries", "why", "row"}]`，按产生顺序落盘（整组失败）；
     * `placements`：`[{"group", "texts"}]`，成功组与它的 `uid → 译文`；
     * `re_emit`：本批是否触发过「硬超宽重出」（0/1，落盘时加到 `counts["re_emit"]`）；
+    * `missing`：本批**补发预算用尽后仍未回来**的组数（落盘时加到
+      `counts["missing_groups"]`）。缺组 ≠ 翻坏：这些组保持原状态（一般是 `todo`），
+      下一轮照常进候选重发，**不写 `rejects`、不进失败态**（2026-11-17 裁决）；
     * `skips`：`component_pages` 之类的跳过计数（**每批一份**，避免多线程抢写同一 dict）；
     * `hard_uids`：重出后仍超宽的 uid 集合（落盘时用来决定要不要报那一行）；
     * `requests`：本批**真实请求数**（主请求 + 缺组补发 + 硬超宽重出，
@@ -2753,6 +2961,7 @@ def _new_outcome(index: int) -> dict:
         "failures": [],
         "placements": [],
         "re_emit": 0,
+        "missing": 0,
         "skips": {},
         "hard_uids": set(),
         "requested": 0,
@@ -2790,6 +2999,7 @@ def _fetch_batch(
     rows: Sequence[Tuple[str, str]],
     pending: Sequence[Mapping[str, object]],
     index: int,
+    allow_reemit: bool = True,
 ) -> dict:
     """处理一批的**网络与解析**部分：请求 → 解析 → 逐组校验 → 还原 → 宽度重出。
 
@@ -2926,9 +3136,14 @@ def _fetch_batch(
     for group in pending:
         group_id = str(group["group_id"])
         if group_id not in by_id:
-            messages.append(f"组 {group_id} 未出现在响应里：整组 RESP_SHAPE")
-            row = mark_group_failure(group["entries"])  # type: ignore[arg-type]
-            fail(group["entries"], WHY_SHAPE, row)
+            # 缺组 ≠ 翻坏（2026-11-17 裁决）：补发预算用尽仍没回来的组**保持原状态**
+            # （一般是 todo），下一轮照常进候选重发；不写 rejects、不置 translate_failed。
+            # 已拿到的组照常回填 —— 不能因为一组没回来就废掉同批其余组的译文。
+            messages.append(
+                f"组 {group_id} 补发后仍未出现在响应里：保持原状态（一般是 todo），"
+                f"下轮重发（不判 translate:shape，不写 rejects）"
+            )
+            outcome["missing"] = int(outcome["missing"]) + 1
             continue
         items = _items_of_group(by_id[group_id])
         try:
@@ -3039,7 +3254,9 @@ def _fetch_batch(
 
     hard_uids = {str(problem["entry"]["uid"]) for problem in need_re_emit}
 
-    if need_re_emit:
+    # `allow_reemit=False`（agent 后端）：超宽照常算、照常报，只是不重出 ——
+    # 假 sender 的译文是查表得来的，重出还是同一份，白占预算；改短只能由主 Agent 做。
+    if need_re_emit and allow_reemit:
         outcome["re_emit"] = 1
         reemit_groups: List[dict] = []
         seen: set = set()
@@ -3107,6 +3324,10 @@ def _land_batch(
     """
     messages.extend(outcome["messages"])  # type: ignore[arg-type]
     counts["re_emit"] += int(outcome["re_emit"])  # type: ignore[arg-type]
+    # 补发后仍缺的组数：**只记数**，不碰条目状态（那些组保持 todo，下轮重发）。
+    counts["missing_groups"] = counts.get("missing_groups", 0) + int(
+        outcome["missing"]  # type: ignore[arg-type]
+    )
 
     # ① 整组失败：改状态 + 记失败 uid + 汇总 rejects 行（顺序与串行时一致）
     for item in outcome["failures"]:  # type: ignore[union-attr]
@@ -3140,8 +3361,11 @@ def _land_batch(
                 str((entry.get("hints") or {}).get("width") or "none"),
             )
             if issue is not None and str(entry["uid"]) in hard_uids:
+                # agent 后端不重出（`allow_reemit=False`）⇒ 这里不能说「重出后仍超宽」，
+                # 否则人是照着重出去查的，而那一轮根本没发生。
+                where = "重出后仍超宽" if outcome.get("re_emit") else "超宽（未重出）"
                 messages.append(
-                    f"重出后仍超宽，照常回填、交由 validate 终判：uid={entry['uid']} "
+                    f"{where}，照常回填、交由 validate 终判：uid={entry['uid']} "
                     f"{issue['measured']}{issue['unit']} > {issue['limit']}{issue['unit']}"
                 )
         key = str(group.get("cache_key") or "")
@@ -3165,11 +3389,12 @@ def run(
     gate_checked: bool = False,
     progress: bool = False,
     retry_failed: bool = False,
+    backend: str = "api",
 ) -> dict:
     """执行 `translate`；返回 `{"ok", "out_dir", "counts", "messages"}`。
 
     前置检查顺序固定（任一不过直接抛，不捕获）：产物目录 → `--retry-failed` 重置 →
-    `check.gate` → `glossary_hash` 比对 → `config.load(require_key=True)`。
+    `check.gate` → `glossary_hash` 比对 → `config.load`（agent 后端不要求密钥）。
 
     `gate_checked`（3.6 `--only` 重放分支）：调用方（`run` 编排）已按 3.6 复验过
     `gate == pass` 与三哈希未变，**跳过第 2 步重跑闸门**。必须跳过而不能「重跑后容忍」：
@@ -3189,8 +3414,18 @@ def run(
     或距上次落盘 `SAVE_INTERVAL` 秒才写一次，末尾 / 熔断 / 异常路径一律强写。
     崩溃窗口 ≤ `SAVE_INTERVAL` 秒，丢的是 `status`（`cache.sqlite` 每批已提交，
     重跑零 API 成本），换掉的是「每批一次全量 `entries.json` 序列化 + 落盘」。
+
+    `backend`：`api`（默认，走 HTTP）或 `agent`（读写 `<out_dir>/lists/` 下两个本地
+    清单，**不调 API、不要密钥、不冒烟、不自动重出**）。两条路线只差「译文从哪来」：
+    切批 → 三重校验 → 占位符还原 → 宽度自检 → 按 uid 回填全部复用同一段代码。
     """
     messages: List[str] = []
+    if backend not in ("api", "agent"):
+        raise TranslateError(f"未知的 backend：{backend!r}（只支持 api / agent）")
+    agent_mode = backend == "agent"
+    if agent_mode and transport is not None:
+        # 译文只能有一个来源：注入 transport 又指定 agent，等于两条路线打架。
+        raise TranslateError("backend=agent 与注入的 transport 互斥")
 
     # ---- 1. 产物目录（与 apply.run / check.run 同口径：out_dir_for + entries.json）
     out_dir = scan.out_dir_for(root, work)
@@ -3284,7 +3519,7 @@ def run(
     # `entries.cache_key()` 已经把 `prompt_version` 算进缓存键，配置改成别的版本后
     # 旧缓存自然不命中 —— 这正是 7.2 #4 要的「自动失效」。硬报错反而挡住了一次
     # 合法配置变更，且保护不了任何东西（不同 `prompt_version` 各占一段缓存，不互相污染）。
-    cfg = config.load(require_key=True)
+    cfg = config.load(require_key=not agent_mode)
     # 写回译文时同样要认配置追加的 structural 词，与 `scan` 保持同一份识别口径。
     registry.apply_config(cfg)
 
@@ -3292,8 +3527,19 @@ def run(
     #
     # 填完的条目已不是 `todo`，`_candidate_groups()` 天然把它们排除；整组都填满的组
     # 因此完全不出现在待发集合里 —— 这就是「整组命中不发请求」。
-    connection = _open_cache(out_dir / CACHE_FILE)
-    orig_filled, orig_groups = _fill_from_orig(payload, connection, cfg, digest)
+    connection = (
+        # agent 后端用 `:memory:`：同一套 DDL 与查询，只是不落盘 —— agent 译文
+        # 一旦进 `cache.sqlite`，日后跑 `--backend api` 会白拿子代理译文，
+        # 两条路线的对比就失去意义。
+        _open_cache(pathlib.Path(":memory:"))
+        if agent_mode
+        else _open_cache(out_dir / CACHE_FILE)
+    )
+    if agent_mode:
+        # 空库必然 0 命中，跳过省一次全表扫描（原文表只服务于 API 侧复用）。
+        orig_filled = orig_groups = 0
+    else:
+        orig_filled, orig_groups = _fill_from_orig(payload, connection, cfg, digest)
     if orig_filled:
         # 立刻落盘：下面「无待翻条目」那条早退路径不写 `entries.json`，不写就等于白填。
         entries.save(entries_path, payload)
@@ -3303,9 +3549,22 @@ def run(
         )
 
     # ---- 待翻集合
-    groups = _select_groups(payload, only)
+    #
+    # agent 后端多一步：把候选组按「译文清单是否已覆盖组内每个 uid」劈成 ready / waiting。
+    # 只有 ready 进批 —— 缺条目的组若照发，假 sender 会把它拼成「组内少 uid」，整组被判
+    # `translate:shape`，把「还没翻」污染成「翻坏了」。
+    groups_all = _select_groups(payload, only, agent=agent_mode)
+    translations: Dict[str, Optional[str]] = {}
+    waiting: List[dict] = []
+    if agent_mode:
+        translations, duplicate_uids = load_agent_translations(
+            out_dir / AGENT_TRANSLATIONS_FILE
+        )
+        groups, waiting = _agent_ready(groups_all, translations)
+    else:
+        groups, duplicate_uids = groups_all, 0
     counts: Dict[str, int] = {
-        "groups": len(groups),
+        "groups": len(groups_all),
         "requested_groups": 0,
         "cache_hit_groups": 0,
         #: 同轮去重掉的组数（与 `cache_hit_groups` 分开计 —— 那不是 DB 命中，
@@ -3317,6 +3576,9 @@ def run(
         #: 本轮回填的条目数（原文表复用 + 缓存命中 + 真实翻译三条来源都算）。
         "translated": orig_filled,
         "translate_failed": 0,
+        #: 补发后仍缺、保持 `todo` 的组数（**不进失败态**，也不进 `stats.json`：
+        #: `stats.COUNT_KEYS` 是封闭白名单，且这些条目在 verify / 报告里本来就可见）。
+        "missing_groups": 0,
         "batches": 0,
         "re_emit": 0,
         "chars_sent": 0,
@@ -3324,17 +3586,50 @@ def run(
         #: `requested_groups` 是「待发组数」，两者不是一回事 —— CLI 以前把前者
         #: 印成「请求 N」，让人以为发了 N 个请求。
         "requests": 0,
+        #: agent 后端专用（api 恒为 0）：本次导出的派工批数 / 条目数、待译组数、
+        #: 译文清单里被后写覆盖的条数。
+        "agent_batches": 0,
+        "agent_items": 0,
+        "agent_waiting_groups": len(waiting),
+        "agent_duplicate_uids": duplicate_uids,
     }
     if not groups:
-        messages.append("无待翻条目")
-        if only:
-            # MUST 3：`--only` 命中的组整组全空时明确回报「无可译文本」，
-            # 与「根本没命中任何 todo 条目」区分开，不静默空跑。
-            hint = _no_text_hint(payload, only)
-            if hint:
-                messages.append(hint)
-            else:
-                messages.append(f"--only 未命中任何 todo 条目（传入 {len(list(only))} 个 uid）")
+        if agent_mode:
+            # 首次跑 / 一个组的译文都还没齐：**只导出、不回填**。早退时下面「切批阈值」
+            # 那段的 caps 覆盖还没执行，`batch_size` / `max_groups` 仍是配置值 ——
+            # 所以这里显式切批，不复用那几个变量。
+            #
+            # `only` 收窄没命中（waiting 空但有 only）**不导出**：那不代表全图没待翻，
+            # 删掉清单就是误删（清单是派生件，但下一轮全图跑才会重导回来）。
+            if waiting or not only:
+                export_rows = (
+                    sorted(glossary.load_frozen(glossary_path).items()) if waiting else []
+                )
+                exported = export_agent_batches(
+                    plan_batches(waiting, 10**9, 10**9, _agent_batch_caps(len(waiting))),
+                    out_dir,
+                    cfg,
+                    export_rows,
+                )
+                counts["agent_batches"] = exported["batches"]
+                counts["agent_items"] = exported["items"]
+            counts["agent_waiting_groups"] = len(waiting)
+            messages.append(
+                f"translate（agent）：待译组 {len(waiting)} / 导出批 {counts['agent_batches']}"
+                f" / 条目 {counts['agent_items']}"
+            )
+        else:
+            messages.append("无待翻条目")
+            if only:
+                # MUST 3：`--only` 命中的组整组全空时明确回报「无可译文本」，
+                # 与「根本没命中任何 todo 条目」区分开，不静默空跑。
+                hint = _no_text_hint(payload, only)
+                if hint:
+                    messages.append(hint)
+                else:
+                    messages.append(
+                        f"--only 未命中任何 todo 条目（传入 {len(list(only))} 个 uid）"
+                    )
         # **空转轮次也要重签凭据**。本轮闸门刚刚验过（复用或重跑都算通过），
         # 但 `entries.json` 的 stat 可能早在上一轮之后就被动过（例如手工 `touch`）——
         # 不重签的话下一轮会拿一个本就过期的 stat 去比对，白跑一次全量闸门。
@@ -3349,6 +3644,12 @@ def run(
     max_chars = int(cfg["max_chars_per_batch"])
     # 第三道约束 —— 一批最多几个组（`batch_size` 限条目数，模型按组回包）。
     max_groups = _max_groups_of(cfg)
+    if agent_mode:
+        # agent 路线没有 `max_tokens`：条目数与字符数上限取消，只控「一口能吃几组」。
+        # 取消后 `_oversized_rows()` 恒假，`plan_batches()` 也不会再切片 —— 切片会把
+        # 一个组拆成几片，子代理那边就没有「一组一译」可言了。
+        batch_size = max_chars = 10**9
+        max_groups = _agent_batch_caps(len(groups))
 
     frozen = glossary.load_frozen(glossary_path)
     # ---- 3.5 T03a 二次拦截（R45）：空术语表不许照跑 ----
@@ -3388,9 +3689,15 @@ def run(
     # 请求数的唯一计数器（`counts["requests"]` 用它替换掉「待发组数」那个假口径）。
     observe = _Observability(out_dir, cfg)
     batch_log = _BatchLog(out_dir)
-    sender = _observed_sender(
-        transport if transport is not None else http_transport(cfg), observe
-    )
+    if agent_mode:
+        # 不包 `_observed_sender`：`net.jsonl` 记的是**线上请求**，假 sender 既无 usage
+        # 也无真实耗时，写进去只是把观测数据污染成假的。`batches.jsonl` 照常写（
+        # `_BatchLog` 与 sender 无关）。
+        sender = agent_transport(translations)
+    else:
+        sender = _observed_sender(
+            transport if transport is not None else http_transport(cfg), observe
+        )
 
     rejects: List[dict] = []
     # `report.md` 两段不再用 `done` / `failed` 累加器，改从 `entries.json` 全量
@@ -3596,7 +3903,11 @@ def run(
     # 5 项（见 `_smoke_key`）。这 5 项都没变时再冒一次烟，结论必然相同 —— 白白多花一个
     # 请求，还让「重跑」多一个可能失败的点（真图重跑就常被这一下绊住）。
     # 凭据只认上次**真的通过**的那一套判据：失败时 `_drop_smoke()` 会把文件删掉。
-    pending_any = any(not _is_cached(group) for batch in batches for group in batch["groups"])
+    # agent 后端整块跳过：子代理不是端点，没有「端点 + 模型 + 提示词还能不能回包」
+    # 这回事；冒烟只会白读一次 `smoke.json`。
+    pending_any = (not agent_mode) and any(
+        not _is_cached(group) for batch in batches for group in batch["groups"]
+    )
     if pending_any:
         # 只拿**未命中缓存**的常规批做冒烟（命中缓存的组没有请求可冒烟）
         smoke_batch = next(
@@ -3740,6 +4051,7 @@ def run(
             rows=rows,
             pending=pending,
             index=index,
+            allow_reemit=not agent_mode,
         )
         return index, frozen_batch, pending, future
 
@@ -3907,6 +4219,30 @@ def run(
     counts["requests"] = observe.count
 
     _save(force=True)  # 末尾强写：`_save()` 的节流不能把最终状态留在内存里
+
+    if agent_mode:
+        # 收尾重导：判据与进场同源（同一支 `_select_groups(agent=True)`），不另立
+        # 第三种「待翻」定义。早退分支与这里都必须导，否则上一轮的清单会变成幽灵。
+        remaining = _select_groups(payload, only, agent=True)
+        counts["agent_waiting_groups"] = len(remaining)
+        if remaining or not only:  # only 收窄没命中时不删清单（同早退分支的理由）
+            exported = export_agent_batches(
+                plan_batches(remaining, 10**9, 10**9, _agent_batch_caps(len(remaining))),
+                out_dir,
+                cfg,
+                rows,
+            )
+            counts["agent_batches"] = exported["batches"]
+            counts["agent_items"] = exported["items"]
+            messages.append(
+                f"派工清单已重写：待译组 {len(remaining)} / 批 {counts['agent_batches']}"
+                f" / 条目 {counts['agent_items']}"
+                if counts["agent_batches"]
+                else "派工清单已删除（无待译组）"
+            )
+        else:
+            messages.append("派工清单未动（--only 收窄没命中，全图可能仍有待翻）")
+
     _write_stats(out_dir, counts)
     # **无条件**调用 —— 本次没失败就传空 rows，等于清掉上一轮遗留的 translate 行
     #（「失败后重试成功也不清旧行」正是 要修的缺陷之一）。
@@ -3944,14 +4280,23 @@ def run(
             f"退化批 {degraded_batches}（返回组数 < 请求一半），当前上限 {limit_text}"
         )
 
-    messages.append(
-        f"translate：组 {counts['groups']} / 请求 {counts['requests']}"
-        f"（待发组 {counts['requested_groups']}） / "
-        f"缓存命中 {counts['cache_hit_groups']} / 译文 {counts['translated']} / "
-        f"失败 {counts['translate_failed']}"
-    )
+    if agent_mode:
+        # 不报请求数：agent 轮 `observe.count` 恒 0（sender 没包观测），报出来只会误导。
+        messages.append(
+            f"translate（agent）：候选组 {counts['groups']} / 已回填 {counts['translated']} 条"
+            f" / 待译组 {counts['agent_waiting_groups']}"
+            f" / 导出批 {counts['agent_batches']} / 重复覆盖 {counts['agent_duplicate_uids']}"
+        )
+    else:
+        messages.append(
+            f"translate：组 {counts['groups']} / 请求 {counts['requests']}"
+            f"（待发组 {counts['requested_groups']}） / "
+            f"缓存命中 {counts['cache_hit_groups']} / 译文 {counts['translated']} / "
+            f"失败 {counts['translate_failed']}"
+        )
     return {
-        "ok": counts["translate_failed"] == 0 and not circuit,
+        # 缺组仍让退出码非 0（这一轮确实没译完），只是不再污染失败态与 `rejects.json`。
+        "ok": counts["translate_failed"] == 0 and counts["missing_groups"] == 0 and not circuit,
         "out_dir": str(out_dir),
         "counts": counts,
         "messages": messages,

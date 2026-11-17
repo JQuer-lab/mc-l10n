@@ -529,6 +529,41 @@ def _make_token(
 
 
 # --------------------------------------------------------------------------
+# 形态判据：这个值**是不是**命令
+# --------------------------------------------------------------------------
+
+#: 命令首词的字符集。命令字面量（含命名空间 `mod:cmd`、带点的插件命令）只由
+#: ASCII 字母 / 数字 / `_` / `-` / `.` / `:` 组成。
+_COMMAND_TOKEN = re.compile(r"[A-Za-z0-9_.:\-]+")
+
+
+def is_command_shaped(text: str) -> bool:
+    """这个值是否具备命令的**形态**（首词是命令字面量）。
+
+    只判形态、**不判认不认识** —— 「认不认识」归 `_detect()` + `registry.COMMAND_FAMILIES`
+    （那才是 `census` 与 `unsupported` 的口径）。真图反例（Die Jagd，chunk [23,29] 的
+    命令方块）：`{Items:[{Slot:13b,id:"minecraft:ghast_tear",count:1}` —— 作者把 SNBT
+    片段粘进了 `Command`。它不可能被执行，也不可能是玩家可见文本：首词不是命令
+    ⇒ 不该进 `census`（census 数的是命令首词），也不该判 `unsupported`（那是「未知命令」
+    的桶，专等着人去补登记表）。
+
+    **不猜自然语言**：`bewahren. Unmittelbar …` 这类散文首词仍落在字符集内，照旧判
+    「命令形态」→ `unsupported` 交人工。收紧只认「命令字面量里不可能出现的字符」
+    （`{ } [ ] " ' , = ! ?` 等）。
+    """
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+    if stripped.startswith("$"):
+        return True  # `.mcfunction` 宏行归 `MACRO_FAMILY`，形态判据不介入
+    probe = stripped[1:] if stripped.startswith("/") else stripped
+    probe = probe.lstrip()
+    if not probe:
+        return False
+    return _COMMAND_TOKEN.fullmatch(probe.split()[0]) is not None
+
+
+# --------------------------------------------------------------------------
 # family 判定
 # --------------------------------------------------------------------------
 

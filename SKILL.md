@@ -51,13 +51,13 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 
 ## 七个命令
 
-命令面固定为七个，没有别的命令名与开关。
+命令面固定为七个，没有别的命令名、也没有隐藏开关（各命令自己的开关都在下面列出）。
 
 | 命令                | 作用                                              |
 | ----------------- | ----------------------------------------------- |
 | `scan <路径>`       | 只读盘点，建 `entries.json` / `manifest.json` / census、专名候选表与存档指纹 |
 | `check`           | 翻译前覆盖闸门：**先查存档指纹**，再是缺口清单、登记表自检、按组重建往返、术语表冻结 |
-| `translate`       | 调翻译接口批量回填译文；闸门未通过时直接拒绝                          |
+| `translate`       | 调翻译接口批量回填译文；闸门未通过时直接拒绝；`--backend agent` 改读写本地清单 |
 | `validate`        | 逐条校验译文（分段完整、占位符残留、显示宽度、术语与数字）                   |
 | `write`           | 事务写回，动第一个文件前先复查存档指纹；`--dry-run` 演算到写盘前一步为止，一个字节不落盘 |
 | `verify`          | 验收并导出报告与清单                                      |
@@ -93,6 +93,46 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 `<图名_hash>`：产物根下有多个图目录时必须显式给，或用 `--work` 指向单图目录；
 两者都不给且存在多个候选时工具会报错并列出全部候选，不会替你任选一个。
 
+### `translate` 的两个后端（api / agent）
+
+`--backend api` 是默认：HTTP 调翻译接口，需要密钥。`--backend agent` 不联网——把「要翻什么」
+写成派工清单、把「翻成什么」从译文清单读回来，翻译动作交给一个子代理顺序做完。**只挂在
+独立 `translate` 命令上，`run` 编排固定走 api**（`run` 没有这个开关）。
+
+三步：
+
+1. `translate --backend agent` —— 有译文的组照常走校验回填；**组内只要有一个 uid 还没有
+   译文，整组不进批**（状态不动，不算失败），该组原文落进产物目录的
+   `lists/agent-batches.jsonl`（**首行 meta + 一行一组**：meta 是 `{meta:1, system,
+   expected:{groups,items}, note?}`，`system` 就是模型本该收到的原样系统提示（含术语表），
+   `expected` 是**本文件合计**；之后每行一组 `{batch, group_id, items}`，告示牌面另带
+   `slots` / `face_text` / `line_budget`）。
+2. 子代理逐组翻译（`system` 只读首行 meta 那一份），结果按**一行一条**
+   `{"uid": "…", "translation": "…"}` **追加**到产物
+   目录的 `lists/agent-translations.jsonl`。同 uid 可重复写、后写覆盖（补翻就是追加一行，
+   不改旧行）；`translation` 可为 `null`，表示该槽刻意留空。
+3. 再跑一次 `translate --backend agent` —— 齐了的组回填、仍不齐的重新导出清单，然后照常
+   `validate` → `write` → `verify`（被 `validate` 判拒的不用 `--retry-*` 重置，回第 1 步补翻即可）。
+
+与 api 路线的三条差异：**不冒烟**（不先发探路请求）、**不自动重出**（超宽不重发，直接
+交 `validate` 的 V3 终判）、**不要密钥**（不校验 `api_key`）。另外 agent 译文**不进
+`cache.sqlite`**（缓存走内存，刻意不污染 API 缓存）。
+
+摘要口径：`候选组` 是本轮参与判定的组数，`已回填` 是本次校验通过并回填的条数，
+`待译组` 是「组内还有 uid 没译文」的组数。**「导出批」不为 0 就说明还没翻完** —— 退出码 0
+只表示这一轮本身没失败，不表示全图翻完了。
+
+**补翻统一入口就是这里，api 轮漏下来的也一样**：`rejected` / `capacity_rejected` /
+`translate_failed` / `idle_pending` 不用先 `--retry-*` 重置，直接进候选，缺的原样落进派工
+清单。主 Agent **只看这两个 jsonl、不读 `entries.json`**（清单不含任何定位字段）。
+「同一批反复被判拒」通常就是忘了给这几条追加新译文（不追加就会拿旧译文再回填一次）。
+V3 判超宽的，看 `validate` 摘要或产物目录下的 `rejects.json`（小文件，不是 `entries.json`）
+是哪几条，改短后同 uid 追加一行再跑一遍即可。
+
+agent 路线不需要 `--only`：候选判据已覆盖全部未完成状态，而 `--only` 只挂在 `run` 上
+（`run` 固定走 api）。清单只在**候选为空**时删除并提示「派工清单已删除（无待译组）」，
+还有待译组就整文件重写 —— 「清单还在」就是还没翻完。
+
 ## 产物目录
 
 产物全部写在 `--work` 指定的根下，每个输入路径一个 `<图名>_<hash>` 子目录。
@@ -113,6 +153,9 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
   replay.txt                未完成组清单：一行一个 uid（可直接抄进 run --only）
   lists/                    报告里超长清单的外置明细（一段一个文件）
   lists/idle-pending.tsv    待人工裁决（V5 的 c 档）按原文分组：原文 / 条数 / 载体 / 示例路径
+  lists/agent-batches.jsonl 派工清单（仅 `--backend agent`）：首行 meta `{meta,system,expected,note?}`，之后一行一组 `batch` / `group_id` / `items`（face 组另带 `slots` / `face_text` / `line_budget`）
+  lists/agent-translations.jsonl  译文清单（仅 `--backend agent`）：一行一条 `uid` / `translation`，
+                            由子代理追加，同 uid 后写覆盖；**这是输入，不是派生件**
   cache.sqlite              按组缓存 + 「原文→译文」缓存，用于跳过整组 / 整条请求
   fingerprint.json          存档指纹：扫描读过的源文件各自的大小 / mtime
   stats.scan.jsonl          等 6 个阶段快照：每跑完一次该阶段追加一行（时间戳 + 全量计数）
@@ -121,13 +164,16 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 `report.md` 每段只**内联**前 200 条明细（`translate` 的两段各前 20 行），
 其余落到 `lists/<段名>.txt`（`uid` / 状态 / 原文→译文 / 路径，单值截 200 字符）并在
 段尾写明「其余 N 条见 …」。**段头数字仍按全量统计**，截断只影响排版、不影响判定。
-`replay.txt` 与 `lists/` 都是纯派生文件，删掉不影响流程重放，下次跑 `translate` / `verify` 会重建。
+`replay.txt` 与 `lists/` 里除 `audit_allow.txt`、`agent-translations.jsonl` 之外的文件都是
+纯派生文件，删掉不影响流程重放，下次跑 `translate` / `verify` 会重建（`agent-batches.jsonl`
+也属派生：每次 `translate --backend agent` 整文件重写）。
 
 `verify` 末尾还有一道**残留审计**（`lists/residual-audit.txt`）：它不复用 `entries.json`
 的提取结果，而是独立再读一遍源文件，报出「有可见英文、但条目表里没有」的整段漏扫。
 判为「该翻」的条目会直接算作不达标；确实不该翻的（专名、缩写、人名）可写进
 `lists/audit_allow.txt`（每行 `路径|原文`）人工放行 —— 这是唯一降噪口，`lists/` 里
-其余文件都是派生的，唯独这个文件是人写的输入，不会被覆盖。
+余下文件都是派生的（例外只有这个白名单与 `agent-translations.jsonl`，那两份是输入，
+不会被工具覆盖）。
 
 白名单的「原文」可写**完整原文**，也可写**前缀**（≥32 字符即生效，命中同前缀的长串）：
 报告内联按 120 字符截断排版，外置清单 `lists/residual-audit.txt` 给全文，抄哪一份都对。
@@ -155,7 +201,7 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 
 | 配置键（可写进 `config.local.json`） | 对应环境变量              | 用途          | 两层都没有时                       |
 | ------------------------ | ------------------- | ----------- | ---------------------------- |
-| `api_key`                | `DASHSCOPE_API_KEY` | 翻译接口的 Bearer 密钥 | 明确报「缺少 DASHSCOPE_API_KEY」并终止，不回显值、不回退其它后端 |
+| `api_key`                | `DASHSCOPE_API_KEY` | 翻译接口的 Bearer 密钥 | 明确报「缺少 DASHSCOPE_API_KEY」并终止，不回显值、不回退其它后端（`translate --backend agent` 不校验此键） |
 | `base_url`               | `MC_L10N_BASE_URL`  | 工作区 / 地域专属端点 | 用代码内写死的官方公开端点；末尾 `/` 一律剥掉     |
 | `proxy`                  | `MC_L10N_PROXY`     | 私有代理        | 跟随系统代理环境变量；显式空串表示直连          |
 
@@ -195,7 +241,7 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 | - | ------------------------- |
 | 0 | 成功                        |
 | 1 | 阶段判据不通过（缺口、拒收、验收不达标等）     |
-| 2 | 用法错误或配置错误（含缺密钥、未知配置键、多图未指定） |
+| 2 | 用法错误或配置错误（含缺密钥、未知配置键、多图未指定；`--backend agent` 不查密钥） |
 | 3 | 该阶段在当前里程碑尚未实现（当前七个命令均已实现，暂不产生该码） |
 
 `run` 只有六阶段全部通过才返回 0；带 `--only` 的重放按「本次重放集合」判定，
@@ -254,3 +300,8 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
   `lore` 是两处独立文本，`validate` 会要求两边同译法；但若物品是**战利品表 / 客户端
   动态生成**的（全图找不到同原文的物品端条目），工具无从比较，只能保留单侧判据。
   遇到「条件不触发 / 物品不消失」先怀疑这一条。
+- **`--backend agent` 的派工清单不按内容去重**：内容相同的重复组（同键别名，真图约一半
+  组是这种）各占一条、被子代理各翻一遍；回填不会错（别名按槽位照抄 primary），只是子代理
+  的工作量约翻倍。单批组数按「每批 120 组、最多 4 批」动态算（`translate.py` 里的代码
+  常量 `AGENT_GROUPS_PER_BATCH` / `AGENT_MAX_BATCHES`，不在配置文件里），一批吞不下时
+  改这两个数。

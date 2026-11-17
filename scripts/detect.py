@@ -4,6 +4,8 @@
 
 * `detect` 是**宽**的：凡疑似玩家可见文本一律建 `Entry`（6.1）；`locate` 是**窄**的：
   查 `registry`，无重建器 ⇒ `loc = null` + `status = unsupported`（必须是正式条目）。
+  例外：`Command` / `command` 的值**不具备命令形态**（作者把 SNBT / JSON 片段粘了进去）
+  ⇒ `skipped / skip:nontext`（有 loc、不进 census）—— 那是「不是命令」，不是「未知命令」。
 * 本模块只产出「条目 + 稳定键 + 面对象 + census + 失败清单」，**不写文件、不碰
   `classify` 的人工/保护判定**（`scan` 下一批调用 `classify.classify()` 定 `todo/kept/skipped`）。
   例外：`face` 空槽的 `why = face:empty-slot`（4.3 #1）与 `level.dat` 的
@@ -1434,6 +1436,27 @@ class _Context:
     ) -> None:
         """`Command` / `command` 的值是另一条命令，必须下钻（6.1 / 8.4）。"""
         if not value.strip():
+            return
+        if not cmdkit.is_command_shaped(value):
+            # 「不是命令」的 `Command`：作者把 SNBT / JSON 片段粘进了这个键（真图
+            # chunk [23,29]：`{Items:[{Slot:13b,…}`）。它不可能被执行，也不可能是
+            # 玩家可见文本。R40：仍是正式条目（有 loc、有 field_path），只是**不该翻**
+            # ⇒ `skipped / skip:nontext`，不判 `unsupported`（那个桶是「未知命令」，
+            # 专门留给补登记表）。**不进 census**：census 数的是命令首词。
+            # `loc.type` 取 `nbt_path` 而非 `cmd_component`：后者按「行身份」取稳定键，
+            # 必须带 `pattern_key` / `hit_no`（= 进 census），正是这里要避开的。
+            self.emit(
+                original=value,
+                loc={"type": "nbt_path", "carrier": "command"},
+                width="none",
+                field_path=path,
+                slot=_nearest_slot(path),
+                chunk=chunk,
+                block_pos=block_pos,
+                group_type="single",
+                status="skipped",
+                why="skip:nontext",
+            )
             return
         # 选择器耦合名与「这行有没有字面」无关，必须在任何早退之前采集。
         self._collect_coupled(value)

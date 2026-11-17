@@ -582,6 +582,12 @@ def _apply_group_collisions(payload: dict, scan_failures: List[dict]) -> int:
             entry["status"] = "unsupported"
             entry["why"] = None
             entry["translation"] = None  # 该组不可写，不留与 unsupported 矛盾的已翻态
+            # E5（`loc = null ⟺ status = unsupported`）：本函数是**第二个**写 unsupported 的
+            # 入口，必须与 detect 侧同口径，否则 `entries.validate_schema()` 抛错、整图 scan
+            # 零产物（Die Jagd 实测 8 条）。**只清 loc，`field_path` 必须保留** —— `audit`
+            # 的 D 桶按 `(source_file, field_path)` 认领条目，清掉路径会让这批原文被误报成
+            # 残留英文；`write` 只看 accepted，留着路径不会被写回去。
+            entry["loc"] = None
         scan_failures.append(
             {
                 "source_file": str(members[0]["source_file"]) if members else "",

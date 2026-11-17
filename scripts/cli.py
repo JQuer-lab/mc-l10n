@@ -145,6 +145,12 @@ def build_parser() -> argparse.ArgumentParser:
                     "（与 --only 互斥；--only 只挂 run）"
                 ),
             )
+            stage.add_argument(
+                "--backend",
+                choices=("api", "agent"),
+                default="api",
+                help="默认 api；agent = 读写本地清单，不调 API、不要密钥",
+            )
         if name == "validate":
             stage.add_argument(
                 "--retry-rejected",
@@ -354,6 +360,7 @@ def _run_translate(args: argparse.Namespace) -> int:
             # `attempts=`（本批真实请求数）与 `workers=`（当前并发），`run` 编排同样打开。
             progress=True,
             retry_failed=bool(getattr(args, "retry_failed", False)),
+            backend=getattr(args, "backend", "api"),
         )
     except (CliError, apply.ApplyError) as exc:
         print(f"translate 失败: {exc}", file=sys.stderr)
@@ -369,12 +376,29 @@ def _run_translate(args: argparse.Namespace) -> int:
     counts = result["counts"]
     # `请求` 一律取**真实请求数**（`counts.requests`，含补发/重出/重试），
     # 「待发组数」另标，两者不再混用同一个词。
+    if getattr(args, "backend", "api") == "agent":
+        print(
+            f"translate（agent）完成：候选组 {counts['groups']}"
+            f" / 已回填 {counts['translated']} 条"
+            f" / 待译组 {counts.get('agent_waiting_groups', 0)}"
+            f" / 导出批 {counts.get('agent_batches', 0)}"
+            f" / 重复覆盖 {counts.get('agent_duplicate_uids', 0)}"
+            f" → {result['out_dir']}"
+        )
+        print(
+            f"派工清单 {translate_mod.AGENT_BATCHES_FILE} / "
+            f"译文清单 {translate_mod.AGENT_TRANSLATIONS_FILE}（相对产物目录）"
+        )
+        return EXIT_OK if result["ok"] else EXIT_GATE_FAILED
     print(
         f"translate 完成：组 {counts['groups']} / 请求 {counts.get('requests', 0)}"
         f"（待发组 {counts['requested_groups']}）"
         f" / 缓存命中 {counts['cache_hit_groups']} / 译文 {counts['translated']}"
         f" / 失败 {counts['translate_failed']} / 批 {counts['batches']}"
-        f" / 重出 {counts['re_emit']} → {result['out_dir']}"
+        # 「缺组」= 补发预算用尽仍没回来的组，保持 todo、下轮重发（不是失败态）。
+        # 为 0 也打：有时有有时没有会让人以为字段消失了。
+        f" / 重出 {counts['re_emit']} / 缺组 {counts.get('missing_groups', 0)}"
+        f" → {result['out_dir']}"
     )
     return EXIT_OK if result["ok"] else EXIT_GATE_FAILED
 
@@ -512,6 +536,9 @@ def _stage_translate(root: str, work: str, only: Sequence[str] | None, gate_chec
         f" / 批 {counts['batches']}（冒烟 1 次，复用则 0 次）"
         f" / 缓存命中 {counts['cache_hit_groups']} / 译文 {counts['translated']}"
         f" / 失败 {counts['translate_failed']} / 重出 {counts['re_emit']}"
+        # 缺组不是失败态（保持 todo、下轮重发），但必须在这里能看见 —— 否则这句
+        # 印着「失败 0」而 verify 报待翻，人会对不上账。
+        f" / 缺组 {counts.get('missing_groups', 0)}"
     )
     _emit(result)
     # 7.4：批次失败只落状态、不中止整轮 —— `run` 也照此，把失败留给 `verify` 判。

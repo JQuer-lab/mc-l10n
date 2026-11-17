@@ -34,7 +34,7 @@ import hashlib
 import json
 import pathlib
 import re
-from typing import Dict, Iterable, List, Mapping, Sequence
+from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 
 import layout
 
@@ -199,13 +199,6 @@ def strip_indices(path: str) -> str:
     return _INDEX.sub("", path or "")
 
 
-def parent_path(path: str | None) -> str:
-    """去掉末尾下标后的父路径串（4.3 `face` 退化分支 / `book` 稳定前缀）。"""
-    if not path:
-        return ""
-    return strip_indices(_TRAILING_INDEX.sub("", str(path)))
-
-
 def stem_path(field_path: str | None) -> str:
     """稳定键的**路径词干**：只去掉**末尾**的 `[n]`，其余下标原样保留。
 
@@ -299,9 +292,13 @@ def make_group_id(group_type: str, **kwargs: object) -> str:
             return _short(
                 [source_file, _as_list(chunk), list(block_pos), side]  # type: ignore[arg-type]
             )
-        # block_pos = null：退化为「去掉所有 [n] 的 field_path 父路径」，**不含 slot**
+        # block_pos = null：退化为「只去末尾下标」的 field_path（**不含 slot**）。
+        # 不能用「剥光全部下标」的父路径：结构 NBT 里 `blocks[6158]` / `blocks[6159]`
+        # 两面牌因此算出同一个 group_id、各占 slot 0..3 ⇒ E3 整盘 scan 中止
+        # （Die Jagd `generated/minecraft/structure/reset.nbt`）。`stem_path()` 只去末尾
+        # `messages[n]`，容器下标保留 ⇒ 一面一组。
         field_path = _require(kwargs, "field_path")
-        return _short([source_file, parent_path(str(field_path))])
+        return _short([source_file, stem_path(str(field_path))])
 
     if group_type == "book":
         # 4.3：`book` 组**不含 slot**，稳定前缀必须唯一标识一本书。
@@ -535,11 +532,11 @@ def _group_discriminator(entry: Mapping[str, object]) -> str:
     if is_face_entry(entry):
         if block_pos is not None:
             return stable_key_str(["block_pos", list(block_pos), side_of(field_path)])
-        return stable_key_str(["path", parent_path(field_path)])
+        return stable_key_str(["path", stem_path(field_path)])
     if _PAGES.search(field_path):
         if block_pos is not None:
             return stable_key_str(["block_pos", list(block_pos)])
-        return stable_key_str(["path", parent_path(field_path)])
+        return stable_key_str(["path", stem_path(field_path)])
     return ""
 
 
@@ -820,15 +817,24 @@ def validate_schema(payload: object) -> None:
             )
 
     seen: Dict[str, int] = {}
-    groups: Dict[str, List[int]] = {}
+    groups: Dict[str, List[Tuple[int, str]]] = {}
     for index, entry in enumerate(entries):
         _check_entry(entry, index)
         uid = str(entry["uid"])
         if uid in seen:
             raise SchemaError(f"uid 重复: {uid}（entries[{seen[uid]}] 与 entries[{index}]）")
         seen[uid] = index
-        groups.setdefault(str(entry["group_id"]), []).append(int(entry["slot"]))
-    for group_id, slots in groups.items():
+        groups.setdefault(str(entry["group_id"]), []).append(
+            (int(entry["slot"]), str(entry["status"]))
+        )
+    for group_id, members in groups.items():
+        # 撞组处置（`scan._apply_group_collisions()`）会把整组标 `unsupported`，而撞车的
+        # 定义就是「同组同 slot 出现两条」⇒ 组内 slot 必然重复。`unsupported` 永不写回，
+        # slot 唯一性只服务于「按 slot 定位回写」，对整组都不可写的组没有意义；不放行的话
+        # 这条处置路径永远走不到落盘（E5 修好后立刻撞 E3）。
+        if all(status == "unsupported" for _slot, status in members):
+            continue
+        slots = [slot for slot, _status in members]
         if len(set(slots)) != len(slots):
             raise SchemaError(f"group_id {group_id} 内 slot 重复（E3）")
 
