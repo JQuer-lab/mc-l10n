@@ -96,8 +96,13 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 ### `translate` 的两个后端（api / agent）
 
 `--backend api` 是默认：HTTP 调翻译接口，需要密钥。`--backend agent` 不联网——把「要翻什么」
-写成派工清单、把「翻成什么」从译文清单读回来，翻译动作交给一个子代理顺序做完。**只挂在
-独立 `translate` 命令上，`run` 编排固定走 api**（`run` 没有这个开关）。
+写成派工清单、把「翻成什么」从译文清单读回来。执行者按两段分工，**不要混**：
+
+* **translate 阶段的首翻由子代理完成**：单个子代理顺序翻（基线 X23），不许多子代理分片；
+* **`validate` 打回、需要重译的少量条目由主 Agent 自己补**：不派子代理，也不走 api。
+
+两段用的是同一个文件通道（同一份 `system`、同一行格式），区别只是谁写译文清单。
+**只挂在独立 `translate` 命令上，`run` 编排固定走 api**（`run` 没有这个开关）。
 
 三步：
 
@@ -107,12 +112,12 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
    expected:{groups,items}, note?}`，`system` 就是模型本该收到的原样系统提示（含术语表），
    `expected` 是**本文件合计**；之后每行一组 `{batch, group_id, items}`，告示牌面另带
    `slots` / `face_text` / `line_budget`）。
-2. 子代理逐组翻译（`system` 只读首行 meta 那一份），结果按**一行一条**
+2. **首翻：子代理**逐组翻译（`system` 只读首行 meta 那一份），结果按**一行一条**
    `{"uid": "…", "translation": "…"}` **追加**到产物
    目录的 `lists/agent-translations.jsonl`。同 uid 可重复写、后写覆盖（补翻就是追加一行，
    不改旧行）；`translation` 可为 `null`，表示该槽刻意留空。
 3. 再跑一次 `translate --backend agent` —— 齐了的组回填、仍不齐的重新导出清单，然后照常
-   `validate` → `write` → `verify`（被 `validate` 判拒的不用 `--retry-*` 重置，回第 1 步补翻即可）。
+   `validate` → `write` → `verify`（被 `validate` 判拒的不用 `--retry-*` 重置，回第 1 步补翻）。
 
 与 api 路线的三条差异：**不冒烟**（不先发探路请求）、**不自动重出**（超宽不重发，直接
 交 `validate` 的 V3 终判）、**不要密钥**（不校验 `api_key`）。另外 agent 译文**不进
@@ -123,11 +128,23 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 只表示这一轮本身没失败，不表示全图翻完了。
 
 **补翻统一入口就是这里，api 轮漏下来的也一样**：`rejected` / `capacity_rejected` /
-`translate_failed` / `idle_pending` 不用先 `--retry-*` 重置，直接进候选，缺的原样落进派工
-清单。主 Agent **只看这两个 jsonl、不读 `entries.json`**（清单不含任何定位字段）。
-「同一批反复被判拒」通常就是忘了给这几条追加新译文（不追加就会拿旧译文再回填一次）。
-V3 判超宽的，看 `validate` 摘要或产物目录下的 `rejects.json`（小文件，不是 `entries.json`）
-是哪几条，改短后同 uid 追加一行再跑一遍即可。
+`translate_failed` 不用先 `--retry-*` 重置，直接进候选，缺的原样落进派工清单（`idle_pending`
+另算：它是待人工裁决，看 `lists/idle-pending.tsv`，翻不翻由人定）。
+**`validate` 打回的条目就走这里，由主 Agent 自己补，不要再用 api + `--retry-rejected`
+重翻** —— `--retry-rejected` 只服务 api 路径（先把这几条重置成 `todo`，好让 api 候选收下
+它们），代价是再联网重发整批；只为几条拒收不值当。
+
+**任何 Agent（子代理与主 Agent）都不得直接读写 `entries.json`**：要翻什么，一律由
+`translate --backend agent` 扫进派工清单；要查进度，看 `translate` / `validate` 摘要或
+`rejects.json`（小文件，只列被拒的那几条）。`replay.txt`（一行一个 uid）也是给 `run --only`
+用的，不是条目表。
+
+`rejects.json` 只回答「为什么被拒」，**不是待办单**（按阶段整体替换、上一轮的行会残留、
+组级行一个 `uid` 数组含多条）——待办始终由第 1 步重新导出。`rule` 决定改法：`V1`–`V5`
+重译（V3 超宽、V5 空转多半照抄了原文，这两类必须改短/改写）；`NBT_LEN` / `CHUNK_SECTORS`
+是字节或扇区塞不下，重译没用、只能改短；`H1_LINE` 且 `reason` 写「在原文中已存在…已放行
+写回」的**不是失败，不要补**。同组只有个别槽被拒时，只给那几条追加新行、其余槽别动；
+整组反复被判拒，通常就是忘了追加（不追加就会拿旧译文再回填一次）。
 
 agent 路线不需要 `--only`：候选判据已覆盖全部未完成状态，而 `--only` 只挂在 `run` 上
 （`run` 固定走 api）。清单只在**候选为空**时删除并提示「派工清单已删除（无待译组）」，
@@ -155,7 +172,7 @@ agent 路线不需要 `--only`：候选判据已覆盖全部未完成状态，�
   lists/idle-pending.tsv    待人工裁决（V5 的 c 档）按原文分组：原文 / 条数 / 载体 / 示例路径
   lists/agent-batches.jsonl 派工清单（仅 `--backend agent`）：首行 meta `{meta,system,expected,note?}`，之后一行一组 `batch` / `group_id` / `items`（face 组另带 `slots` / `face_text` / `line_budget`）
   lists/agent-translations.jsonl  译文清单（仅 `--backend agent`）：一行一条 `uid` / `translation`，
-                            由子代理追加，同 uid 后写覆盖；**这是输入，不是派生件**
+                            由子代理（首翻）/ 主 Agent（补翻）追加，同 uid 后写覆盖；**这是输入，不是派生件**
   cache.sqlite              按组缓存 + 「原文→译文」缓存，用于跳过整组 / 整条请求
   fingerprint.json          存档指纹：扫描读过的源文件各自的大小 / mtime
   stats.scan.jsonl          等 6 个阶段快照：每跑完一次该阶段追加一行（时间戳 + 全量计数）
@@ -184,7 +201,8 @@ agent 路线不需要 `--only`：候选判据已覆盖全部未完成状态，�
 删掉它不会损坏任何东西，但 `check` / `write` 会退化成「跳过存档变更检测」并提示重跑
 `scan` —— 下一次 `scan` 会重新生成。
 
-`entries.json` 自包含：单独复制这一个文件即可完整重放定位、原文、译文与状态。
+`entries.json` 自包含：单独复制这一个文件即可完整重放定位、原文、译文与状态。（这句讲的是
+产物可搬运性，不是读取许可 —— Agent 取待翻内容一律走派工清单，见上一节。）
 `rejects.json` / `report.md` / `glossary.candidates.tsv` / `cache.sqlite` / `stats.*.jsonl`
 属旁路文件，删掉不影响流程重放；`glossary.tsv` 与 `overrides.tsv` 不是旁路文件。
 
@@ -301,7 +319,7 @@ agent 路线不需要 `--only`：候选判据已覆盖全部未完成状态，�
   动态生成**的（全图找不到同原文的物品端条目），工具无从比较，只能保留单侧判据。
   遇到「条件不触发 / 物品不消失」先怀疑这一条。
 - **`--backend agent` 的派工清单不按内容去重**：内容相同的重复组（同键别名，真图约一半
-  组是这种）各占一条、被子代理各翻一遍；回填不会错（别名按槽位照抄 primary），只是子代理
-  的工作量约翻倍。单批组数按「每批 120 组、最多 4 批」动态算（`translate.py` 里的代码
+  组是这种）各占一条、被翻译者各翻一遍；回填不会错（别名按槽位照抄 primary），只是工作量
+  约翻倍。单批组数按「每批 120 组、最多 4 批」动态算（`translate.py` 里的代码
   常量 `AGENT_GROUPS_PER_BATCH` / `AGENT_MAX_BATCHES`，不在配置文件里），一批吞不下时
   改这两个数。
