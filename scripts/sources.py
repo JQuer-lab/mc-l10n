@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import io
+import os
 import pathlib
 import zipfile
 from dataclasses import dataclass
@@ -41,6 +42,31 @@ FILE_KINDS: tuple = (
 
 #: 8.6 #5：落盘中间态临时文件的后缀，绝不可被当成输入。
 TMP_SUFFIX = ".mcl10n.tmp"
+
+#: Windows 长路径前缀。**字面量别手打**：`"\\" * 2` 只是为了让这里一眼看出是
+#: 「两个反斜杠 + ? + 一个反斜杠」，运行时必须恰好 4 个字符（多一个就 `[Errno 22]`）。
+_LONG_PREFIX = "\\" * 2 + "?\\"
+
+
+def fs_path(path: "str | pathlib.Path") -> str:
+    r"""打开文件用的路径串：Windows 一律加 `\\?\` 前缀，其它平台原样返回。
+
+    前缀要求**绝对且已规范化**（`\\?\` 会关掉 Win32 的路径规范化），所以统一过
+    `os.path.abspath`；UNC 走 `\\?\UNC\server\share` 形态。已是前缀形态则幂等返回。
+
+    存在理由：`write_bytes_atomic()` 的临时文件名比目标多 `TMP_SUFFIX`（12 字符），
+    目标路径接近 MAX_PATH=260 时只有临时文件那一条会 `[Errno 2]`，写回中途失败
+    （`LongPathsEnabled=0` 的 Windows 上 Python 3.14 仍受此限制）。
+    """
+    text = os.fspath(path)
+    if os.name != "nt":
+        return text
+    if text.startswith(_LONG_PREFIX):
+        return text
+    absolute = os.path.abspath(text)
+    if absolute.startswith("\\\\"):
+        return _LONG_PREFIX + "UNC" + absolute[1:]
+    return _LONG_PREFIX + absolute
 
 _EXT_KINDS = {
     ".mca": "mca",

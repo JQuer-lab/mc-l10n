@@ -931,7 +931,7 @@ NET_LOG = "lists/net.jsonl"
 #: 每批 start / land 两行（**追加**），`batch` 字段配对。
 BATCH_LOG = "lists/batches.jsonl"
 
-#: `translate --backend agent` 的派工清单（一行一批：`batch` / `system` / `user`）。
+#: `translate --backend agent` 的派工清单（首行 meta + 一行一组，超长组按 `part` 拆行）。
 #: **整文件重写**，不是追加 —— 每一次都必须完全取代上一轮，否则旧组会变成幽灵。
 AGENT_BATCHES_FILE = "lists/agent-batches.jsonl"
 
@@ -944,6 +944,15 @@ AGENT_GROUPS_PER_BATCH = 120
 
 #: 派工清单的批数上限（小图自然 1–2 批，不硬凑）。
 AGENT_MAX_BATCHES = 4
+
+#: 派工清单的**单行字符上限**。读取侧（Agent 的 Read 工具）按行截断在 2000 字符，
+#: 这里留 200 字符余量 —— 超限必须拆行，否则子代理拿到的是半条 JSON：组行丢原文
+#: （漏翻），超长组件行更可能是整段 `items` 没了。
+AGENT_LINE_MAX = 1800
+
+#: 系统提示单独落这个文件，**不进 meta 行**：提示词本身 2000+ 字符，JSON 转义后
+#: 塞进一行会被读取侧截断，砍掉的正是译风规则本身。顺带让子代理看到未转义的原样提示。
+AGENT_SYSTEM_FILE = "lists/agent-system.txt"
 
 #: 并发下 jsonl 追加的互斥锁。
 #:
@@ -1820,6 +1829,45 @@ def _agent_batch_caps(total: int) -> int:
     return max(1, math.ceil(total / batches))
 
 
+def _agent_lines_of(index: int, group: Mapping[str, object]) -> List[str]:
+    """一组 → 1..n 行。整组放得下就是 1 行，放不下按 `items` 边界拆。
+
+    `slots` / `face_text` / `line_budget` 等组级字段每一片都带（自描述：读一行就知道
+    整面长什么样，不必回头找 `part: 1`）。**`slots` 与 `part` 是两个维度，别混**：
+    前者是「牌面第几行」，后者是「这一组被切成了几片」。
+
+    拆不开（单条自身就超限）时原样返回一行 —— 由调用方按物理行号记进 `long_lines`。
+    """
+
+    def render(payload: dict) -> str:
+        return json.dumps(payload, ensure_ascii=False)
+
+    whole = render({"batch": index, **group})
+    if len(whole) <= AGENT_LINE_MAX:
+        return [whole]
+    head = {key: value for key, value in group.items() if key != "items"}
+    chunks: List[list] = []
+    current: list = []
+    for item in group["items"]:  # type: ignore[index]
+        trial = current + [item]
+        # 试算必须**预扣** `part`/`parts` 的位置：真实落盘行比这里多这两个键
+        # （实测差 22 字符），不预扣就会切出刚好超上限的片。用两位占位是最坏情况。
+        probe = render({"batch": index, **head, "items": trial, "part": 99, "parts": 99})
+        if current and len(probe) > AGENT_LINE_MAX:
+            chunks.append(current)
+            current = [item]
+        else:
+            current = trial
+    if current:
+        chunks.append(current)
+    if len(chunks) == 1:  # 单条自身就超：拆不开，原样单行
+        return [whole]
+    return [
+        render({"batch": index, **head, "items": chunk, "part": no, "parts": len(chunks)})
+        for no, chunk in enumerate(chunks, 1)
+    ]
+
+
 def export_agent_batches(
     batches: Sequence[Mapping[str, object]],
     out_dir: pathlib.Path,
@@ -1828,32 +1876,40 @@ def export_agent_batches(
 ) -> dict:
     """把切好的批写成派工清单（**整文件重写**），返回 `{"batches": n, "items": m}`。
 
-    **落盘形态 = 首行 meta + 一行一组**（2026-11-17 裁决，issues §5.1）：
+    **落盘形态 = 首行 meta + 一行一组（超长组拆行）**：
 
-    * 第 1 行是 meta：`{meta: 1, system, expected: {groups, items}, note?}`。
-      `system` 逐字节取自 `build_body()`（= `SYSTEM_PROMPT + glossary_block()`），
-      同一份 `rows` / `cfg` 下各批一致，取首批即可（与 API 路线共用同一层规则）。
-      `expected` 的语义是**本文件合计**（组行数 / 组行内 `items` 合计），不是每批。
-    * 之后每行一组：`{batch, group_id, items[, slots, face_text, line_budget]}`，
+    * 第 1 行是 meta：`{meta: 1, system_file, expected: {groups, items, lines},
+      line_max, note?, long_lines?}`。`system` **不在这一行**，它整段落在
+      `lists/agent-system.txt`（见 `AGENT_SYSTEM_FILE`），meta 只用 `system_file`
+      指过去 —— 提示词自身 2000+ 字符，JSON 转义后塞进一行会被读取侧截断，砍掉的
+      正是译风规则。`expected` 的语义是**本文件合计**（逻辑组数 / 条目数 / 物理行数），
+      不是每批。
+    * 之后每行一组：`{batch, group_id, items[, slots, face_text, line_budget]}`
+      （整组超 `AGENT_LINE_MAX` 时按 `items` 边界拆成多行，每片带 `part`/`parts`），
       直接展开 `build_body()` 里 user 消息的 `groups[i]`，所以 `face_text` / `slots` /
       `line_budget` 天然齐全，也天然**不含** `source_file` / `field_path` / `ref` /
       `status`（主 Agent 只看这一份，不看 `entries.json`）。
+    * **任何一行都不超过 `AGENT_LINE_MAX`**，唯一例外记在 meta 的 `long_lines`
+      （1-based 物理行号，含 meta 行）：那是「单条文本自身就超限」，读的时候必须
+      整段读、不能按行截断读。
 
     **硬约束（别在下轮被「顺手优化」掉）**：
 
     * `build_body()` 一个字不改 ⇒ API 请求体逐字节不变、`PROMPT_VERSION` 不必 bump
       —— 这里改的是**清单落盘形态**，不是提示词或请求体；
-    * 切批算法、三重校验、回填、写回链路全部不动；
+    * 切批算法、三重校验、回填、写回链路全部不动；拆行只影响「怎么读」。
     * `note` 原本是**批级**的（本批有没有 `hints.context` / `ui_label`），一行一组后
       无处安放。两条 note 都是全局性措辞（「`hints.context` 只用于理解」「`ui_label`
       要译」），取并集放 meta 行不影响任何一组的判读。
 
     **不能用 `_append_jsonl()`**：它吞 OSError，写失败时子代理会拿到空清单却毫无提示。
-    本轮没有待导组 ⇒ 删文件，清单必须完全取代上一轮。
+    本轮没有待导组 ⇒ 删文件（连同 `agent-system.txt`），清单必须完全取代上一轮。
     """
     path = out_dir / AGENT_BATCHES_FILE
+    system_path = out_dir / AGENT_SYSTEM_FILE
     if not batches:
         path.unlink(missing_ok=True)
+        system_path.unlink(missing_ok=True)
         return {"batches": 0, "items": 0}
     lines: List[str] = []
     items = 0
@@ -1871,18 +1927,25 @@ def export_agent_batches(
         for group in user["groups"]:
             groups_total += 1
             items += len(group["items"])
-            lines.append(json.dumps({"batch": index, **group}, ensure_ascii=False))
+            lines.extend(_agent_lines_of(index, group))
+    # 物理行号：meta 是第 1 行，组行从 2 起 ⇒ 下标 + 2
+    long_lines = [no for no, line in enumerate(lines, 2) if len(line) > AGENT_LINE_MAX]
     meta: dict = {
         "meta": 1,
-        "system": system or "",
-        "expected": {"groups": groups_total, "items": items},
+        "system_file": AGENT_SYSTEM_FILE,
+        "expected": {"groups": groups_total, "items": items, "lines": len(lines)},
+        "line_max": AGENT_LINE_MAX,
     }
     if notes:
         meta["note"] = "".join(notes)
+    if long_lines:
+        meta["long_lines"] = long_lines
     payload_lines = [json.dumps(meta, ensure_ascii=False)] + lines
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("\n".join(payload_lines) + "\n", encoding="utf-8")
+        system_path.parent.mkdir(parents=True, exist_ok=True)
+        system_path.write_text((system or "") + "\n", encoding="utf-8")
     except OSError as exc:
         raise TranslateError(f"写派工清单失败：{AGENT_BATCHES_FILE}（{exc.__class__.__name__}）") from exc
     return {"batches": len(batches), "items": items}

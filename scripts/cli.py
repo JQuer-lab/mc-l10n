@@ -387,6 +387,7 @@ def _run_translate(args: argparse.Namespace) -> int:
         )
         print(
             f"派工清单 {translate_mod.AGENT_BATCHES_FILE} / "
+            f"系统提示 {translate_mod.AGENT_SYSTEM_FILE} / "
             f"译文清单 {translate_mod.AGENT_TRANSLATIONS_FILE}（相对产物目录）"
         )
         return EXIT_OK if result["ok"] else EXIT_GATE_FAILED

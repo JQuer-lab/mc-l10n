@@ -90,6 +90,15 @@ _DOTTED_ABBR = re.compile(r"[A-Z](?:\.[A-Z])+\.?")
 #: 全角标点、制表符、私用区符号一起判成文本。依据是真图 31 条纯俄文串被漏翻。
 _LETTERS_OTHER = re.compile(r"[\u0370-\u03FF\u0400-\u04FF]{2,}")
 
+#: 纯 JSON `\uXXXX` 转义串（可连续多个）：`\uE010` / `\uE010\uE011`。
+#: 文件里就是这 6 个字符，不是码位本身 —— `_LETTERS2` 会命中相邻的 `uE`，把
+#: 字体图标 / 格式码误判成文本。真图 12 条 `{"text":"\uE0xx","font":"…:icons"}`
+#: 就是这样进的翻译队列：模型原样抄回 ⇒ V5 空转 ⇒ `idle_pending` 卡 R35 门；
+#: 真「翻」了则图标被中文替换、图标直接消失，且 V1–V5 没有一条会拒收。
+#: 只有第一个十六进制位是字母（码位 ≥ `\uA000`）时才会拼出 `uE` 这种双字母，
+#: 而 ≥A000 全是私用区 / 特殊区 / 非拉丁文 ⇒ 整串判非文本不会误伤英文句子。
+_ESCAPE_ONLY = re.compile(r"(?:\\u[0-9A-Fa-f]{4})+")
+
 #: 保护集：`name=` 形态（选择器 / 参数）与 `Name:""` 形态（机制标识符）。
 _PROTECT_NAME_EQ = re.compile(r"(?<![A-Za-z0-9_])name\s*=")
 _PROTECT_NAME_EMPTY = re.compile(r'Name\s*:\s*""')
@@ -268,6 +277,9 @@ def looks_text(text: str, display: bool = False) -> bool:
     """
     s = (text or "").strip()
     if len(s) < 2:
+        return False
+    if _ESCAPE_ONLY.fullmatch(s):
+        # 纯 `\uXXXX` 转义串是字体图标 / 格式码（见 `_ESCAPE_ONLY` 注释），不是文本。
         return False
     if _CJK_A7.search(s):
         return False
@@ -573,6 +585,10 @@ def visible_english(text: str, min_words: int = 2) -> bool:
     s = (text or "").strip()
     if not s:
         return False
+    if _ESCAPE_ONLY.fullmatch(s):
+        # `\uE010\uE011` 会被数成 2 个「英文词」，在残留审计里误报 A 桶
+        #（真图 P 图 38 行白名单大半是这么来的）。
+        return False
     if _CJK_ANY.search(s):
         return False
     return len(re.findall(r"[A-Za-z]{2,}", s)) >= int(min_words)
@@ -709,6 +725,11 @@ def idle_shape(
     # 记成 `shape:id` 就看不出「这批是 R8 说不得翻的」。
     if _LASTOUTPUT_KEY in (path or "") and loc_type == "nbt_path":
         return IDLE_KEPT, "scope:lastoutput"
+    if _ESCAPE_ONLY.fullmatch(value):
+        # 字体图标 / 格式码的 `\uXXXX` 转义串：模型照抄回来是**正确**行为，不是空转。
+        # 复用 `skip:nontext`（`WHY_CODES` 是封闭枚举，不为这一档新增码）—— 老产物里
+        # 已经落 `idle_pending` 的条目重放时会自动归 (a)，不必手改 `entries.json`。
+        return IDLE_KEPT, "skip:nontext"
     if internal_id_shape(value, path):
         return IDLE_KEPT, "shape:id"
     # 2026-11-11 用户裁决（形态豁免限键位）：**不再**给 quoted / lowerCamel / upperCamel

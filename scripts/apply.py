@@ -939,12 +939,19 @@ class Reader:
 
 
 def write_bytes_atomic(path: pathlib.Path, new_bytes: bytes) -> None:
-    """同目录临时文件 → `fsync` → 读回比对 → `os.replace` → 再读回比对（8.6）。"""
+    r"""同目录临时文件 → `fsync` → 读回比对 → `os.replace` → 再读回比对（8.6）。
+
+    五处 IO 一律经 `sources.fs_path()` 拿**带 `\\?\` 前缀的路径串**（Windows）：临时
+    文件名比目标多 `TMP_SUFFIX`（12 字符），目标接近 MAX_PATH=260 时只有临时文件
+    那一条会失败 —— 语义、顺序、`fsync`、两次读回比对、`finally` 清临时文件都不变。
+    """
     target = pathlib.Path(path)
     tmp = target.with_name(target.name + sources.TMP_SUFFIX)
+    target_fs = sources.fs_path(target)
+    tmp_fs = sources.fs_path(tmp)
     try:
         try:
-            with open(tmp, "wb") as handle:
+            with open(tmp_fs, "wb") as handle:
                 handle.write(new_bytes)
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -953,20 +960,22 @@ def write_bytes_atomic(path: pathlib.Path, new_bytes: bytes) -> None:
         except OSError as exc:
             raise FileFailure(f"临时文件写入失败: {tmp.name}: {exc}") from exc
 
-        if tmp.read_bytes() != new_bytes:
-            raise FileFailure(f"临时文件读回与预期不一致: {tmp.name}")
+        with open(tmp_fs, "rb") as handle:
+            if handle.read() != new_bytes:
+                raise FileFailure(f"临时文件读回与预期不一致: {tmp.name}")
         try:
-            os.replace(tmp, target)
+            os.replace(tmp_fs, target_fs)
         except PermissionError as exc:
             raise FileFailure(f"目标文件被占用（可能为游戏、预览程序或同步工具）: {target.name}") from exc
         except OSError as exc:
             raise FileFailure(f"原子替换失败: {target.name}: {exc}") from exc
-        if target.read_bytes() != new_bytes:
-            raise FileFailure(f"替换后读回与预期不一致: {target.name}")
+        with open(target_fs, "rb") as handle:
+            if handle.read() != new_bytes:
+                raise FileFailure(f"替换后读回与预期不一致: {target.name}")
     finally:
         try:
-            if tmp.exists():
-                tmp.unlink()
+            if os.path.exists(tmp_fs):
+                os.unlink(tmp_fs)
         except OSError:
             pass  # 残留 tmp 不会被 `scan` 当输入（sources 已跳过）
 
