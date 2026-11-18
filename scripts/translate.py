@@ -3693,7 +3693,7 @@ def run(
             # 与 `progress` 同一条流（可被 `2>/dev/null` 关掉），不污染 stdout 摘要。
             print(
                 "闸门结论复用（manifest.gate_stamp）：上次 gate=pass、entries.json 与"
-                "存档指纹均未变，本轮跳过第 1–7 道，第 0 道存档指纹照跑（R10）",
+                "存档指纹均未变，本轮跳过第 1–7 道，第 0 道存档指纹照跑",
                 file=sys.stderr,
                 flush=True,
             )
@@ -3879,7 +3879,7 @@ def run(
             raise TranslateError(
                 f"冻结术语表 {glossary_path.name} 是 0 行，但候选表里有 {len(candidates)} 条"
                 f"专名待定稿（{out_dir / 'glossary.candidates.tsv'}）：空表照跑会让术语约束"
-                "静默失效（R45）。请给候选表定稿后重跑 check，再翻"
+                "静默失效。请给候选表定稿后重跑 check，再翻"
             )
     rows = sorted(frozen.items())  # 固定顺序 ⇒ 同 glossary_hash 的 system content 逐字节一致
     model = str(cfg["model"])

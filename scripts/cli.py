@@ -284,7 +284,7 @@ def _run_verify(args: argparse.Namespace) -> int:
     # 会让人读成「该翻未翻 0 ⇒ 翻完了」，而 A 桶恰恰是「R35 门永远看不见」的那一类。
     print(
         f"verify 完成：已翻 {counts['translated']}"
-        f" / 该翻未翻(R35 门) {counts['should_translate']}"
+        f" / 该翻未翻(验收门) {counts['should_translate']}"
         f" / 已识别未翻(明细) {counts['missing']}"
         f" / 仍英文 {counts['still_english']} / 失败态 {counts['failed']}"
         f" / 残留审计(A+B) {counts['audit_residual']}"
@@ -581,7 +581,7 @@ def _stage_verify(
     counts = result["counts"]
     _say(
         f"verify 完成：已翻 {counts['translated']}"
-        f" / 该翻未翻(R35 门) {counts['should_translate']}"
+        f" / 该翻未翻(验收门) {counts['should_translate']}"
         f" / 已识别未翻(明细) {counts['missing']}"
         f" / 仍英文 {counts['still_english']} / 失败态 {counts['failed']}"
         f" → {result['out_dir']}"

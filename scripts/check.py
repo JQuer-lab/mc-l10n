@@ -412,7 +412,7 @@ def _gate_glossary(out_dir: pathlib.Path, bucket: dict, empty_input: bool) -> st
                 f"建议先冻结前 {suggest} 条（候选表前 {suggest} 行，按出现次数降序）"
                 "打通流程，后续再补；"
                 "0 字节表等于「没建表」——空表照跑会让 V4 术语校验与跨条目一致性"
-                "全部静默失效（R45）。请给候选表定稿后写进 glossary.tsv 再重跑 check",
+                "全部静默失效。请给候选表定稿后写进 glossary.tsv 再重跑 check",
             )
             return digest
         _note(

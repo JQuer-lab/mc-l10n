@@ -98,7 +98,7 @@ def _verdict_note(manifest: Mapping[str, object], verdict: str) -> str:
         return f"闸门 {gate} + 阶段链已到 `{stage}`"
     if VERIFY_OK_KEY in manifest and not bool(manifest.get(VERIFY_OK_KEY)):
         # 两种 incomplete 的成因必须分开说：这里不是「还没跑完」，而是**跑完了、没达标**。
-        return "本轮验收未达标（R35），依据见「全量达标状态」段"
+        return "本轮验收未达标，依据见「全量达标状态」段"
     return f"闸门 {gate}、阶段链停在 `{stage}`：写回或验收尚未跑完"
 
 #: 4.4 的失败态（verify 只统计，不改状态）。
@@ -810,8 +810,8 @@ def _audit_body(
         "",
         "| 桶 | 条数 | 含义 | 计入不达标 |",
         "| --- | --- | --- | --- |",
-        f"| A 漏扫 | {counts.get('A', 0)} | 源里有可见英文，`entries.json` 里根本没有条目 | 是（R41） |",
-        f"| B 漏写 | {counts.get('B', 0)} | 有条目但状态不是 `written`（含 `written_noop`） | 是（R41） |",
+        f"| A 漏扫 | {counts.get('A', 0)} | 源里有可见英文，`entries.json` 里根本没有条目 | 是 |",
+        f"| B 漏写 | {counts.get('B', 0)} | 有条目但状态不是 `written`（含 `written_noop`） | 是 |",
         f"| C 白名单 | {counts.get('C', 0)} | `lists/audit_allow.txt` 人工放行 | 否 |",
         f"| D 已裁决 | {counts.get('D', 0)} | `kept` / `skipped` / `version_exempt` / `unsupported`，"
         "含 `override:KEEP` 的单英文词 | 否 |",
@@ -1108,7 +1108,7 @@ def _runtime_override_body(rows: Sequence[Mapping[str, object]]) -> List[str]:
         "判据：命令侧条目（`cmd_snbt` / `line_key`，命令文本含 front_text+messages /"
         " written_book_content+pages / click_event）状态属失败态 ∪ {todo, idle_pending}，"
         "且其文本也出现在静态 `front_text.messages` 里 —— 玩家触发该命令时，"
-        "牌子 / 书会被英文整面盖回去（R46）。**只报不改**（R16）："
+        "牌子 / 书会被英文整面盖回去。**只报不改**："
         "修复须改命令侧源行后重扫，本工具不动这些命令。",
         "",
     ]
@@ -1356,9 +1356,9 @@ def _idle_body(payload: Mapping[str, object], tiers: Mapping[str, object],
         "",
         f"| 形状分档（`classify.idle_shape`） | 条数 | 处置 |",
         "| --- | --- | --- |",
-        f"| (a) 合法保留（内部 ID / `LastOutput` / 符号 / 品牌缩写） | {tiers['kept']} | 不算缺陷（R7/R8/R43） |",
-        f"| (b) 该翻未翻（方括号 UI / 全大写牌面词 / 人名） | {tiers['reject']} | 计入 R35 验收门 |",
-        f"| (c) 待人工裁决（自由文本） | {tiers['idle_pending']} | 计入 R35 验收门，逐条列在下面 |",
+        f"| (a) 合法保留（内部 ID / `LastOutput` / 符号 / 品牌缩写） | {tiers['kept']} | 不算缺陷 |",
+        f"| (b) 该翻未翻（方括号 UI / 全大写牌面词 / 人名） | {tiers['reject']} | 计入验收门 |",
+        f"| (c) 待人工裁决（自由文本） | {tiers['idle_pending']} | 计入验收门，逐条列在下面 |",
         f"| 合计 | {tiers['noop_total']} | |",
         "",
         "「(a) 合法保留」这一档在 `classify` 阶段就已经是 `kept`，**永远到不了** V5 —— "
@@ -2164,7 +2164,7 @@ def run(
     # 都并完、`ok` 定了再放回去 —— 否则判定行会出现在依据之前（读起来是倒的）。
     judgement_line = full_body.pop() if full_body and full_body[-1].startswith("- 判定：") else ""
     full_body.append(
-        f"- 该翻未翻（R35 门）= {counts['should_translate']}（空转非 (a) 档"
+        f"- 该翻未翻（验收门）= {counts['should_translate']}（空转非 (a) 档"
         f" {counts['noop_should_translate']} + idle_pending {counts['idle_pending']}"
         f" + 已派发未翻 {counts['still_english']}）"
     )
@@ -2173,7 +2173,7 @@ def run(
     # 拒收意味着有一条该翻的没落进源里、且需要人工补表，那正是「验收不通过」的定义。
     full_body.append(
         f"- 当前有效拒收（`rejects.json`）= {rejects_now}"
-        "（R35：非 0 即不达标；明细见「拒收清单」段，历史见 `lists/rejects-history.jsonl`）"
+        "（非 0 即不达标；明细见「拒收清单」段，历史见 `lists/rejects-history.jsonl`）"
     )
     full_ok = full_ok and rejects_now == 0
     # B1-1 / T02 E：残留英文**计入不达标**（`RESIDUAL_BLOCKS = True`，R41 不得仅告警）
@@ -2240,7 +2240,7 @@ def run(
         _write_axis_line(axes),
         f"  - 空转（**累计**，取自 `entries.json`）= {axes['noop']:,}"
         "（译文与原文逐字相同、源文件零字节变更 ⇒ `status=written_noop`）",
-        f"- 该翻未翻（**R35 独立验收门，不是栏目**）= {counts['should_translate']:,}"
+        f"- 该翻未翻（**独立验收门，不是栏目**）= {counts['should_translate']:,}"
         f"（空转非 (a) 档 {counts['noop_should_translate']:,}"
         f" + `idle_pending` {counts['idle_pending']:,}"
         f" + 已派发未翻 {counts['still_english']:,}；"
@@ -2365,7 +2365,7 @@ def run(
         "不拒收）。多义短词（`Set` / `Ready` 等）按语境保留各自译法。",
         "",
         f"空槽 todo（`face:empty-slot`）{empty_slots} 条：四槽全空的告示牌面，本来就没有"
-        "原文可翻 —— 它们计入 `todo` 但**不属于**「该翻未翻」，R35 门不计它们。",
+        "原文可翻 —— 它们计入 `todo` 但**不属于**「该翻未翻」，验收门不计它们。",
         "",
     ]
     still_body.extend(_section_body(by_design, out_dir, "by-design"))
@@ -2613,7 +2613,7 @@ def run(
     # 两个「该翻未翻」必须各带名字、同时出现 —— 只打一个数就会让人以为
     # R35 门过了（或没过），而另一个数其实是「已识别但没落到源里」的明细。
     messages.append(
-        f"verify：已翻 {counts['translated']} / 该翻未翻(R35 门) {counts['should_translate']}"
+        f"verify：已翻 {counts['translated']} / 该翻未翻(验收门) {counts['should_translate']}"
         f" / 已识别未翻(明细) {counts['missing']}"
         f" / 仍英文 {counts['still_english']} / 失败态 {counts['failed']}"
         f" / 残留 {counts['residual']} / 书本缺口 {counts['book_gaps']}"
