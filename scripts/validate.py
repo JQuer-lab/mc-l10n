@@ -25,9 +25,9 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import apply
 import book
+import check as check_gate  # 本模块有同名函数 `check()`，必须起别名
 import classify
 import cmdkit
-import classify
 import entries
 import glossary
 import layout
@@ -1159,6 +1159,64 @@ def _retry_rejected(payload: dict, out_dir: pathlib.Path, entries_path: pathlib.
     }
 
 
+#: 已经是「定局」的状态：`overrides.tsv` 不许给它们翻案。
+#:
+#: `written` / `written_noop` 已经落盘，改判成 `kept` 会让报告说「保留」而磁盘上已是中文；
+#: `accepted` / `kept` / `skipped` / `unsupported` 是本轮或上一轮已定的结论，重复应用没有意义
+#: （但也不会出错 —— 这条常量只是省下无谓的改写与提示噪声）。
+_OVERRIDE_TERMINAL = frozenset(
+    {"written", "written_noop", "accepted", "kept", "skipped", "unsupported"}
+)
+
+
+def _apply_overrides(
+    payload: dict, out_dir: pathlib.Path, manifest: Mapping[str, object], messages: List[str]
+) -> int:
+    """把 `overrides.tsv` 的人工决定在 `validate` 入口就地应用（P1-6：不必重扫整图）。
+
+    原先 `overrides.tsv` **只在 `scan._classify_all()` 里读**，代价是「改一行人工决定 =
+    重解全部 mca + 重置条目状态 + 重算搬运 + 再跑一轮 `translate`」。真图两次都因此付出
+    整轮重扫：一次为 37 行 `text:…KEEP`，一次为补翻被重扫盖掉。
+
+    判据与 scan 侧同源（`classify.override_of()` 是唯一实现）：
+    `KEEP ⇒ status=kept`、`SKIP ⇒ status=skipped`，`why = override:<标记>`，
+    `translation` 一律清空 —— 与 `scan` 侧 `KEEP` 条的形态保持一致。
+
+    **不动的**：`_OVERRIDE_TERMINAL` 里的状态（见常量注释）。`SKIP` 只是「不翻」，
+    不是「删译文」—— 与 scan 侧同义。
+    """
+    overrides = classify.load_overrides(out_dir / "overrides.tsv")
+    if not overrides:
+        return 0
+    keys = payload.get("stable_keys") or {}
+    applied, hit = 0, set()
+    for entry in payload["entries"]:
+        if str(entry.get("status") or "") in _OVERRIDE_TERMINAL:
+            continue
+        uid = str(entry.get("uid"))
+        key_str = str(keys.get(uid) or "") or None
+        record = classify.override_of(entry, overrides, key_str)
+        if record is None:
+            continue
+        hit.add(id(record))
+        entry["status"] = "kept" if record["flag"] == "KEEP" else "skipped"
+        entry["why"] = f"override:{record['flag']}"
+        entry["translation"] = None
+        applied += 1
+    if applied:
+        messages.append(
+            f"overrides.tsv 本轮生效 {applied} 条（未重扫）：已按人工决定改判"
+        )
+    if len(hit) < len(overrides):
+        messages.append(
+            f"overrides.tsv 有 {len(overrides) - len(hit)} 行没匹配到任何条目："
+            "抄错字 / 原文已变都会这样，明细见 check 第 6 道闸门"
+        )
+    if check_gate.overrides_hash(out_dir) != str(manifest.get("overrides_hash") or ""):
+        messages.append("overrides.tsv 在 check 之后有改动：建议重跑 check 更新闸门戳")
+    return applied
+
+
 def run(
     root: str, work: str = scan.DEFAULT_WORK, retry_rejected: bool = False
 ) -> dict:
@@ -1201,6 +1259,10 @@ def run(
         frozen = glossary.load_frozen(glossary_path)
     except glossary.GlossaryError as exc:
         raise ValidateError(f"术语表不可用: {exc}") from exc
+
+    # P1-6：`overrides.tsv` 在**校验入口**生效 —— 改一行人工决定不必重扫整图。
+    # 必须排在 `candidates` 之前：被改判成 kept / skipped 的条目不该再进 V1–V5。
+    _apply_overrides(payload, out_dir, manifest, messages)
 
     candidates = [entry for entry in payload["entries"] if entry.get("status") == "translated"]
     # 打字机逐字帧对齐（I-02 第 3 层）：必须**先于** `_repair_echoes` 与 `check()` ——
@@ -1297,6 +1359,10 @@ def run(
                 "reason": reason,
                 "stage": STAGE_NAME,
                 "scope": entries.REJECT_SCOPE_ENTRY,
+                # P2-7：只进 `lists/rejects-history.jsonl`（`write_stage_rejects()` 写
+                # `rejects.json` 时把这一键剔掉）。V5 的 (c) 档是「待人工裁决」而不是
+                # 「拒收」，全记成 reject 会让读历史的人以为这批原文都被拒了。
+                "event": "idle_pending" if status == "idle_pending" else "reject",
             }
         )
 

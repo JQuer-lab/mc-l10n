@@ -354,6 +354,10 @@ def _book_prefix(kwargs: Mapping[str, object]) -> object:
     `scan._apply_group_collisions()` **静默标成 `unsupported`**（比崩更糟）。
     故 `block_pos` 分支与退化分支都追加 `_book_container_path()`：它只去掉末尾页下标，
     同一本书的多页仍同组（「去 slot」语义不变）。
+
+    `field_path` 分支还要带 `chunk`：实体成书（`Entities[0]`）按区块读写，
+    同一个 `.mca` 里不同 chunk 的**同名路径是两本不同的书**，不区分就是页 0 撞车。
+    `chunk` 为 `None`（结构 NBT / 数据包里的书）时不带，组键与旧产物逐字节一致。
     """
     block_pos = kwargs.get("block_pos")
     if block_pos is not None:
@@ -367,7 +371,12 @@ def _book_prefix(kwargs: Mapping[str, object]) -> object:
         return ["entity", str(entity_id)]
     field_path = kwargs.get("field_path")
     if field_path:
-        return ["field_path", _book_container_path(str(field_path))]
+        stem = _book_container_path(str(field_path))
+        chunk = kwargs.get("chunk")
+        # 同一 `.mca` 内不同 chunk 的 `Entities[0]` 是**不同的书**：chunk 必须进组前缀，
+        # 否则页序号 0 相撞 ⇒ 两次 `validate_schema` 抛 E3、整盘中止（真图 5 本成书分布
+        # 在 5 个 chunk 上）。`chunk is None`（结构 NBT / 数据包）保持旧值，组键逐字节不变。
+        return ["field_path", list(chunk), stem] if chunk is not None else ["field_path", stem]
     raise EntriesError("book 组缺少稳定前缀（block_pos / entity_id / field_path 三选一）")
 
 
@@ -1028,7 +1037,9 @@ def _append_rejects_history(
         events.append({"event": "cleared", "stage": str(stage), "cleared": int(cleared)})
     for row in rows:
         item = {key: value for key, value in row.items() if key != "stage"}
-        item["event"] = "reject"
+        # 事件名由调用方给（`reject` / `idle_pending`）；缺省仍是 `reject`。
+        # 旧实现恒定写 `reject`，把 V5 的 (c) 档「待人工裁决」记成「被拒收」。
+        item["event"] = str(row.get("event") or "reject")
         item["stage"] = str(stage)
         events.append(item)
     if not events:
@@ -1100,7 +1111,15 @@ def write_stage_rejects(
         item["stage"] = stage_name
         fresh.append(item)
     target = pathlib.Path(path)
-    target.write_text(json.dumps(kept + fresh, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    # `event` 只进历史，**不许进 `rejects.json`**：`normalize_reject_row()` 会原样保留未知
+    # 键，所以必须显式分两份 —— `fresh`（历史用，带 event）与 `clean`（落盘用，去掉 event）。
+    # 这样 `rejects.json` 的 4.7 形态一个字段都不多、一个字段都不少。
+    clean = [
+        {key: value for key, value in item.items() if key != "event"} for item in fresh
+    ]
+    target.write_text(
+        json.dumps(kept + clean, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
     # **另一条通道**留痕（追加，不是重写）。`rejects.json` 的「按阶段替换」语义
     # 一个字都没改（R35 的 `rejects_now` 依赖它）；这里只负责回答「为什么少了」。
     _append_rejects_history(target, stage_name, fresh, len(existing) - len(kept))
@@ -1274,7 +1293,9 @@ def carry(old_payload: Mapping[str, object], new_payload: dict) -> dict:
     只为旧报告 / 旧测试兼容。
     """
     validate_schema(old_payload)
-    validate_schema(new_payload)
+    # 新表**不在这里**校验：`scan.run` 在 carry 之后才做撞组处置（`_apply_group_collisions`），
+    # 提前校验会把那条兜底路径永远挡在门外（真图 5 本成书撞组 ⇒ 整盘中止）。
+    # 新表的 schema 由 `entries.save()` 在撞组处置之后统一把关。
     old_keys = old_payload["stable_keys"]  # type: ignore[index]
     new_keys = new_payload["stable_keys"]  # type: ignore[index]
 
@@ -1319,5 +1340,4 @@ def carry(old_payload: Mapping[str, object], new_payload: dict) -> dict:
                 stats["carried_auto"] += 1
             continue
         stats["missed"] += 1
-    validate_schema(new_payload)
     return stats

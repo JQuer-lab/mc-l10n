@@ -598,6 +598,31 @@ def _apply_group_collisions(payload: dict, scan_failures: List[dict]) -> int:
     return len(collisions)
 
 
+def _describe_identity_conflict(payload: Mapping[str, object]) -> str:
+    """按 `group_id` 找重复 `slot`，输出最多 3 处 `source_file / chunk / field_path`。
+
+    `entries.save()` 的 schema 校验只会说「同组同 slot 撞车」，不说是哪一组；
+    真图排查要靠这三个字段回原始 NBT 定位。**只列前 3 组**，避免一张图撞 20 组时
+    把错误消息刷成一屏。
+    """
+    by_group: Dict[str, List[Mapping[str, object]]] = {}
+    for entry in payload["entries"]:  # type: ignore[index]
+        by_group.setdefault(str(entry["group_id"]), []).append(entry)  # type: ignore[arg-type]
+    bad: List[str] = []
+    for members in by_group.values():
+        slots = [int(str(member.get("slot") or 0)) for member in members]
+        if len(set(slots)) == len(slots):
+            continue
+        head = members[0]
+        bad.append(
+            f"{head.get('source_file')} chunk={head.get('chunk')} {head.get('field_path')}"
+        )
+    if not bad:
+        return "未发现同组同 slot 的重复（可能是别的 schema 约束）"
+    tail = "…" if len(bad) > 3 else ""
+    return "冲突组：" + "；".join(bad[:3]) + tail
+
+
 def todo_split(items: Sequence[Mapping[str, object]]) -> Tuple[int, int]:
     """待翻条目拆两个口径 —— 返回 `(有原文可翻, 空槽)`。
 
@@ -1089,19 +1114,43 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
             f"chunk 压缩类型不支持，原样保留：{item['source_file']} #{item['chunk_index']}"
         )
 
-    entries.save(out_dir / "entries.json", payload)
+    try:
+        entries.save(out_dir / "entries.json", payload)
+    except entries.SchemaError as exc:
+        # `SchemaError` 不许裸穿到 `main()`：R16 要求失败即停且落到结构化状态，
+        # 裸 traceback 既进不了 `manifest` 也进不了 `scan_failures`。
+        raise ScanError(
+            f"条目表自检不过（{exc}）；{_describe_identity_conflict(payload)}"
+        ) from exc
     # 候选表先过滤再落盘（I-12）：普通名词 / 品牌 / 所有格修饰的名词逐行剔除，
     # 剔掉的写 `glossary.candidates.filtered.tsv` 留痕（不静默丢弃，也不动闸门）。
     candidate_rows = glossary.candidates(payload["entries"])
     kept_candidates, dropped_candidates = glossary.filter_candidates(
         candidate_rows, glossary.corpus_of(payload["entries"])
     )
+    # P1-4：只出现 1–2 句的大写词不进主表（门槛 3 句是 I-09 的降噪值，不降），但也不
+    # 让它彻底消失 —— 以 `rare:<n>` 落到 filtered 表，人工仍能看到「这个人名只出现一次」。
+    dropped_candidates += glossary.low_frequency_candidates(
+        payload["entries"], {row["term"] for row in kept_candidates}
+    )
     glossary.write_candidates(out_dir / "glossary.candidates.tsv", kept_candidates)
     glossary.write_filtered(out_dir / "glossary.candidates.filtered.tsv", dropped_candidates)
     if dropped_candidates:
+        rare_rows = [
+            row
+            for row in dropped_candidates
+            if str(row.get("reason") or "").startswith("rare:")
+        ]
+        noun_rows = len(dropped_candidates) - len(rare_rows)
+        parts: List[str] = []
+        if noun_rows:
+            parts.append(f"过滤掉普通名词 {noun_rows} 行")
+        if rare_rows:
+            parts.append(f"低频候选 {len(rare_rows)} 行（reason=rare:<句数>）")
         messages.append(
-            f"专名候选表过滤掉 {len(dropped_candidates)} 行普通名词"
-            f"（剩 {len(kept_candidates)} 行；明细见 glossary.candidates.filtered.tsv）"
+            f"专名候选表：剩 {len(kept_candidates)} 行；"
+            + "、".join(parts)
+            + "，明细见 glossary.candidates.filtered.tsv"
         )
 
     counts = _counts_of(payload)

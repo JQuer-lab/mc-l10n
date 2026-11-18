@@ -1,0 +1,56 @@
+# 产物目录：每个文件是什么、能不能删
+
+> 只在要判断「这个文件能不能删 / 能不能手改」时读。目录树与「四件不能删」
+> 的结论在 `SKILL.md` 的「产物目录」一节。
+
+## 逐文件语义
+
+| 文件 | 语义 | 谁写 | 能不能删 |
+| --- | --- | --- | --- |
+| `entries.json` | 条目表：定位、原文、译文、状态的唯一真相源 | `scan` 建、各阶段改状态 | 不能（Agent 不得直接读写，见 `SKILL.md`） |
+| `manifest.json` | 阶段状态、覆盖闸门、版本溯源、解析失败登记 | 各阶段 | 不能（删了等于丢阶段链） |
+| `stats.json` | 各阶段计数合并视图 | 各阶段替换自己那段 | 派生，可删 |
+| `glossary.candidates.tsv` | 专名候选表（旁路文件） | `scan` | 派生，可删 |
+| `glossary.candidates.filtered.tsv` | 被自动剔掉的普通名词（词 / 次数 / 原因 / 示例）；`reason = rare:<句数>` 表示只出现 1–2 句的低频候选 | `scan` | 派生，可删 |
+| `glossary.tsv` | 术语表，人工定稿后由 `check` 冻结、之后只读 | 人写 | **不能删** |
+| `overrides.tsv` | 人工「不翻」决定（三列），工具永不改写 | 人写 | **不能删** |
+| `rejects.json` | 条目级与组级拒收记录（`uid` 恒为数组，`scope` 区分 entry / group） | `validate` | 派生，可删 |
+| `report.md` | 面向人工阅读的验收报告与各类清单 | `verify` | 派生，可删 |
+| `replay.txt` | 未完成组清单：一行一个 uid（可直接抄进 `run --only`） | `validate` / `verify` | 派生，可删 |
+| `lists/idle-pending.tsv` | 待人工裁决（V5 的 c 档）按原文分组：原文 / 条数 / 载体 / 示例路径 | `validate` | 派生，可删 |
+| `lists/audit_allow.txt` | 残留审计白名单（每行 `路径\|原文`），唯一降噪口 | 人写 | **不能删** |
+| `lists/agent-batches.jsonl` | 派工清单（仅 agent 后端） | `translate` | 派生（每次整文件重写） |
+| `lists/agent-system.txt` | 派工用系统提示（仅 agent 后端），原样 `system`、不转义 | `translate` | 派生（同上） |
+| `lists/agent-translations.jsonl` | 译文清单（仅 agent 后端），`uid` / `translation`，追加写 | **人 / 子代理写** | **不能删**（是输入不是产出） |
+| `lists/agent-dispatch/batch-<n>.md` | 指派文件（仅 agent 后端）：模板 + 本批条目，整份交给子代理；路径列在清单 meta 的 `dispatch_files` | `translate` | 派生（每次导出重写，批次归零即删） |
+| `lists/agent-dispatch/batch-<n>.translated.jsonl` | 逐批回填口（仅 agent 后端），`uid` / `translation`，一个子代理只写自己那份 | **子代理写** | **不能删**（是输入） |
+| `cache.sqlite` | 按组缓存 + 「原文→译文」缓存 | `translate` | 派生，可删（删了只是重翻） |
+| `fingerprint.json` | 存档指纹：读过的源文件各自的大小 / mtime | `scan` | 派生（见下） |
+| `stats.<阶段>.jsonl` | 六个阶段快照：每跑完一次该阶段追加一行（时间戳 + 全量计数） | 各阶段 | 派生，可删 |
+
+## `report.md` 的截断规则
+
+每段只内联前 200 条明细（`translate` 的两段各前 20 行），其余落到 `lists/<段名>.txt`
+（`uid` / 状态 / 原文→译文 / 路径，单值截 200 字符）并在段尾写明「其余 N 条见 …」。
+**段头数字仍按全量统计**，截断只影响排版、不影响判定。
+
+## 白名单 `lists/audit_allow.txt` 的写法
+
+- 「原文」可写**完整原文**，也可写**前缀**（≥32 字符即生效，命中同前缀的长串）：
+  报告内联按 120 字符截断排版，外置清单 `lists/residual-audit.txt` 给全文，抄哪一份都对。
+- 短串（<32 字符）仍按精确命中，防「一行 8 字符前缀放行一整片」。
+- 文件带 UTF-8 BOM 也能读。
+
+## `fingerprint.json` 与 `stats.json` 的两个容易搞混的点
+
+- `fingerprint.json` 是「扫描后有没有人动过存档」的依据（`check` 第 0 道、`write` 前置比对
+  都读它）：只记 `(size, mtime)`、不读内容，`session.lock` 不登记；删了不损坏东西，但这两处会
+  退化成「跳过存档变更检测」并提示重跑 `scan`，下一次 `scan` 自动重新生成。
+- `stats.json` 是**各阶段最后一次运行的合并视图**：每段只由该阶段替换，其余段原样保留，
+  每段都带 `ran_at`（零计数也写 `{"ran_at": …}`，所以「没跑」与「跑了零失败」分得清）。
+  它不留历史，跨轮比对看 `stats.<阶段>.jsonl`（每阶段收尾追加一行，只增不改）。
+
+## `entries.json` 的可搬运性
+
+自包含：单独复制这一个文件即可完整重放定位、原文、译文与状态。
+（这句讲的是产物可搬运性，**不是读取许可** —— Agent 取待翻内容一律走派工清单。）

@@ -32,6 +32,7 @@ import math
 import pathlib
 import re
 import sqlite3
+import string
 import sys
 import threading
 import time
@@ -132,7 +133,13 @@ SAVE_INTERVAL = 30.0
 #: 同一语义改为 user 消息顶层 `note`（肯定式、只在该批真的有条目需要时拼），另加
 #: `expected`（本批组数 / 条数）作确定性锚点。**这两样都不进 `cache_key`**，
 #: 提示词正文却实实在在变了 ⇒ 必须 bump，否则 v6 那批「少回组」的缓存会被当成有效结果。
-PROMPT_VERSION = "v8"
+#: `v8` = 插入「译文风格」段（标题大胆意译、谜题优先可解性），位置在第一行与输出格式之间
+#: —— v6 的教训是风格类说明追加到规则末尾会让模型收缩输出。
+#: `v9` = 清掉正文里的**变更坐标**：规则 5 的 `（R42）`、规则 6 的 `（R43，B1 定案；不采纳
+#: B2…）`、规则 12/15 的两处 `（R11）`。这些编号是给人改 skill 时定位用的，模型解析不了；
+#: 规则 6 那半句还把「专名一律保留」这个**已被否掉的选项**重新摆到模型眼前。语义一字未改，
+#: 但正文变了 ⇒ 仍必须 bump（否则 v8 的组缓存与 `orig` 缓存会被当成对新提示词有效）。
+PROMPT_VERSION = "v9"
 
 SYSTEM_PROMPT = """你是 Minecraft 地图本地化译者。把英文原文逐条译成简体中文，只输出一个 JSON 对象。
 
@@ -149,17 +156,17 @@ SYSTEM_PROMPT = """你是 Minecraft 地图本地化译者。把英文原文逐�
 2. 每个 item 的 parts 必须是只含 1 个字符串的数组。逐行翻译：不合并、不拆分、不返回多段。
 3. 只译 parts[0] 的文字。形如 __MC_KEEP_0__ 的占位符是受保护片段，必须原样保留在译文里，出现次数与相对顺序不得改变；不得翻译、不得增删空格、不得改大小写、不得移动。即使中文语序与占位符的自然位置冲突，也只能改写句式去适配占位符顺序，绝不能移动占位符；不得为了让句子通顺而调换 __MC_KEEP_0__ 与 __MC_KEEP_1__ 的先后。
 4. 不输出任何解释、注释、标题、代码围栏或前后缀，只输出那一个 JSON 对象。
-5. 用简体中文；保留原文语气与标点风格。只有命令动词/子命令/选择器/坐标/内部 ID/NBT 键与组件字段名/URL/颜色码（§ 开头）/__MC_KEEP_n__ 占位符保留原样；玩家名、称谓、方括号 UI 文案必须译，不得原样返回（R42）。
-6. 专名按术语表译；术语表未列的：称谓按意义意译（Scientist→科学家、Police Chief→警长、Shopkeeper→店主、Factory Employee→工厂员工），人名等纯专名按读音音译（Magnus→马格努斯、Jeb→杰布、Bob→鲍勃）；虚构地名/术语（如 Iskerside、Fasading）与缩写、品牌名保留英文原文（R43，B1 定案；不采纳 B2「专名一律保留」——那会把「人名不译」永久合法化）。
+5. 用简体中文；保留原文语气与标点风格。只有命令动词/子命令/选择器/坐标/内部 ID/NBT 键与组件字段名/URL/颜色码（§ 开头）/__MC_KEEP_n__ 占位符保留原样；玩家名、称谓、方括号 UI 文案必须译，不得原样返回。
+6. 专名按术语表译；术语表未列的：称谓按意义意译（Scientist→科学家、Police Chief→警长、Shopkeeper→店主、Factory Employee→工厂员工），人名等纯专名按读音音译（Magnus→马格努斯、Jeb→杰布、Bob→鲍勃）；虚构地名/术语（如 Iskerside、Fasading）与缩写、品牌名保留英文原文。
 7. 译文要适配载体显示宽度：hints 里 limit 是像素上限、lines 是可用行数。中文每字约 9px、ASCII 每字约 6px。宽度不够时用更短的表达，不要靠换行凑（lines 为 1 时换行会被拒收）。
 8. hints.width 为 "none" 的条目没有显示宽度限制，不要自行截断、不要加换行。
 9. 告示牌面（group 带 slots）：slots 是这一面可写的槽数，原文为空的槽也算可写槽。一句长译文可以分布到多个槽，但 items 条数不得变化、每条仍只给一段；填写必须从原文第一个有字的槽开始，不得整体上移或下移。
 10. 原文为空串的槽：可以返回承接上文的译文，也可以返回空串表示不写。
 11. 成书：整本一次性交付，每页一个 item，条数不变；跨页断句由你决定。每页译文按 hints.limit 折行后不得超过 hints.lines 行；原文页没写满时不要刻意铺满。
-12. 同一 slots 组的多个槽属于同一块牌子/同一面，必须作为版面整体理解后**重新断行**：复合词、房间名、门牌、道具名跨槽时按整体语义拆（SHOOTING+RANGE(S) 应是「射击」「场」，不是「射击」「范围」）。三条硬约束：① 译文占用的槽数必须等于原文非空槽数，uid 不得互换、items 条数不得增减；② 从原文第一个有字的槽起连续填，不跳槽、不整体上移或下移（原文为空的槽可以承接续行）；③ 每个槽只放一行、每行不超过 line_budget.limit_px 像素（中文约 9px 一字），原文一个字都不能丢（R11）：放不下就把整句的断点往后挪，挪空的原非空槽返回 null，不要返回 ""（空串会被拒收）。
+12. 同一 slots 组的多个槽属于同一块牌子/同一面，必须作为版面整体理解后**重新断行**：复合词、房间名、门牌、道具名跨槽时按整体语义拆（SHOOTING+RANGE(S) 应是「射击」「场」，不是「射击」「范围」）。三条硬约束：① 译文占用的槽数必须等于原文非空槽数，uid 不得互换、items 条数不得增减；② 从原文第一个有字的槽起连续填，不跳槽、不整体上移或下移（原文为空的槽可以承接续行）；③ 每个槽只放一行、每行不超过 line_budget.limit_px 像素（中文约 9px 一字），原文一个字都不能丢：放不下就把整句的断点往后挪，挪空的原非空槽返回 null，不要返回 ""（空串会被拒收）。
 13. [XXX] 说话人前缀：先解析方括号里的人名，人名按规则 5、6 处理后再译；方括号本身与其在行首的位置原样保留，整串（含前缀）不得原样返回。
 14. 同一个 group 内同一英文词只能有一种译法；跨 group 的一致性以术语表为准。
-15. face_text 是该面各槽的完整原文（按槽序排列，空槽为空串），只用于理解整面语义，不是额外条目；line_budget 是断行预算：limit_px 是每个槽单行的像素上限、lines 是每个槽可用行数（告示牌槽为 1）。原文一个字都不能丢（R11）。"""
+15. face_text 是该面各槽的完整原文（按槽序排列，空槽为空串），只用于理解整面语义，不是额外条目；line_budget 是断行预算：limit_px 是每个槽单行的像素上限、lines 是每个槽可用行数（告示牌槽为 1）。原文一个字都不能丢。"""
 
 
 class TranslateError(Exception):
@@ -937,7 +944,13 @@ AGENT_BATCHES_FILE = "lists/agent-batches.jsonl"
 
 #: `translate --backend agent` 的译文清单（一行一条：`uid` / `translation`）。
 #: 主 Agent 只追加写这个文件；同 uid 后写覆盖（补翻就是追加一行，不改旧行）。
+#: 逐批的 `batch-<n>.translated.jsonl` 在 `AGENT_DISPATCH_DIR` 下，读取时合并（后写覆盖）。
 AGENT_TRANSLATIONS_FILE = "lists/agent-translations.jsonl"
+
+#: 逐批「指派文件」目录：每批一份 `batch-<n>.md`（模板 + 本批条目，可整份交给子代理）
+#: 与一份 `batch-<n>.translated.jsonl`（子代理的回填口）。
+#: `.md` 每次导出前清空重写；`*.translated.jsonl` **不清**（那是输入）。
+AGENT_DISPATCH_DIR = "lists/agent-dispatch"
 
 #: 派工清单的目标每批组数（估算值 —— 首轮端到端实测后只调这一个数）。
 AGENT_GROUPS_PER_BATCH = 120
@@ -1766,37 +1779,54 @@ def _no_text_hint(
 def load_agent_translations(path: pathlib.Path) -> Tuple[Dict[str, Optional[str]], int]:
     """读译文清单，返回 `(uid -> translation, 被覆盖的条数)`。
 
-    * 文件不存在 ⇒ `({}, 0)`：首次跑的常态，不是错误；
+    读取顺序 = **旧单文件（若在）→ `lists/agent-dispatch/*.translated.jsonl`（按文件名排序）**，
+    同一 uid 后写覆盖：逐批指派时子代理只写自己那份，补翻仍可继续往总清单追加。
+
+    * 文件不存在 ⇒ 跳过：首次跑的常态，不是错误；
     * 同一 uid 出现多次 ⇒ **后写覆盖**（补翻就是追加一行，不改旧行），第二个返回值
       就是被覆盖的条数（汇总行用它报「重复覆盖」）；
     * 多余 uid（清单里有、候选里没有）不算错，忽略 —— 那是上一轮补翻的残留；
-    * 坏行**带行号报错**，不静默跳过：跳过等于假装已翻，`validate` 会把锅算到别处。
+    * 坏行**带文件名 + 行号报错**，不静默跳过：跳过等于假装已翻，`validate` 会把锅算到别处。
     """
-    if not path.exists():
-        return {}, 0
+    sources: List[pathlib.Path] = []
+    if path.exists():
+        sources.append(path)
+    # `AGENT_TRANSLATIONS_FILE` 与 `AGENT_DISPATCH_DIR` 同父（都在 `lists/` 下），
+    # 所以从单文件路径就能推回派工目录，不必多传一个参数。
+    dispatch_dir = path.parent / pathlib.Path(AGENT_DISPATCH_DIR).name
+    sources.extend(sorted(dispatch_dir.glob("*.translated.jsonl")))
     translated: Dict[str, Optional[str]] = {}
     overridden = 0
-    # `utf-8-sig`：主 Agent 可能用带 BOM 的编辑器写盘，BOM 会让 `json.loads` 整片失败
-    with path.open("r", encoding="utf-8-sig") as handle:
-        for lineno, line in enumerate(handle, 1):
-            text = line.strip()
-            if not text:
-                continue
-            try:
-                record = json.loads(text)
-            except json.JSONDecodeError as exc:
-                raise TranslateError(f"译文清单第 {lineno} 行不是合法 JSON：{exc.msg}") from exc
-            if not isinstance(record, Mapping):
-                raise TranslateError(f"译文清单第 {lineno} 行必须是对象")
-            uid = record.get("uid")
-            if not isinstance(uid, str) or not uid:
-                raise TranslateError(f"译文清单第 {lineno} 行缺 uid")
-            value = record.get("translation")
-            if value is not None and not isinstance(value, str):
-                raise TranslateError(f"译文清单第 {lineno} 行的 translation 必须是字符串或 null")
-            if uid in translated:
-                overridden += 1
-            translated[uid] = value
+    for source in sources:
+        try:
+            label = source.relative_to(path.parent).as_posix()
+        except ValueError:  # 不在同一棵树里（理论上不会），退回文件名
+            label = source.name
+        # `utf-8-sig`：主 Agent 可能用带 BOM 的编辑器写盘，BOM 会让 `json.loads` 整片失败
+        with source.open("r", encoding="utf-8-sig") as handle:
+            for lineno, line in enumerate(handle, 1):
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    record = json.loads(text)
+                except json.JSONDecodeError as exc:
+                    raise TranslateError(
+                        f"译文清单 {label} 第 {lineno} 行不是合法 JSON：{exc.msg}"
+                    ) from exc
+                if not isinstance(record, Mapping):
+                    raise TranslateError(f"译文清单 {label} 第 {lineno} 行必须是对象")
+                uid = record.get("uid")
+                if not isinstance(uid, str) or not uid:
+                    raise TranslateError(f"译文清单 {label} 第 {lineno} 行缺 uid")
+                value = record.get("translation")
+                if value is not None and not isinstance(value, str):
+                    raise TranslateError(
+                        f"译文清单 {label} 第 {lineno} 行的 translation 必须是字符串或 null"
+                    )
+                if uid in translated:
+                    overridden += 1
+                translated[uid] = value
     return translated, overridden
 
 
@@ -1868,6 +1898,85 @@ def _agent_lines_of(index: int, group: Mapping[str, object]) -> List[str]:
     ]
 
 
+#: 每批「指派文件」的模板头（`string.Template` 语法，`$name` 占位）。
+#:
+#: **模板只住在这里**：`SKILL.md` 只写「把这份文件原样交给子代理」的用法，不抄模板 ——
+#: 抄一份就多一处口径漂移。文件里印 `PROMPT_VERSION`：模板改了版本号不跟，事后分不清
+#: 这批是哪个模板派出去的。
+#:
+#: 为什么要有这份文件：子代理**必须**往同一个总清单追加写，而 Write 只能整文件覆盖 ——
+#: 于是主 Agent 只好给它 bash+Python（真图出现过 `_flat_tasks.jsonl` 这种自造任务板）。
+#: 一批一文件、只写自己那份，才让「只用写文件工具」在工程上成立。
+_DISPATCH_TEMPLATE = string.Template(
+    """# mc-l10n 派工 · 第 $index / $total 批
+
+本批 $groups 组 / $items 条 ｜ 提示词版本 `$version`
+
+## 你的任务
+
+把「条目」一节里每一组的原文逐条译成简体中文，写成**一个文件**：
+
+    $target
+
+一行一条，格式固定：`{"uid": "<原样照抄>", "translation": "<译文>"}`
+
+- 组内**每个 uid 都要有一行**；少一个 uid，整组下一轮会被重新派工。
+- 同一 uid 不要写两行；`translation` 允许 `null`，表示该槽刻意留空。
+- 只写这一个文件，写完即结束，不必汇报翻译过程。
+
+## 禁令
+
+- **只用写文件的工具写出上面那一个文件**。不得使用 bash / Python / 任何脚本，不得执行命令。
+- 不得读写 `entries.json`，不得改「条目」一节的输入，不得另建文件（进度表、任务板、笔记都不行）。
+- 不得合并、拆分、增删条目；`group_id` 与 `uid` 原样照抄。
+- `__MC_KEEP_n__` 占位符原样保留：不改、不删、不换序。
+
+## 翻译规则
+
+下面是模型本该收到的系统提示（含术语表），**原样**。其中「只输出一个 JSON 对象」是 API
+回包格式，本次**不适用** —— 你只写上面那个 JSONL 文件；其余规则（译风、占位符、宽度、
+槽位与断行）全部照办。
+
+```text
+$system
+```
+"""
+)
+
+
+def _dispatch_markdown(
+    index: int,
+    total: int,
+    groups: Sequence[Mapping[str, object]],
+    item_count: int,
+    system: str,
+    note: str,
+) -> str:
+    """一批 → 一份可直接交给子代理的指派文件（`lists/agent-dispatch/batch-<n>.md`）。
+
+    **条目用 `indent=2` 展开**：合并清单那边是「一行一组」，靠 `AGENT_LINE_MAX` 压到
+    1800 字符以内才躲过读取侧截断；这里不压，整本书那种组一行就是几 KB，压不住 ——
+    缩进展开后每行都短，读取侧（2000 字符/行）怎么截都不会丢字。
+    """
+    head = _DISPATCH_TEMPLATE.substitute(
+        index=index,
+        total=total,
+        groups=len(groups),
+        items=item_count,
+        version=PROMPT_VERSION,
+        target=f"{AGENT_DISPATCH_DIR}/batch-{index}.translated.jsonl",
+        system=system.rstrip("\n"),
+    )
+    parts: List[str] = [head]
+    if note:
+        parts.append(f"\n## 本批附注\n\n{note}\n")
+    parts.append(f"\n## 条目（本批 {len(groups)} 组 / {item_count} 条）\n")
+    for no, group in enumerate(groups, 1):
+        block = json.dumps(group, ensure_ascii=False, indent=2)
+        parts.append(f"\n### 第 {no} 组 · `{group['group_id']}`\n\n```json\n{block}\n```\n")
+    return "".join(parts)
+
+
 def export_agent_batches(
     batches: Sequence[Mapping[str, object]],
     out_dir: pathlib.Path,
@@ -1878,12 +1987,16 @@ def export_agent_batches(
 
     **落盘形态 = 首行 meta + 一行一组（超长组拆行）**：
 
-    * 第 1 行是 meta：`{meta: 1, system_file, expected: {groups, items, lines},
-      line_max, note?, long_lines?}`。`system` **不在这一行**，它整段落在
+    * 第 1 行是 meta：`{meta: 1, system_file, dispatch_files, expected: {groups, items,
+      lines}, line_max, note?, long_lines?}`。`system` **不在这一行**，它整段落在
       `lists/agent-system.txt`（见 `AGENT_SYSTEM_FILE`），meta 只用 `system_file`
       指过去 —— 提示词自身 2000+ 字符，JSON 转义后塞进一行会被读取侧截断，砍掉的
       正是译风规则。`expected` 的语义是**本文件合计**（逻辑组数 / 条目数 / 物理行数），
       不是每批。
+    * 同时为每批写一份**可直接交给子代理**的指派文件 `lists/agent-dispatch/batch-<n>.md`
+      （模板 + 本批条目，见 `_DISPATCH_TEMPLATE`），路径列进 meta 的 `dispatch_files`；
+      上一轮的 `*.md` 先清后写（批数变少时旧文件会变成幽灵派工单），
+      `*.translated.jsonl` 不动。
     * 之后每行一组：`{batch, group_id, items[, slots, face_text, line_budget]}`
       （整组超 `AGENT_LINE_MAX` 时按 `items` 边界拆成多行，每片带 `part`/`parts`），
       直接展开 `build_body()` 里 user 消息的 `groups[i]`，所以 `face_text` / `slots` /
@@ -1907,15 +2020,23 @@ def export_agent_batches(
     """
     path = out_dir / AGENT_BATCHES_FILE
     system_path = out_dir / AGENT_SYSTEM_FILE
+    dispatch_dir = out_dir / AGENT_DISPATCH_DIR
     if not batches:
         path.unlink(missing_ok=True)
         system_path.unlink(missing_ok=True)
+        # 指派文件跟着合并清单一起消失：留着就是在让子代理翻一批已经不存在的组。
+        # `*.translated.jsonl` **不删** —— 那是输入，不是本轮产物。
+        if dispatch_dir.is_dir():
+            for stale in dispatch_dir.glob("*.md"):
+                stale.unlink(missing_ok=True)
         return {"batches": 0, "items": 0}
     lines: List[str] = []
     items = 0
     groups_total = 0
     system: Optional[str] = None
     notes: List[str] = []
+    #: `(批号, 本批 groups, 本批条目数, 本批 note)` —— 写指派文件用。
+    per_batch: List[Tuple[int, List[dict], int, str]] = []
     for index, batch in enumerate(batches, 1):
         body = build_body(batch, cfg, rows)
         if system is None:
@@ -1924,10 +2045,22 @@ def export_agent_batches(
         note = str(user.get("note") or "")
         if note and note not in notes:
             notes.append(note)
-        for group in user["groups"]:
+        batch_groups = list(user["groups"])
+        batch_items = 0
+        for group in batch_groups:
             groups_total += 1
-            items += len(group["items"])
+            batch_items += len(group["items"])
             lines.extend(_agent_lines_of(index, group))
+        items += batch_items
+        per_batch.append((index, batch_groups, batch_items, note))
+    # 指派文件先在内存里拼好，再与合并清单一起落盘（写一半失败不留半套）。
+    staged = [
+        (
+            dispatch_dir / f"batch-{index}.md",
+            _dispatch_markdown(index, len(batches), batch_groups, batch_items, system or "", note),
+        )
+        for index, batch_groups, batch_items, note in per_batch
+    ]
     # 物理行号：meta 是第 1 行，组行从 2 起 ⇒ 下标 + 2
     long_lines = [no for no, line in enumerate(lines, 2) if len(line) > AGENT_LINE_MAX]
     meta: dict = {
@@ -1935,6 +2068,7 @@ def export_agent_batches(
         "system_file": AGENT_SYSTEM_FILE,
         "expected": {"groups": groups_total, "items": items, "lines": len(lines)},
         "line_max": AGENT_LINE_MAX,
+        "dispatch_files": [f"{AGENT_DISPATCH_DIR}/{target.name}" for target, _ in staged],
     }
     if notes:
         meta["note"] = "".join(notes)
@@ -1946,6 +2080,13 @@ def export_agent_batches(
         path.write_text("\n".join(payload_lines) + "\n", encoding="utf-8")
         system_path.parent.mkdir(parents=True, exist_ok=True)
         system_path.write_text((system or "") + "\n", encoding="utf-8")
+        # 上一轮的 `.md` 必须先清：批数变少时，旧的 batch-3.md 会变成幽灵派工单。
+        if dispatch_dir.is_dir():
+            for stale in dispatch_dir.glob("*.md"):
+                stale.unlink(missing_ok=True)
+        dispatch_dir.mkdir(parents=True, exist_ok=True)
+        for target, content in staged:
+            target.write_text(content, encoding="utf-8")
     except OSError as exc:
         raise TranslateError(f"写派工清单失败：{AGENT_BATCHES_FILE}（{exc.__class__.__name__}）") from exc
     return {"batches": len(batches), "items": items}

@@ -85,6 +85,37 @@ _LETTERS2 = re.compile(r"[A-Za-z]{2,}")
 #: 计划给的正则 `^[A-Z]\.(?:[A-Z]\.)+$` 只覆盖带尾点的 `R.I.P.`，真图两例都无尾点，
 #: 这里放宽成 `\.?` 结尾。
 _DOTTED_ABBR = re.compile(r"[A-Z](?:\.[A-Z])+\.?")
+
+#: 单 token 相对路径（`file/Gorify_FREE_1.21.11.zip`、`data/fkgm/...mcfunction`）。
+#: 玩家**不读文件名**：真图 `click_event.command` 里 `/datapack disable "file/xxx.zip"`
+#: 的引号参数，scan 侧因 `click_event` 是保护字段没建条目，audit 侧却会递归进 `command`
+#: 把参数当英文句子 ⇒ 三图各报一条 A 桶漏扫，每次都要写 `audit_allow.txt` 绕。
+_PATH_TOKEN = re.compile(r"[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+")
+#: 带**字母开头**扩展名的末段。`Chapter 1/Prologue.2`（数字扩展名）不算文件、
+#: `and/or` / `km/h`（无扩展名）也不算 —— 它们照旧走原判据。
+_FILE_TAIL = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,9}$")
+#: 无扩展名路径的**首段白名单**。真图 `uninstall.mcfunction:line[20]` 的作者把命令写坏了
+#: （`/datapack disable "file/Gorify` 漏掉 `_FREE_1.21.11.zip"`），审计只能看到
+#: `file/Gorify` 这种「目录名 + 子名」的残片。无脑放宽成「含斜杠即非文本」会把
+#: `Yes/No` / `On/Off` 这类玩家要读的 UI 文案一起判掉，故只认已知目录名。
+_PATH_ROOTS = frozenset(
+    {"file", "data", "assets", "datapacks", "resourcepacks", "config", "scripts"}
+)
+
+
+def _is_path_token(s: str) -> bool:
+    """单 token 相对路径 ⇒ 文件名参数，不是玩家要读的英文。
+
+    两档命中任一即可：① 末段带字母扩展名（`file/xxx.zip`、`data/x/f.mcfunction`）；
+    ② 无扩展名但首段是已知目录名（`file/Gorify`）。`Yes/No` / `On/Off` 两档都不命中。
+    """
+    if not _PATH_TOKEN.fullmatch(s):
+        return False
+    if _FILE_TAIL.search(s):
+        return True
+    return s.split("/", 1)[0].lower() in _PATH_ROOTS
+
+
 #: 扩充：非拉丁字母表（希腊 / 西里尔）。中文由 `_CJK_A7` 先行拦截，
 #: 这里只收「有字母表、需要翻译」的文字；不要写成「任意非 ASCII」—— 那会把
 #: 全角标点、制表符、私用区符号一起判成文本。依据是真图 31 条纯俄文串被漏翻。
@@ -272,6 +303,11 @@ def looks_text(text: str, display: bool = False) -> bool:
       下划线 / 连字符 / 冒号）一律不动，`my_ident` 在显示位仍不是文本。
     * `_DOTTED_ABBR` 与「先剥尾部标点再判标识符」对**所有**键位生效（`anymore...`
       剥成 `anymore` 后不再命中「含点 ⇒ 标识符」）。
+    * 单 token 相对路径判**非文本**（`_is_path_token()`）：`_IDENT_LIKE` 只认小写，
+      带大写的文件名会漏进翻译队列与审计 A 桶。两档命中：① 末段带字母扩展名
+      （`file/Gorify_FREE_1.21.11.zip`）；② 无扩展名但首段是已知目录名
+      （`file/Gorify`，真图作者写坏的残片）。`Yes/No` / `On/Off` 不是文本的反例 ——
+      它们是 UI 文案，两档都不命中；数字扩展名（`Chapter 1/Prologue.2`）同理。
 
     反过来收紧的地方一条没有：`minecraft:villager` / `12345` / `true` 在原键位仍不是文本。
     """
@@ -287,6 +323,10 @@ def looks_text(text: str, display: bool = False) -> bool:
         return True
     if _DOTTED_ABBR.fullmatch(s):
         return True
+    # 单 token 相对路径 ⇒ 文件名参数，不是玩家要读的英文
+    #（`_IDENT_LIKE` 只认小写，带大写的文件名会漏到「英文句子」那一档）。
+    if _is_path_token(s):
+        return False
     # I-04③：尾部标点（`anymore...` / `wait...`）不该把整串变成标识符形状；只剥尾部，
     # 中间的 `-` / `:` / `.` 照旧算标识符特征。
     probe = s.rstrip(".-_:")
@@ -941,6 +981,20 @@ def _lookup_override(
     if record.get("ref") != entry.get("ref"):
         return None
     return record
+
+
+def override_of(
+    entry: Mapping[str, object],
+    overrides: Mapping[str, dict],
+    key_str: str | None = None,
+) -> dict | None:
+    """`overrides.tsv` 命中查询的**公开唯一入口**（内部就是 `_lookup_override`）。
+
+    存在的理由：`validate` 也要按 `overrides.tsv` 改判（P1-6：人工写一行不必重扫整图），
+    两条入口必须共用同一份判据 —— 复制一遍查询逻辑迟早分叉（键行优先、`text:` 行的
+    `ref` 自校验、表为空时不触发 `stable_key()` 缺参，这些细节抄漏一条就是两个结论）。
+    """
+    return _lookup_override(entry, overrides, key_str)
 
 
 # --------------------------------------------------------------------------

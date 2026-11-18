@@ -79,26 +79,25 @@ TERM_MIN_LEN = 3
 _KEEP_TOKEN = re.compile(r"__MC_KEEP_\d+__")
 
 #: 阿拉伯数字序列（数字守恒的最小口径，不认汉字数字与序数词）。
+#: `digits_not_reduced()`（非英文源的宽松口径）仍用它 —— 那条判据只比个数。
 _DIGITS = re.compile(r"\d+")
+
+#: 参与守恒的数字序列，**认千分位**：`500,000` 是一个数，不是 `500` + `000`。
+#: 旧 `_DIGITS` 把千分位切开后，译文写 `50 万` / `500000` 必然长度不等 ⇒ 误拒。
+_NUMBER_TOKEN = re.compile(r"\d{1,3}(?:,\d{3})+|\d+")
 
 #: 汉字数字读法（`Base 10 → 十进制`、`9 → 九` 这类**正确**译法不该被判不守恒）。
 _CN_DIGIT_CHARS = "零一二三四五六七八九"
 
+#: 判断「这个汉字位置是不是数字的一部分」用的字符集（含 `两`，见 `_cn_readings()`）。
+_CN_ALL = set("零一二三四五六七八九两十百千万亿")
 
-def _cn_number(token: str) -> Optional[str]:
-    """把一个阿拉伯数字串写成中文读法；超出「千」位 ⇒ `None`（退回原判据）。
+#: 阿拉伯数字后面的量级单位（`50 万` = 500000）。
+_SCALE = {"万": 10_000, "亿": 100_000_000}
 
-    * 带前导零的编号（`007`）按**逐位**读（`零零七`）—— 那是编号不是数量；
-    * `0`–`9999` 按中文数词组合（`10 → 十`、`20 → 二十`、`105 → 一百零五`）；
-    * 更大的数（版本号 `1.21.11` 的某一段、时间戳）不做映射，免得猜错。
-    """
-    if not token.isdigit():
-        return None
-    if len(token) > 1 and token.startswith("0"):
-        return "".join(_CN_DIGIT_CHARS[int(ch)] for ch in token)
-    value = int(token)
-    if value > 9999:
-        return None
+
+def _cn_below_10000(value: int) -> Optional[str]:
+    """`0`–`9999` 的中文读法（`10 → 十`、`20 → 二十`、`105 → 一百零五`）。"""
     if value < 10:
         return _CN_DIGIT_CHARS[value]
     if value < 20:
@@ -112,29 +111,103 @@ def _cn_number(token: str) -> Optional[str]:
             text = _CN_DIGIT_CHARS[head] + unit
             if rest == 0:
                 return text
-            if rest < 10 and base == 1000:
-                return text + "零" + _CN_DIGIT_CHARS[rest]
             if rest < 10:
                 return text + "零" + _CN_DIGIT_CHARS[rest]
-            return text + (_cn_number(str(rest)) or "")
+            return text + (_cn_below_10000(rest) or "")
     return None
+
+
+def _cn_number(token: str) -> Optional[str]:
+    """把一个阿拉伯数字串写成中文读法；`>= 10^8` ⇒ `None`（退回原判据）。
+
+    * 带前导零的编号（`007`）按**逐位**读（`零零七`）—— 那是编号不是数量；
+    * `< 10^8` 都做映射：`10000 → 一万`、`500000 → 五十万`、`1500 → 一千五百`；
+      2026-11-18 扩档（旧实现到千位为止，`500,000 → 五十万` 无解 ⇒ 误拒正确译法）；
+    * `>= 10^8`（亿以上）不做映射 —— 那是版本号 / 时间戳量级，猜错代价更大。
+    """
+    if not token.isdigit():
+        return None
+    if len(token) > 1 and token.startswith("0"):
+        return "".join(_CN_DIGIT_CHARS[int(ch)] for ch in token)
+    value = int(token)
+    if value >= 100_000_000:
+        return None
+    if value < 10_000:
+        return _cn_below_10000(value)
+    head, rest = divmod(value, 10_000)
+    text = (_cn_below_10000(head) or "") + "万"
+    if rest == 0:
+        return text
+    return text + ("零" + (_cn_below_10000(rest) or "") if rest < 1000 else (_cn_below_10000(rest) or ""))
+
+
+def _cn_readings(token: str) -> List[str]:
+    """一个数的**可接受读法**：标准读法 + 首个「二」换「两」（`2 → 两`、`200 → 两百`）。
+
+    中文口语里 `2 months` 是「两个月」而不是「二个月」，旧实现只认 `二` ⇒ 正确译法
+    被判 V4 不守恒（真图 `... in a coma for 2 months`）。
+    """
+    base = _cn_number(token)
+    if not base:
+        return []
+    return [base, base.replace("二", "两", 1)] if "二" in base else [base]
+
+
+def _cn_bounded(text: str, position: int, reading: str) -> bool:
+    """`reading` 出现在 `position` 时，前后不得紧贴其它汉字数字。
+
+    防「`五百` 命中 `五百万`」「`十` 命中 `一千五百`」这类半截命中：源数字 `500`
+    写成 `五百万` 是**数量级说错**，必须拒。
+    """
+    if position > 0 and text[position - 1] in _CN_ALL:
+        return False
+    end = position + len(reading)
+    if end < len(text) and text[end] in "十百千万亿":
+        return False
+    return True
+
 
 
 def _chinese_numbers_in_order(source_numbers: Sequence[str], translation: str) -> bool:
     """译文里**按序**能找到每个源数字的汉字读法（只在译文完全无阿拉伯数字时才用）。
 
     混写（`十 9`）不走这条路 —— 调用方已先判「译文含阿拉伯数字 ⇒ 按原判据拒」。
+
+    每个数取 `_cn_readings()` 里的**任一**读法（`2 → 二 / 两`），位置必须过
+    `_cn_bounded()`（`五百` 不许命中 `五百万`），并按出现位置推进游标（保持原序）。
     """
     cursor = 0
     for token in source_numbers:
-        written = _cn_number(token)
-        if not written:
+        readings = _cn_readings(token)
+        if not readings:
             return False
-        position = translation.find(written, cursor)
-        if position < 0:
+        best = -1
+        best_len = 0
+        for reading in readings:
+            position = translation.find(reading, cursor)
+            while position >= 0 and not _cn_bounded(translation, position, reading):
+                position = translation.find(reading, position + 1)
+            if position >= 0 and (best < 0 or position < best):
+                best, best_len = position, len(reading)
+        if best < 0:
             return False
-        cursor = position + len(written)
+        cursor = best + best_len
     return True
+
+
+def _scaled_values(text: str) -> List[int]:
+    """汉字量级词折算后的数值序列：`50 万` → `500000`，`3 千` → `3000`。
+
+    只服务「译文里既有阿拉伯数字又有量级词」这一支（`500,000 euros → 50 万欧元`）：
+    纯阿拉伯数字的译文在 `_digit_tokens()` 那一档就比完了。
+    """
+    body = _KEEP_TOKEN.sub(" ", _unescape_literal(text))
+    values: List[int] = []
+    for matched in _NUMBER_TOKEN.finditer(body):
+        value = int(matched.group(0).replace(",", ""))
+        unit = re.match(r"\s*([万亿])", body[matched.end():])
+        values.append(value * _SCALE[unit.group(1)] if unit else value)
+    return values
 
 #: **字面** `\uXXXX`（反斜杠 + u + 四位十六进制，六个字符）。
 #: 前面的 `(?<!\\)` 负向断言不能省：作者写 `\\u0020`（转义过的反斜杠，玩家真要看到
@@ -249,28 +322,35 @@ def _example_of(text: str) -> str:
     return flat[:60]
 
 
-def candidates(entries_of_payload: Iterable[Mapping[str, object]]) -> List[dict]:
-    """只对 `status == "todo"` 的条目提候选（4.7 第 1 条）。
+def _candidate_pool(
+    entries_of_payload: Iterable[Mapping[str, object]]
+) -> List[Mapping[str, object]]:
+    """候选提取吃哪一批条目：优先 `todo`，全空时回退全量（P1-4）。
 
-    返回 `[{"term", "count", "example"}]`，按频次降序、同频按字母序（确定性）。
+    重扫会把 `written` / `accepted` 的译文搬回来（`todo` 归零，属正常现象），这时
+    只吃 `todo` 会让候选表变成 0 字节 —— 等于把「这张图有哪些专名」这份人工输入
+    一并抹掉（真图三张全空，操作者被迫另写盘点脚本）。`original` 永远是英文原文，
+    与是否已写回无关，所以回退全量是安全的；首扫（有 `todo`）行为逐字节不变。
+    """
+    entries = list(entries_of_payload)
+    pool = [entry for entry in entries if entry.get("status") == "todo"]
+    if not any(str(entry.get("original") or "").strip() for entry in pool):
+        return entries
+    return pool
 
-    **I-09：噪声过滤（只降噪声，不放松任何闸门）** —— 一个 token 要进候选表，必须同时满足
 
-    1. **至少有一次不在句首**：句首大写的词绝大多数只是句子开头（`Ready` / `Welcome`），
-       不是专名；真正专名总会在句中再出现一次；
-    2. **在 ≥3 个不同句子里出现**：只出现一两次的大写词是自造词 / 一次性道具名，
-       冻进术语表反而会把同形普通词按专名硬译（真图候选表 200+ 行，人工根本读不完）。
+def _term_stats(pool: Iterable[Mapping[str, object]]) -> List[dict]:
+    """一遍扫出全部大写候选及其统计量（`candidates` 与 `low_frequency_candidates` 共用）。
 
-    口径注意：候选表**只影响「建议冻结哪些词」**，不影响 `V4` 术语校验 —— 冻结表由人工
-    定稿，`check` 第 5 道仍按「非空候选 ⇒ 必须给冻结表」判，行数变少不会让闸门变松。
+    每行：`{term, count, example, sentences, non_initial}`。按频次降序、同频按字母序
+    （确定性）。**门槛不在这里**：主表与低频表各自按 `sentences` / `non_initial` 过滤，
+    避免两份提词逻辑漂移。
     """
     counts: Dict[str, int] = {}
     examples: Dict[str, str] = {}
     sentences_of: Dict[str, set] = {}
     non_initial: set = set()
-    for order, entry in enumerate(entries_of_payload):
-        if entry.get("status") != "todo":
-            continue
+    for order, entry in enumerate(pool):
         text = str(entry.get("original") or "")
         if not text:
             continue
@@ -293,12 +373,67 @@ def candidates(entries_of_payload: Iterable[Mapping[str, object]]) -> List[dict]
             if prefix:
                 non_initial.add(term)
     rows = [
-        {"term": term, "count": counts[term], "example": examples[term]}
+        {
+            "term": term,
+            "count": counts[term],
+            "example": examples[term],
+            "sentences": len(sentences_of.get(term, ())),
+            "non_initial": term in non_initial,
+        }
         for term in counts
-        if term in non_initial and len(sentences_of.get(term, ())) >= _MIN_CANDIDATE_SENTENCES
     ]
     rows.sort(key=lambda row: (-int(row["count"]), str(row["term"])))
     return rows
+
+
+def candidates(entries_of_payload: Iterable[Mapping[str, object]]) -> List[dict]:
+    """只对 `status == "todo"` 的条目提候选（4.7 第 1 条）；`todo` 全空时回退全量。
+
+    返回 `[{"term", "count", "example"}]`，按频次降序、同频按字母序（确定性）。
+
+    **I-09：噪声过滤（只降噪声，不放松任何闸门）** —— 一个 token 要进候选表，必须同时满足
+
+    1. **至少有一次不在句首**：句首大写的词绝大多数只是句子开头（`Ready` / `Welcome`），
+       不是专名；真正专名总会在句中再出现一次；
+    2. **在 ≥3 个不同句子里出现**：只出现一两次的大写词是自造词 / 一次性道具名，
+       冻进术语表反而会把同形普通词按专名硬译（真图候选表 200+ 行，人工根本读不完）。
+
+    口径注意：候选表**只影响「建议冻结哪些词」**，不影响 `V4` 术语校验 —— 冻结表由人工
+    定稿，`check` 第 5 道仍按「非空候选 ⇒ 必须给冻结表」判，行数变少不会让闸门变松。
+
+    **P1-4**：重扫后 `todo` 归零时回退全量原文（见 `_candidate_pool()`），否则候选表
+    会变成 0 字节。
+    """
+    return [
+        {"term": row["term"], "count": row["count"], "example": row["example"]}
+        for row in _term_stats(_candidate_pool(entries_of_payload))
+        if row["non_initial"] and row["sentences"] >= _MIN_CANDIDATE_SENTENCES
+    ]
+
+
+def low_frequency_candidates(
+    entries_of_payload: Iterable[Mapping[str, object]], exclude: Iterable[str]
+) -> List[dict]:
+    """非句首、但只出现在 1–2 个句子里的大写词：进 filtered 表，不进主表（P1-4）。
+
+    主表门槛（≥3 句 + 非句首）不动 —— 降到 2 句会让真图候选从十来行涨到 40+，人工读不完。
+    低频候选另走 `glossary.candidates.filtered.tsv`（该文件本就是「被剔掉的候选 + 原因」），
+    `reason` 记 `rare:<n>`，让人能看见「这个人名只出现一次」而不是彻底消失。
+    **只影响「建议看哪些词」，不参与任何闸门**（与 `filter_candidates()` 同性质）。
+    """
+    dropped = set() if exclude is None else {str(term) for term in exclude}
+    return [
+        {
+            "term": row["term"],
+            "count": row["count"],
+            "example": row["example"],
+            "reason": f"rare:{row['sentences']}",
+        }
+        for row in _term_stats(_candidate_pool(entries_of_payload))
+        if row["non_initial"]
+        and row["term"] not in dropped
+        and 0 < row["sentences"] < _MIN_CANDIDATE_SENTENCES
+    ]
 
 
 def write_candidates(path: str | pathlib.Path, rows: Sequence[Mapping[str, object]]) -> None:
@@ -324,15 +459,12 @@ _POSSESSIVE_RATIO = 0.8
 
 
 def corpus_of(entries_of_payload: Iterable[Mapping[str, object]]) -> str:
-    """候选过滤用的语料：所有 `status == "todo"` 的原文按行拼接。
-
-    与 `candidates()` 同口径（它也只吃 `todo`）；`filter_candidates()` 拿整份语料
-    判「小写形式出现过没有」「是不是总跟在 `X's` 后面」。
+    """候选过滤用的语料：与 `candidates()` 同池（`_candidate_pool()`：优先 `todo`，
+    全空时回退全量）；`filter_candidates()` 拿整份语料判「小写形式出现过没有」
+    「是不是总跟在 `X's` 后面」。两边必须同池，否则重扫后的候选表会用空语料过滤。
     """
     lines: List[str] = []
-    for entry in entries_of_payload:
-        if entry.get("status") != "todo":
-            continue
+    for entry in _candidate_pool(entries_of_payload):
         text = str(entry.get("original") or "")
         if text.strip():
             lines.append(text)
@@ -601,13 +733,16 @@ def _digit_tokens(text: str) -> List[str]:
       保留整个标识符，逐位比对必然误判；
     * 单个数字以外（`1400` / `007`）一律保留 —— 那是真数字，必须守住。
 
+    **千分位归一**：`500,000` 是一个数（记作 `500000`），旧实现切成 `500` + `000`
+    后译文写 `50 万` / `500000` 必然长度不等 ⇒ 误拒正确译法。
+
     I-12 的「英文数词不产生约束」在 `digits_preserved()` 里单独处理（那是「原文没有
     数字、译文写了数字」的场景，不是序列剔除）。
     """
     body = _KEEP_TOKEN.sub(" ", _unescape_literal(text))
     tokens: List[str] = []
-    for matched in _DIGITS.finditer(body):
-        token = matched.group(0)
+    for matched in _NUMBER_TOKEN.finditer(body):
+        token = matched.group(0).replace(",", "")
         if len(token) == 1:
             before = body[matched.start() - 1] if matched.start() else ""
             after = body[matched.end()] if matched.end() < len(body) else ""
@@ -632,8 +767,13 @@ def digits_preserved(original: str, translation: str) -> bool:
     原样还原，不参与守恒（译文中也不该残留占位符，V2 另行拒收）。
 
     **兜底**：译文里一个阿拉伯数字都没有时，允许按序用汉字读法匹配（`10 → 十`、
-    `9 → 九`）—— 那是**正确**译法，不该被判不守恒。混写（`十 9`）不兜：那种译文自己
-    就不自洽。判据本体在 `_chinese_numbers_in_order()`，只在原判据不通过之后才跑。
+    `9 → 九`、`2 → 两`、`500,000 → 五十万`）—— 那是**正确**译法，不该被判不守恒。
+    混写（`十 9`）不兜：那种译文自己就不自洽。判据本体在
+    `_chinese_numbers_in_order()`，只在原判据不通过之后才跑。
+
+    **混写但带量级词**（`500,000 euros → 50 万欧元`）另走一支：把译文里的数字按
+    `万` / `亿` 折算成数值（`_scaled_values()`），再与源数字逐位比 —— `50 万`
+    折算回 `500000` 即守恒。`十 9` 这种折算前后都对不上的仍拒。
 
     **两侧都先做一次「字面 `\\uXXXX` → 字符」归一**：原文里的字面转义
     （反斜杠 + `u` + 四位十六进制，六个字符）本身带数字（`0020`），模型把它还原成
@@ -646,20 +786,21 @@ def digits_preserved(original: str, translation: str) -> bool:
     """
     source_numbers = _digit_tokens(original)
     target_numbers = _digit_tokens(translation)
-    if len(source_numbers) == len(target_numbers) and all(
-        left == right for left, right in zip(source_numbers, target_numbers)
-    ):
+    # ① 逐位相等（千分位已在 `_digit_tokens()` 里归一）
+    if source_numbers == target_numbers:
         return True
-    # ②：原文没有任何阿拉伯数字、但有英文数词 —— 译文写数字是**正确**译法。
-    if not source_numbers and target_numbers and _has_number_word(original):
-        return True
-    # 阿拉伯数字逐位相等的判据只认拉丁数字，`Base 10 → 十进制` / `9 → 九` 这种
-    # **正确**译法会被判「不守恒」（真图 V4 拒收）。译文里一个阿拉伯数字都没有时，
-    # 允许按序用汉字读法匹配每个源数字；**混写**（`十 9`）仍按原判据拒 —— 那种译文
-    # 自己就不自洽，不该被兜住。
-    if not source_numbers or target_numbers:
-        return False
-    return _chinese_numbers_in_order(source_numbers, translation)
+    # ② 原文没有任何阿拉伯数字：只有英文数词时可写数字，否则不许凭空多出数字
+    if not source_numbers:
+        return _has_number_word(original) or not target_numbers
+    # ③ 前导零是**编号**：只认逐位汉字读法（`007 → 零零七`），不许 `007 → 七`
+    if any(len(token) > 1 and token.startswith("0") for token in source_numbers):
+        return not target_numbers and _chinese_numbers_in_order(source_numbers, translation)
+    # ④ 纯汉字读法（`2 months → 两个月`、`500,000 → 五十万`）
+    if not target_numbers:
+        return _chinese_numbers_in_order(source_numbers, translation)
+    # ⑤ 混写但带量级词（`500,000 → 50 万`）：折算成数值再逐位比。纯混写（`十 9`）
+    #    折算前后都对不上，仍按原判据拒。
+    return _scaled_values(translation) == [int(token) for token in source_numbers]
 
 
 def digits_not_reduced(original: str, translation: str) -> bool:

@@ -1300,7 +1300,7 @@ class _Context:
         if single:
             if not texts or not texts[0]:
                 return
-            group_kwargs = self._book_group_kwargs(path, block_pos)
+            group_kwargs = self._book_group_kwargs(path, block_pos, chunk)
             group_id = entries.make_group_id(
                 "book", source_file=self.source_file, **group_kwargs
             )
@@ -1320,7 +1320,7 @@ class _Context:
         kept = [(index, text) for index, text in enumerate(texts) if text]
         if not kept:
             return
-        group_kwargs = self._book_group_kwargs(path, block_pos)
+        group_kwargs = self._book_group_kwargs(path, block_pos, chunk)
         group_id = entries.make_group_id("book", source_file=self.source_file, **group_kwargs)
         for slot, (index, text) in enumerate(kept):
             self.emit(
@@ -1336,7 +1336,7 @@ class _Context:
             )
 
     def _book_group_kwargs(
-        self, path: str, block_pos: Sequence[int] | None
+        self, path: str, block_pos: Sequence[int] | None, chunk: Sequence[int] | None
     ) -> dict:
         """4.3 `book` 稳定前缀：`block_pos` 优先，否则退到去掉下标的前缀路径。
 
@@ -1345,10 +1345,15 @@ class _Context:
         会共用一个 `group_id`，随后被撞组处置静默标成 `unsupported`。容器下标由
         `entries._book_prefix()` 里的 `_book_container_path()` 取（单一来源），这里只
         负责把路径传下去。
+
+        退化分支要把 `chunk` 一起带上：实体成书在 `Entities[0]`，同一个 `.mca` 里
+        **不同 chunk 的同名路径是两本不同的书**，不带上就是页 0 撞组（真图 5 本成书
+        落在 5 个 chunk 上，撞组后整盘中止）。`chunk is None` 时传 `None`，
+        `entries._book_prefix()` 会保持旧组键。
         """
         if block_pos is not None:
             return {"block_pos": list(block_pos), "field_path": path}
-        return {"field_path": path}
+        return {"field_path": path, "chunk": list(chunk) if chunk is not None else None}
 
     def _build_face(
         self,

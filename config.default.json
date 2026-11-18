@@ -13,6 +13,6 @@
   "timeout_oversize": 600,
   "retries": 2,
   "response_format": {"type": "json_object"},
-  "prompt_version": "v8",
+  "prompt_version": "v9",
   "extra_structural_commands": []
 }
