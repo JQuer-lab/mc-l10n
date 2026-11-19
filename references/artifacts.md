@@ -24,7 +24,7 @@
 | `lists/agent-translations.jsonl` | 译文修正层（仅 agent 后端），`uid` / `translation`，追加写；同一 uid 优先于派工文件 | **人 / 主 Agent 写**（子代理写自己那批） | **不能删**（是输入不是产出） |
 | `lists/agent-dispatch/batch-<n>.md` | 指派文件（仅 agent 后端）：模板 + 本批条目，整份交给子代理；路径列在清单 meta 的 `dispatch_files` | `translate` | 派生（每次导出重写，批次归零即删） |
 | `lists/agent-dispatch/batch-<n>.translated.jsonl` | 逐批回填口（仅 agent 后端），`uid` / `translation`，一个子代理只写自己那份 | **子代理写** | **不能删**（是输入） |
-| `cache.sqlite` | 按组缓存 + 「原文→译文」缓存 | `translate` | 派生，可删（删了只是重翻） |
+| `cache.sqlite` | 按组缓存 + 「原文→译文」缓存（排查 / 复盘现场，**不无差别清空**）；`grp` 按提示词版本只留最近 2 代（当前 + 上一版，供对照），更早的才清；`orig` 键不含版本、写时覆盖，不清 | `translate` | 派生，可删（删了只是重翻） |
 | `fingerprint.json` | 存档指纹：读过的源文件各自的大小 / mtime | `scan` | 派生（见下） |
 | `stats.<阶段>.jsonl` | 六个阶段快照：每跑完一次该阶段追加一行（时间戳 + 全量计数） | 各阶段 | 派生，可删 |
 

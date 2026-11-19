@@ -1348,6 +1348,48 @@ def _open_cache(path: pathlib.Path) -> "sqlite3.Connection":
     return connection
 
 
+#: 跨版本缓存保留几代（含当前版本）。`cache.sqlite` 是排查与复盘的现场，**不无差别清空**；
+#: 但 `grp` 的键含 `prompt_version`，每升一版同组就多一行永远命中不了的旧行，长此以往
+#: 才是无谓堆积。所以只保留最近几代（当前 + 上一版，够做「这版为什么变差」的对照），
+#: 更早的才删。`orig` 主键是 `(orig, width)`、**不含版本**，写时覆盖不增行，不参与清理
+#: —— 早期按版本删它反而会在升版首跑时把上一版原文表清空，纯损失。
+#: 想更保守就调大这个数（当前版本永远保留，调大只是多留几代对照）。
+CACHE_KEEP_VERSIONS = 2
+
+
+def _cache_prune(connection: "sqlite3.Connection", cfg: Mapping[str, object]) -> int:
+    """清掉 `grp` 里**最旧几代**的缓存行，返回删除条数。
+
+    保留集合 = 当前 `prompt_version` + 按最后写入顺序（`MAX(rowid)`）补足到
+    `CACHE_KEEP_VERSIONS` 代。只按版本清、**不按 `model`**：换模型是可逆的日常操作，
+    切回去还要用回旧行。`PRAGMA optimize` 顺手让查询计划落盘；不做 `VACUUM` ——
+    那会把整个文件重写一遍，收益不值。
+    """
+    version = str(cfg.get("prompt_version") or PROMPT_VERSION)
+    rows = connection.execute(
+        "SELECT prompt_version, MAX(rowid) FROM grp"
+        " WHERE prompt_version IS NOT NULL GROUP BY prompt_version"
+        " ORDER BY MAX(rowid) DESC"
+    ).fetchall()
+    keep = {version}
+    for old, _ in rows:
+        if len(keep) >= CACHE_KEEP_VERSIONS:
+            break
+        keep.add(str(old))
+    drop = [str(old) for old, _ in rows if str(old) not in keep]
+    if not drop:
+        return 0
+    placeholders = ",".join("?" * len(drop))
+    cursor = connection.execute(
+        f"DELETE FROM grp WHERE prompt_version IN ({placeholders})", drop
+    )
+    removed = cursor.rowcount or 0
+    if removed:
+        connection.execute("PRAGMA optimize")
+        connection.commit()
+    return removed
+
+
 def _cache_key_of(
     group_entries: Sequence[Mapping[str, object]],
     prompt_version: str,
@@ -3749,6 +3791,13 @@ def run(
         # 空库必然 0 命中，跳过省一次全表扫描（原文表只服务于 API 侧复用）。
         orig_filled = orig_groups = 0
     else:
+        pruned = _cache_prune(connection, cfg)
+        if pruned:
+            messages.append(
+                f"缓存回收：清掉 {pruned} 行更早版本的组缓存"
+                f"（保留最近 {CACHE_KEEP_VERSIONS} 代，当前"
+                f" {str(cfg.get('prompt_version') or PROMPT_VERSION)}）"
+            )
         orig_filled, orig_groups = _fill_from_orig(payload, connection, cfg, digest)
     if orig_filled:
         # 立刻落盘：下面「无待翻条目」那条早退路径不写 `entries.json`，不写就等于白填。
