@@ -42,7 +42,8 @@
 - 「条目」一节把本批 groups 按 `indent=2` 展开：合并清单压 1800 字符是为了躲读取侧截断，
   这里不压 —— 整本书那种组一行就是几 KB，压不住；缩进展开后每行都短，截不动。
 - 回填口是同目录的 `batch-<n>.translated.jsonl`，一次 `translate` 会把**总清单 + 目录内
-  全部 `*.translated.jsonl`** 合并读入（按文件名排序，同 uid 后写覆盖），坏行报错带文件名。
+  全部 `*.translated.jsonl`** 合并读入：先按文件名读目录内全部 `*.translated.jsonl`，
+  最后读总清单，**同一 uid 总清单优先**（它是主 Agent 的修正层），坏行报错带文件名。
 
 ## api 侧的同轮去重（反向对照，别和 agent 混）
 

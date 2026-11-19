@@ -21,7 +21,7 @@
 | `lists/audit_allow.txt` | 残留审计白名单（每行 `路径\|原文`），唯一降噪口 | 人写 | **不能删** |
 | `lists/agent-batches.jsonl` | 派工清单（仅 agent 后端） | `translate` | 派生（每次整文件重写） |
 | `lists/agent-system.txt` | 派工用系统提示（仅 agent 后端），原样 `system`、不转义 | `translate` | 派生（同上） |
-| `lists/agent-translations.jsonl` | 译文清单（仅 agent 后端），`uid` / `translation`，追加写 | **人 / 子代理写** | **不能删**（是输入不是产出） |
+| `lists/agent-translations.jsonl` | 译文修正层（仅 agent 后端），`uid` / `translation`，追加写；同一 uid 优先于派工文件 | **人 / 主 Agent 写**（子代理写自己那批） | **不能删**（是输入不是产出） |
 | `lists/agent-dispatch/batch-<n>.md` | 指派文件（仅 agent 后端）：模板 + 本批条目，整份交给子代理；路径列在清单 meta 的 `dispatch_files` | `translate` | 派生（每次导出重写，批次归零即删） |
 | `lists/agent-dispatch/batch-<n>.translated.jsonl` | 逐批回填口（仅 agent 后端），`uid` / `translation`，一个子代理只写自己那份 | **子代理写** | **不能删**（是输入） |
 | `cache.sqlite` | 按组缓存 + 「原文→译文」缓存 | `translate` | 派生，可删（删了只是重翻） |

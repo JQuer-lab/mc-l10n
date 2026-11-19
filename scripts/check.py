@@ -447,6 +447,21 @@ def overrides_hash(out_dir: str | pathlib.Path) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _override_satisfied(entry: Mapping[str, object], expected: str) -> bool:
+    """`text:` 行是否已在这条载体上生效。
+
+    ① 正是目标状态且 `why` 是 `override:*` —— 人工决定真的落到这条上；
+    ② scan 阶段就已判不翻的终态（`kept` / `skipped`，`why` 不是 `override:*`）——
+       `LastOutput` 这类固定跳过位不可能被 `validate` 改判（`_OVERRIDE_TERMINAL`），
+       要求它们变成 `override:KEEP` 会让整行永远过不了闸门。
+    """
+    status = str(entry.get("status") or "")
+    why = str(entry.get("why") or "")
+    if status == expected and why.startswith("override:"):
+        return True
+    return status in ("kept", "skipped") and not why.startswith("override:")
+
+
 def _gate_overrides(
     out_dir: pathlib.Path,
     payload: Mapping[str, object],
@@ -502,10 +517,7 @@ def _gate_overrides(
                 continue
             expected = "kept" if record.get("flag") == "KEEP" else "skipped"
             pending = [
-                entry
-                for entry in matched
-                if str(entry.get("status") or "") != expected
-                or not str(entry.get("why") or "").startswith("override:")
+                entry for entry in matched if not _override_satisfied(entry, expected)
             ]
             if pending:
                 _fail(
@@ -513,7 +525,8 @@ def _gate_overrides(
                     f"第 {lineno} 行的 `text:{original}` 尚未生效：命中 {len(matched)} 条，"
                     f"其中 {len(pending)} 条不是 {expected}/override:{record.get('flag')}"
                     f"（如 uid={pending[0].get('uid')} status={pending[0].get('status')}"
-                    f" why={pending[0].get('why')}）；请重跑 scan —— check 只读，不替你改条目",
+                    f" why={pending[0].get('why')}）；请重跑 scan —— check 只读，不替你改条目"
+                    "（scan 阶段已判不翻的固定跳过位不计）",
                 )
                 continue
             if record.get("flag") == "SKIP" and classify.visible_english(original):

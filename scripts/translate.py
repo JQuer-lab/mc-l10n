@@ -139,9 +139,12 @@ SAVE_INTERVAL = 30.0
 #: B2…）`、规则 12/15 的两处 `（R11）`。这些编号是给人改 skill 时定位用的，模型解析不了；
 #: 规则 6 那半句还把「专名一律保留」这个**已被否掉的选项**重新摆到模型眼前。语义一字未改，
 #: 但正文变了 ⇒ 仍必须 bump（否则 v8 的组缓存与 `orig` 缓存会被当成对新提示词有效）。
-PROMPT_VERSION = "v9"
+#: `v10` = 声明源语言可变：首句改成「把输入的原文……原文可能是英文，也可能是其他语言」；
+#: 规则 6「保留英文原文」改「保留原文写法」、规则 14「同一英文词」改「同一个词」。规则条数
+#: 仍是 15 条、位置不动（v6 的教训：风格类说明别追加到末尾）。
+PROMPT_VERSION = "v10"
 
-SYSTEM_PROMPT = """你是 Minecraft 地图本地化译者。把英文原文逐条译成简体中文，只输出一个 JSON 对象。
+SYSTEM_PROMPT = """你是 Minecraft 地图本地化译者。把输入的原文逐条译成简体中文，只输出一个 JSON 对象。原文可能是英文，也可能是其他语言（德语、匈牙利语等），一律按语义译成中文；语言本身不构成保留原文的理由。
 
 译文风格：
 * 标题、按钮、短 UI 标签：大胆意译，追求中文名字的味道（Puzzling Buttons → 百思按钮），不逐字直译。
@@ -157,7 +160,7 @@ SYSTEM_PROMPT = """你是 Minecraft 地图本地化译者。把英文原文逐�
 3. 只译 parts[0] 的文字。形如 __MC_KEEP_0__ 的占位符是受保护片段，必须原样保留在译文里，出现次数与相对顺序不得改变；不得翻译、不得增删空格、不得改大小写、不得移动。即使中文语序与占位符的自然位置冲突，也只能改写句式去适配占位符顺序，绝不能移动占位符；不得为了让句子通顺而调换 __MC_KEEP_0__ 与 __MC_KEEP_1__ 的先后。
 4. 不输出任何解释、注释、标题、代码围栏或前后缀，只输出那一个 JSON 对象。
 5. 用简体中文；保留原文语气与标点风格。只有命令动词/子命令/选择器/坐标/内部 ID/NBT 键与组件字段名/URL/颜色码（§ 开头）/__MC_KEEP_n__ 占位符保留原样；玩家名、称谓、方括号 UI 文案必须译，不得原样返回。
-6. 专名按术语表译；术语表未列的：称谓按意义意译（Scientist→科学家、Police Chief→警长、Shopkeeper→店主、Factory Employee→工厂员工），人名等纯专名按读音音译（Magnus→马格努斯、Jeb→杰布、Bob→鲍勃）；虚构地名/术语（如 Iskerside、Fasading）与缩写、品牌名保留英文原文。
+6. 专名按术语表译；术语表未列的：称谓按意义意译（Scientist→科学家、Police Chief→警长、Shopkeeper→店主、Factory Employee→工厂员工），人名等纯专名按读音音译（Magnus→马格努斯、Jeb→杰布、Bob→鲍勃）；虚构地名/术语（如 Iskerside、Fasading）与缩写、品牌名保留原文写法。
 7. 译文要适配载体显示宽度：hints 里 limit 是像素上限、lines 是可用行数。中文每字约 9px、ASCII 每字约 6px。宽度不够时用更短的表达，不要靠换行凑（lines 为 1 时换行会被拒收）。
 8. hints.width 为 "none" 的条目没有显示宽度限制，不要自行截断、不要加换行。
 9. 告示牌面（group 带 slots）：slots 是这一面可写的槽数，原文为空的槽也算可写槽。一句长译文可以分布到多个槽，但 items 条数不得变化、每条仍只给一段；填写必须从原文第一个有字的槽开始，不得整体上移或下移。
@@ -165,7 +168,7 @@ SYSTEM_PROMPT = """你是 Minecraft 地图本地化译者。把英文原文逐�
 11. 成书：整本一次性交付，每页一个 item，条数不变；跨页断句由你决定。每页译文按 hints.limit 折行后不得超过 hints.lines 行；原文页没写满时不要刻意铺满。
 12. 同一 slots 组的多个槽属于同一块牌子/同一面，必须作为版面整体理解后**重新断行**：复合词、房间名、门牌、道具名跨槽时按整体语义拆（SHOOTING+RANGE(S) 应是「射击」「场」，不是「射击」「范围」）。三条硬约束：① 译文占用的槽数必须等于原文非空槽数，uid 不得互换、items 条数不得增减；② 从原文第一个有字的槽起连续填，不跳槽、不整体上移或下移（原文为空的槽可以承接续行）；③ 每个槽只放一行、每行不超过 line_budget.limit_px 像素（中文约 9px 一字），原文一个字都不能丢：放不下就把整句的断点往后挪，挪空的原非空槽返回 null，不要返回 ""（空串会被拒收）。
 13. [XXX] 说话人前缀：先解析方括号里的人名，人名按规则 5、6 处理后再译；方括号本身与其在行首的位置原样保留，整串（含前缀）不得原样返回。
-14. 同一个 group 内同一英文词只能有一种译法；跨 group 的一致性以术语表为准。
+14. 同一个 group 内同一个词只能有一种译法；跨 group 的一致性以术语表为准。
 15. face_text 是该面各槽的完整原文（按槽序排列，空槽为空串），只用于理解整面语义，不是额外条目；line_budget 是断行预算：limit_px 是每个槽单行的像素上限、lines 是每个槽可用行数（告示牌槽为 1）。原文一个字都不能丢。"""
 
 
@@ -944,7 +947,8 @@ AGENT_BATCHES_FILE = "lists/agent-batches.jsonl"
 
 #: `translate --backend agent` 的译文清单（一行一条：`uid` / `translation`）。
 #: 主 Agent 只追加写这个文件；同 uid 后写覆盖（补翻就是追加一行，不改旧行）。
-#: 逐批的 `batch-<n>.translated.jsonl` 在 `AGENT_DISPATCH_DIR` 下，读取时合并（后写覆盖）。
+#: 逐批的 `batch-<n>.translated.jsonl` 在 `AGENT_DISPATCH_DIR` 下，读取时合并
+#: （总清单最后读、覆盖同 uid 的派工行）。
 AGENT_TRANSLATIONS_FILE = "lists/agent-translations.jsonl"
 
 #: 逐批「指派文件」目录：每批一份 `batch-<n>.md`（模板 + 本批条目，可整份交给子代理）
@@ -1779,22 +1783,24 @@ def _no_text_hint(
 def load_agent_translations(path: pathlib.Path) -> Tuple[Dict[str, Optional[str]], int]:
     """读译文清单，返回 `(uid -> translation, 被覆盖的条数)`。
 
-    读取顺序 = **旧单文件（若在）→ `lists/agent-dispatch/*.translated.jsonl`（按文件名排序）**，
-    同一 uid 后写覆盖：逐批指派时子代理只写自己那份，补翻仍可继续往总清单追加。
+    读取顺序 = **`lists/agent-dispatch/*.translated.jsonl`（按文件名排序）→ 总清单**，
+    同一 uid **总清单优先**：逐批指派时子代理只写自己那份，总清单是主 Agent 的修正层
+    （补翻、改译文都追加到总清单，不必回头找 uid 落在哪一批）。
 
     * 文件不存在 ⇒ 跳过：首次跑的常态，不是错误；
     * 同一 uid 出现多次 ⇒ **后写覆盖**（补翻就是追加一行，不改旧行），第二个返回值
-      就是被覆盖的条数（汇总行用它报「重复覆盖」）；
+      就是被覆盖的条数（汇总行用它报「覆盖」）；
     * 多余 uid（清单里有、候选里没有）不算错，忽略 —— 那是上一轮补翻的残留；
     * 坏行**带文件名 + 行号报错**，不静默跳过：跳过等于假装已翻，`validate` 会把锅算到别处。
     """
-    sources: List[pathlib.Path] = []
-    if path.exists():
-        sources.append(path)
     # `AGENT_TRANSLATIONS_FILE` 与 `AGENT_DISPATCH_DIR` 同父（都在 `lists/` 下），
     # 所以从单文件路径就能推回派工目录，不必多传一个参数。
     dispatch_dir = path.parent / pathlib.Path(AGENT_DISPATCH_DIR).name
-    sources.extend(sorted(dispatch_dir.glob("*.translated.jsonl")))
+    # 派工文件先读、总清单最后读 ⇒ 同 uid 总清单胜：它是主 Agent 的修正层
+    # （`AGENT_TRANSLATIONS_FILE` 的注释与 `SKILL.md` 的补翻口径都是这么写的）。
+    sources: List[pathlib.Path] = sorted(dispatch_dir.glob("*.translated.jsonl"))
+    if path.exists():
+        sources.append(path)
     translated: Dict[str, Optional[str]] = {}
     overridden = 0
     for source in sources:
@@ -1914,7 +1920,7 @@ _DISPATCH_TEMPLATE = string.Template(
 
 ## 你的任务
 
-把「条目」一节里每一组的原文逐条译成简体中文，写成**一个文件**：
+把「条目」一节里每一组的原文（可能是英文，也可能是其他语言）逐条译成简体中文，写成**一个文件**：
 
     $target
 
@@ -4489,7 +4495,7 @@ def run(
         messages.append(
             f"translate（agent）：候选组 {counts['groups']} / 已回填 {counts['translated']} 条"
             f" / 待译组 {counts['agent_waiting_groups']}"
-            f" / 导出批 {counts['agent_batches']} / 重复覆盖 {counts['agent_duplicate_uids']}"
+            f" / 导出批 {counts['agent_batches']} / 覆盖 {counts['agent_duplicate_uids']}（总清单优先）"
         )
     else:
         messages.append(

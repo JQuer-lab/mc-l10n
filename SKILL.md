@@ -107,17 +107,21 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
    必须**整段读**，不许按行截断读）。
 2. **首翻：子代理**逐组翻译（`system` 只读 `lists/agent-system.txt`，那是模型本该收到的
    原样系统提示、含术语表，**未做 JSON 转义**），结果按一行一条
-   `{"uid": "…", "translation": "…"}` 追加到 `lists/agent-translations.jsonl`。
-   同 uid 可重复写、后写覆盖（补翻就是追加一行）；`translation` 可为 `null`，表示该槽
-   刻意留空。
+   `{"uid": "…", "translation": "…"}` 写进该批的
+   `lists/agent-dispatch/batch-<n>.translated.jsonl`（路径写在派工文件里）。
+   `translation` 可为 `null`，表示该槽刻意留空。
 3. 再跑一次 `translate --backend agent` —— 齐了的组回填、仍不齐的重新导出清单，然后照常
    `validate` → `write` → `verify`（被 `validate` 判拒的见下段）。
+
+**改译文写总清单**：`lists/agent-translations.jsonl` 是修正层 —— 同一个 uid 只要它里面有，
+就以它为准；派工文件只补它没有的 uid。`validate` 打回要改译文时，把新行追加到这里，
+不必回头找该 uid 落在哪一批。
 
 **派工**：每批另有一份 `lists/agent-dispatch/batch-<n>.md`（模板 + 本批条目，路径列在
 清单 meta 的 `dispatch_files`）。**把该文件全文原样交给子代理** —— 不得自行增删、改写，
 更不得把它改写成「可用 bash / Python」；子代理只回一个文件
 `lists/agent-dispatch/batch-<n>.translated.jsonl`。下一次 `translate` 会把总清单与目录内
-全部 `*.translated.jsonl` 合并读入（同 uid 后写覆盖）。
+全部 `*.translated.jsonl` 合并读入（同一 uid **总清单优先**）。
 
 三条差异：**不冒烟**、**不自动重出**（超宽不重发，直接交 `validate` 的 V3 终判）、
 **不要密钥**；agent 译文**不进 `cache.sqlite`**。清单字段全表、`long_lines` 读法、
@@ -172,7 +176,7 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
   lists/idle-pending.tsv    待人工裁决（V5 的 c 档）
   lists/agent-batches.jsonl 派工清单（仅 agent 后端）
   lists/agent-system.txt    派工用系统提示（仅 agent 后端）
-  lists/agent-translations.jsonl  译文清单（仅 agent 后端，追加写）
+  lists/agent-translations.jsonl  译文修正层（仅 agent 后端，追加写；同 uid 优先于派工文件）
   lists/agent-dispatch/batch-<n>.md  指派文件（仅 agent 后端）：模板 + 本批条目，整份交给子代理
   lists/agent-dispatch/batch-<n>.translated.jsonl  子代理的回填口（仅 agent 后端）
   rejects.json              拒收记录（`uid` 恒为数组，`scope` 区分 entry / group）
@@ -208,6 +212,9 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 `text:<原文>` 这一条最省事：一行命中该原文的**所有载体**（命令侧 / 实体名 / 告示牌一起
 生效），不必先跑 scan 抄键；第三列 `ref` 必须逐字等于原文。入口是 `validate` 落的
 `lists/idle-pending.tsv`（按原文分组，几十条常常只有十个原文）。
+
+命中固定跳过位（`LastOutput` 等 scan 阶段已判不翻的槽）不影响判定 —— 那些条目本来就
+不翻，闸门不要求它们变成 `override:KEEP`。仍是 `todo` / `translated` 的载体照旧拦住。
 
 **写完不必重扫**：`validate` 入口会按 `overrides.tsv` 就地改判（`KEEP` ⇒ `kept`、
 `SKIP` ⇒ `skipped`，清译文），代价是重跑一次 `validate`，不是重解全部 mca。已 `written` /
