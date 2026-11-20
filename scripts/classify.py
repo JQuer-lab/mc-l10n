@@ -182,6 +182,9 @@ WHY_CODES: frozenset = frozenset(
         "protect:border",
         "override:KEEP",
         "override:SKIP",
+        # 术语表登记了 `Term⇥Term`（人工决定保留原文）且条目整串就是该术语。
+        # 状态 `kept`，不计已翻，不是失败态。
+        "glossary:keep",
         "shape",
         # `DisplayName` 与内部 `Name` 逐字相同（作者没给自造标题）⇒ 内部 ID。
         # 只在 `scoreboard.dat` 的辅助键位置生效，**不进** `classify()` 的全局链
@@ -229,6 +232,9 @@ WHY_CODES: frozenset = frozenset(
         "ref:changed",
     }
 ) | {record["why"] for record in registry.EXEMPT_KEYS.values()}
+
+#: 人工「保持英文」的两种归因：显式 `overrides.tsv` 行、术语表 identity 行。
+KEEP_WHY_CODES: frozenset = frozenset({"override:KEEP", "glossary:keep"})
 
 #: 4.4：失败态 / 跳过态 / 保护态**不得**留空 `why`（`unsupported` 不在此列：
 #: 4.4 的原因码表未给该状态发码，其理由由 `unsupported` 清单本身承载）。
@@ -607,6 +613,33 @@ def keep_shape(text: str) -> bool:
     if re.search(_URL, s, re.IGNORECASE) is not None:
         return True
     return re.fullmatch(_BARE_DOMAIN, s) is not None
+
+
+#: 格式码（`§a` / `§l` / `§r`）。只用于「整串是否等于术语」的比较，不改写任何入口数据。
+_FORMAT_CODES = re.compile(r"§[0-9A-FK-ORa-fk-or]")
+
+
+def identity_keep(text: str, frozen: Mapping[str, str]) -> str | None:
+    """整串等于术语表里的 identity 行（`Term⇥Term`）⇒ 返回命中的术语，否则 `None`。
+
+    `Term → Term` 是「人工决定保留原文」的写法：整串就是这个词时，它本来没有可翻的部分。
+    原先这种决定只约束「译名怎么写」，V5 照旧把 `译文 == 原文` 判成空转，于是每条专名
+    都得再写一行 `overrides.tsv` 才能过 —— 两套机制彼此不知道对方存在。
+
+    判据刻意只认**整串等值**（剥掉 `§` 格式码与首尾空白后）：
+    句子里含该专名不算 —— 那种条目译文必然与原文不同，本来就到不了 V5；
+    把它们也算进来就成了「整句不翻」。
+
+    术语表里写 identity 行的前提是「玩家必须看到英文原文」（品牌 / 缩写 / 作品名）；
+    普通名词写成 identity 会让整串条目不翻，这是人写在表里的决定，工具不替它兜底。
+    """
+    value = _FORMAT_CODES.sub("", str(text or "")).strip()
+    if not value or not frozen:
+        return None
+    translated = frozen.get(value)
+    if translated is None:
+        return None
+    return value if _FORMAT_CODES.sub("", str(translated)).strip() == value else None
 
 
 def visible_english(text: str, min_words: int = 2) -> bool:

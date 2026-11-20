@@ -150,6 +150,10 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 | `NBT_LEN` / `CHUNK_SECTORS` | 字节或扇区塞不下，重译没用、只能改短 |
 | `H1_LINE` | `reason` 写「在原文中已存在…已放行写回」的**不是失败，不要补** |
 
+`V1` 的换行不守恒只针对**单行载体**（`.lang`、命令串、告示牌单行、物品名）：修正译文里
+不许插 `\n`，要分段就用空格 —— 换行在这些载体里不是排版，是另一个字符串。
+成书页按折行判、不受这条约束。
+
 同组只有个别槽被拒时，只给那几条追加新行、其余槽别动；整组反复被判拒，通常就是忘了追加
 （不追加就会拿旧译文再回填一次）。agent 路线不需要 `--only`：候选判据已覆盖全部未完成状态。
 **派工清单还在，就是还没翻完** —— 它在候选为空时才被删除。
@@ -209,6 +213,12 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 
 跑完常有几十条要人工收尾，**agent 在这里只做一件事：写 `overrides.tsv`**。
 
+术语表里把两列写成同一个词（`Unbound<TAB>Unbound`，即 identity 行）= 人工决定「保留原文」。
+条目**整串**等于该术语时，`validate` 会直接改判 `kept`（`why=glossary:keep`），不必再补
+`overrides.tsv`；剥掉 `§` 格式码后等值也算（`§bReimagined` 命中 `Reimagined`）。
+只写「玩家必须看到英文」的专名 —— 普通名词写成 identity 会让整串条目不翻。
+句子里含该词不算 identity，照常翻。
+
 `text:<原文>` 这一条最省事：一行命中该原文的**所有载体**（命令侧 / 实体名 / 告示牌一起
 生效），不必先跑 scan 抄键；第三列 `ref` 必须逐字等于原文。入口是 `validate` 落的
 `lists/idle-pending.tsv`（按原文分组，几十条常常只有十个原文）。
@@ -220,6 +230,16 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 `SKIP` ⇒ `skipped`，清译文），代价是重跑一次 `validate`，不是重解全部 mca。已 `written` /
 `written_noop` 的条目**不会**被改判 —— 那会让报告说「保留」而磁盘上早已是中文。
 `check` 第 6 道负责把「写了但没命中任何条目」的行拦住。
+
+`overrides.tsv` **按本包重写，不要跨包照搬**：`text:<原文>` 行是拿原文逐字匹配的，
+上一版包里的串在这一版常常已经改了（换行、`§` 码、措辞），命中 0 条会被 `check` 第 6 道
+拦住。逐条对着本包 `lists/idle-pending.tsv` 与 `rejects.json` 写，别 cp。
+
+改动 `overrides.tsv` 后的跑法是 **`validate` → `check` → 往下走**：`validate` 入口就地改判，
+`check` 只读、不替你改条目（先跑 `check` 会看到「尚未生效」）。要撤掉或改写一条已经进了
+派工文件的译文，只能往总清单**追加同 uid 的新行**（总清单最后读、同 uid 后写覆盖）；
+删掉总清单那一行没用 —— 旧译文还在 `lists/agent-dispatch/batch-<n>.translated.jsonl` 里，
+下一轮 `translate` 会把它再回填一次。
 
 其余几条（手改 `entries.json` 的四元组写法、`manual:credit` 只给创作者墙、区域编号三种
 写法要在术语表钉死）**只适用于用户亲手改产物，agent 不得照做** —— 尤其 `entries.json`，

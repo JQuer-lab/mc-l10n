@@ -183,10 +183,10 @@ def _payload_text(raw: str) -> str:
 #:
 #: * `shape` / `shape:id`：键位是内部 ID（`CustomName` 与 `Name` 逐字相同等）；
 #: * `coupled`：被选择器按名引用，翻了红石 / 交易 / `clear` 会全落空；
-#: * `override:KEEP`：人工判了「保持英文」（人工决定不得被报告当成缺陷）；
+#: * `override:KEEP` / `glossary:keep`：人工判了「保持英文」（人工决定不得被报告当成缺陷）；
 #: * `protect:`：边框 / 标识符等保护集；
 #: * `scoreboard:`：玩家看不见的 objective 显示名。
-_BY_DESIGN_WHY_PREFIX = ("shape", "coupled", "override:KEEP", "protect:", "scoreboard:")
+_BY_DESIGN_WHY_PREFIX = ("shape", "coupled", "override:KEEP", "glossary:keep", "protect:", "scoreboard:")
 
 #: 保护终态：这两类状态本身就表示「已判定、正确地留英文」。
 _BY_DESIGN_STATUS = ("kept", "skipped")
@@ -2134,7 +2134,7 @@ def run(
     keep_override = [
         entry
         for entry in payload["entries"]  # type: ignore[index]
-        if str(entry.get("why") or "") == "override:KEEP"
+        if str(entry.get("why") or "") in classify.KEEP_WHY_CODES
     ]
     coupled_rows = [
         entry
@@ -2373,9 +2373,9 @@ def run(
     # 里，想复核「谁定的保持英文」「哪些名字因为被选择器引用而不翻」只能翻 `entries.json`。
     if keep_override:
         still_body.extend(
-            ["", f"### 人工 override:KEEP（{len(keep_override)}）", "",
-             "`overrides.tsv` 明确判了「保持英文」。这是**人工决定**，下面列出以便复核"
-             "（改判就改 `overrides.tsv` 后重跑 scan）：", ""]
+            ["", f"### 人工保留（override:KEEP / glossary:keep）（{len(keep_override)}）", "",
+             "人工判了「保持英文」：`overrides.tsv` 显式行，或术语表里 `Term⇥Term` 的 identity 行。"
+             "这是**人工决定**，下面列出以便复核（改判就改对应输入文件后重跑 validate）：", ""]
         )
         still_body.extend(_section_body(keep_override, out_dir, "override-keep"))
     if coupled_rows:

@@ -564,17 +564,17 @@ def _override_kept_single_word(
     index: "Index",
     allowed: set,
 ) -> dict | None:
-    """I-11：`skip:one-word` 但对账到**人工 `override:KEEP`** 的条目 ⇒ 返回该条目。
+    """I-11：`skip:one-word` 但对账到**人工保留**的条目 ⇒ 返回该条目。
 
     `judge()` 对单英文词返回 `skip:one-word`（专名 / 缩写交人工），于是 41 条人工 KEEP
     的单词串既不在 A/B、也不进 D —— 报告印「残留 0」，读的人以为是「画面里一个英文词
-    都没有」。只对 `why == override:KEEP` 开这个口：自动判据（`shape` / `skip:*`）
-    留下的单词照旧跳过，否则整片英文单词会退回噪音。
+    都没有」。只对人工保留的两种归因（`override:KEEP` / `glossary:keep`）开这个口：
+    自动判据（`shape` / `skip:*`）留下的单词照旧跳过，否则整片英文单词会退回噪音。
     """
     if reason != "skip:one-word":
         return None
     entry = index.find(hit)
-    if entry is None or str(entry.get("why") or "") != "override:KEEP":
+    if entry is None or str(entry.get("why") or "") not in classify.KEEP_WHY_CODES:
         return None
     if _allowed(allowed, hit):
         return None

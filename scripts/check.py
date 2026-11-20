@@ -525,7 +525,8 @@ def _gate_overrides(
                     f"第 {lineno} 行的 `text:{original}` 尚未生效：命中 {len(matched)} 条，"
                     f"其中 {len(pending)} 条不是 {expected}/override:{record.get('flag')}"
                     f"（如 uid={pending[0].get('uid')} status={pending[0].get('status')}"
-                    f" why={pending[0].get('why')}）；请重跑 scan —— check 只读，不替你改条目"
+                    f" why={pending[0].get('why')}）；先跑 validate（入口会就地应用 overrides）"
+                    "或重跑 scan —— check 只读，不替你改条目"
                     "（scan 阶段已判不翻的固定跳过位不计）",
                 )
                 continue

@@ -123,7 +123,10 @@ def _v1(entry: Mapping[str, object], face: bool) -> List[dict]:
         problems.append(
             {
                 "rule": "V1",
-                "reason": f"换行不守恒：原文 {original.count(chr(10))} 个，译文 {head.count(chr(10))} 个",
+                "reason": (
+                    f"换行不守恒：原文 {original.count(chr(10))} 个，"
+                    f"译文 {head.count(chr(10))} 个（单行载体：分段用空格，别插 \\n）"
+                ),
             }
         )
     return problems
@@ -499,12 +502,19 @@ def _write_idle_pending_list(
 def _cross_term_failures(
     candidates: Sequence[Mapping[str, object]], frozen: Mapping[str, str]
 ) -> List[Tuple[str, List[Mapping[str, object]], str]]:
-    """6.4 步骤 5：同一英文专名出现两种以上中文定译 ⇒ 涉及的条目全部拒收。
+    """6.4 步骤 5：同一英文专名出现两种以上中文定译 ⇒ 缺定译的条目拒收。
 
     「两种以上」的判据：`frozen` 里登记了 `英文 → 定译`，全图里含该专名的条目中，
-    一部分译文含定译、另一部分不含 ⇒ 说明同图出现了第二个译名（不含定译的那些
-    已由 V4 术语子项单独判；此处按跨条目一致性把**整批**一起拒收，`Gate` 分别译成
-    「大门」「城门」两条都进拒收清单）。只对 `frozen` 登记过的专名判。
+    一部分译文含定译、另一部分不含 ⇒ 说明同图出现了第二个译名（`Gate` 分别译成
+    「大门」「城门」）。只对 `frozen` 登记过的专名判。
+
+    **只拒缺定译的那几条**：`frozen` 已把正确写法钉死，含定译的条目本身就是正确结果，
+    连坐只会让它们被重译一遍（真图 36 条连锁拒收，最终译文与被拒时逐字相同 ⇒ 纯损耗）。
+
+    收窄后它与 `term_violations()` 落在同一侧：真正缺定译的条目本来就由 V4 术语子项逐条
+    拒收，这一条不再拒掉任何 `term_violations()` 没拒的条目。保留它是第二道防线 ——
+    两者口径万一分叉（比如以后放宽术语子项的形状匹配）时仍能出声，且明细里带得出
+    「放行了几条」。
 
     **：原样抄回英文的条目不算「第二种定译」。** 真图 `渔网`（译对）与
     同名的 `["",{"text":"Fishing Net","italic":false}]`（模型原样返回、一个字没翻）
@@ -512,7 +522,7 @@ def _cross_term_failures(
     `译文 == 原文` 的成员剔掉再判「两种以上」：它们要么由 V5 另行处理，要么本来就是
     `kept`。剔完不足 2 条 ⇒ 没有「两种译法」可比，直接放行。
 
-    返回 `(专名, 参与判定的成员, 明细串)`；明细串列出每个成员的 `uid` 与各自译文片段，
+    返回 `(专名, 缺定译的成员, 明细串)`；明细串列出每个成员的 `uid` 与各自译文片段，
     写进拒收理由，省得人再去翻 `entries.json` 对照。
     """
     failures: List[Tuple[str, List[Mapping[str, object]], str]] = []
@@ -525,23 +535,31 @@ def _cross_term_failures(
             for entry in candidates
             if glossary.mentions(str(entry.get("original") or ""), term)
         ]
-        # 只把**真的动过手**的条目算作一种译法（原样抄回 == 没翻）
+        # 只把**真的动过手**的条目算作一种译法（原样抄回 == 没翻）。
+        # `_head()` 返回 `None`（译文缺失 / 形状不对）同样不是一次翻译选择 ——
+        # 那种条目由 V1 / V5 逐条判，混进来只会让明细格式化炸掉。
         attempted = [
             entry
             for entry in members
-            if (_head(entry) or "") != str(entry.get("original") or "")
+            if (_head(entry) or "")
+            and (_head(entry) or "") != str(entry.get("original") or "")
         ]
         if len(attempted) < 2:
             continue
         hits = [entry for entry in attempted if str(chinese) in (_head(entry) or "")]
-        if 0 < len(hits) < len(attempted):
-            detail = " / ".join(
-                f"uid={entry.get('uid')} 译作 {_head(entry)[:20]!r}"  # type: ignore[index]
-                for entry in attempted[:6]
-            )
-            if len(attempted) > 6:
-                detail += f" …（共 {len(attempted)} 条）"
-            failures.append((term, attempted, detail))
+        if not hits or len(hits) == len(attempted):
+            continue
+        offenders = [
+            entry for entry in attempted if str(chinese) not in (_head(entry) or "")
+        ]
+        detail = " / ".join(
+            f"uid={entry.get('uid')} 译作 {(_head(entry) or '')[:20]!r}"
+            for entry in offenders[:6]
+        )
+        if len(offenders) > 6:
+            detail += f" …（共 {len(offenders)} 条）"
+        detail += f"；另有 {len(hits)} 条已含定译，不连坐"
+        failures.append((term, offenders, detail))
     return failures
 
 
@@ -1217,6 +1235,35 @@ def _apply_overrides(
     return applied
 
 
+def _apply_glossary_keep(
+    payload: dict, frozen: Mapping[str, str], messages: List[str]
+) -> int:
+    """术语表 identity 行（`Term⇥Term`）= 人工保留决定，在 `validate` 入口就地改判。
+
+    判据只有 `classify.identity_keep()` 一份：**整串**等于该术语才生效（剥 `§` 码后）。
+    改判后 `translation` 清空、`why = glossary:keep`；`status=kept` ⇒ 不计已翻、不进 `write`。
+
+    **排在 `_apply_overrides` 之后**：显式写了 `text:` 行的仍按 override 归因，
+    否则那些行会在下一句里变成「没匹配到任何条目」的假告警。
+    `_OVERRIDE_TERMINAL` 里的状态照旧不动 —— 已 `accepted` / `written` 的条目不许翻案。
+    """
+    applied = 0
+    for entry in payload["entries"]:
+        if str(entry.get("status") or "") in _OVERRIDE_TERMINAL:
+            continue
+        if classify.identity_keep(str(entry.get("original") or ""), frozen) is None:
+            continue
+        entry["status"] = "kept"
+        entry["why"] = "glossary:keep"
+        entry["translation"] = None
+        applied += 1
+    if applied:
+        messages.append(
+            f"术语表 identity 行命中 {applied} 条：已按人工保留改判 kept（why=glossary:keep）"
+        )
+    return applied
+
+
 def run(
     root: str, work: str = scan.DEFAULT_WORK, retry_rejected: bool = False
 ) -> dict:
@@ -1263,6 +1310,7 @@ def run(
     # P1-6：`overrides.tsv` 在**校验入口**生效 —— 改一行人工决定不必重扫整图。
     # 必须排在 `candidates` 之前：被改判成 kept / skipped 的条目不该再进 V1–V5。
     _apply_overrides(payload, out_dir, manifest, messages)
+    _apply_glossary_keep(payload, frozen, messages)
 
     candidates = [entry for entry in payload["entries"] if entry.get("status") == "translated"]
     # 打字机逐字帧对齐（I-02 第 3 层）：必须**先于** `_repair_echoes` 与 `check()` ——
