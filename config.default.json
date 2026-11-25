@@ -13,7 +13,7 @@
   "timeout_oversize": 600,
   "retries": 2,
   "response_format": {"type": "json_object"},
-  "prompt_version": "v10",
+  "prompt_version": "v11",
   "extra_structural_commands": [],
   "agent_plan": {
     "target_chars": 8000,

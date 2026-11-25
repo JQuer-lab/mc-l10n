@@ -2059,7 +2059,9 @@ def run(
     cleared = [
         entry
         for entry in payload["entries"]
-        if entries.is_face_entry(entry)
+        # P1-1：非 face 的续句槽也会被刻意写空，凭据是 `null_slot` 标记 ——
+        # 与 `apply` 侧同一判据（`_expected()` 已把 null 折成空串比对）。
+        if entries.null_slot_allowed(entry)
         and str(entry.get("original") or "")
         and isinstance(entry.get("translation"), list)
         and entry["translation"]

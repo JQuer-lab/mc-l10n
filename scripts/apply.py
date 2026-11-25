@@ -199,7 +199,10 @@ def _unwrap_quoted(entry: Mapping[str, object], raw: str) -> str:
 
 
 def ref_current(entry: Mapping[str, object], source_value: object) -> bool:
-    """8.6 三接受：`original` / 已写译文 / `face` 刻意清空，三者之一即幂等命中。
+    """8.6 三接受：`original` / 已写译文 / 刻意清空，三者之一即幂等命中。
+
+    「刻意清空」的白名单是 `entries.null_slot_allowed()`（`face` 组 4.3 #2，或 P1-1
+    打了 `null_slot="sibling"` 的续句槽）—— 与 schema 自检共用同一份判据，不另写。
 
     **不按 status 分支、不额外放宽**：`accepted` 与 `written` 走同一判据，
     否则第一次写完后重跑会把已写条目全判成 `ref_mismatch`。
@@ -212,7 +215,7 @@ def ref_current(entry: Mapping[str, object], source_value: object) -> bool:
         return False
     if isinstance(translation[0], str) and value == translation[0]:
         return True
-    if entries.is_face_entry(entry) and translation[0] is None and value == "":
+    if entries.null_slot_allowed(entry) and translation[0] is None and value == "":
         return True
     if isinstance(translation[0], str) and _is_book_page(entry):
         # 书页写回的是**首块**（其余块在紧跟其后的溢出页里）⇒ 二次写时必须拿
@@ -226,9 +229,10 @@ def ref_current(entry: Mapping[str, object], source_value: object) -> bool:
 def apply_one(entry: Mapping[str, object], current_value: str) -> str | None:
     """纯函数：算出该条应写入的新值；`None` 表示内容未变、不必记录。
 
-    `translation[0] is None`（`face` 刻意清空槽）⇒ 写空串，属**有效变更**；
-    但**只有 `face` 组可得**（4.3 #2 / 6.4 V1：`null` 元素只在 `face` 组合法）。
-    非 `face` 组的 `[null]` 一律拒收，绝不折成 `""` 静默清空原文。
+    `translation[0] is None`（刻意清空）⇒ 写空串，属**有效变更**；但只有
+    `entries.null_slot_allowed()` 认可的条目可得 —— `face` 组（4.3 #2 / 6.4 V1）
+    或 P1-1 打了 `null_slot="sibling"` 的续句槽（`validate` 已用结构判据复核过）。
+    其余非 `face` 组的 `[null]` 一律拒收，绝不折成 `""` 静默清空原文。
     与源里当前值相同则返回 `None`（这就是二次写的幂等命中）。
     """
     if not ref_current(entry, current_value):
@@ -241,8 +245,11 @@ def apply_one(entry: Mapping[str, object], current_value: str) -> str | None:
         raise ApplyError("translation 必须是长度 1 的数组（D4 / E2）")
     target = translation[0]
     if target is None:
-        if not entries.is_face_entry(entry):
-            raise ApplyError("translation[0] 为 null 但该条不属 face 组（4.3 #2 / 6.4 V1）")
+        if not entries.null_slot_allowed(entry):
+            raise ApplyError(
+                "translation[0] 为 null 但该条既非 face 组、也没有 null_slot 标记"
+                "（4.3 #2 / 6.4 V1）"
+            )
         target = ""
     if not isinstance(target, str):
         raise ApplyError(f"translation[0] 必须是 str 或 null，收到 {type(target).__name__}")
@@ -2225,7 +2232,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         item["entry"]
         for plan in plans
         for item in plan["applied"]
-        if entries.is_face_entry(item["entry"]) and item["target"] == ""
+        if entries.null_slot_allowed(item["entry"]) and item["target"] == ""
     ]
     for entry in cleared:
         messages.append(

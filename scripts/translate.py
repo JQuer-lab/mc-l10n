@@ -143,7 +143,11 @@ SAVE_INTERVAL = 30.0
 #: `v10` = 声明源语言可变：首句改成「把输入的原文……原文可能是英文，也可能是其他语言」；
 #: 规则 6「保留英文原文」改「保留原文写法」、规则 14「同一英文词」改「同一个词」。规则条数
 #: 仍是 15 条、位置不动（v6 的教训：风格类说明别追加到末尾）。
-PROMPT_VERSION = "v10"
+#: `v11` = P1-2：规则 6 的**同一句里**补「术语表里左列与右列相同的行表示保留原文写法，
+#: 标题 / 书名页 / 告示牌首行同样适用」（不新增规则、不动尾部），并给标题槽在请求体里
+#: 补 `hints.terms`（只放原文命中的那几条）。`terms` 不进 `cache_key` ⇒ 不 bump 就会把
+#: 「书名页专名整串留英文」的旧译文原样复用。
+PROMPT_VERSION = "v11"
 
 SYSTEM_PROMPT = """你是 Minecraft 地图本地化译者。把输入的原文逐条译成简体中文，只输出一个 JSON 对象。原文可能是英文，也可能是其他语言（德语、匈牙利语等），一律按语义译成中文；语言本身不构成保留原文的理由。
 
@@ -161,7 +165,7 @@ SYSTEM_PROMPT = """你是 Minecraft 地图本地化译者。把输入的原文�
 3. 只译 parts[0] 的文字。形如 __MC_KEEP_0__ 的占位符是受保护片段，必须原样保留在译文里，出现次数与相对顺序不得改变；不得翻译、不得增删空格、不得改大小写、不得移动。即使中文语序与占位符的自然位置冲突，也只能改写句式去适配占位符顺序，绝不能移动占位符；不得为了让句子通顺而调换 __MC_KEEP_0__ 与 __MC_KEEP_1__ 的先后。
 4. 不输出任何解释、注释、标题、代码围栏或前后缀，只输出那一个 JSON 对象。
 5. 用简体中文；保留原文语气与标点风格。只有命令动词/子命令/选择器/坐标/内部 ID/NBT 键与组件字段名/URL/颜色码（§ 开头）/__MC_KEEP_n__ 占位符保留原样；玩家名、称谓、方括号 UI 文案必须译，不得原样返回。
-6. 专名按术语表译；术语表未列的：称谓按意义意译（Scientist→科学家、Police Chief→警长、Shopkeeper→店主、Factory Employee→工厂员工），人名等纯专名按读音音译（Magnus→马格努斯、Jeb→杰布、Bob→鲍勃）；虚构地名/术语（如 Iskerside、Fasading）与缩写、品牌名保留原文写法。
+6. 专名按术语表译（术语表里左列与右列相同的行，如 Austin → Austin，表示保留原文写法，不得音译或意译；标题、书名页、告示牌首行同样适用，不得因为它是标题就留英文）；术语表未列的：称谓按意义意译（Scientist→科学家、Police Chief→警长、Shopkeeper→店主、Factory Employee→工厂员工），人名等纯专名按读音音译（Magnus→马格努斯、Jeb→杰布、Bob→鲍勃）；虚构地名/术语（如 Iskerside、Fasading）与缩写、品牌名保留原文写法。
 7. 译文要适配载体显示宽度：hints 里 limit 是像素上限、lines 是可用行数。中文每字约 9px、ASCII 每字约 6px。宽度不够时用更短的表达，不要靠换行凑（lines 为 1 时换行会被拒收）。
 8. hints.width 为 "none" 的条目没有显示宽度限制，不要自行截断、不要加换行。
 9. 告示牌面（group 带 slots）：slots 是这一面可写的槽数，原文为空的槽也算可写槽。一句长译文可以分布到多个槽，但 items 条数不得变化、每条仍只给一段；填写必须从原文第一个有字的槽开始，不得整体上移或下移。
@@ -506,12 +510,30 @@ def build_body(
     * `max_tokens`：常规批取 `max_tokens_batch`；`oversize` 批取 `max_tokens_oversize`，
       该值为 `None` 时**整个字段不发**（由端点默认上限决定，7.4）；
     * `response_format`：配置里非空才带（Q4 分支 ①），为空即不发（分支 ②）；
-    * 术语表为空 ⇒ system content 就是 `SYSTEM_PROMPT` 本身。
+    * 术语表为空 ⇒ system content 就是 `SYSTEM_PROMPT` 本身；
+    * 标题槽（`entries.is_title_slot()`：物品名 / 书名页 / 告示牌首行 / `title` 档）
+      在**请求体副本**里补 `hints.terms`：只放原文命中的那几条术语（`"en → zh"`）。
+      已有 `terms` 的条目、非标题槽、空术语表三种情况都不动 ⇒ 请求体与改前逐字节一致。
+      这部分**不进 `cache_key`**，所以改这段必须 bump `PROMPT_VERSION`。
     """
     groups: List[dict] = []
     has_ui_label = False
     has_context = False
     item_count = 0
+
+    def title_terms(text: str) -> List[str]:
+        """标题类槽位命中的术语（`"左列 → 右列"`，恒等行原样成对）。
+
+        P1-2：书名页 / 告示牌首行 / 物品名这类「标题」槽，模型倾向当作品牌名整串留
+        英文（Zeropolis、AUDON、Austin 都这么漏过）。系统提示词里整表都在，但一条
+        条目要的只是它自己那几个词 —— 命中就单独发一次，明确到「这一行按这个译」。
+        """
+        found: List[str] = []
+        for source, target in glossary_rows:
+            if glossary.mentions(text, str(source)):
+                found.append(f"{source} → {target}")
+        return found
+
     for group in batch["groups"]:  # type: ignore[index]
         items: List[dict] = []
         for entry in group["entries"]:
@@ -519,6 +541,15 @@ def build_body(
             hints = _hints_of(entry)
             if hints.get("context"):
                 has_context = True
+            # P1-2：标题槽在**请求体副本**里补 `terms`（`hints` 是 `_hints_of()` 新建的
+            # 字典，改它不动 `entries.json`）。已有 `terms` 的条目不动，非标题槽不动，
+            # 空术语表不动 —— 三种情况请求体逐字节不变。`terms` 不进 `cache_key`
+            # （`cache_key` 只取 `entries` 的字段），所以**改这段必须 bump
+            # `PROMPT_VERSION`**，否则旧译文会被当成对新提示词有效。
+            if glossary_rows and not hints.get("terms") and entries.is_title_slot(entry):
+                picked_terms = title_terms(masked)
+                if picked_terms:
+                    hints["terms"] = picked_terms
             # I-10：纯方括号 UI 标签逐条打标（`hints.ui_label`），另在批级拼一句 `note`。
             # 两者**都不进** `entries.hints`、不进 `cache_key`（与 `face_text` /
             # `line_budget` 同一纪律：请求体专属，既有条目的 `hints` 字节不变）。
@@ -641,11 +672,80 @@ def _split_group(
     ]
 
 
+def _pack_tight(
+    expanded: Sequence[Mapping[str, object]],
+    batch_size: int,
+    max_chars: int,
+    max_groups: Optional[int],
+) -> List[dict]:
+    """`plan_batches(tight=True)` 的装箱：字符多的先放、first-fit 塞进已开的批。
+
+    与默认的「顺序贪心」只差装箱策略，三条上限（条数 / 字符 / 组数）与
+    「同 `group_id` 不同批」的硬约束一个字没改：
+
+    * 超限组（切片后仍超）**不进 first-fit**，各自单独成批并标 `oversize`；
+    * 普通组按 `(-chars, -count, 原始序)` 稳定排序 —— 大块先放，小块后面才填得进缝；
+    * 依次尝试已开的批（**先开先试**），三条上限都不破才放；都放不下才开新批。
+
+    顺序贪心在「大块卡在中间」时会白开一批：`60/30/40/40/30`（上限 100）顺序装出来
+    3 批（60+30 / 40+40 / 30），先大后小 first-fit 只要 2 批（60+40 / 40+30+30）。
+    """
+    cap = int(max_groups) if max_groups is not None else 0
+    plain: List[Tuple[int, Mapping[str, object], int, int]] = []
+    oversize: List[Mapping[str, object]] = []
+    for index, group in enumerate(expanded):
+        rows = list(group["entries"])  # type: ignore[index]
+        count = len(rows)
+        chars = sum(len(str(row.get("original") or "")) for row in rows)
+        if count > batch_size or chars > max_chars:
+            oversize.append(group)
+        else:
+            plain.append((index, group, count, chars))
+    plain.sort(key=lambda item: (-item[3], -item[2], item[0]))
+
+    bins: List[dict] = []
+    for index, group, count, chars in plain:
+        group_id = str(group.get("group_id") or "")
+        for bin_ in bins:
+            if cap > 0 and len(bin_["groups"]) >= cap:
+                continue
+            if bin_["count"] + count > batch_size or bin_["chars"] + chars > max_chars:
+                continue
+            if group_id in bin_["ids"]:
+                continue
+            bin_["groups"].append((index, group))
+            bin_["count"] += count
+            bin_["chars"] += chars
+            bin_["ids"].add(group_id)
+            break
+        else:
+            bins.append(
+                {
+                    "groups": [(index, group)],
+                    "count": count,
+                    "chars": chars,
+                    "ids": {group_id},
+                }
+            )
+
+    # 批内**还原成原始顺序**：排序只决定「哪些组同批」，不决定「谁先发」。
+    # 外面有依赖位置的地方 —— 冒烟取样（批内前 2 条）、进度行、`batches.jsonl` ——
+    # 都按「按图区从上往下的自然顺序」读；装箱顺带打乱会让取样组与日志一起漂。
+    planned: List[dict] = []
+    for bin_ in bins:
+        ordered = [group for _, group in sorted(bin_["groups"], key=lambda pair: pair[0])]
+        planned.append({"groups": ordered, "oversize": False})
+    planned.extend({"groups": [group], "oversize": True} for group in oversize)
+    return planned
+
+
 def plan_batches(
     groups: Sequence[Mapping[str, object]],
     batch_size: int,
     max_chars: int,
     max_groups: Optional[int] = None,
+    *,
+    tight: bool = False,
 ) -> List[dict]:
     """按 7.4 的双约束切批，返回 `[{"groups": [...], "oversize": bool}, ...]`。
 
@@ -668,7 +768,13 @@ def plan_batches(
     `max_groups`：**一批最多几个组**。`batch_size` 限的是「条目数」，模型按
     **组**回包 —— 一条告示牌组只有 4 条、但仍是 1 组，于是 `batch_size=300` 能装出
     70+ 组的批，模型回包退化成「只回前几组」，`_repair_missing` 再补发，一次请求变成
-    好几次。`None` 或 `<= 0` 表示不限（老调用方 / 老配置零影响）。
+    好几次。    `None` 或 `<= 0` 表示不限（老调用方 / 老配置零影响）。
+
+    `tight`：装箱策略。默认（`False`）是按传入顺序贪心 —— 一个组放不下就 flush，绝不
+    回头填前面的缝；`True` 走 `_pack_tight()`（大块先放 + first-fit），批数**只减不增**：
+    三条上限不变、组一个不少、同 `group_id` 仍不同批，只是不再白开批。api 路线用它
+    （少一批 = 少一次 HTTP），agent 路线保持默认（派工批数由 `agentplan` 定，且那边的
+    顺序是给人看的派工单）。
     """
     # 第一步：把「可切且切得动」的超限组摊成若干片，和普通组一起进同一轮装箱 ——
     # 这样 25k 字成书切出来的 5 片能跟别的小组拼批，而不是各占一个批。
@@ -686,6 +792,9 @@ def plan_batches(
                 expanded.extend(pieces)
                 continue
         expanded.append(group)
+
+    if tight:
+        return _pack_tight(expanded, batch_size, max_chars, max_groups)
 
     planned: List[dict] = []
     current: List[Mapping[str, object]] = []
@@ -2655,10 +2764,19 @@ def _fail_entries(entries_of_group: Sequence[Mapping[str, object]], why: str) ->
 def _land_entry(entry: dict, text: Optional[str]) -> None:
     """回填一条：`translation = [text]`、`status = translated`、`why = null`（4.4 迁移表）。
 
-    `text is None` 是 `face` 组的**刻意清空**（4.3 #2），必须原样保留成 `[null]`，
-    绝不折成 `""`。
+    `text is None` 是**刻意清空**，必须原样保留成 `[null]`，绝不折成 `""`。两类来源：
+
+    * `face` 组（4.3 #2）—— 版面重断行后挪空的非空槽，靠组形状自证；
+    * 非 `face` 组（P1-1）—— 模型声明「本槽文本已并入同容器相邻槽」。`[null]` 在非
+      `face` 组只有带凭据才合法，所以要就地打 `null_slot="sibling"`；`validate` 再用
+      结构判据复核（`_null_slot_covered()`），不成立照样按 V1 拒收。
+      不打标记会让 `entries.save()` 的 schema 自检抛错、整轮 translate 崩在最后一步。
     """
     entry["translation"] = [text]
+    if text is None and not entries.is_face_entry(entry):
+        entry["null_slot"] = "sibling"
+    else:
+        entry.pop("null_slot", None)
     entry["status"] = STATUS_TRANSLATED
     entry["why"] = None
 
@@ -4351,7 +4469,19 @@ def run(
         )
 
     # ---- 切批：**只拿 primary 组**（别名组一个都不进批，也就不占请求）
+    #
+    # api 路线再算一次紧凑装箱（大块先放 + first-fit），**只有真的更少才采用** ——
+    # 「批数只减不增」因此是构造上成立的，不靠启发式自觉（first-fit 在极端分布上
+    # 理论上也可能比顺序贪心多一批）。平手时保留顺序贪心：分组与日志形态不变。
+    # agent 路线不算这一次 —— 派工单的顺序是给人以「按图区一段段翻」的直觉的。
     batches = plan_batches(primaries, batch_size, max_chars, max_groups)
+    if not agent_mode:
+        tight = plan_batches(primaries, batch_size, max_chars, max_groups, tight=True)
+        if len(tight) < len(batches):
+            messages.append(
+                f"api 分批：{len(batches)} 批 → {len(tight)} 批（同预算内合并）"
+            )
+            batches = tight
     counts["batches"] = len(batches)
 
     # 缓存打标**在切批之后**补做 —— 被切开的片各有自己的 `entries`，缓存键必须按片

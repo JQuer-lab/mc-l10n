@@ -69,11 +69,144 @@ def _head(entry: Mapping[str, object]) -> Optional[str]:
     return None
 
 
-def _v1(entry: Mapping[str, object], face: bool) -> List[dict]:
+#: P1-1 结构判据用的常量与正则（续句并入）。
+#: 句末标点：前槽原文以它结尾就说明「这一句已经说完」，不再允许把后槽并进去。
+#: **名字必须与下面 `_is_proper_noun()` 那套的 `_SENTENCE_END` 区分开**：本文件后段
+#: （专名候选判据）有一份同名但更宽的集合（含 `，、：:,`）。Python 模块级是「后定义覆盖
+#: 前定义」，同名会让本判据在运行时悄悄换成宽集合 —— 通道 A 把 `…,` 当成收句（该放行的
+#: 被拒）、通道 B 把中文逗号当完整句（不该放行的被放）。改名而不是改对方，是因为专名那侧
+#: 的宽度有它自己的理由（`Death Counter:` 这类标签）。
+_TAIL_STOPS = "。！？.!?…；;"
+_FRAGMENT_MAX_CHARS = 40
+_FRAGMENT_MAX_WORDS = 5
+_CJK_TEXT = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_ASCII_WORD = re.compile(r"[A-Za-z][A-Za-z'’-]*")
+_LOWER_HEAD = re.compile(r"^[a-z]")
+#: 续句槽的合法首字符（除小写字母外）：残留尾词常常以标点开头（`, and more`）。
+_TAIL_HEAD_CHARS = ",.;:!?)]"
+_TEXT_SUFFIX = re.compile(r"\.text$")
+_TAIL_INDEX = re.compile(r"\[\d+\]$")
+
+
+def _slot_container(entry: Mapping[str, object]) -> Optional[Tuple[str, tuple, tuple, str]]:
+    """条目的「槽容器」身份：同一容器里的不同 `[n]` 才是互为兄弟的槽。
+
+    四元组 = `source_file` + `block_pos` + `chunk` + 容器路径。容器路径去掉末尾 `.text`
+    与末尾 `[N]`：物品的 `Items[2]…lore[3].text` 与 `…lore[2].text` 落在同一个 `…lore`。
+
+    返回 `None` = 没有 `field_path`／`source_file`（无法判兄弟，一律不放行）。
+    """
+    field_path = entry.get("field_path")
+    source_file = entry.get("source_file")
+    if not isinstance(field_path, str) or not field_path:
+        return None
+    if not isinstance(source_file, str) or not source_file:
+        return None
+    path = _TEXT_SUFFIX.sub("", field_path)
+    path = _TAIL_INDEX.sub("", path)
+    block_pos = entry.get("block_pos")
+    chunk = entry.get("chunk")
+    return (
+        source_file,
+        tuple(block_pos) if isinstance(block_pos, (list, tuple)) else (),
+        tuple(chunk) if isinstance(chunk, (list, tuple)) else (),
+        path,
+    )
+
+
+def _is_short_tail(text: str) -> bool:
+    """`True` = 这段原文只可能是「上一句没说完的尾巴」。
+
+    非空、≤40 字符、不含 CJK、ASCII 词 ≤5。含中文的原文不是待翻的英文残句，
+    长句（>5 词）也不会是断行尾巴 —— 两类都不许当成续句置空。
+    """
+    stripped = text.strip()
+    if not stripped or len(stripped) > _FRAGMENT_MAX_CHARS:
+        return False
+    if _CJK_TEXT.search(stripped):
+        return False
+    return len(_ASCII_WORD.findall(stripped)) <= _FRAGMENT_MAX_WORDS
+
+
+def _null_slot_covered(
+    entry: Mapping[str, object], siblings: Sequence[Mapping[str, object]]
+) -> bool:
+    """P1-1 唯一出口：本条 `translation=[null]` 是否算「已被相邻槽覆盖」。
+
+    放行需**同时**满足：容器内 `slot-1` 的兄弟存在（同一容器）、本条原文是短尾、
+    兄弟的有效文本非空，且满足两条通道之一：
+
+    * **A 前槽未收句** —— 兄弟原文不以句末标点结尾，且兄弟有译文。对应「模型把两句
+      并成一句中文」，本条已无独立文字可写。
+    * **B 残留尾词** —— 兄弟有效文本是中文、并以句末标点结尾，本条原文以小写字母或
+      标点开头。对应「上一轮已并入、源里只剩英文尾词」（真图那两条走这条）。
+
+    成书页一律不放行：页边界是硬换行，把一页并进前一页等于丢一整页（`book` 不自动
+    拆页、也不合并页）。
+    """
+    original = str(entry.get("original") or "")
+    if not original.strip():
+        return False
+    if book.is_book_page_entry(entry):
+        return False
+    if not _is_short_tail(original):
+        return False
+    slot = _slot_of(entry)
+    if slot < 1:
+        return False
+    container = _slot_container(entry)
+    if container is None:
+        return False
+    uid = entry.get("uid")
+    previous: Optional[Mapping[str, object]] = None
+    for other in siblings:
+        if other is entry or (uid is not None and other.get("uid") == uid):
+            continue
+        if _slot_of(other) != slot - 1:
+            continue
+        if _slot_container(other) != container:
+            continue
+        previous = other
+        break
+    if previous is None:
+        return False
+
+    translation = _head(previous)
+    # 只有空白的译文不算「有译文」：它承载不了前槽语义。
+    if translation is not None and not translation.strip():
+        translation = None
+    previous_original = str(previous.get("original") or "")
+    effective = translation if translation else previous_original
+    if not effective.strip():
+        return False
+
+    # 通道 A：前槽原文未收句 + 前槽已有译文
+    previous_tail = previous_original.strip()
+    if translation and previous_tail and previous_tail[-1] not in _TAIL_STOPS:
+        return True
+
+    # 通道 B：前槽有效文本是中文完整句 + 本条是英文尾词
+    effective_tail = effective.rstrip()
+    head_char = original.strip()[:1]
+    if (
+        effective_tail
+        and effective_tail[-1] in _TAIL_STOPS
+        and _CJK_TEXT.search(effective_tail)
+        and (_LOWER_HEAD.match(head_char) or head_char in _TAIL_HEAD_CHARS)
+    ):
+        return True
+
+    return False
+
+
+def _v1(entry: Mapping[str, object], face: bool, covered: bool = False) -> List[dict]:
     """V1 分段完整性 + 空串 + 单条换行守恒（三条 `face` 例外 + 成书页例外）。
 
     成书页不走换行守恒：换行在书页里是排版（`book.split_pages()` 只在硬换行处断页、
     不丢字；页数由 `book.pages_needed()` 按折行算）—— I-04。
+
+    `covered=True` 由 `check()` 透传：本条已被同容器相邻槽覆盖（P1-1 的
+    `_null_slot_covered()` 判过），非 face 组也允许 `translation[0] is None`。
     """
     original = str(entry.get("original") or "")
     parts = entry.get("parts")
@@ -99,9 +232,12 @@ def _v1(entry: Mapping[str, object], face: bool) -> List[dict]:
     if original:
         # 原文非空段
         if head is None:
-            if not face:
+            if not face and not covered:
                 problems.append(
-                    {"rule": "V1", "reason": "原文非空段的 translation[0] 为 null，仅 face 组可刻意清空"}
+                    {
+                        "rule": "V1",
+                        "reason": "原文非空段的 translation[0] 为 null，仅 face 组或同容器续句并入可刻意清空",
+                    }
                 )
         elif head == "":
             problems.append({"rule": "V1", "reason": "原文非空段对应译文不得为空串"})
@@ -311,16 +447,53 @@ def _v5(entry: Mapping[str, object]) -> List[dict]:
     ]
 
 
-def check(entry: Mapping[str, object], frozen: Mapping[str, str]) -> List[dict]:
+def _covered_null_slots(
+    candidates: Sequence[Mapping[str, object]], pool: Sequence[Mapping[str, object]]
+) -> set:
+    """P1-1：一次算出「候选里哪些 uid 的 `[null]` 算已被相邻槽覆盖」。
+
+    桶按 `_slot_container()` 建在**全量条目**上（`pool`）：前槽常常不是本轮候选 ——
+    上一轮并入后重扫会把前槽收成中文 `skipped`，它不在 `candidates` 里，只拿候选建桶
+    就永远找不到兄弟、真图那两条永远过不了。
+
+    只对 `_head()` 为 `None` 的候选判，其余（正常有译文的）不必论证。
+    """
+    buckets: Dict[tuple, List[Mapping[str, object]]] = {}
+    for entry in pool:
+        container = _slot_container(entry)
+        if container is None:
+            continue
+        buckets.setdefault(container, []).append(entry)
+
+    covered = set()
+    for entry in candidates:
+        if _head(entry) is not None:
+            continue
+        container = _slot_container(entry)
+        if container is None:
+            continue
+        if _null_slot_covered(entry, buckets[container]):
+            covered.add(str(entry.get("uid")))
+    return covered
+
+
+def check(
+    entry: Mapping[str, object], frozen: Mapping[str, str], covered: bool = False
+) -> List[dict]:
     """单条判定：返回 `[{"rule", "reason"}]`。
 
     带 `"warning": True` 的项**不改状态**（`run()` 收进 `soft`）：V3 的 `soft` 档与
     V4 的 `warn` 层（1–2 位数字 / leet / 驼峰 / 乱码串，见 `glossary.check_digits`）。
     空列表 = 通过。**不读文件、不调 `cmdkit`、不调模型、不改入参**（6.4 头段）。
+
+    `covered=True`：本条已被同容器相邻槽覆盖（P1-1），非 face 组也允许 null。
+    只有 `run()` 在整组上下文里判过 `_null_slot_covered()` 才传 `True`；三处
+    「改写后回跑 `check()`」的内部调用一律用默认 `False`（它们只改写文本，
+    不负责重新论证「该不该为空」）。
     """
     face = entries.is_face_entry(entry)
     problems: List[dict] = []
-    problems.extend(_v1(entry, face))
+    problems.extend(_v1(entry, face, covered))
     problems.extend(_v2(entry))
     problems.extend(_v3(entry))
     problems.extend(_v4(entry, frozen))
@@ -1244,29 +1417,40 @@ def _apply_overrides(
     `translation` 一律清空 —— 与 `scan` 侧 `KEEP` 条的形态保持一致。
 
     **不动的**：`_OVERRIDE_TERMINAL` 里的状态（见常量注释）。`SKIP` 只是「不翻」，
-    不是「删译文」—— 与 scan 侧同义。
+    不是「删译文」—— 与 scan 侧同义。命中查询排在终态判断**之前**（P2-1）：先认人、
+    再决定动不动手，否则「已写过盘的条目」这轮压根不记命中，末尾会把整张表报成
+    「N 行没匹配到任何条目」的假告警。
     """
     overrides = classify.load_overrides(out_dir / "overrides.tsv")
     if not overrides:
         return 0
     keys = payload.get("stable_keys") or {}
-    applied, hit = 0, set()
+    applied, hit, terminal_hit = 0, set(), set()
     for entry in payload["entries"]:
-        if str(entry.get("status") or "") in _OVERRIDE_TERMINAL:
-            continue
         uid = str(entry.get("uid"))
         key_str = str(keys.get(uid) or "") or None
         record = classify.override_of(entry, overrides, key_str)
         if record is None:
             continue
         hit.add(id(record))
+        if str(entry.get("status") or "") in _OVERRIDE_TERMINAL:
+            # 已定局：这行人工决定此前就生效过（`written` 的更是早已落盘），本轮不改判。
+            terminal_hit.add(id(record))
+            continue
         entry["status"] = "kept" if record["flag"] == "KEEP" else "skipped"
         entry["why"] = f"override:{record['flag']}"
         entry["translation"] = None
+        # P1-1：译文清空了，续句并入的凭据也必须撤 —— 留着会让下一次写回把它当「可置空」。
+        entry.pop("null_slot", None)
         applied += 1
     if applied:
         messages.append(
             f"overrides.tsv 本轮生效 {applied} 条（未重扫）：已按人工决定改判"
+        )
+    if terminal_hit:
+        messages.append(
+            f"overrides.tsv 另 {len(terminal_hit)} 行命中已终态条目"
+            "（此前已生效，本轮未改判）"
         )
     if len(hit) < len(overrides):
         messages.append(
@@ -1299,6 +1483,7 @@ def _apply_glossary_keep(
         entry["status"] = "kept"
         entry["why"] = "glossary:keep"
         entry["translation"] = None
+        entry.pop("null_slot", None)  # P1-1：同上，不留下置空凭据
         applied += 1
     if applied:
         messages.append(
@@ -1362,11 +1547,15 @@ def run(
     # 同原文共识回填：必须在 `entry_rules` 构建**之前** —— 否则 V5 仍按「译文==原文」判，
     # 回填等于没做（I-01 / I-02）。
     repaired, repair_details = _repair_echoes(candidates, frozen)
+    # P1-1：续句并入的结构判据要跟「同容器兄弟」比。必须在 `_repair_echoes()` **之后**
+    # 算 —— 回填会改写前槽译文，判据要看最终值；也必须在 `check()` 之前算 —— 结论要
+    # 透传进去。桶建在全量条目上，理由见 `_covered_null_slots()` 文档串。
+    covered_slots = _covered_null_slots(candidates, payload["entries"])
     entry_rules: Dict[str, List[dict]] = {}
     soft: List[dict] = []
     for entry in candidates:
         uid = str(entry.get("uid"))
-        for item in check(entry, frozen):
+        for item in check(entry, frozen, covered=uid in covered_slots):
             if item.get("warning"):
                 soft.append({**item, "uid": uid, "source_file": entry.get("source_file")})
                 continue
@@ -1427,6 +1616,10 @@ def run(
             if isinstance(entry, dict):
                 entry["status"] = "accepted"
                 entry["why"] = None
+                # P1-1：放行的 `[null]` 必须带上凭据，否则 `write` 侧 schema 自检会把
+                # 它判成「非 face 组的 null」整盘拒写。
+                if uid in covered_slots and _head(entry) is None:
+                    entry["null_slot"] = "sibling"
             accepted.append(entry)
             continue
         rule = _best_rule([item["rule"] for item in problems])

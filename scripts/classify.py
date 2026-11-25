@@ -921,6 +921,35 @@ def overrides_key(
     )
 
 
+#: `overrides.tsv` 的四个转义（P2-2）：多行 / 含 Tab 的原文只能在**一行**里写完。
+#:
+#: 只认这四个，别的反斜杠原样保留 —— 原文里的 `C:\Users` 这类路径不会被吃掉。
+_OVERRIDE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\"}
+
+
+def _unescape_override(value: str) -> str:
+    """`\\n` / `\\r` / `\\t` / `\\\\` 还原成真字符，其余原样。
+
+    必须**单遍扫描**，不能连着 `replace()`：`\\\\n`（原文就是「反斜杠 + n」两字符）
+    会被先解成 `\\n` 再解成换行 —— 那是两个不同的原文。
+    """
+    if "\\" not in value:
+        return value
+    out: List[str] = []
+    index, end = 0, len(value)
+    while index < end:
+        char = value[index]
+        if char == "\\" and index + 1 < end:
+            decoded = _OVERRIDE_ESCAPES.get(value[index + 1])
+            if decoded is not None:
+                out.append(decoded)
+                index += 2
+                continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
 def load_overrides(path: str | pathlib.Path | None) -> Dict[str, dict]:
     """读 `overrides.tsv`（三列 `第一列<TAB>标记<TAB>ref`）。
 
@@ -929,6 +958,15 @@ def load_overrides(path: str | pathlib.Path | None) -> Dict[str, dict]:
     * `stable_key` 的序列化串（4.7 原形态，`kind="key"`）—— 精确到**一条**条目；
     * `text:<原文>`（`kind="text"`）—— 按原文命中**所有载体**，不必先跑 scan 抄键。
       用于「品牌 / 密码 / 人名」这类同一串在多处出现、且本来就该整串保留的文本。
+
+    **行的语法**（P2-2）：
+
+    * 空行与**以 `#` 开头的行**（允许前置空白）是注释，跳过；报错时的行号仍按物理行算。
+    * `text:` 后的原文与第三列 `ref` 里可以写 `\\n` / `\\r` / `\\t` / `\\\\` 四个转义，
+      读侧还原成真字符再比 —— 多行原文（ASCII art / 规则书段落）因此能写成一行。
+      原文本身含反斜杠时按同样规则写（`\\` 写成 `\\\\`）；别的组合原样保留。
+    * 第一列若是 `stable_key` 串**不解码**：它是 `stable_key_str()` 的 JSON，换行本来就
+      已转义成 `\\n` 两字符，再解一次会把整行键打断。
 
     **文件不存在或显式空文件均返回空 dict，不报错**（4.7 / 5.5 #6）。
     标记非 `KEEP` / `SKIP`、列数不是 3、`text:` 后为空 ⇒ `ClassifyError` 并带行号。
@@ -949,6 +987,9 @@ def load_overrides(path: str | pathlib.Path | None) -> Dict[str, dict]:
     for lineno, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
             continue
+        # P2-2：注释行。文件头想写一行「这行是干嘛的 / 谁改过」不必再另建文件。
+        if line.lstrip().startswith("#"):
+            continue
         columns = line.split("\t")
         if len(columns) != 3:
             raise ClassifyError(
@@ -961,21 +1002,27 @@ def load_overrides(path: str | pathlib.Path | None) -> Dict[str, dict]:
                 f"overrides.tsv 第 {lineno} 行的标记 {flag!r} 非法，只能是 KEEP / SKIP"
             )
         if key.startswith(OVERRIDE_TEXT_PREFIX):
-            original = key[len(OVERRIDE_TEXT_PREFIX) :]
+            original = _unescape_override(key[len(OVERRIDE_TEXT_PREFIX) :])
             if not original:
                 raise ClassifyError(
                     f"overrides.tsv 第 {lineno} 行是 `{OVERRIDE_TEXT_PREFIX}` 空原文："
                     "前缀后必须紧跟要保留的原文"
                 )
-            result[key] = {
+            # 字典键用**解码后**的原文：查表那一侧拿到的是条目里的真字符原文。
+            result[OVERRIDE_TEXT_PREFIX + original] = {
                 "flag": flag,
-                "ref": ref,
+                "ref": _unescape_override(ref),
                 "line": lineno,
                 "kind": "text",
                 "text": original,
             }
             continue
-        result[key] = {"flag": flag, "ref": ref, "line": lineno, "kind": "key"}
+        result[key] = {
+            "flag": flag,
+            "ref": _unescape_override(ref),
+            "line": lineno,
+            "kind": "key",
+        }
     return result
 
 

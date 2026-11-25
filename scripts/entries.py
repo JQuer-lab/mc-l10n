@@ -120,6 +120,9 @@ FIELD_ORDER: tuple = (
     "conf",
     "status",
     "why",
+    # P1-1：续句并入标记（可选字段，旧产物没有）。`"sibling"` = 本槽文本已并入同容器
+    # 相邻槽，写回时置空串。放在 `why` 之后、其余扩展字段之前。
+    "null_slot",
     # D-01：去重归属标记（可选字段，旧产物没有）。放在 `why` 之后、其余扩展字段之前。
     "dedup_role",
     "dedup_of",
@@ -260,6 +263,58 @@ def is_face_entry(entry: Mapping[str, object]) -> bool:
     if loc.get("type") != "nbt_path" or loc.get("carrier") != "sign":
         return False
     return _FACE_PATH.search(str(entry.get("field_path") or "")) is not None
+
+
+#: P1-1：`null_slot` 的封闭枚举。`"sibling"` = 本槽原文是短续句（`battlefield.`），
+#: 语义已并入同容器的前一个槽，写回置空串而不是留英文。
+NULL_SLOT_VALUES: tuple = ("sibling",)
+
+
+def null_slot_allowed(entry: Mapping[str, object]) -> bool:
+    """`translation` 允许出现 `None` 的唯一依据（schema 自检与 `apply` 共用）。
+
+    两类：`face` 组（4.3 #2 原有例外）与显式打了 `null_slot="sibling"` 的续句槽。
+    后者必须在 `validate` 侧过 `_null_slot_covered()` 的结构判据，才会被写成空串 ——
+    这里只回答「形状上是否合法」，不回答「该不该放行」。
+    """
+    if is_face_entry(entry):
+        return True
+    return entry.get("null_slot") in NULL_SLOT_VALUES
+
+
+#: 会被玩家当成「标题 / 小标题」读的宽度档（`layout.LIMITS` 里的两档）。
+_TITLE_WIDTHS: tuple = ("title", "subtitle")
+
+
+def is_title_slot(entry: Mapping[str, object]) -> bool:
+    """标题类槽位判据（P1-2）：这一行会被玩家读成标题，而不是正文。
+
+    三类，与 `layout.LIMITS` 的显示口径对齐：
+
+    * `carrier == "name"` —— 物品名 / 实体名 / 容器名，任何时候都当标题读；
+    * `carrier in {"book", "sign"}` 且 `slot == 0` —— 成书第 0 页（书名页）、
+      告示牌首行（标题牌的第一行）；
+    * `hints.width in {"title", "subtitle"}` —— `/title` 与 `/subtitle` 的显示位。
+
+    用途只有一个：`translate.build_body()` 给这类条目补发命中的术语，让模型知道
+    「这一行的专名按术语表定译，不因为它是标题就留英文」。**不改写条目、不进
+    `cache_key`**，纯请求体侧。
+    """
+    loc = entry.get("loc")
+    if isinstance(loc, Mapping):
+        carrier = loc.get("carrier")
+        if carrier == "name":
+            return True
+        if carrier in ("book", "sign"):
+            try:
+                if int(entry.get("slot")) == 0:  # type: ignore[arg-type]
+                    return True
+            except (TypeError, ValueError):
+                pass
+    hints = entry.get("hints")
+    if isinstance(hints, Mapping) and str(hints.get("width") or "") in _TITLE_WIDTHS:
+        return True
+    return False
 
 
 # --------------------------------------------------------------------------
@@ -706,6 +761,15 @@ def _check_entry(entry: Mapping[str, object], index: int) -> None:
     _check_optional(entry, "field_path", (str,), "字符串")
     _check_optional(entry, "original_component", (str,), "字符串")
     _check_optional(entry, "why", (str,), "字符串")
+    # P1-1：`null_slot` 是可选字段（不进 REQUIRED_FIELDS），出现时必须落在封闭枚举内
+    _check_optional(entry, "null_slot", (str,), "字符串")
+    if "null_slot" in entry and entry["null_slot"] is not None:
+        if entry["null_slot"] not in NULL_SLOT_VALUES:
+            raise SchemaError(
+                f"{where}.null_slot 必须是 {list(NULL_SLOT_VALUES)} 之一，"
+                f"实际 {entry['null_slot']!r}"
+            )
+
     # B1-2：`conf` 是可选字段（不进 REQUIRED_FIELDS），出现时必须落在封闭枚举内
     _check_optional(entry, "conf", (str,), "字符串")
     if "conf" in entry and entry["conf"] is not None and entry["conf"] not in CONF_VALUES:
@@ -752,11 +816,13 @@ def _check_entry(entry: Mapping[str, object], index: int) -> None:
                 raise SchemaError(
                     f"{where}.translation 元素必须是 str 或 null，实际 {type(element).__name__}"
                 )
-        if any(element is None for element in translation) and not is_face_entry(entry):
-            # 4.3 #2：null 仅在 face 组合法；validate 阶段按 rule=V1 整组拒收，
-            # 读文件时的结构自检按 SCHEMA 拦下（6.4 末尾「entries.py IO schema 自检」）。
+        if any(element is None for element in translation) and not null_slot_allowed(entry):
+            # 4.3 #2：null 仅在 face 组合法；P1-1 追加 `null_slot="sibling"` 的续句槽。
+            # validate 阶段按 rule=V1 判「有没有被前槽覆盖」，读文件时的结构自检只拦
+            # 形状上根本不成立的（6.4 末尾「entries.py IO schema 自检」）。
             raise SchemaError(
-                f"{where}.translation 出现 null 元素但该条不属 face 组（4.3 #2）"
+                f"{where}.translation 出现 null 元素但该条既非 face 组、"
+                f"也没有 null_slot 标记（4.3 #2 / P1-1）"
             )
 
     hints = entry.get("hints")
@@ -1233,6 +1299,9 @@ def prepare_replay(payload: dict, uids: Sequence[str]) -> dict:
         status = str(entry.get("status"))
         if status in REPLAY_FROM_TRANSLATE:
             entry["translation"] = None
+            # P1-1：译文清空 ⇒ 续句并入的凭据一并撤，否则重翻出来的正常译文会带着
+            # 「可置空」标记进 write。
+            entry.pop("null_slot", None)
             entry["why"] = None
             entry["status"] = "todo"
             translate_set.append(str(entry["uid"]))
@@ -1370,6 +1439,15 @@ def carry(old_payload: Mapping[str, object], new_payload: dict) -> dict:
         old_translation = old.get("translation")
         if isinstance(old_translation, list):
             entry["translation"] = list(old_translation)
+            # P1-1：`[null]` 的合法性凭据是 `null_slot` 标记，必须跟着译文一起搬 ——
+            # 只搬译文不搬标记，新条目会被 `_check_entry` 判成「非 face 组出现 null」，
+            # 而 carry 之后就是 `entries.save()`，**整盘 scan 会当场中止**。
+            # 反向同样要清：译文里没有 null 就不该留着「可置空」的凭据。
+            if any(element is None for element in old_translation):
+                if old.get("null_slot") in NULL_SLOT_VALUES:
+                    entry["null_slot"] = old["null_slot"]
+            else:
+                entry.pop("null_slot", None)
             entry["status"] = "translated"
             entry["why"] = None
             stats["carried_translation"] += 1
