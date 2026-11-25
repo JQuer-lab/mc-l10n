@@ -19,7 +19,9 @@
 | `replay.txt` | 未完成组清单：一行一个 uid（可直接抄进 `run --only`） | `validate` / `verify` | 派生，可删 |
 | `lists/idle-pending.tsv` | 待人工裁决（V5 的 c 档）按原文分组：原文 / 条数 / 载体 / 示例路径 | `validate` | 派生，可删 |
 | `lists/audit_allow.txt` | 残留审计白名单（每行 `路径\|原文`），唯一降噪口 | 人写 | **不能删** |
-| `lists/agent-batches.jsonl` | 派工清单（仅 agent 后端） | `translate` | 派生（每次整文件重写） |
+| `lists/rejects-<rule>.txt` | 某条规则拒收超过 200 条时的外置明细（如 `rejects-v4.txt`），与报告内联行逐字节相同 | `validate` | 派生，可删 |
+| `lists/agent-batches.jsonl` | 派工清单（仅 agent 后端） | `translate` | 派生（每次整文件重写；api 路线启动时也清） |
+| `lists/agent-plan.json` | 派工计划（仅 agent 后端）：批数 / 每批体量 / 耗时估算 / 建议后端 / 每批绝对回填路径 | `translate` | 派生（每次重写，无待译组即删） |
 | `lists/agent-system.txt` | 派工用系统提示（仅 agent 后端），原样 `system`、不转义 | `translate` | 派生（同上） |
 | `lists/agent-translations.jsonl` | 译文修正层（仅 agent 后端），`uid` / `translation`，追加写；同一 uid 优先于派工文件 | **人 / 主 Agent 写**（子代理写自己那批） | **不能删**（是输入不是产出） |
 | `lists/agent-dispatch/batch-<n>.md` | 指派文件（仅 agent 后端）：模板 + 本批条目，整份交给子代理；路径列在清单 meta 的 `dispatch_files` | `translate` | 派生（每次导出重写，批次归零即删） |

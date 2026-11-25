@@ -34,8 +34,10 @@ import pathlib
 import re
 from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 
+import agentplan
 import classify
 import config
+import dedup
 import detect
 import entries
 import fingerprint
@@ -1114,6 +1116,16 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
             f"chunk 压缩类型不支持，原样保留：{item['source_file']} #{item['chunk_index']}"
         )
 
+    # D-01 去重前移：**落盘之前**打 primary / alias 标记。只写 `dedup_role` /
+    # `dedup_of` / `dedup_key` 三个字段，不删条目、不改 `status` / `translation`，
+    # 也不进任何缓存键 —— 它只说明「这一组的译文可以从别处抄」，不说明「送模型的
+    # 提示词长什么样」。`prompt_version` / `model` 取自配置，与 `translate` 同源；
+    # `glossary_hash` 取空（扫图时术语表还没产出，且它对所有条目是同一个常量，
+    # 不影响「哪些组同键」这个等价关系）。
+    dedup_summary = dedup.mark(
+        payload["entries"], str(cfg["prompt_version"]), str(cfg["model"])
+    )
+
     try:
         entries.save(out_dir / "entries.json", payload)
     except entries.SchemaError as exc:
@@ -1205,11 +1217,25 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
     # 搬运记账：4.7 的 20 个口径键没有这几项，走 `extra`（阶段内附加计数）。
     # 只替换 `scan` 段 —— 以前这里是 `to_dict()` 整体覆盖，一轮重扫就把上一轮的
     # `validate` / `write` / `verify` 全抹掉了（I-07）。
+    # D-01 的三项去重计数同样进 `extra`：`stats.COUNT_KEYS` 是冻结的封闭集合，
+    # 新增计数**只许**走 extra，否则 `test_stats` 与本轮口径全得改。
+    extra_counts = dict(carried)
+    extra_counts["dedup_primary_groups"] = dedup_summary["primary_groups"]
+    extra_counts["dedup_alias_groups"] = dedup_summary["alias_groups"]
+    extra_counts["dedup_saved_chars"] = dedup_summary["saved_chars"]
     stats_payload = stats_mod.merge(
-        out_dir, "scan", counter.to_dict()["scan"], extra=carried
+        out_dir, "scan", counter.to_dict()["scan"], extra=extra_counts
     )
     # 阶段收尾追加一行快照（`stats.scan.jsonl`），供跨轮比对
     stats_mod.snapshot(out_dir, "scan", stats_payload)
+
+    if dedup_summary["alias_groups"]:
+        messages.append(
+            f"同键去重：{dedup_summary['primary_groups']} 个 primary 组 / "
+            f"{dedup_summary['alias_groups']} 个别名组"
+            f"（省 {dedup_summary['saved_items']} 条 / {dedup_summary['saved_chars']} 字符，"
+            "派工只发 primary，别名回填时按位置抄）"
+        )
 
     # **最后一步**拍存档指纹（放在所有产物写完之后，绝不插在中间 —— 万一落盘
     # 失败也不影响任何既有产物）。只 stat 不读内容，300+ 个 `.mca` 也只是毫秒级。
@@ -1219,6 +1245,24 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
         messages.append(f"组键撞车 {collisions} 组：该组条目已置 unsupported（D20）")
     if counts["entries"] == 0:
         messages.append("空输入：本次无可译文本，产物照常写出（5.5）")
+    else:
+        # 派工体量估算（**只读、不落盘**）：扫完就知道「大概几批、要不要走 api」，
+        # 不必等 translate 导完才发现。口径与 `translate` 的 `agentplan` 同一份代码；
+        # 这里只数**原文非空**的 todo 条目、只数 primary 组（`dedup_role=alias` 不发请求），
+        # 且不扣术语表 identity / overrides，所以是**上限估算**，给量级用，不是承诺值。
+        # 真实值看 `lists/agent-plan.json`。
+        volume = agentplan.volume_of_entries(
+            [entry for entry in payload["entries"] if entry.get("status") == "todo"]
+        )
+        if volume["groups"]:
+            estimate = agentplan.plan(volume)
+            messages.append(
+                "派工估算（粗估：只数原文非空的 todo 条目，未扣术语表 identity / overrides）："
+                f"{volume['groups']} 组 / {volume['items']} 条 / {volume['chars']} 字符"
+                f" → 约 {estimate['batches']} 批，全流程约 "
+                f"{agentplan.fmt_number(estimate['est_total'])} 分钟"
+                f"（agent 后端，预算 {agentplan.fmt_number(estimate['budget_min'])}）"
+            )
 
     return {
         "ok": True,
@@ -1230,6 +1274,9 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
             "carried_translation": int(carried["carried_translation"]),
             "carried_override": int(carried["carried_override"]),
             "carried_auto": int(carried["carried_auto"]),
+            "dedup_primary_groups": dedup_summary["primary_groups"],
+            "dedup_alias_groups": dedup_summary["alias_groups"],
+            "dedup_saved_items": dedup_summary["saved_items"],
         },
         "messages": messages,
     }

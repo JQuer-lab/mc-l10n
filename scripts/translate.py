@@ -40,6 +40,7 @@ import urllib.error
 import urllib.request
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+import agentplan
 import book
 import check
 import cmdkit
@@ -956,16 +957,21 @@ AGENT_TRANSLATIONS_FILE = "lists/agent-translations.jsonl"
 #: `.md` 每次导出前清空重写；`*.translated.jsonl` **不清**（那是输入）。
 AGENT_DISPATCH_DIR = "lists/agent-dispatch"
 
-#: 派工清单的目标每批组数（估算值 —— 首轮端到端实测后只调这一个数）。
-AGENT_GROUPS_PER_BATCH = 120
-
-#: 派工清单的批数上限（小图自然 1–2 批，不硬凑）。
-AGENT_MAX_BATCHES = 4
+#: 派工计划（**派生件**，每次导出整文件重写；无待译组时与清单一起删）。
+#:
+#: 为什么要单独一份：主 Agent 要据此决定「直接派 / 先问用户」并复述批数与耗时，
+#: 而 `entries.json` 是大文件（真图 160 MB+），读它只为看几个数不划算。
+#: 字段表见 `references/agent-backend.md`。
+AGENT_PLAN_FILE = "lists/agent-plan.json"
 
 #: 派工清单的**单行字符上限**。读取侧（Agent 的 Read 工具）按行截断在 2000 字符，
 #: 这里留 200 字符余量 —— 超限必须拆行，否则子代理拿到的是半条 JSON：组行丢原文
 #: （漏翻），超长组件行更可能是整段 `items` 没了。
 AGENT_LINE_MAX = 1800
+
+#: 派工单里**单条 item** 的紧凑形态上限。超过就退回 `indent=2` 多行 —— 读取侧仍是
+#: 2000 字符/行，一条压成一行看着省事，真截断就是静默丢原文（漏翻还查不出来）。
+DISPATCH_ITEM_LINE_MAX = 1500
 
 #: 系统提示单独落这个文件，**不进 meta 行**：提示词本身 2000+ 字符，JSON 转义后
 #: 塞进一行会被读取侧截断，砍掉的正是译风规则本身。顺带让子代理看到未转义的原样提示。
@@ -1759,7 +1765,15 @@ def _candidate_groups(
     allowed: Optional[set] = None
     if only:
         wanted = {str(uid) for uid in only}
-        allowed = {str(row.get("group_id")) for row in rows if str(row.get("uid")) in wanted}
+        matched = [row for row in rows if str(row.get("uid")) in wanted]
+        allowed = {str(row.get("group_id")) for row in matched}
+        # 命中落在**别名组**上 ⇒ 把它的 primary 组一并纳入：别名组本身不发请求
+        # （译文由 `_land_aliases()` 按位置抄），只挑别名等于「命中却无事可做」。
+        allowed |= {
+            str(row.get("dedup_of"))
+            for row in matched
+            if _dedup_role(row) == "alias" and row.get("dedup_of")
+        }
 
     def _wanted(row: Mapping[str, object]) -> bool:
         if entries.conf_of(row) == "low":
@@ -1789,9 +1803,60 @@ def _select_groups(
     （4.3 #1 长译文分布）。`only` 的组扩展语义不变（3.6 / 4.3）。
 
     `agent`：只透传给 `_candidate_groups()`（见那里的状态 / 全 null 差异）。
+
+    **不含去重过滤**：`dedup_role == "alias"` 的组仍在这里（它确实是「待翻」的），
+    过滤在 `run()` 里由 `_split_dedup()` 完成 —— 那样 `--only` 的「无可译文本」回报
+    与单测口径都还看得到完整候选集合。
     """
     candidates = _candidate_groups(payload, only, agent=agent)
     return [group for group in candidates if _group_has_translatable_text(group)]
+
+
+def _dedup_role(row: Mapping[str, object]) -> str:
+    """条目去重角色；字段缺失 / 非法值一律按 `primary`（兼容 C1 之前的产物）。"""
+    role = str(row.get("dedup_role") or "").strip()
+    return role if role == "alias" else "primary"
+
+
+def _split_dedup(
+    groups: Sequence[dict],
+) -> Tuple[List[dict], Dict[str, List[dict]]]:
+    """按 `scan` 打的去重标记把候选组劈成 `(primary 组, {owner_gid: [别名组]})`。
+
+    标记由 `dedup.mark()` 在 `scan` 末尾写入，**整组一致**：组内每条都是同一个 role，
+    空槽也一起标（`_land_aliases()` 按位置 zip，槽少了会整组跳过）。所以这里可以只看
+    首条判断整组角色，不必逐条分类。
+
+    **owner 不在本轮候选里 ⇒ 别名组保留为 primary 自己翻**。这不是保守，是防死锁：
+    owner 可能早已 `accepted` / `written`（不在 `translate` 的候选集合里），此时别名组
+    一旦被丢掉就再没有任何人回填它 —— 它会永远停在 `todo`，`validate` 报「该翻未翻」、
+    `verify` 报残留，而每轮 `translate` 都把它过滤掉，成永久漏翻。
+
+    `_select_groups()` 本身不改语义（仍返回全部候选组），过滤只发生在 `run()` 里，
+    避免 `--only` 的「无可译文本」回报与单测口径被打乱。
+    """
+    kept_gids: set = set()
+    for group in groups:
+        members = list(group["entries"])  # type: ignore[index]
+        if not members or any(_dedup_role(member) != "alias" for member in members):
+            kept_gids.add(str(group.get("group_id")))
+    primaries: List[dict] = []
+    aliases: Dict[str, List[dict]] = {}
+    for group in groups:
+        members = list(group["entries"])  # type: ignore[index]
+        owner = ""
+        if members and all(_dedup_role(member) == "alias" for member in members):
+            owner = str(members[0].get("dedup_of") or "")
+        if owner and owner in kept_gids:
+            aliases.setdefault(owner, []).append(group)
+            continue
+        primaries.append(group)
+    return primaries, aliases
+
+
+def _alias_counts(aliases: Mapping[str, Sequence[dict]]) -> Dict[str, int]:
+    """`{owner_gid: 别名组数}` —— 派工单里那行「另有 N 组同键别名」用它。"""
+    return {owner: len(items) for owner, items in aliases.items() if items}
 
 
 def _no_text_hint(
@@ -1894,17 +1959,89 @@ def _agent_ready(
     return ready, waiting
 
 
-def _agent_batch_caps(total: int) -> int:
-    """派工清单的**每批组数上限**：批数 = `min(上限, ceil(总组数 / 目标每批))`。
+def _agent_pack(
+    groups: Sequence[dict], cfg: Mapping[str, object]
+) -> Tuple[List[dict], dict]:
+    """切批 + 计划：**同一份 caps 既算批数、也用于装箱**（两处各算一遍必然对不上）。
 
-    举例：90 组 → 1 批（90/批）、300 组 → 3 批（100/批）、1000 组 → 4 批（250/批）。
-    小图自然 1–2 批，不硬凑；只有超过 `AGENT_GROUPS_PER_BATCH * AGENT_MAX_BATCHES`
-    组才撞批数上限。返回值交给 `plan_batches()` 的 `max_groups`。
+    旧口径是两个魔数（120 组/批 × 最多 4 批）且条目数 / 字符数完全不设限 —— 205 组
+    14k 字符能塞进一批，整本长书也能塞进一批，「单批过长」是结构性的，不是参数调小了。
+    现在体量与批数由 `agentplan` 按待译量算，每批 cap 跟着批数铺开、并夹在硬上限内。
+
+    返回 `(batches, plan)`；`plan` 已贴上**真实装箱结果**（批数可能大于计划值：
+    贪心装箱 + 同一 `group_id` 的两片不能同批）。
     """
-    if total <= 0:
-        return 1
-    batches = min(AGENT_MAX_BATCHES, math.ceil(total / AGENT_GROUPS_PER_BATCH))
-    return max(1, math.ceil(total / batches))
+    plan_obj = agentplan.plan(
+        agentplan.volume(groups),
+        agentplan.settings(cfg),
+        api_ready=bool(cfg.get("api_key")),
+    )
+    caps = plan_obj["caps"]
+    batches = plan_batches(groups, caps["items"], caps["chars"], caps["groups"])
+    return batches, agentplan.attach_packing(plan_obj, batches)
+
+
+def _clean_agent_artifacts(out_dir: pathlib.Path) -> None:
+    """api 路线（闸门过后）清掉 agent 派工件（**只清派生件**）。
+
+    不清的后果很具体：`agent-batches.jsonl` 还在，就等于宣布「还没翻完」，人对着它
+    反复派工；`agent-plan.json` / `batch-*.md` 同理。`lists/agent-translations.jsonl` 与
+    `lists/agent-dispatch/*.translated.jsonl` **不动** —— 那是输入（译文），删了就真丢。
+    """
+    (out_dir / AGENT_BATCHES_FILE).unlink(missing_ok=True)
+    (out_dir / AGENT_PLAN_FILE).unlink(missing_ok=True)
+    dispatch_dir = out_dir / AGENT_DISPATCH_DIR
+    if dispatch_dir.is_dir():
+        for stale in dispatch_dir.glob("*.md"):
+            stale.unlink(missing_ok=True)
+
+
+def _write_agent_plan(
+    out_dir: pathlib.Path,
+    plan: Mapping[str, object],
+    dispatch: Sequence[Mapping[str, object]],
+) -> None:
+    """落 `lists/agent-plan.json`（派生件，整文件重写）。
+
+    结构固定为 `{pending, plan, dispatch}`：
+
+    * `pending` —— 待译体量（组 / 条 / 字符 / 单条最长）；
+    * `plan` —— 批数、每批体量、翻译与全流程耗时估算、`recommend` 与 `reason`、`api_ready`；
+    * `dispatch` —— 每批的指派文件、**绝对**回填路径与体量（主 Agent 直接照抄，不再拼路径）。
+
+    这些数**只由工具算**：主 Agent 自估耗时去问用户，和真实排队情况对不上，
+    `recommend` 也就失去意义了。
+    """
+    payload = {
+        "pending": dict(plan.get("pending") or {}),
+        "plan": {
+            "planned_batches": int(plan.get("planned_batches") or 0),
+            "batches": int(plan.get("batches") or 0),
+            "extended": bool(plan.get("extended")),
+            "over_cap": bool(plan.get("over_cap")),
+            "caps": dict(plan.get("caps") or {}),
+            "per_batch": list(plan.get("per_batch") or []),
+            "est_translate": plan.get("est_translate"),
+            "est_total": plan.get("est_total"),
+            "budget_min": plan.get("budget_min"),
+            "hard_budget_min": plan.get("hard_budget_min"),
+            "recommend": str(plan.get("recommend") or "agent"),
+            "reason": str(plan.get("reason") or ""),
+            "api_ready": bool(plan.get("api_ready")),
+            "tuning": dict(plan.get("tuning") or {}),
+        },
+        "dispatch": [dict(item) for item in dispatch],
+    }
+    path = out_dir / AGENT_PLAN_FILE
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+    except OSError as exc:
+        raise TranslateError(
+            f"写派工计划失败：{AGENT_PLAN_FILE}（{exc.__class__.__name__}）"
+        ) from exc
 
 
 def _agent_lines_of(index: int, group: Mapping[str, object]) -> List[str]:
@@ -1958,7 +2095,7 @@ def _agent_lines_of(index: int, group: Mapping[str, object]) -> List[str]:
 _DISPATCH_TEMPLATE = string.Template(
     """# mc-l10n 派工 · 第 $index / $total 批
 
-本批 $groups 组 / $items 条 ｜ 提示词版本 `$version`
+本批 $groups 组 / $items 条 / $chars 字符 ｜ 估 ~$minutes 分钟 ｜ 提示词版本 `$version`
 
 ## 你的任务
 
@@ -1970,7 +2107,20 @@ _DISPATCH_TEMPLATE = string.Template(
 
 - 组内**每个 uid 都要有一行**；少一个 uid，整组下一轮会被重新派工。
 - 同一 uid 不要写两行；`translation` 允许 `null`，表示该槽刻意留空。
-- 只写这一个文件，写完即结束，不必汇报翻译过程。
+- 只写这一个文件（上面那个绝对路径），写完即结束，不必汇报翻译过程。
+- **同一时刻只有你一个子代理**：不要并行、不要把自己这一批再拆开分派给别人。
+$alias_note
+
+## 「条目」一节的读法
+
+每组一个**围栏标记为 json** 的代码块，形态是**组头一行 + 一条一行**：
+
+- 组头里有 `group_id` / `slots` / `face_text` / `line_budget` / `hints`，随后是 `"items":[`
+  与逐条记录，最后以 `]}` 收尾 —— 整块仍是合法 JSON，可整块解析，也可按行读。
+- **组头的 `hints` 表示「本组每一条都用这一份」**（宽度类型、像素上限、行数预算都在里面）；
+  条目里若自己带了 `hints`，以该条自己的为准。
+- 条目字段：`uid` 是要原样照抄的回填键，`parts` 是该条原文（`""` 表示该槽本来就没有字，
+  `translation` 写 `null`，不要自己补字）；`__MC_KEEP_n__` 占位符原样保留。
 
 ## 禁令
 
@@ -1999,30 +2149,98 @@ def _dispatch_markdown(
     item_count: int,
     system: str,
     note: str,
+    target: str,
+    chars: int,
+    minutes: float,
+    alias_groups: int = 0,
 ) -> str:
     """一批 → 一份可直接交给子代理的指派文件（`lists/agent-dispatch/batch-<n>.md`）。
 
-    **条目用 `indent=2` 展开**：合并清单那边是「一行一组」，靠 `AGENT_LINE_MAX` 压到
-    1800 字符以内才躲过读取侧截断；这里不压，整本书那种组一行就是几 KB，压不住 ——
-    缩进展开后每行都短，读取侧（2000 字符/行）怎么截都不会丢字。
+    **回填路径写绝对路径**（`out_dir` 解析后拼）：主 Agent 派工时只把本文件全文交出去，
+    子代理的工作目录不一定是产物目录 —— 写相对路径时它得自己猜基准，猜错就是「文件写在
+    别处、下一轮全判没翻」。绝对路径把这个坑直接填掉。
+
+    **条目按「组头一行 + 一条一行」展开**（`_dispatch_group_block()`）：整组 `indent=2`
+    展开会把每个 item 的键名、缩进与同一个 `hints` 重复一遍，实测比原文大 8 倍
+    （真图 68 批 4.3 MB），子代理光读派工单就要吃掉大量时间。改成一条一行紧凑 JSON、
+    并把组内同构 `hints` 上提到组头后，同一张图降到 4.4 倍（最大单份 113 KB → 57 KB）——
+    剩下的差值主要是每条 16 字符 `uid` 与 `parts` 键名的固有开销，短文本图压不下去；
+    只有**单条紧凑形态仍超 `DISPATCH_ITEM_LINE_MAX`** 的条目退回 `indent=2` 多行，
+    保证任何一行都短于读取侧 2000 字符的截断线（截断 = 静默丢原文）。
     """
     head = _DISPATCH_TEMPLATE.substitute(
         index=index,
         total=total,
         groups=len(groups),
         items=item_count,
+        chars=chars,
+        minutes=minutes,
         version=PROMPT_VERSION,
-        target=f"{AGENT_DISPATCH_DIR}/batch-{index}.translated.jsonl",
+        target=target,
         system=system.rstrip("\n"),
+        # 别名组不进派工单（同键同文，抄一遍就行）。说清楚这一点，子代理才不会
+        # 回头找「为什么这批只有 12 组而前面写 20 组」；没有别名时整行消失。
+        alias_note=(
+            f"- 本批另有 {alias_groups} 组「同键别名」（与上面某组原文逐字相同）：它们不在"
+            "本文件里，回填时工具自动按位置抄过去，你不必处理。\n"
+            if alias_groups
+            else ""
+        ),
     )
     parts: List[str] = [head]
     if note:
         parts.append(f"\n## 本批附注\n\n{note}\n")
     parts.append(f"\n## 条目（本批 {len(groups)} 组 / {item_count} 条）\n")
     for no, group in enumerate(groups, 1):
-        block = json.dumps(group, ensure_ascii=False, indent=2)
-        parts.append(f"\n### 第 {no} 组 · `{group['group_id']}`\n\n```json\n{block}\n```\n")
+        parts.append(f"\n### 第 {no} 组 · `{group['group_id']}`\n\n")
+        parts.append(_dispatch_group_block(group))
     return "".join(parts)
+
+
+def _dispatch_group_block(group: Mapping[str, object]) -> str:
+    """一组 → 一个 ```json 代码块（**组头一行 + 一条一行**）。
+
+    形态（组头键序即 `build_body()` 的输出键序，内容逐字节不变）：
+
+        {"group_id":"…","slots":4,"face_text":[…],"line_budget":{…},"hints":{…},"items":[
+        {"uid":"…","parts":["…"]},
+        {"uid":"…","parts":[""]}
+        ]}
+
+    整个块仍是**合法 JSON**（`[` 与 `]}` 各占一行），可以整块解析、也可按行读。
+
+    两个压缩口径（都不动请求体，`build_body()` 一字未改）：
+
+    * **组内 `hints` 全同则上提到组头**：`hints` 逐条重复是派工单体积的第一大来源
+      （真图 291 条 × 约 110 字节，全是同一个 `{"width":"book",…}`）。上提后组头留一份，
+      条目里不再重复；**只要有一条不同就不上提**，各条自带自己的 `hints`（不丢信息）。
+    * 紧凑分隔符（`(",", ":")`）：JSON 默认的 `", "` / `": "` 纯属占位。
+
+    单条紧凑形态超过 `DISPATCH_ITEM_LINE_MAX` 时，那一条退回 `indent=2` 多行 ——
+    读取侧按 2000 字符/行截断，截掉的正是原文，这比多几行占位重要得多。
+    """
+    items = list(group.get("items") or [])  # type: ignore[arg-type]
+    shared: Optional[dict] = None
+    if items:
+        fingerprints = {json.dumps(item.get("hints") or {}, sort_keys=True) for item in items}
+        if len(fingerprints) == 1:
+            shared = dict(items[0].get("hints") or {})
+    head = {key: value for key, value in group.items() if key != "items"}
+    if shared:
+        head["hints"] = shared
+    rendered: List[str] = []
+    for item in items:
+        payload = (
+            {key: value for key, value in item.items() if key != "hints"} if shared else item
+        )
+        compact = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        if len(compact) <= DISPATCH_ITEM_LINE_MAX:
+            rendered.append(compact)
+        else:
+            rendered.append(json.dumps(payload, ensure_ascii=False, indent=2))
+    opening = json.dumps(head, ensure_ascii=False, separators=(",", ":"))[:-1] if head else "{"
+    body = ",\n".join(rendered)
+    return f"```json\n{opening},\"items\":[\n{body}\n]}}\n```\n"
 
 
 def export_agent_batches(
@@ -2030,13 +2248,15 @@ def export_agent_batches(
     out_dir: pathlib.Path,
     cfg: Mapping[str, object],
     rows: Sequence[Tuple[str, str]],
+    plan: Optional[Mapping[str, object]] = None,
+    alias_counts: Optional[Mapping[str, int]] = None,
 ) -> dict:
     """把切好的批写成派工清单（**整文件重写**），返回 `{"batches": n, "items": m}`。
 
     **落盘形态 = 首行 meta + 一行一组（超长组拆行）**：
 
-    * 第 1 行是 meta：`{meta: 1, system_file, dispatch_files, expected: {groups, items,
-      lines}, line_max, note?, long_lines?}`。`system` **不在这一行**，它整段落在
+    * 第 1 行是 meta：`{meta: 1, system_file, dispatch_files, plan_file, expected:
+      {groups, items, lines}, line_max, note?, long_lines?}`。`system` **不在这一行**，它整段落在
       `lists/agent-system.txt`（见 `AGENT_SYSTEM_FILE`），meta 只用 `system_file`
       指过去 —— 提示词自身 2000+ 字符，JSON 转义后塞进一行会被读取侧截断，砍掉的
       正是译风规则。`expected` 的语义是**本文件合计**（逻辑组数 / 条目数 / 物理行数），
@@ -2045,6 +2265,9 @@ def export_agent_batches(
       （模板 + 本批条目，见 `_DISPATCH_TEMPLATE`），路径列进 meta 的 `dispatch_files`；
       上一轮的 `*.md` 先清后写（批数变少时旧文件会变成幽灵派工单），
       `*.translated.jsonl` 不动。
+    * 另写一份 `lists/agent-plan.json`（`plan_file` 指过去）：批数、每批体量、翻译与全流程
+      耗时估算、`recommend` / `reason`、每批的**绝对**回填路径。主 Agent 据此决定
+      「直接派 / 先问用户」，不必去读 160 MB 的 `entries.json`。
     * 之后每行一组：`{batch, group_id, items[, slots, face_text, line_budget]}`
       （整组超 `AGENT_LINE_MAX` 时按 `items` 边界拆成多行，每片带 `part`/`parts`），
       直接展开 `build_body()` 里 user 消息的 `groups[i]`，所以 `face_text` / `slots` /
@@ -2063,8 +2286,16 @@ def export_agent_batches(
       无处安放。两条 note 都是全局性措辞（「`hints.context` 只用于理解」「`ui_label`
       要译」），取并集放 meta 行不影响任何一组的判读。
 
+    `plan` 是 `_agent_pack()` 的产物；不传就按**本次导出的批**现算一份（单元测试直接
+    调本函数时走这条），保证 `agent-plan.json` 任何情况下都存在且自洽。
+
+    `alias_counts` 是 `{primary_gid: 别名组数}`（`_alias_counts()`）：只用来在指派文件
+    里印一行「本批另有 N 组同键别名，回填时自动抄」。别名组**不占派工条目**，
+    所以 `expected.groups/items` 与体量估算都不含它们。
+
     **不能用 `_append_jsonl()`**：它吞 OSError，写失败时子代理会拿到空清单却毫无提示。
-    本轮没有待导组 ⇒ 删文件（连同 `agent-system.txt`），清单必须完全取代上一轮。
+    本轮没有待导组 ⇒ 删文件（连同 `agent-system.txt` 与 `agent-plan.json`），清单必须
+    完全取代上一轮。
     """
     path = out_dir / AGENT_BATCHES_FILE
     system_path = out_dir / AGENT_SYSTEM_FILE
@@ -2072,19 +2303,21 @@ def export_agent_batches(
     if not batches:
         path.unlink(missing_ok=True)
         system_path.unlink(missing_ok=True)
+        (out_dir / AGENT_PLAN_FILE).unlink(missing_ok=True)
         # 指派文件跟着合并清单一起消失：留着就是在让子代理翻一批已经不存在的组。
         # `*.translated.jsonl` **不删** —— 那是输入，不是本轮产物。
         if dispatch_dir.is_dir():
             for stale in dispatch_dir.glob("*.md"):
                 stale.unlink(missing_ok=True)
         return {"batches": 0, "items": 0}
+    tune = agentplan.settings(cfg)
     lines: List[str] = []
     items = 0
     groups_total = 0
     system: Optional[str] = None
     notes: List[str] = []
-    #: `(批号, 本批 groups, 本批条目数, 本批 note)` —— 写指派文件用。
-    per_batch: List[Tuple[int, List[dict], int, str]] = []
+    #: `(批号, 本批 groups, 本批条目数, 本批 note, 本批字符数, 本批估算分钟)` —— 写指派文件用。
+    per_batch: List[Tuple[int, List[dict], int, str, int, float]] = []
     for index, batch in enumerate(batches, 1):
         body = build_body(batch, cfg, rows)
         if system is None:
@@ -2100,20 +2333,64 @@ def export_agent_batches(
             batch_items += len(group["items"])
             lines.extend(_agent_lines_of(index, group))
         items += batch_items
-        per_batch.append((index, batch_groups, batch_items, note))
-    # 指派文件先在内存里拼好，再与合并清单一起落盘（写一半失败不留半套）。
-    staged = [
-        (
-            dispatch_dir / f"batch-{index}.md",
-            _dispatch_markdown(index, len(batches), batch_groups, batch_items, system or "", note),
+        # 体量按**源原文**算（`user` 里的 items 只有 uid/parts/hints），与计划器同口径。
+        vol = agentplan.volume(list(batch.get("groups") or []))  # type: ignore[arg-type]
+        per_batch.append(
+            (
+                index,
+                batch_groups,
+                batch_items,
+                note,
+                vol["chars"],
+                agentplan.batch_minutes(vol, tune),
+            )
         )
-        for index, batch_groups, batch_items, note in per_batch
-    ]
+    # 指派文件先在内存里拼好，再与合并清单一起落盘（写一半失败不留半套）。
+    staged: List[Tuple[pathlib.Path, str]] = []
+    dispatch: List[dict] = []
+    for index, batch_groups, batch_items, note, chars, minutes in per_batch:
+        md_path = dispatch_dir / f"batch-{index}.md"
+        # 回填口写**绝对**路径：子代理的工作目录不一定是产物目录，相对路径靠猜。
+        target = (dispatch_dir / f"batch-{index}.translated.jsonl").resolve()
+        alias_n = sum(
+            int((alias_counts or {}).get(str(group.get("group_id")), 0))
+            for group in batch_groups
+        )
+        staged.append(
+            (
+                md_path,
+                _dispatch_markdown(
+                    index,
+                    len(batches),
+                    batch_groups,
+                    batch_items,
+                    system or "",
+                    note,
+                    str(target),
+                    chars,
+                    minutes,
+                    alias_groups=alias_n,
+                ),
+            )
+        )
+        entry = {
+            "batch": index,
+            "md": f"{AGENT_DISPATCH_DIR}/{md_path.name}",
+            "target": str(target),
+            "groups": len(batch_groups),
+            "items": batch_items,
+            "chars": chars,
+            "minutes": minutes,
+        }
+        if alias_n:
+            entry["alias_groups"] = alias_n
+        dispatch.append(entry)
     # 物理行号：meta 是第 1 行，组行从 2 起 ⇒ 下标 + 2
     long_lines = [no for no, line in enumerate(lines, 2) if len(line) > AGENT_LINE_MAX]
     meta: dict = {
         "meta": 1,
         "system_file": AGENT_SYSTEM_FILE,
+        "plan_file": AGENT_PLAN_FILE,
         "expected": {"groups": groups_total, "items": items, "lines": len(lines)},
         "line_max": AGENT_LINE_MAX,
         "dispatch_files": [f"{AGENT_DISPATCH_DIR}/{target.name}" for target, _ in staged],
@@ -2123,6 +2400,16 @@ def export_agent_batches(
     if long_lines:
         meta["long_lines"] = long_lines
     payload_lines = [json.dumps(meta, ensure_ascii=False)] + lines
+    # 计划：优先用调用方那一份（它与「实际切批」同源），没给就按本次导出结果现算。
+    plan_obj = dict(plan) if plan is not None else agentplan.attach_packing(
+        agentplan.plan(
+            agentplan.volume(
+                [group for batch in batches for group in (batch.get("groups") or [])]  # type: ignore[misc]
+            ),
+            tune,
+        ),
+        batches,
+    )
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("\n".join(payload_lines) + "\n", encoding="utf-8")
@@ -2135,6 +2422,7 @@ def export_agent_batches(
         dispatch_dir.mkdir(parents=True, exist_ok=True)
         for target, content in staged:
             target.write_text(content, encoding="utf-8")
+        _write_agent_plan(out_dir, plan_obj, dispatch)
     except OSError as exc:
         raise TranslateError(f"写派工清单失败：{AGENT_BATCHES_FILE}（{exc.__class__.__name__}）") from exc
     return {"batches": len(batches), "items": items}
@@ -3641,7 +3929,7 @@ def run(
     gate_checked: bool = False,
     progress: bool = False,
     retry_failed: bool = False,
-    backend: str = "api",
+    backend: str = "agent",
 ) -> dict:
     """执行 `translate`；返回 `{"ok", "out_dir", "counts", "messages"}`。
 
@@ -3667,9 +3955,11 @@ def run(
     崩溃窗口 ≤ `SAVE_INTERVAL` 秒，丢的是 `status`（`cache.sqlite` 每批已提交，
     重跑零 API 成本），换掉的是「每批一次全量 `entries.json` 序列化 + 落盘」。
 
-    `backend`：`api`（默认，走 HTTP）或 `agent`（读写 `<out_dir>/lists/` 下两个本地
-    清单，**不调 API、不要密钥、不冒烟、不自动重出**）。两条路线只差「译文从哪来」：
-    切批 → 三重校验 → 占位符还原 → 宽度自检 → 按 uid 回填全部复用同一段代码。
+    `backend`：`agent`（默认，读写 `<out_dir>/lists/` 下两个本地清单，**不调 API、
+    不要密钥、不冒烟、不自动重出**）或 `api`（走 HTTP，需要密钥）。两条路线只差
+    「译文从哪来」：切批 → 三重校验 → 占位符还原 → 宽度自检 → 按 uid 回填全部复用
+    同一段代码。默认取 `agent` 的理由：不吃密钥、不计量、长文本译风稳定；`api` 是
+    **提速选项**，体量超出预算时由主 Agent 问过用户再显式指定。
     """
     messages: List[str] = []
     if backend not in ("api", "agent"):
@@ -3774,6 +4064,12 @@ def run(
     cfg = config.load(require_key=not agent_mode)
     # 写回译文时同样要认配置追加的 structural 词，与 `scan` 保持同一份识别口径。
     registry.apply_config(cfg)
+    if not agent_mode:
+        # api 路线过了前三步（产物 / 闸门 / 术语表哈希）才清 agent 派工件：清早了会在
+        # 「闸门没过、这一轮根本没跑」的情况下把上一轮可用的派工单删掉。
+        # 清的理由：清单还在就等于宣布「还没翻完」，人会对着一份已被 api 取代的清单反复派工；
+        # 译文清单（`agent-translations.jsonl` / `*.translated.jsonl`）**不清**，那是输入。
+        _clean_agent_artifacts(out_dir)
 
     # ---- I-06：原文表预填（必须在 `_select_groups()` **之前**）
     #
@@ -3813,6 +4109,24 @@ def run(
     # 只有 ready 进批 —— 缺条目的组若照发，假 sender 会把它拼成「组内少 uid」，整组被判
     # `translate:shape`，把「还没翻」污染成「翻坏了」。
     groups_all = _select_groups(payload, only, agent=agent_mode)
+    # D-01 去重前移：`scan` 已给条目打好 `primary` / `alias`。别名组**不进批、不发请求**
+    # （同键 ⇒ 提示词逐字节相同 ⇒ 译文必然相同），译文由 `_land_aliases()` 按位置抄。
+    # 标记缺失（C1 之前的旧产物）⇒ 全部按 primary，行为与原来逐字节一致。
+    marked_aliases: Dict[str, List[dict]] = {}
+    if groups_all:
+        groups_all, marked_aliases = _split_dedup(groups_all)
+    alias_groups_total = sum(len(items) for items in marked_aliases.values())
+    if alias_groups_total:
+        alias_chars = sum(
+            len(str(row.get("original") or ""))
+            for items in marked_aliases.values()
+            for group in items
+            for row in group["entries"]  # type: ignore[index]
+        )
+        messages.append(
+            f"去重标记：{alias_groups_total} 组 / {alias_chars} 字符是同键别名，"
+            "不进批、不发请求（primary 落盘后按位置抄）"
+        )
     translations: Dict[str, Optional[str]] = {}
     waiting: List[dict] = []
     if agent_mode:
@@ -3864,11 +4178,14 @@ def run(
                 export_rows = (
                     sorted(glossary.load_frozen(glossary_path).items()) if waiting else []
                 )
+                batches, plan_obj = _agent_pack(waiting, cfg)
                 exported = export_agent_batches(
-                    plan_batches(waiting, 10**9, 10**9, _agent_batch_caps(len(waiting))),
+                    batches,
                     out_dir,
                     cfg,
                     export_rows,
+                    plan=plan_obj,
+                    alias_counts=_alias_counts(marked_aliases),
                 )
                 counts["agent_batches"] = exported["batches"]
                 counts["agent_items"] = exported["items"]
@@ -3877,6 +4194,13 @@ def run(
                 f"translate（agent）：待译组 {len(waiting)} / 导出批 {counts['agent_batches']}"
                 f" / 条目 {counts['agent_items']}"
             )
+            if waiting or not only:
+                messages.append(agentplan.summary_line(plan_obj))
+                if plan_obj.get("recommend") == "api":
+                    messages.append(
+                        "体量超出 agent 预算：按 SKILL.md 的「批次计划与后端选择」问用户"
+                        "（API 提速 / 继续 agent），不要静默直接派"
+                    )
         else:
             messages.append("无待翻条目")
             if only:
@@ -3908,7 +4232,9 @@ def run(
         # 取消后 `_oversized_rows()` 恒假，`plan_batches()` 也不会再切片 —— 切片会把
         # 一个组拆成几片，子代理那边就没有「一组一译」可言了。
         batch_size = max_chars = 10**9
-        max_groups = _agent_batch_caps(len(groups))
+        # 与导出用的是同一份 caps（`_agent_pack`）：这一轮是「已齐的组回填」，
+        # 与派工批次同口径，才不会出现「回填按 96 组切、派工按 60 组切」的错位。
+        max_groups = _agent_pack(groups, cfg)[1]["caps"]["groups"]
 
     frozen = glossary.load_frozen(glossary_path)
     # ---- 3.5 T03a 二次拦截（R45）：空术语表不许照跑 ----
@@ -4009,8 +4335,10 @@ def run(
         group["cached_texts"] = None
         aliases.setdefault(key, []).append(group)
 
-    counts["deduped_groups"] = sum(len(items) for items in aliases.values())
-    if counts["deduped_groups"]:
+    counts["deduped_groups"] = alias_groups_total + sum(
+        len(items) for items in aliases.values()
+    )
+    if aliases:
         saved = sum(
             len(str(row.get("original") or ""))
             for items in aliases.values()
@@ -4018,7 +4346,7 @@ def run(
             for row in group["entries"]
         )
         messages.append(
-            f"同轮去重：{counts['deduped_groups']} 组 / {saved} 字符与 "
+            f"同轮去重：{sum(len(items) for items in aliases.values())} 组 / {saved} 字符与 "
             f"{len(aliases)} 个缓存键重复，复用首批译文、不发请求"
         )
 
@@ -4126,11 +4454,19 @@ def run(
 
         宽度自检**不重复做**：`width` / `width_px` 都在缓存键里，别名与 primary 的判定
         逐字节相同，再报一遍只会让「698 个别名」刷出 698 条一样的告警。
+
+        别名从哪来（D-01 后）：
+        * **标记**（`scan` 打的 `dedup_role == "alias"` + `dedup_of == primary.gid`）——
+          常态。别名组在 `run()` 里已被 `_split_dedup()` 挑走，根本没进 `groups`，
+          所以这里按 `group_id` 从 `marked_aliases` 取；
+        * **现场算**（旧产物 / 同轮才出现的同键组）—— 标记缺失时退回原来的
+          `aliases[cache_key]`。两条来源互斥（被标成别名就不会出现在 `groups` 里），
+          不会重复回填同一条。
         """
-        key = str(primary.get("cache_key") or "")
-        if not key:
-            return 0
-        group_list = aliases.get(key)
+        group_list = marked_aliases.get(str(primary.get("group_id")))
+        if not group_list:
+            key = str(primary.get("cache_key") or "")
+            group_list = aliases.get(key) if key else None
         if not group_list:
             return 0
         primary_sorted = sorted(
@@ -4483,13 +4819,22 @@ def run(
         # 收尾重导：判据与进场同源（同一支 `_select_groups(agent=True)`），不另立
         # 第三种「待翻」定义。早退分支与这里都必须导，否则上一轮的清单会变成幽灵。
         remaining = _select_groups(payload, only, agent=True)
+        # 与进场同一条去重口径：别名组不派工（它们的译文在 primary 落盘时就抄过了；
+        # 没抄成的仍留 `todo`，下一轮重新成为候选 —— 那时 owner 若已 written，
+        # `_split_dedup()` 会把它保留成 primary 自己翻，不会永久漏翻）。
+        remaining_aliases: Dict[str, List[dict]] = {}
+        if remaining:
+            remaining, remaining_aliases = _split_dedup(remaining)
         counts["agent_waiting_groups"] = len(remaining)
         if remaining or not only:  # only 收窄没命中时不删清单（同早退分支的理由）
+            batches, plan_obj = _agent_pack(remaining, cfg)
             exported = export_agent_batches(
-                plan_batches(remaining, 10**9, 10**9, _agent_batch_caps(len(remaining))),
+                batches,
                 out_dir,
                 cfg,
                 rows,
+                plan=plan_obj,
+                alias_counts=_alias_counts(remaining_aliases),
             )
             counts["agent_batches"] = exported["batches"]
             counts["agent_items"] = exported["items"]
@@ -4499,6 +4844,12 @@ def run(
                 if counts["agent_batches"]
                 else "派工清单已删除（无待译组）"
             )
+            messages.append(agentplan.summary_line(plan_obj))
+            if plan_obj.get("recommend") == "api" and remaining:
+                messages.append(
+                    "体量超出 agent 预算：按 SKILL.md 的「批次计划与后端选择」问用户"
+                    "（API 提速 / 继续 agent），不要静默直接派"
+                )
         else:
             messages.append("派工清单未动（--only 收窄没命中，全图可能仍有待翻）")
 

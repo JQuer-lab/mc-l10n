@@ -213,7 +213,14 @@ def _v3(entry: Mapping[str, object]) -> List[dict]:
 
 
 def _v4(entry: Mapping[str, object], frozen: Mapping[str, str]) -> List[dict]:
-    """V4 术语 + 数字守恒（判定本体在 `glossary`，此处只搬运）。"""
+    """V4 术语 + 数字守恒（判定本体在 `glossary`，此处只搬运）。
+
+    数字走 `glossary.check_digits()` 的**两层口径**（I-01）：`block` 才进 `problems`
+    （拒收），`warn` 带 `warning=True` 由 `run()` 送进 `soft`（放行、进报告）。
+    分层的理由：坐标 / 编号 / 口令 / 三位以上数字改一位玩家就照做错；而颜色码、
+    leet（`Cool2Yeah`）、驼峰、1–2 位孤立数字的差异多为**译文形态**不同，一律拒收
+    等于把正确译法打回重译（真图 95 条里约 2/3 是这类）。
+    """
     head = _head(entry)
     if head is None:
         return []
@@ -222,24 +229,52 @@ def _v4(entry: Mapping[str, object], frozen: Mapping[str, str]) -> List[dict]:
         {"rule": "V4", "reason": reason}
         for reason in glossary.term_violations(original, head, frozen)
     ]
-    if not glossary.digits_preserved(original, head):
+    issues = glossary.check_digits(original, head)
+    blocks = [item for item in issues if item.get("severity") == "block"]
+    if blocks:
         # 非英文源（西里尔 / 希腊 / 假名 / 谚文）的数字多会被**形态改写**
         # （`Успей до 1400!` → 「在 14:00 之前赶到！」），逐位相等的判据必然误拒。
         # 只对这类条目退到「个数不得减少」，原文是英文的一律仍按原判据。
-        if not (
-            classify.is_non_english_source(original)
-            and glossary.digits_not_reduced(original, head)
-        ):
+        rescued = classify.is_non_english_source(
+            original
+        ) and glossary.digits_not_reduced(original, head)
+        if not rescued:
+            first = blocks[0]
             problems.append(
                 {
                     "rule": "V4",
-                    "reason": "数字不守恒：原文的阿拉伯数字未按序等量出现在译文",
+                    # `detail` 自带 kind 中文名（`三位以上数字：'100' 未在译文中…`），
+                    # 这里不再前置一次标签，否则报告里会出现「（三位以上数字）：三位以上数字：」。
+                    "reason": f"数字不守恒：{first.get('detail')}",
                     # face 组的数字守恒改**组级**判定（断点可以在槽间移动），组内逐条
                     # 判出的数字子项会被 `_group_digits_pass()` 撤掉 —— 用 `kind` 精确区分
                     # 「数字子项」与「术语子项」（只有前者可撤，术语必须逐条守）。
                     "kind": "digits",
                 }
             )
+    warns = [item for item in issues if item.get("severity") != "block"]
+    if warns:
+        # 一条条目只报**一条** warn（多个数字差异合并在 reason 里）：报告按条目列，
+        # 同一 uid 连排两行相同的原文/译文只会让读者以为重复计数。
+        details: List[str] = []
+        for item in warns:
+            text = str(item.get("detail") or "")
+            if text and text not in details:
+                details.append(text)
+        kinds = sorted({str(item.get("kind") or "") for item in warns if item.get("kind")})
+        problems.append(
+            {
+                "rule": "V4",
+                "warning": True,
+                "severity": "warn",
+                "kind": kinds[0] if kinds else "",
+                "kinds": kinds,
+                "reason": f"数字差异：{'；'.join(details)}（warn：放行并记报告）",
+                # `original` / `translation` 一并带上，`run()` 只额外补 uid / source_file。
+                "original": original,
+                "translation": head,
+            }
+        )
     return problems
 
 
@@ -277,8 +312,10 @@ def _v5(entry: Mapping[str, object]) -> List[dict]:
 
 
 def check(entry: Mapping[str, object], frozen: Mapping[str, str]) -> List[dict]:
-    """单条判定：返回 `[{"rule", "reason"}]`（V3 soft 额外带 `"warning": True`）。
+    """单条判定：返回 `[{"rule", "reason"}]`。
 
+    带 `"warning": True` 的项**不改状态**（`run()` 收进 `soft`）：V3 的 `soft` 档与
+    V4 的 `warn` 层（1–2 位数字 / leet / 驼峰 / 乱码串，见 `glossary.check_digits`）。
     空列表 = 通过。**不读文件、不调 `cmdkit`、不调模型、不改入参**（6.4 头段）。
     """
     face = entries.is_face_entry(entry)
@@ -322,16 +359,22 @@ def _is_digits_problem(problem: Mapping[str, object]) -> bool:
 
 
 def _group_digits_pass(members: Sequence[Mapping[str, object]]) -> bool:
-    """face 组整面数字守恒 —— 按槽序拼接后比数字序列。
+    """face 组整面数字守恒 —— 按槽序拼接后比数字序列，**只拦 block 层**。
 
     88px 断行下，同一个数字被断点拆到相邻两槽是**合法**断行（`This is boss` /
     `number 4`、`on getting all` / `15 plushies!`），逐条比必然误拒。拼接用 `\\n` 作
     分隔符 —— 它不是数字，相邻槽的 `1` + `5` 不会被拼成 `15` 而与原文对不上。
+
+    口径与 `_v4` 同源（`glossary.check_digits` 的 block 层）：组里只剩 warn 级差异
+    （短数字 / leet / 驼峰）就不算失败，反正逐条那边也只是告警。
     """
     ordered = sorted(members, key=_slot_of)
     source = "\n".join(str(entry.get("original") or "") for entry in ordered)
     target = "\n".join(_head(entry) or "" for entry in ordered)
-    return glossary.digits_preserved(source, target)
+    return not any(
+        item.get("severity") == "block"
+        for item in glossary.check_digits(source, target)
+    )
 
 
 def _suppress_group_digits(
@@ -1440,7 +1483,19 @@ def run(
 
     # 统一写入口径 —— 丢 `stage=="validate"` 的旧行再追加本次行，其它阶段的行
     #（`translate` 的 RESP_TRUNCATED / `write` 的容量拒收）原样保留。
-    entries.write_stage_rejects(out_dir / "rejects.json", rejects, STAGE_NAME)
+    #
+    # **本轮一条都没判（`candidates` 为空）时整段跳过**：`write_stage_rejects()` 的语义
+    # 是「本次判定的结果替换上次判定」，而 0 条候选意味着「这次没判」而不是「一条都没
+    # 拒收」。照旧传空列表会把上一轮 281 条有效拒收整片清空（`report.md` 的
+    # 「拒收清单」段同时变成「无」），`rejects_now` 也跟着归零、达标判定凭空少一道门。
+    # 真图实证：写回完成后重跑一次 `validate`（0 条 translated）就把 281 条拒收洗掉了。
+    if candidates:
+        entries.write_stage_rejects(out_dir / "rejects.json", rejects, STAGE_NAME)
+    else:
+        messages.append(
+            "本轮没有 `translated` 条目 ⇒ 不做重新判定，"
+            "沿用上一轮的 `rejects.json` 与报告段（0 条候选 ≠ 0 条拒收）"
+        )
 
     counter = stats_mod.Stats()
     counter.set("validate", "entries", len(candidates))
@@ -1448,12 +1503,31 @@ def run(
     counter.set("validate", "rejected", len(rejected))
     # `idle_pending` 走 `stats` 的 `todo` 位不合适（它不是「没翻」而是「待裁决」），
     # 4.7 的计数键是封闭集合 ⇒ 只落 `rejects.json` 与本阶段 messages，不新增计数键。
+    # `digits_warn` 同理：只进 `validate` 段的 `extra`，不进 `COUNT_KEYS`（给报告对账用）。
+    digits_warn = [item for item in soft if item.get("severity") == "warn"]
+    width_warn = [item for item in soft if item.get("severity") != "warn"]
     # 只替换 `validate` 段，其余段原样保留（`stats.merge()` 是唯一写入口）
-    stats_payload = stats_mod.merge(out_dir, "validate", counter.to_dict()["validate"])
+    stats_payload = stats_mod.merge(
+        out_dir,
+        "validate",
+        counter.to_dict()["validate"],
+        extra={"digits_warn": len(digits_warn)},
+    )
     # 阶段收尾追加一行快照（`stats.validate.jsonl`）
     stats_mod.snapshot(out_dir, "validate", stats_payload)
 
-    _write_report_sections(out_dir, rejects, soft)
+    # 同上：没判就不重写报告段（否则「拒收清单 / V3 宽度告警 / 数字差异」三块
+    # 会被本轮的空结果覆盖成「无」）。改用 `rejects.json` 的当前内容重建那一段 ——
+    # 报告段的口径本来就是「当前有效拒收」，不是「本轮新拒收」。
+    if candidates:
+        _write_report_sections(out_dir, rejects, soft, len(rejected))
+    else:
+        current = entries.load_rejects(out_dir / "rejects.json")
+        if current:
+            still = sum(
+                1 for entry in payload["entries"] if entry.get("status") == "rejected"
+            )
+            _write_report_sections(out_dir, current, [], still)
 
     # `stage` 由阶段链派生。`validate` 的 `ok=False` 只表示「有拒收」——拒收正是
     # 本阶段的正常产出（写进 `rejects.json` 供人工补表），不代表阶段没跑完，所以照常 push。
@@ -1466,16 +1540,7 @@ def run(
     if rejects:
         # 第二句单独数**行**：`rejects.json` 的行 = 逐条拒收 + 待裁决 + 组级聚合。
         # 两个口径并排放，读的人不会把「11 条」和「62 行」当成矛盾。
-        pending_uids = {str(entry.get("uid")) for entry in idle_pending}
-        per_entry = 0
-        grouped = 0
-        for row in rejects:
-            uids = [str(item) for item in row.get("uid") or []]
-            if str(row.get("scope")) == entries.REJECT_SCOPE_GROUP:
-                grouped += 1
-            elif uids and uids[0] not in pending_uids:
-                per_entry += 1
-        pending = len(rejects) - per_entry - grouped
+        per_entry, pending, grouped = _reject_row_split(rejects)
         messages.append(
             f"rejects.json 共 {len(rejects)} 行"
             f"（逐条拒收 {per_entry} + 待裁决 {pending} + 组级聚合 {grouped}）"
@@ -1493,8 +1558,13 @@ def run(
             "V5 的 (c) 档，`status = idle_pending`，"
             "不是失败态、不计入本阶段 ok，见 reject 清单的 V5 行）"
         )
-    if soft:
-        messages.append(f"V3 soft 告警 {len(soft)} 条（不改状态，见 report.md）")
+    if width_warn:
+        messages.append(f"V3 soft 告警 {len(width_warn)} 条（不改状态，见 report.md）")
+    if digits_warn:
+        messages.append(
+            f"数字差异放行 {len(digits_warn)} 条（V4 warn 层，不改状态；"
+            "见 report.md「数字差异（未拒收）」）"
+        )
     if repaired:
         messages.append(
             f"同原文共识回填 {len(repaired)} 条（零 API）：译文取自同原文的既译条目"
@@ -1523,6 +1593,7 @@ def run(
             "rejected": len(rejected),
             "idle_pending": len(idle_pending),
             "warnings": len(soft),
+            "digits_warn": len(digits_warn),
             "normalized": normalized,
             "repaired": len(repaired),
             "typewriter_aligned": aligned,
@@ -1552,40 +1623,98 @@ def _why_histogram(entries: Sequence[Mapping[str, object]]) -> Dict[str, int]:
     return dict(sorted(histogram.items()))
 
 
+def _reject_row_split(rows: Sequence[Mapping[str, object]]) -> Tuple[int, int, int]:
+    """`rejects.json` 的行按来源分账：`(逐条拒收, 待裁决, 组级聚合)`。
+
+    行数 ≠ 条目数（组级聚合一行代表整面所有槽、待裁决不是拒收），报告里两个口径
+    必须并排出现才不会让读者以为数字互相矛盾（I-08）。
+    """
+    grouped = sum(
+        1 for row in rows if str(row.get("scope")) == entries.REJECT_SCOPE_GROUP
+    )
+    pending = sum(
+        1 for row in rows if str(row.get("event") or "") == "idle_pending"
+    )
+    return len(rows) - grouped - pending, pending, grouped
+
+
+def _reject_line(row: Mapping[str, object]) -> str:
+    """`rejects.json` 一行 → 报告内联行（与 `lists/rejects-<rule>.txt` 的外置行逐字节相同）。
+
+    I-08：`uid` 恒为 `list[str]`，单条 / 组级只看 `scope`（不再判类型）。
+    """
+    uids = [str(item) for item in row.get("uid") or []]
+    label = (
+        (uids[0] if uids else "")
+        if str(row.get("scope")) == entries.REJECT_SCOPE_ENTRY
+        else f"{len(uids)} 条"
+    )
+    original = str(row.get("original") or "").replace("\n", " ")[:24]
+    return f"- `{label}` {original!r} — {row.get('reason')}"
+
+
 def _write_report_sections(
-    out_dir: pathlib.Path, rejects: Sequence[Mapping[str, object]], soft: Sequence[Mapping[str, object]]
+    out_dir: pathlib.Path,
+    rejects: Sequence[Mapping[str, object]],
+    soft: Sequence[Mapping[str, object]],
+    rejected_count: int = 0,
 ) -> None:
-    """`report.md` 只追加 / 替换「拒收清单」与「V3 宽度告警」两段（不重写其它段）。"""
+    """`report.md` 只追加 / 替换三段：拒收清单、V3 宽度告警、数字差异（未拒收）。
+
+    数字差异单独一段（I-01）：它们 `status = accepted`、会被写回，只是译文里的数字
+    与原文不完全一致 —— 混在「V3 宽度告警」里会让人以为都是排版问题。
+    """
     report_path = out_dir / "report.md"
+    digits_warn = [item for item in soft if item.get("severity") == "warn"]
+    width_warn = [item for item in soft if item.get("severity") != "warn"]
+
     body: List[str] = []
     if not rejects:
         body.append("无")
     else:
+        # I-08：同页出现「当前 396」与「累积 1287」时必须说明口径，否则读的人第一反应
+        # 是数字对不上。累积历史在 `lists/rejects-history.jsonl`（`rejects.json` 每次
+        # 按阶段替换，只反映**当前**有效拒收）。
+        body.append(
+            f"当前 rejected {rejected_count} 条 ｜ 累积历史见 "
+            f"`{entries.REJECTS_HISTORY}`（含已被后续轮次修好的条目）"
+        )
         histogram = _rule_histogram(rejects)
         for rule in sorted(histogram):
             body.append("")
             body.append(f"**{rule}**（{histogram[rule]}）")
             body.append("")
-            for row in rejects:
-                if str(row.get("rule")) != rule:
-                    continue
-                # I-08：`uid` 恒为 `list[str]`，单条 / 组级只看 `scope`（不再判类型）
-                uids = [str(item) for item in row.get("uid") or []]
-                label = (
-                    (uids[0] if uids else "")
-                    if str(row.get("scope")) == entries.REJECT_SCOPE_ENTRY
-                    else f"{len(uids)} 条"
+            # 走 `report._section_body` 的统一外置通路：单条规则超过 `INLINE_LIMIT`
+            # （200）就把余下的写 `lists/rejects-<rule>.txt` 并在段尾留指引行。
+            # 原先这里直接 `for row in rejects: body.append(...)`，真图 281 条拒收
+            # 让 V4 一块内联 215 条 —— `report.report_budget()` 会报「有明细块超过上限
+            # 且未外置」，那是**绕过外置通路**的唯一违规形态，不是误报。
+            body.extend(
+                report._section_body(  # noqa: SLF001 - 外置通路只有一份，见 report 注释
+                    [row for row in rejects if str(row.get("rule")) == rule],
+                    out_dir,
+                    f"rejects-{rule.lower()}",
+                    render=_reject_line,
                 )
-                original = str(row.get("original") or "").replace("\n", " ")[:24]
-                body.append(f"- `{label}` {original!r} — {row.get('reason')}")
+            )
+        per_entry, pending, grouped = _reject_row_split(rejects)
+        body.append("")
+        body.append(
+            f"当前仍拒 {rejected_count} 条 / 本轮写入 {len(rejects)} 行"
+            f"（逐条 {per_entry} + 待裁决 {pending} + 组级聚合 {grouped}）"
+        )
     report.merge_section(report_path, "拒收清单", body)
 
     warn: List[str] = []
-    if not soft:
+    if not width_warn:
         warn.append("无")
     else:
-        for item in soft:
+        for item in width_warn:
             warn.append(
                 f"- `{item.get('uid')}` {item.get('reason')}（{item.get('source_file')}）"
             )
     report.merge_section(report_path, "V3 宽度告警", warn)
+
+    report.merge_section(
+        report_path, "数字差异（未拒收）", report.digits_warn_body(digits_warn)
+    )

@@ -162,6 +162,42 @@ def _translation_list(entry: Mapping[str, object]) -> List[object] | None:
     return None
 
 
+#: I-04：`hints.wrap == "quote"` 允许的引号字符。
+_WRAP_CHARS: Tuple[str, str] = ('"', "'")
+
+
+def _wrap_char_of(entry: Mapping[str, object]) -> str | None:
+    """该条目的值在源里是否被一层引号整包 ⇒ 返回引号字符，否则 `None`。
+
+    只有 `detect` 在 `display.Name` 这类名字键上写 `hints.wrap`；绝大多数条目没有，
+    走原路径（不剥也不补）。
+    """
+    hints = entry.get("hints")
+    if not isinstance(hints, Mapping) or hints.get("wrap") != "quote":
+        return None
+    char = hints.get("wrap_char")
+    return char if char in _WRAP_CHARS else '"'
+
+
+def _wrap_back(entry: Mapping[str, object], value: str) -> str:
+    """写回形态：`hints.wrap == "quote"` ⇒ 补回一层引号（只补一层，不做转义推断）。"""
+    char = _wrap_char_of(entry)
+    return value if char is None else f"{char}{value}{char}"
+
+
+def _unwrap_quoted(entry: Mapping[str, object], raw: str) -> str:
+    """读侧：带 `hints.wrap` 的条目在源里存的是 `'"a good potion"'` ⇒ 剥回内层。
+
+    `verify`（`report._expected` 拿 `translation[0]` 裸值比）与 `ref_current`
+    都按「条目值 = 可见文本」比对；读侧不剥会让这些条目永远判「该翻未翻」。
+    源里已经不是包着的形态（被手改过）就原样返回，让 `ref_current` 照常报不符。
+    """
+    char = _wrap_char_of(entry)
+    if char is None or len(raw) < 2 or raw[0] != char or raw[-1] != char:
+        return raw
+    return raw[1:-1]
+
+
 def ref_current(entry: Mapping[str, object], source_value: object) -> bool:
     """8.6 三接受：`original` / 已写译文 / `face` 刻意清空，三者之一即幂等命中。
 
@@ -283,7 +319,9 @@ def _nbt_value_of(node: nbt.Node, entry: Mapping[str, object]) -> str:
     raw = _string_at(node, str(entry.get("field_path") or ""))
     if entries.loc_type(entry) in LINE_LOCS:
         return _line_literal(entry, raw)
-    return raw
+    # I-04：带 `hints.wrap` 的名字键存的是「整值被一层引号包住」，读侧剥回内层，
+    # 这样 `ref_current` / `verify` 拿到的始终是「可见文本」（与 `original` 同口径）。
+    return _unwrap_quoted(entry, raw)
 
 
 # --------------------------------------------------------------------------
@@ -1004,7 +1042,9 @@ def _verdicts_of(
         if target is None:
             verdicts.append({"entry": entry, "kind": "equal", "current": current, "target": None})
             continue
-        if len(nbt._encode_modified(target)) > nbt.MAX_STRING_BYTES:  # noqa: SLF001
+        # 长度按**实际落盘形态**量（I-04 的 `wrap` 会多两个引号字节）。
+        stored = _wrap_back(entry, target)
+        if len(nbt._encode_modified(stored)) > nbt.MAX_STRING_BYTES:  # noqa: SLF001
             verdicts.append(
                 {
                     "entry": entry,
@@ -1012,7 +1052,7 @@ def _verdicts_of(
                     "current": current,
                     "target": target,
                     "detail": (
-                        f"译文编码后 {len(nbt._encode_modified(target))} 字节"
+                        f"译文编码后 {len(nbt._encode_modified(stored))} 字节"
                         f" > {nbt.MAX_STRING_BYTES}"
                     ),
                 }
@@ -1269,6 +1309,9 @@ def _field_writes(
         path = str(entry.get("field_path") or "")
         if entries.loc_type(entry) in LINE_LOCS:
             writes[path] = rebuilt_lines[_line_identity(entry)]
+        elif entries.loc_type(entry) == "nbt_path":
+            # I-04：源里被一层引号整包的值，写回按原形态补回（只补一层）。
+            writes[path] = _wrap_back(entry, str(item["target"]))
         else:
             writes[path] = str(item["target"])
     return writes

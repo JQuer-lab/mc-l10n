@@ -57,7 +57,7 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 | ----------------- | --------------------------------------------- |
 | `scan <路径>`       | 只读盘点，建 `entries.json` / `manifest.json` / census、专名候选表与存档指纹 |
 | `check`           | 翻译前覆盖闸门：**先查存档指纹**，再是缺口清单、登记表自检、按组重建往返、术语表冻结 |
-| `translate`       | 调翻译接口批量回填；闸门未过直接拒绝；`--backend agent` 改读写本地清单 |
+| `translate`       | 默认 `--backend agent`：把待译内容导出成派工单（不联网、不要密钥）；`--backend api` 联网批量回填 |
 | `validate`        | 逐条校验译文（分段完整、占位符残留、显示宽度、术语与数字）                   |
 | `write`           | 事务写回，动第一个文件前先复查存档指纹；`--dry-run` 算到写盘前一步，一个字节不落盘 |
 | `verify`          | 验收并导出报告与清单                                      |
@@ -85,43 +85,66 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 - `validate --retry-rejected`：把 `rejected` / `capacity_rejected` 退回 `todo`，**只做重置、
   不进校验**，随即返回并打印条数。这是 api 路线的开关：重置后是 `todo` 而非 `translated`，
   agent 路线用它跑校验只会得到「0 条候选」的假成功。
+- `dedup [<图名_hash>]`：维护命令，给已有产物**重打**去重标记（`scan` 末尾本就自动打，
+  这里用于旧产物补标 / 标错后重跑）。只写 `dedup_*` 三个字段，不改状态、不写 `stats`。
 
 `check` / `translate` / `validate` / `write` / `verify` 允许一个**可选位置参数**
 `<图名_hash>`：产物根下有多个图目录时必须显式给，或用 `--work` 指向单图目录；
 两者都不给且存在多个候选时工具会报错并列出全部候选，不会替你任选一个。
 
-## `translate` 的两个后端（api / agent）
+## `translate` 的两个后端（agent 默认 / api 提速）
 
-`--backend api` 是默认：HTTP 调翻译接口，需要密钥（见「配置」）。
-`--backend agent` 不联网 —— 把「要翻什么」写成派工清单、把「翻成什么」从译文清单读回来。
+`--backend agent` 是**默认**：不联网 —— 把「要翻什么」写成派工清单、把「翻成什么」从
+译文清单读回来，**不需要密钥、不计量**。
+`--backend api` 是**提速选项**：HTTP 调翻译接口，需要密钥（见「配置」），只在体量超预算、
+用户在询问里选了「API 提速」时才用。
+
 执行者按两段分工，**不要混**：
 
-- **首翻由子代理完成**：单个子代理顺序翻，不许多子代理分片（各翻一块会造出术语与语气不一致）；
+- **首翻由子代理完成**：按工具算出的批次**一次一个、串行**翻（见「批次计划与后端选择」）；
 - **`validate` 打回、需要重译的少量条目由主 Agent 自己补**：不派子代理，也不走 api。
 
 三步：
 
-1. `translate --backend agent` —— 有译文的组照常走校验回填；**组内只要有一个 uid 还没有
-   译文，整组不进批**（状态不动，不算失败），该组原文落进 `lists/agent-batches.jsonl`。
+1. `translate`（默认 agent）—— 有译文的组照常走校验回填；**组内只要有一个 uid 还没有
+   译文，整组不进批**（状态不动，不算失败），该组原文落进 `lists/agent-batches.jsonl`，
+   同时写出 `lists/agent-plan.json`（批数 / 每批体量 / 耗时估算 / 建议后端）。
    清单任何一行不超过 1800 字符，例外是 meta 的 `long_lines`（单条文本自身超限，
    必须**整段读**，不许按行截断读）。
-2. **首翻：子代理**逐组翻译（`system` 只读 `lists/agent-system.txt`，那是模型本该收到的
+2. **首翻：子代理**逐批翻译（`system` 只读 `lists/agent-system.txt`，那是模型本该收到的
    原样系统提示、含术语表，**未做 JSON 转义**），结果按一行一条
    `{"uid": "…", "translation": "…"}` 写进该批的
-   `lists/agent-dispatch/batch-<n>.translated.jsonl`（路径写在派工文件里）。
+   `lists/agent-dispatch/batch-<n>.translated.jsonl`（**绝对路径**印在派工文件里）。
    `translation` 可为 `null`，表示该槽刻意留空。
-3. 再跑一次 `translate --backend agent` —— 齐了的组回填、仍不齐的重新导出清单，然后照常
+3. 再跑一次 `translate`（默认 agent）—— 齐了的组回填、仍不齐的重新导出清单，然后照常
    `validate` → `write` → `verify`（被 `validate` 判拒的见下段）。
+   全部批次返回后**再跑这一次**，不要每批之间重导（会重排批号）。
 
 **改译文写总清单**：`lists/agent-translations.jsonl` 是修正层 —— 同一个 uid 只要它里面有，
 就以它为准；派工文件只补它没有的 uid。`validate` 打回要改译文时，把新行追加到这里，
 不必回头找该 uid 落在哪一批。
 
 **派工**：每批另有一份 `lists/agent-dispatch/batch-<n>.md`（模板 + 本批条目，路径列在
-清单 meta 的 `dispatch_files`）。**把该文件全文原样交给子代理** —— 不得自行增删、改写，
+清单 meta 的 `dispatch_files`，批数 / 体量 / 耗时在 `lists/agent-plan.json`）。
+**把该文件全文原样交给子代理** —— 不得自行增删、改写，
 更不得把它改写成「可用 bash / Python」；子代理只回一个文件
-`lists/agent-dispatch/batch-<n>.translated.jsonl`。下一次 `translate` 会把总清单与目录内
-全部 `*.translated.jsonl` 合并读入（同一 uid **总清单优先**）。
+`lists/agent-dispatch/batch-<n>.translated.jsonl`（绝对路径已印在文里）。下一次 `translate`
+会把总清单与目录内全部 `*.translated.jsonl` 合并读入（同一 uid **总清单优先**）。
+
+**派工必须显式，进度必须由主 Agent 报**（用户看不到子代理的对话与内部进度）：
+
+- **用 Agent 工具显式派子代理**，prompt = 指派文件全文（不改写、不摘要）+ 回填绝对路径；
+  不要只在自己的计划里写「派发子代理」，也不要自己代翻。
+- **每个子代理必须具名**：派工时传 `name`（带批号，如 `l10n-batch-3`）。具名后主 Agent 用
+  这个名字汇报与通信；不取名等于用户无法在界面上区分是哪一批。
+- **必须前台运行，禁用后台模式**：不要传 `run_in_background`。用户要在侧边窗口**实时看到**
+  子代理的工作过程；后台跑等于把过程藏起来。
+- **一批一个子代理、串行**：同一时刻只允许一个子代理在跑；禁止并行、禁止把多批塞给一个
+  子代理、禁止再往下分派。
+- 每批返回后**在主 Agent 自己的回复里**报一行进度，例如
+  `第 2/4 批（l10n-batch-2）完成：96 组 / 340 条；剩余 2 批`（数字取自 `agent-plan.json` 与该批回填行数）。
+  只报「已派发」「已开始」不合格 —— 用户看不到子代理内部，只看得到这一行。
+- 全部批次返回后再跑一次 `translate` 回填；不要每批之间重导（会重排批号）。
 
 三条差异：**不冒烟**、**不自动重出**（超宽不重发，直接交 `validate` 的 V3 终判）、
 **不要密钥**；agent 译文**不进 `cache.sqlite`**。清单字段全表、`long_lines` 读法、
@@ -135,8 +158,8 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 只为几条拒收不值当。
 
 **任何 Agent（子代理与主 Agent）都不得直接读写 `entries.json`**：要翻什么，一律由
-`translate --backend agent` 扫进派工清单；要查进度，看 `translate` / `validate` 摘要或
-`rejects.json`（小文件，只列被拒的那几条）。`replay.txt`（一行一个 uid）也是给 `run --only`
+`translate`（默认 agent）扫进派工清单；要查进度，看 `translate` / `validate` 摘要、
+`lists/agent-plan.json` 或 `rejects.json`（小文件，只列被拒的那几条）。`replay.txt`（一行一个 uid）也是给 `run --only`
 用的，不是条目表。
 
 `rejects.json` 只回答「为什么被拒」，**不是待办单**（按阶段整体替换、旧行会残留、组级行
@@ -158,13 +181,54 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 （不追加就会拿旧译文再回填一次）。agent 路线不需要 `--only`：候选判据已覆盖全部未完成状态。
 **派工清单还在，就是还没翻完** —— 它在候选为空时才被删除。
 
+## 批次计划与后端选择
+
+批次**由工具算，不由 Agent 拍**：`translate`（默认 agent）把待译体量（组 / 条 / 字符）
+折成「每批 8k 字符 / 220 条 / 96 组」的批次，**首选 4 批、必要时 6 批**，并写出
+`lists/agent-plan.json`：
+
+| 字段 | 含义 |
+| --- | --- |
+| `pending` | 待译体量（`groups` / `items` / `chars` / `max_item`） |
+| `plan.batches` / `plan.extended` | 实际批数 / 是否超过首选 4 批 |
+| `plan.per_batch` | 每批 `groups` / `items` / `chars` / `minutes` |
+| `plan.est_translate` / `plan.est_total` | 子代理翻译估算 / **全流程**估算（含非翻译阶段 4 分钟） |
+| `plan.est_api` | 改走 api 时的**量级**估算（按每批 32 组 / 12 并发 / 单请求 1.5 分钟，同轮去重会让实际更快） |
+| `plan.recommend` / `plan.reason` | `agent` 或 `api`；`over_budget` / `over_hard_budget` / `over_cap` / `infeasible_caps` |
+| `plan.api_ready` | 本机是否已配密钥（只判有无，不回显） |
+| `dispatch[]` | 每批的指派文件、**绝对**回填路径、体量与耗时 |
+
+流程固定：
+
+1. 读 `lists/agent-plan.json`（小文件，不要读 `entries.json`）。
+2. `recommend=agent` ⇒ 直接按 `dispatch` 顺序派；`recommend=api` ⇒ **必须**用
+   `AskUserQuestion` 问，数字只能来自这个文件，不许自己估：
+   - `api_ready=true`：`API 提速（估 ~plan.est_api 分钟）` / `继续 agent（全流程估 ~Y 分钟）`；
+     `est_api` 是**上限侧**量级（重复原文会被同轮去重合成一个请求），文案只说「估 ~X 分钟」，
+     不许当承诺 —— 实测 541k 字符 / 4016 组的图按此口径估 20 分钟、实际 6 分钟跑完；
+   - `api_ready=false`：`先配密钥再回来` / `继续 agent（全流程估 ~Y 分钟）`，
+     **不得**给一个点了就报错的「API 提速」。
+3. 选 api ⇒ `translate --backend api`；选「先配密钥」⇒ 停下等人配好再问一次；
+   选 agent ⇒ 按批派。
+4. **禁止**在 `recommend=api` 时静默直接派 —— 那等于把「单图 ≤20 分钟」的承诺作废。
+
+批数 / 每批体量 / 吞吐量 / 预算都可调，**改配置不改代码**（`agent_plan` 对象）：
+
+```json
+{"agent_plan": {"max_batches": 6, "max_batches_cap": 8}}
+```
+
+写进 `config.local.json` 只覆盖写到的子键，其余沿用 `config.default.json`；子键全表见
+`references/config.md`。`plan.tuning` 里记着本次实际生效的那一套数。
+
 ## 配置
 
 `--backend api` 需要密钥：写 `<skill 根>/config.local.json`（只允许 `api_key` / `base_url` /
-`proxy` / 可选 `concurrency`），缺 key 会明确报错并终止；该文件**不随 skill 分发**。
-`--backend agent` 不校验密钥。其余参数（模型、批次大小、超时、重试次数、提示词版本）改
-`<skill 根>/config.default.json`，不要改代码。逐键说明、环境变量优先级、`concurrency` 与
-`max_groups_per_batch` 的取舍见 `references/config.md`。
+`proxy` / 可选 `concurrency` / 可选 `agent_plan`），缺 key 会明确报错并终止；该文件
+**不随 skill 分发**。**默认的 agent 路线不校验密钥、不联网**，没有密钥也能全程跑完。
+其余参数（模型、批次大小、超时、重试次数、提示词版本、派工批数）改
+`<skill 根>/config.default.json`，不要改代码。逐键说明、环境变量优先级、`concurrency` /
+`max_groups_per_batch` / `agent_plan` 的取舍见 `references/config.md`。
 
 ## 产物目录
 
@@ -179,6 +243,7 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
   lists/audit_allow.txt     残留审计白名单（每行 `路径|原文`）
   lists/idle-pending.tsv    待人工裁决（V5 的 c 档）
   lists/agent-batches.jsonl 派工清单（仅 agent 后端）
+  lists/agent-plan.json    派工计划（仅 agent 后端）：批数 / 每批体量 / 耗时估算 / 建议后端
   lists/agent-system.txt    派工用系统提示（仅 agent 后端）
   lists/agent-translations.jsonl  译文修正层（仅 agent 后端，追加写；同 uid 优先于派工文件）
   lists/agent-dispatch/batch-<n>.md  指派文件（仅 agent 后端）：模板 + 本批条目，整份交给子代理
@@ -192,7 +257,9 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 **真正不能删的只有四件**：`glossary.tsv`、`overrides.tsv`、`lists/audit_allow.txt`、
 `lists/agent-translations.jsonl`（它是输入不是产出）—— 外加 `lists/agent-dispatch/*.translated.jsonl`
 （同样是写进去的译文）。其余全是派生，删了下次跑到相应阶段会重建；
-`agent-batches` / `agent-system` / `agent-dispatch/*.md` 每次整文件重写，没有待译组时一并删除。
+`agent-batches` / `agent-plan` / `agent-system` / `agent-dispatch/*.md` 每次整文件重写，
+没有待译组时一并删除；**`translate --backend api` 启动时也会先清掉它们**（清单还在就
+等于说「还没翻完」，会让人对着已被 api 取代的清单反复派工）。
 逐文件的语义与写入方见 `references/artifacts.md`。
 
 `verify` 末尾还有一道**残留审计**（`lists/residual-audit.txt`）：它不复用 `entries.json`
@@ -200,6 +267,12 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 判为「该翻」的直接算作不达标；确实不该翻的（专名、缩写、人名）写进 `lists/audit_allow.txt`
 人工放行 —— 这是唯一降噪口，可写完整原文，也可写**前缀**（≥32 字符生效）；写法细节见
 `references/artifacts.md`。
+
+五个桶只有 **A 漏扫**（源里有、条目表里根本没有）与 **B 漏写**（有译文却始终没落盘）
+计入不达标；**C 白名单**与 **D 已裁决**（`kept` / `skipped` / 原版闸门 / 人工 KEEP）
+只列不计；**E 未写成**（`todo` / `idle_pending` / 各类 `rejected`）同样只列不计 ——
+它们已经分别被「该翻未翻」与「有效拒收」两道门各挡一次，再算进残留会让
+`A + B = 0` 在有任一条拒收时永远不成立，真漏写反而被淹掉。
 
 ## 退出码
 
@@ -265,15 +338,16 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
   不闭合的（`[ PVP`）不在放宽形状内。
 - 一次性交付：验收目标是「该翻未翻 = 0」，不是「没有无法识别的结构」；真有漏网时只补
   登记表并重放相关条目，不重扫整图。
-- **`--backend agent` 的派工清单不按内容去重**：同键别名各占一条、各翻一遍（实际地图约一半组
-  是这种）；回填不会错，只是工作量约翻倍。
+- **派工清单按内容去重**（`scan` 打 `primary` / `alias` 标记）：同键别名不进派工单、不占请求，
+  primary 落盘时工具按位置把译文抄过去（真图实测 1168 → 120 组）；派工单里会印
+  「本批另有 N 组同键别名」，不需要子代理处理。
 
 ## 参考文件（按需读，都在 skill 根的 `references/` 下）
 
 | 文件 | 什么时候读 |
 | --- | --- |
 | `references/config.md` | 首次配密钥、报「缺少 DASHSCOPE_API_KEY」、调并发或批大小 |
-| `references/agent-backend.md` | 用 `--backend agent` 时：清单字段全表、摘要三个口径 |
+| `references/agent-backend.md` | 走 agent 后端时：计划与清单字段全表、派工文件、摘要口径 |
 | `references/artifacts.md` | 判断「这个文件能不能删 / 能不能手改」、白名单怎么写 |
 | `references/troubleshooting.md` | 被判据拦住要弄清为什么（词库退档、候选过滤、`clear` 谓词、光影包） |
 

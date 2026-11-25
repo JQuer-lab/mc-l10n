@@ -8,10 +8,14 @@
 四个桶（顺序即报告顺序）：
 
 * **A 漏扫** —— 源里有可见英文，`entries.json` 里根本没有对应条目（R34 / R41 真缺陷）；
-* **B 漏写** —— 有条目但状态不是 `written`（`todo` / 拒收 / 失败态 / `written_noop` 等）；
+* **B 漏写** —— 有译文（`accepted` / `translated`）但源里没写进去；
 * **C 白名单** —— `lists/audit_allow.txt` 人工放行（`路径|原文` 每行一条），只列不计；
 * **D 已裁决** —— 有条目且 `status ∈ {kept, skipped, version_exempt, unsupported}`：
-  规则或人工已判「不该翻」（专名耦合 / 原版闸门 / 无载体），列出来供复核、不计入。
+  规则或人工已判「不该翻」（专名耦合 / 原版闸门 / 无载体），列出来供复核、不计入；
+* **E 未写成** —— 已建档但这轮没写成：`todo` / `idle_pending` / `rejected` /
+  `capacity_rejected` / `ref_mismatch` / `syntax_bad` / `translate_failed`。
+  它们**不计入** `audit_residual`：校验没过是故意的，已由 `rejects_now` 与
+  「该翻未翻」各挡一次；B 只留真漏写，否则一条拒收就让 B 恒 > 0、达标判定失效。
 
 `audit_residual = A + B` 单独成一个计数键，**不并进 `should_translate`**：B 里绝大多数
 条目本来就已在 `still_english` / `missing` 里统计过，相加会重复计数。R41 要的是
@@ -57,18 +61,52 @@ TEXT_KEYS = frozenset(
         "item_name",
         "CustomName",
         "DisplayName",
+        # 1.13 之前的告示牌四行（`Text1`–`Text4`）。scan 侧走
+        # `detect.LEGACY_SIGN_TEXT_KEYS` 建条目，这里必须同口径认成文本载体 —
+        # 否则同一条目在 scan 是 high、在残留审计是「不该翻」，两条链结论相反。
+        "Text1",
+        "Text2",
+        "Text3",
+        "Text4",
     }
 )
 
 #: `Name` 单用太宽（`Data.Version.Name` 是版本号、`Objectives.*.Name` 是内部标识），
 #: 只在「显示名语境」里才算文本载体。
-_NAME_HINTS = frozenset({"display", "text_display", "item", "inventory", "Items", "components"})
+_NAME_HINTS = frozenset(
+    {"display", "text_display", "item", "inventory", "Items", "components", "banners"}
+)
 
 #: 人工白名单文件名（`<path>|<原文>`，每行一条；`#` 开头为注释）。
 ALLOW_NAME = "audit_allow.txt"
 
 #: A / B 两个桶计入 `audit_residual`；`decided` 是已裁决状态（不计入）。
 DECIDED_STATUSES = frozenset({"kept", "skipped", "version_exempt", "unsupported"})
+
+#: E 桶：**已建档但本轮没写成**的状态 —— 待办（`todo`）、校验没过（`rejected` 等
+#: `report.FIVE_FAILURES`）、待人工裁决（`idle_pending`）。
+#:
+#: 为什么单列、不计入 `audit_residual`：B 的原意是「**该写却漏写**」（有译文、校验
+#: 通过、源里却没有），这类才是提取/写回链的缺陷。而校验没过是**故意的**——它已经
+#: 进 `rejects.json`、由 `rejects_now` 与「该翻未翻」两道门各挡一次；再算进残留
+#: 就是同一件事记三遍，且会让 `audit_residual == 0` 在存在任何拒收时恒不成立，
+#: 达标判定退化成「永远不达标」。真图实证：228 条 B 里 177+ 条是 `rejected`
+#: 的书页（V4 跨条目两种译法），把真漏写全淹了。
+UNSETTLED_STATUSES = frozenset(
+    {
+        "todo",
+        "idle_pending",
+        "rejected",
+        "capacity_rejected",
+        "ref_mismatch",
+        "syntax_bad",
+        "translate_failed",
+    }
+)
+
+#: 源里已经是译文、`write` 走完但没有字节变更 ⇒ 等价于 `written`，不进任何桶。
+#: （I-09 的另一面：`written_noop` 不得进重放集合 —— 它已经是终态。）
+NOOP_STATUS = "written_noop"
 
 #: 名字里带下标的末段（`messages[0]` → `messages`）。
 _INDEX_TAIL = re.compile(r"(?:\[\d+\])+$")
@@ -533,7 +571,33 @@ class Index:
             if _entry_has(entry, text):
                 return entry
         candidates = self.by_text.get((source_file, text))
-        return candidates[0] if candidates else None
+        if candidates:
+            return candidates[0]
+        return self._find_face_slot(source_file, str(hit.get("field_path") or ""))
+
+    def _find_face_slot(self, source_file: str, path: str) -> dict | None:
+        """告示牌 **面槽** 的路径前缀回退（`…messages[0].extra[1].text` → `…messages[0]`）。
+
+        `detect` 对一面只在 `…messages[N]` 建**一个**条目，取的是组件的 `text` 字段
+        （`nbt.component_text_tag`），**不看 `extra` 数组**；而审计按 `nbt.iter_strings`
+        逐字符串节点读，`extra[i].text` 是独立命中。于是同一处文字：scan 侧一个条目都
+        没有、audit 侧判 A 漏扫。真图实证 2 条（`XX COOL GUY XX` / `LA Part Helper LA`,
+        都是打码玩家名，本来就不该翻）。
+
+        只对**面槽（carrier=sign）**做这个回退，且只回退到严格前缀：跨载体（物品
+        `Items[0]` 之类）一律不回退 —— 那里每个键都建了独立条目，回退等于制造错配。
+        命中的多半是空槽条目（`original == ""`），`_bucket_of` 会按它的状态归 D 或
+        不计；**条目里看不见的文本至少进了 D 桶被列出来**，比印成 A 假缺陷诚实。
+        """
+        if not path:
+            return None
+        parts = path.split(".")
+        for cut in range(len(parts) - 1, 0, -1):
+            for entry in self.by_path.get((source_file, ".".join(parts[:cut])), ()):
+                loc = entry.get("loc")
+                if isinstance(loc, Mapping) and str(loc.get("carrier") or "") == "sign":
+                    return entry
+        return None
 
 
 def _entry_has(entry: Mapping[str, object], text: str) -> bool:
@@ -547,14 +611,24 @@ def _entry_has(entry: Mapping[str, object], text: str) -> bool:
 
 
 def _bucket_of(entry: Mapping[str, object] | None) -> str | None:
-    """`A` / `B` / `D`；`None` 表示「已写回，不用管」。"""
+    """`A` / `B` / `D` / `E`；`None` 表示「已写回，不用管」。
+
+    * `None` —— `written`（真写进去了）与 `written_noop`（源里本来就是译文）；
+    * `A` —— 压根没条目；
+    * `D` —— 规则或人工已判「不该翻」；
+    * `E` —— 已建档、但这轮没写成（待办 / 校验没过 / 待裁决），详见
+      `UNSETTLED_STATUSES` 的注释；
+    * `B` —— 剩下的才是真漏写：有译文（`accepted` / `translated`）却没进源。
+    """
     if entry is None:
         return "A"
     status = str(entry.get("status") or "")
-    if status == "written":
+    if status == "written" or status == NOOP_STATUS:
         return None
     if status in DECIDED_STATUSES:
         return "D"
+    if status in UNSETTLED_STATUSES:
+        return "E"
     return "B"
 
 
@@ -687,7 +761,8 @@ def lang_summary(source_list: Sequence[sources.Source]) -> dict:
 def audit(root: str, payload: Mapping[str, object], out_dir: pathlib.Path | str | None = None) -> dict:
     """跑一遍审计，返回 `{"rows", "counts", "lang"}`。
 
-    `counts`：`{"A","B","C","D","residual"}`；`rows` 已按 A → B → D → C 排序。
+    `counts`：`{"A","B","C","D","E","residual"}`（`residual = A + B`）；`rows` 已按
+    A → B → D → E → C 排序（报告顺序，E 在 D 之后：先看真缺陷，再看该翻没翻的）。
     只读：不改 `entries.json`、不写源文件（`lists/audit_allow.txt` 是人写的输入）。
     """
     try:
@@ -698,7 +773,7 @@ def audit(root: str, payload: Mapping[str, object], out_dir: pathlib.Path | str 
     allowed = load_allow(out_dir)
     # 每次入口都重设，避免上一次审计的名单残留（`out_dir` 换了图也不会串）。
     set_unreferenced_displays(load_unreferenced(out_dir))
-    counts = {"A": 0, "B": 0, "C": 0, "D": 0}
+    counts = {"A": 0, "B": 0, "C": 0, "D": 0, "E": 0}
     rows: List[dict] = []
     for hit in iter_hits(source_list):
         reason = judge(str(hit["text"]), str(hit["field_path"]))
@@ -732,7 +807,7 @@ def audit(root: str, payload: Mapping[str, object], out_dir: pathlib.Path | str 
                 "why": str((entry or {}).get("why") or ""),
             }
         )
-    rows.sort(key=lambda row: ("ABDC".index(str(row["bucket"])), str(row["source_file"]), str(row["field_path"])))
+    rows.sort(key=lambda row: ("ABDEC".index(str(row["bucket"])), str(row["source_file"]), str(row["field_path"])))
     counts["residual"] = counts["A"] + counts["B"]
     return {"rows": rows, "counts": counts, "lang": lang_summary(source_list)}
 

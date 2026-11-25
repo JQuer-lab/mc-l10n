@@ -1,7 +1,8 @@
 # 配置：密钥、端点与代理（两层配置）
 
-> 只在**首次配置**、报「缺少 DASHSCOPE_API_KEY」、或要改用 `--backend api` 时读。
-> `--backend agent` 全程不联网、不校验 `api_key`，用不着这一页。
+> 只在**首次配置**、报「缺少 DASHSCOPE_API_KEY」、或要改用 `translate --backend api` 时读。
+> 默认的 agent 路线全程不联网、不校验 `api_key`，用不着这一页的前三键；
+> 要调批数 / 每批体量 / 耗时预算，看最后一节「`agent_plan`」。
 
 `api_key` / `base_url` / `proxy` 这三个键有两种给法，任选其一；**同时给出时环境变量优先**
 （整字段覆盖，不逐字段混合）。推荐直接填文件，不用碰环境变量。
@@ -22,7 +23,8 @@
   }
   ```
 
-  只允许这三个键，外加一个可选的 `concurrency`；出现别的键会直接报错；`null` 等同「未填」。
+  只允许这三个键，外加可选的 `concurrency` 与 `agent_plan`；出现别的键会直接报错；
+  `null` 等同「未填」。
 - **`concurrency`（可选，1–64）**：只想在本机 / 本工作区改并发度时写进 `config.local.json`，
   例如 `{"api_key": "…", "concurrency": 6}`。它压过 `config.default.json` 的 12，不写就是
   默认值；写 `0` / `65` / `true` / `"abc"` 会直接报错（**不夹取**）—— 并发度写错静默跑起来，
@@ -39,3 +41,28 @@
   所以 `batch_size` 调大后很容易装出 70+ 组，回包会开始漏组 / 退化。
   `translate` 结束时会统计「退化批」（返回组数不到请求组数一半的批次），
   出现这种提示就把它往下调（如 16）。
+
+## `agent_plan`：派工批次与预算（默认 agent 路线）
+
+agent 路线把待译体量折成批次，参数都在这个对象里（`config.default.json` 出厂值）：
+
+| 子键 | 出厂值 | 含义 |
+| --- | --- | --- |
+| `target_chars` / `target_items` / `target_groups` | 8000 / 220 / 96 | 每批**目标**：达到就切下一批 |
+| `hard_chars` / `hard_items` / `hard_groups` | 12000 / 300 / 120 | 每批**硬上限**：只在批数到顶、摊不动时才顶到 |
+| `max_batches` | 4 | 首选批数；超过就标 `extended` |
+| `max_batches_cap` | 6 | 批数上限；再超就标 `over_cap` 并建议 api（**不截断体量**） |
+| `chars_per_min` / `items_per_min` | 2200 / 65 | 吞吐标定（长文本实测取保守值） |
+| `batch_overhead_min` | 0.5 | 每批固定开销（子代理起停 + 读派工单） |
+| `stage_overhead_min` | 4 | 非翻译阶段固定开销（scan / check / validate / write / verify） |
+| `budget_min` / `hard_budget_min` | 15 / 20 | 全流程预算：超过前者建议 api，超过后者必须问用户 |
+
+只在 `config.local.json` 写要改的那几个，其余沿用默认：
+
+```json
+{"agent_plan": {"max_batches": 6, "max_batches_cap": 8}}
+```
+
+- **批数写成小数、写 0、拼错子键、数字写成字符串一律报错**（静默忽略等于「我改了却没生效」）；
+- 改这些数会直接影响「要不要问用户走 api」，`lists/agent-plan.json` 的 `plan.tuning`
+  里记着本次实际生效的一整套值，事后可对账。

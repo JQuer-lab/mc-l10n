@@ -29,6 +29,7 @@ import classify
 import cmdkit
 import detect
 import entries
+import glossary
 import nbt
 import scan
 import sources
@@ -696,6 +697,34 @@ def _low_conf_rows(payload: Mapping[str, object]) -> List[dict]:
     ]
 
 
+def digits_warn_body(rows: Sequence[Mapping[str, object]]) -> List[str]:
+    """「数字差异（未拒收）」段正文：逐条列 uid / 原文 / 译文 / kind。
+
+    这些条目走的是 V4 分层的 warn 层（I-01）：`status` 仍是 `accepted`，会被写回，
+    但译文里的数字与原文不完全一致。单独列出是为了让人能**抽查**——「放行」不等于
+    「没问题」，1–2 位数字改动在数量类原文里仍可能是真错误。
+
+    与 `_low_conf_rows()` 的分工：低置信是「没派发」，这里是「派了、放了、数字有差」。
+    """
+    body: List[str] = []
+    if not rows:
+        body.append("无")
+        return body
+    for item in rows:
+        uid = str(item.get("uid") or "")
+        original = str(item.get("original") or "").replace("\n", " ")[:24]
+        translation = str(item.get("translation") or "").replace("\n", " ")[:24]
+        raw_kinds = item.get("kinds")
+        kinds = [str(kind) for kind in raw_kinds if kind] if isinstance(raw_kinds, list) else []
+        if not kinds and item.get("kind"):
+            kinds = [str(item["kind"])]
+        labels = list(dict.fromkeys(glossary.digit_kind_label(kind) for kind in kinds))
+        body.append(
+            f"- `{uid}` {original!r} → {translation!r}（{'/'.join(labels) or '未分类'}）"
+        )
+    return body
+
+
 def _no_cjk_word_count(entry: Mapping[str, object]) -> int | None:
     """B1-1 统计用：译文无 CJK 且含 ≥1 个 ASCII 词 ⇒ 返回词数，否则 `None`。
 
@@ -811,10 +840,12 @@ def _audit_body(
         "| 桶 | 条数 | 含义 | 计入不达标 |",
         "| --- | --- | --- | --- |",
         f"| A 漏扫 | {counts.get('A', 0)} | 源里有可见英文，`entries.json` 里根本没有条目 | 是 |",
-        f"| B 漏写 | {counts.get('B', 0)} | 有条目但状态不是 `written`（含 `written_noop`） | 是 |",
+        f"| B 漏写 | {counts.get('B', 0)} | 有译文（`accepted` / `translated`）但源里没写进去 | 是 |",
         f"| C 白名单 | {counts.get('C', 0)} | `lists/audit_allow.txt` 人工放行 | 否 |",
         f"| D 已裁决 | {counts.get('D', 0)} | `kept` / `skipped` / `version_exempt` / `unsupported`，"
         "含 `override:KEEP` 的单英文词 | 否 |",
+        f"| E 未写成 | {counts.get('E', 0)} | 已建档但本轮没写成：`todo` / `idle_pending` /"
+        " `rejected` 等失败态（已由「该翻未翻」与「有效拒收」各挡一次） | 否 |",
         "",
         "白名单写法：`lists/audit_allow.txt` 每行 `路径|原文`（`路径` 可写 `source_file` 或 "
         "`field_path`；`#` 开头为注释）。写了才不计数 —— 这是唯一降噪口，别改判据。",
@@ -2064,11 +2095,12 @@ def run(
         "book_translate_pages": 0,
         "book_uncovered": 0,
         "book_gaps": len(book_gaps),
-        # 残留审计四桶（A+B 才是 `audit_residual`）
+        # 残留审计五桶（A+B 才是 `audit_residual`；E 是「已建档没写成」，不计入）
         "audit_missing": int(audit_counts.get("A", 0)),
         "audit_unwritten": int(audit_counts.get("B", 0)),
         "audit_allowed": int(audit_counts.get("C", 0)),
         "audit_decided": int(audit_counts.get("D", 0)),
+        "audit_unsettled": int(audit_counts.get("E", 0)),
         "audit_residual": int(audit_counts.get("residual", 0)),
     }
     # 待翻条目拆两个口径（与 scan / check 共用 `scan.todo_split` 一份实现）。
@@ -2194,7 +2226,8 @@ def run(
     full_body.append(
         f"- 残留审计（A 漏扫 {counts['audit_missing']} + B 漏写 {counts['audit_unwritten']}）"
         f" = {counts['audit_residual']}（C 白名单 {counts['audit_allowed']} /"
-        f" D 已裁决 {counts['audit_decided']} 不计入；明细见「残留审计」段）"
+        f" D 已裁决 {counts['audit_decided']} / E 未写成 {counts['audit_unsettled']}"
+        " 不计入；明细见「残留审计」段）"
     )
     full_ok = full_ok and counts["audit_residual"] == 0
     if judgement_line:
@@ -2296,11 +2329,12 @@ def run(
     table.append(f"| file_failed | {file_failed['count']} |")
     # R46：去重后的命中文本个数（明细见「运行时会被英文覆盖」段）
     table.append(f"| runtime_override | {counts['runtime_override']} |")
-    # 残留审计四桶（机器可读；`audit_residual = A + B`）
+    # 残留审计五桶（机器可读；`audit_residual = A + B`）
     table.append(f"| audit_missing | {counts['audit_missing']} |")
     table.append(f"| audit_unwritten | {counts['audit_unwritten']} |")
     table.append(f"| audit_allowed | {counts['audit_allowed']} |")
     table.append(f"| audit_decided | {counts['audit_decided']} |")
+    table.append(f"| audit_unsettled | {counts['audit_unsettled']} |")
     table.append(f"| audit_residual | {counts['audit_residual']} |")
 
     # `report.md` 只合并自己这几段：`check` / `validate` 写的段原样保留（4.6）
@@ -2399,14 +2433,15 @@ def run(
         heading=f"## 残留英文（需人工确认）（{len(residual)}）",
     )
     # 残留审计单列一段 —— 独立于 `entries` 的第二条读档路径（A 漏扫 / B 漏写 /
-    # C 白名单 / D 已裁决）。外置明细与内联行由 `audit.row_line()` 同一份渲染保证一致。
+    # C 白名单 / D 已裁决 / E 未写成）。外置明细与内联行由 `audit.row_line()` 同一份渲染保证一致。
     merge_section(
         report_path,
         "残留审计",
         _audit_body(audit_rows, audit_counts, audit_lang, out_dir),
         heading=(
             f"## 残留审计（A 漏扫 {counts['audit_missing']} / B 漏写 {counts['audit_unwritten']}"
-            f" / C 白名单 {counts['audit_allowed']} / D 已裁决 {counts['audit_decided']}）"
+            f" / C 白名单 {counts['audit_allowed']} / D 已裁决 {counts['audit_decided']}"
+            f" / E 未写成 {counts['audit_unsettled']}）"
         ),
     )
     # B1-2：低置信单列一段（不派发 / 不写回，等人工确认；与 residual 分账）
@@ -2621,10 +2656,11 @@ def run(
         f" / 全量段 {'达标' if full_ok else '不达标'}"
         + ("" if replay_ok is None else f" / 重放段 {'达标' if replay_ok else '不达标'}")
     )
-    # 审计结论单独一行（四桶并列，"0" 也是一句实话：这条路径真的跑了）
+    # 审计结论单独一行（五桶并列，"0" 也是一句实话：这条路径真的跑了）
     messages.append(
         f"残留审计：A 漏扫 {counts['audit_missing']} / B 漏写 {counts['audit_unwritten']}"
         f" / C 白名单 {counts['audit_allowed']} / D 已裁决 {counts['audit_decided']}"
+        f" / E 未写成 {counts['audit_unsettled']}"
         f"（A+B = {counts['audit_residual']}，非 0 即不达标）"
     )
     return {"ok": ok, "out_dir": str(out_dir), "counts": counts, "messages": messages}

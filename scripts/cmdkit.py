@@ -474,6 +474,14 @@ def _make_token(
     collected = bool(effective_key) and (
         effective_key in COLLECT_KEYS or (bare_key in COLLECT_KEYS if bare_key else False)
     )
+    # 1.20.4 之前的物品 NBT 显示名是 `tag.display.Name`（值是字符串化组件
+    # `"\"Sword Book\""`）。`Name` 不能进 `COLLECT_KEYS` —— `Data.Version.Name`、
+    # `Objectives.*.Name` 这些内部标识满地都是 —— 只认「父键正好是 `display`」这一种
+    # 语境。真图实证：`give … display:{Name:"\"a bad potion\""}` 与
+    # `summon villager … Offers.Recipes[].sell.tag.display.Name` 共 21 条书名 / 药水名
+    # 因此从未建条目，`audit` 侧（它按载体白名单读）判成 A 漏扫。
+    if not collected and bare_key == "Name" and container_key:
+        collected = _NAMESPACE.sub("", str(container_key)) == "display"
     if effective_key in NEVER_COLLECT_KEYS:
         collected = False
     if effective_key == "value" and container_key is not None:
@@ -1555,9 +1563,24 @@ def component_inner_text(text: str) -> Optional[str]:
     """整条组件字面量的可见文本（不可定位 ⇒ `None`）。
 
     宽度/行数判据用它：量 JSON 源码只会得到假溢出（`name` / `title` 档同理）。
+
+    定位不到**唯一** `text` 时不直接认输：`{"extra":[{"text":"Best Block"}],"text":""}`
+    这类「外层空 `text` + 内层有字」是原版就有的写法，按源码量会把引号 / 键名 / `false`
+    全算成像素（真图 14 条物品名 352px 假超宽）。此时退回「所有非空 `text` 拼接」——
+    只服务度量，**不**用于写回（回填仍只走 `component_text_span()`，定位不到就放弃）。
     """
     span = component_text_span(text)
-    return span[0] if span is not None else None
+    if span is not None:
+        return span[0]
+    stripped = str(text or "").strip()
+    if not stripped or stripped[0] not in "[{":
+        return None
+    loaded = _load_json_or_snbt(stripped)
+    if not isinstance(loaded, (dict, list)):
+        return None
+    values, _ok = _collect_component_text(loaded)
+    parts = [value for value in values if value.strip()]
+    return "".join(parts) if parts else None
 
 
 def is_translate_only_component(text: str) -> bool:

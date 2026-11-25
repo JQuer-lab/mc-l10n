@@ -14,5 +14,21 @@
   "retries": 2,
   "response_format": {"type": "json_object"},
   "prompt_version": "v10",
-  "extra_structural_commands": []
+  "extra_structural_commands": [],
+  "agent_plan": {
+    "target_chars": 8000,
+    "target_items": 220,
+    "target_groups": 96,
+    "hard_chars": 12000,
+    "hard_items": 300,
+    "hard_groups": 120,
+    "max_batches": 4,
+    "max_batches_cap": 6,
+    "chars_per_min": 2200,
+    "items_per_min": 65,
+    "batch_overhead_min": 0.5,
+    "stage_overhead_min": 4,
+    "budget_min": 15,
+    "hard_budget_min": 20
+  }
 }

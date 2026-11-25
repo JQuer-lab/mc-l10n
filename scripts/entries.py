@@ -120,6 +120,10 @@ FIELD_ORDER: tuple = (
     "conf",
     "status",
     "why",
+    # D-01：去重归属标记（可选字段，旧产物没有）。放在 `why` 之后、其余扩展字段之前。
+    "dedup_role",
+    "dedup_of",
+    "dedup_key",
 )
 
 #: 4.2 必填字段。
@@ -792,6 +796,46 @@ def _check_entry(entry: Mapping[str, object], index: int) -> None:
         ):
             raise SchemaError(
                 f"{where}.hints.width_px 必须是正整数（P1-C 逐实例行宽），实际 {width_px!r}"
+            )
+    # `hints.wrap` / `hints.wrap_char` 是**可选**字段（I-04）：值在 NBT 里被一层引号
+    # 整包（`'"a good potion"'`），`detect` 剥掉后把原形态记在这里，`apply` 写回时补回。
+    # 两者必须成对出现 —— 只有 `wrap` 没有 `wrap_char` 时写回无从知道用哪种引号。
+    if "wrap" in hints:
+        if hints.get("wrap") != "quote":
+            raise SchemaError(
+                f"{where}.hints.wrap 只能是 \"quote\"，实际 {hints.get('wrap')!r}"
+            )
+        if "wrap_char" not in hints:
+            raise SchemaError(f"{where}.hints.wrap 必须与 wrap_char 成对出现")
+    if "wrap_char" in hints:
+        if hints.get("wrap_char") not in ("'", '"'):
+            raise SchemaError(
+                f"{where}.hints.wrap_char 只能是 \"'\" 或 '\"'，实际 {hints.get('wrap_char')!r}"
+            )
+        if "wrap" not in hints:
+            raise SchemaError(f"{where}.hints.wrap_char 必须与 wrap 成对出现")
+
+    # `dedup_role` / `dedup_of` / `dedup_key` 是**可选**字段（D-01 去重前移）。旧产物
+    # 没有它们，消费侧按 `primary` 处理，所以「三字段全缺」是合法的；一旦出现就必须
+    # 自成一套：`alias` 必须指得出抄谁（`dedup_of` 非空组 id）且带着同键（`dedup_key`）。
+    if any(name in entry for name in ("dedup_role", "dedup_of", "dedup_key")):
+        role = entry.get("dedup_role")
+        if role not in ("primary", "alias"):
+            raise SchemaError(
+                f'{where}.dedup_role 必须是 "primary" / "alias" 之一（D-01），实际 {role!r}'
+            )
+        dedup_key = entry.get("dedup_key")
+        if not isinstance(dedup_key, str) or not dedup_key:
+            raise SchemaError(f"{where}.dedup_key 在 dedup_role 出现时必须是非空字符串")
+        if role == "alias":
+            dedup_of = entry.get("dedup_of")
+            if not isinstance(dedup_of, str) or not dedup_of:
+                raise SchemaError(
+                    f"{where}.dedup_role=alias 必须带非空 dedup_of（指向 primary 的 group_id）"
+                )
+        elif entry.get("dedup_of") is not None:
+            raise SchemaError(
+                f"{where}.dedup_role=primary 时 dedup_of 必须为 null，实际 {entry.get('dedup_of')!r}"
             )
 
 

@@ -1,9 +1,14 @@
-"""命令行入口：七个命令（六个阶段 + `run` 编排），规格 3.6 / 4.9。
+"""命令行入口：七个命令（六个阶段 + `run` 编排）+ 一个维护命令 `dedup`。
 
-**命令面就是这七个，不得新增**：`scan` / `check` / `translate` / `validate` /
+**阶段命令面就是这七个，不得新增**：`scan` / `check` / `translate` / `validate` /
 `write` / `verify` / `run`。`check` / `translate` / `validate` / `write` /
 `verify` 允许一个**可选位置参数** `<图名_hash>`（4.9 多图显式指定），
 该位置参数不是开关、不扩命令面。
+
+`dedup`（D-01）是**维护命令**，不属六个阶段：它只对已有 `entries.json` 重打
+`dedup_role` / `dedup_of` / `dedup_key` 三个字段（先 `clear` 再 `mark`），不写 `stats`
+段、不进 `run` 编排、不改状态。`scan` 末尾已自动打标，只有在「旧产物」「改了
+`prompt_version` / `model`」或「怀疑标错」时才需要它。
 
 本批（M6）已接入全部七个命令：六个阶段各自真实执行并打印一行摘要，`run` 按 3.1 / 3.6
 串六阶段（常规路径与 `--only` 重放路径两套判据）。
@@ -26,6 +31,7 @@ from typing import List, Sequence
 import apply
 import check as check_mod
 import config as config_mod
+import dedup as dedup_mod
 import entries as entries_mod
 import glossary
 import registry
@@ -41,8 +47,9 @@ EXIT_NOT_IMPLEMENTED = 3
 
 #: 六个阶段名（0.3：实现状态一律登记为阶段名）。
 STAGES = ("scan", "check", "translate", "validate", "write", "verify")
-#: `run` 为六阶段编排，命令面合计七个（3.6）。
-COMMANDS = STAGES + ("run",)
+#: `run` 为六阶段编排；`dedup` 是维护命令，**不是第七阶段** —— 它不写 `stats` 段、
+#: 不进 `run` 编排，只给已有产物补打 primary / alias 标记（D-01）。
+COMMANDS = STAGES + ("run", "dedup")
 
 DEFAULT_WORK = "./.mc-l10n"
 
@@ -54,6 +61,7 @@ _STAGE_HELP = {
     "write": "事务写回（单文件原子）；--dry-run 执行到 apply_one 为止、不落盘",
     "verify": "验收 + 清单导出，产出 report.md",
     "run": "串六阶段，任一阶段不过即停止并给出固定修复命令",
+    "dedup": "维护命令：给已有产物重打去重标记（不改状态、不写 stats）",
 }
 
 _EPILOG = """\
@@ -148,8 +156,11 @@ def build_parser() -> argparse.ArgumentParser:
             stage.add_argument(
                 "--backend",
                 choices=("api", "agent"),
-                default="api",
-                help="默认 api；agent = 读写本地清单，不调 API、不要密钥",
+                default="agent",
+                help=(
+                    "默认 agent：读写本地清单，不调 API、不要密钥；"
+                    "api = 联网提速（需要密钥，体量超预算时才用）"
+                ),
             )
         if name == "validate":
             stage.add_argument(
@@ -160,6 +171,16 @@ def build_parser() -> argparse.ArgumentParser:
                     "随后请重跑 translate，再跑 validate）"
                 ),
             )
+
+    # `dedup`：维护命令，参数面与只读阶段一致（可选 `<图名_hash>` + `--work`）。
+    dedup_cmd = subparsers.add_parser("dedup", parents=[common], help=_STAGE_HELP["dedup"])
+    dedup_cmd.add_argument(
+        "map_dir",
+        nargs="?",
+        default=None,
+        metavar="图名_hash",
+        help="可选位置参数：多图时显式指定单图目录（4.9）；单图可省略",
+    )
 
     return parser
 
@@ -289,7 +310,7 @@ def _run_verify(args: argparse.Namespace) -> int:
         f" / 仍英文 {counts['still_english']} / 失败态 {counts['failed']}"
         f" / 残留审计(A+B) {counts['audit_residual']}"
         f"（A 漏扫 {counts['audit_missing']} / B 漏写 {counts['audit_unwritten']}"
-        f" / C 白名单 {counts['audit_allowed']}）"
+        f" / C 白名单 {counts['audit_allowed']} / E 未写成 {counts['audit_unsettled']}）"
         f" / 全量段 {'达标' if result['ok'] else '不达标'}"
         f" → {result['out_dir']}"
     )
@@ -313,6 +334,34 @@ def _run_check(args: argparse.Namespace) -> int:
         f" / 缺口 {len(result['gaps'])} 道 → {result['out_dir']}"
     )
     return EXIT_OK if result["ok"] else EXIT_GATE_FAILED
+
+
+def _run_dedup(args: argparse.Namespace) -> int:
+    """`dedup` 的真实实现：对已有产物重打 primary / alias 标记（D-01）。
+
+    两步都只碰 `dedup_*` 三个字段：先 `clear()` 摘干净，再 `mark()` 重算 —— 这样
+    「上次算错了」与「配置里的 `prompt_version` / `model` 变了」都能靠同一条命令收敛。
+    **不写 `stats` 段、不改 `status` / `translation`**（红线：不许删条目、不许动状态机）；
+    汇总只走 stderr 一行，不污染阶段摘要的 stdout 格式。
+    """
+    try:
+        root, work = _stage_work(args)
+        entries_path = pathlib.Path(scan.out_dir_for(root, work)) / "entries.json"
+        payload = entries_mod.load(entries_path)
+        cfg = config_mod.load(require_key=False)
+        summary = dedup_mod.mark(
+            payload["entries"], str(cfg["prompt_version"]), str(cfg["model"])
+        )
+        entries_mod.save(entries_path, payload)
+    except (CliError, entries_mod.EntriesError, config_mod.ConfigError) as exc:
+        print(f"dedup 失败: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    print(
+        f"dedup 完成：primary {summary['primary_groups']} 组 / alias {summary['alias_groups']} 组"
+        f"（省 {summary['saved_items']} 条 / {summary['saved_chars']} 字符）→ {entries_path}",
+        file=sys.stderr,
+    )
+    return EXIT_OK
 
 
 def _run_validate(args: argparse.Namespace) -> int:
@@ -360,7 +409,7 @@ def _run_translate(args: argparse.Namespace) -> int:
             # `attempts=`（本批真实请求数）与 `workers=`（当前并发），`run` 编排同样打开。
             progress=True,
             retry_failed=bool(getattr(args, "retry_failed", False)),
-            backend=getattr(args, "backend", "api"),
+            backend=getattr(args, "backend", "agent"),
         )
     except (CliError, apply.ApplyError) as exc:
         print(f"translate 失败: {exc}", file=sys.stderr)
@@ -376,7 +425,7 @@ def _run_translate(args: argparse.Namespace) -> int:
     counts = result["counts"]
     # `请求` 一律取**真实请求数**（`counts.requests`，含补发/重出/重试），
     # 「待发组数」另标，两者不再混用同一个词。
-    if getattr(args, "backend", "api") == "agent":
+    if getattr(args, "backend", "agent") == "agent":
         print(
             f"translate（agent）完成：候选组 {counts['groups']}"
             f" / 已回填 {counts['translated']} 条"
@@ -387,6 +436,7 @@ def _run_translate(args: argparse.Namespace) -> int:
         )
         print(
             f"派工清单 {translate_mod.AGENT_BATCHES_FILE} / "
+            f"派工计划 {translate_mod.AGENT_PLAN_FILE} / "
             f"系统提示 {translate_mod.AGENT_SYSTEM_FILE} / "
             f"译文清单 {translate_mod.AGENT_TRANSLATIONS_FILE}（相对产物目录）"
         )
@@ -527,8 +577,19 @@ def _stage_check(root: str, work: str) -> dict:
 
 
 def _stage_translate(root: str, work: str, only: Sequence[str] | None, gate_checked: bool) -> dict:
+    """`run` 编排里的 translate —— **恒走 api**。
+
+    `run` 跑在同一个进程里，既没有 Agent 工具也没有子代理可派：对它来说 `--backend agent`
+    只能导出派工文件然后原地不动，六阶段会永远停在这里。所以这里显式写死 `api`，
+    而不是跟随 CLI 的默认值（默认已改成 agent）。要分步走 agent，就别用 `run`。
+    """
     result = translate_mod.run(
-        root, work=work, only=only, gate_checked=gate_checked, progress=True
+        root,
+        work=work,
+        only=only,
+        gate_checked=gate_checked,
+        progress=True,
+        backend="api",
     )
     counts = result["counts"]
     _say(
@@ -753,6 +814,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_verify(args)
     if args.command == "run":
         return _run_pipeline(args)
+    if args.command == "dedup":
+        return _run_dedup(args)
     print(f"阶段 {args.command} 在后续里程碑实现")
     return EXIT_NOT_IMPLEMENTED
 

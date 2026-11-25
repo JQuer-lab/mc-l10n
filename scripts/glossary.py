@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import pathlib
 import re
+from collections import Counter
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 #: 候选正则。4.7 原文给的是 `{0,2}`（最多 3 个词），I-11 放宽到 `{0,4}`（最多 5 个词）。
@@ -726,12 +727,258 @@ def _unescape_literal(text: str) -> str:
     return _ESCAPE.sub(lambda match: chr(int(match.group(1), 16)), text or "")
 
 
-def _digit_tokens(text: str) -> List[str]:
-    """参与数字守恒的阿拉伯数字序列（两侧**同口径**剔除两类噪声）。
+#: 6.4 V4 的 `§` 格式码（`§8Not…` / `§aHello`）：装饰不属于玩家可见文本，
+#: 它的 `8` / `a` 绝不能参与数字守恒（真图 30 条误拒由此而来）。
+_FORMAT_CODE = re.compile(r"§[0-9a-fk-or]", re.I)
 
-    * **紧邻大写字母的单个数字**（`CAS3` / `3D`）：它是标识符的一部分，译文通常原样
-      保留整个标识符，逐位比对必然误判；
-    * 单个数字以外（`1400` / `007`）一律保留 —— 那是真数字，必须守住。
+#: 坐标三元组（`12106 66 11735`）：改一位就是「传到别的地方」，属硬拦。
+_COORD_TRIPLE = re.compile(r"(?<![\w.])-?\d+(?:[ \t]+-?\d+){2}(?![\w.])")
+
+#: 乱码串的形状：**≥8 字符、内部无空格、含 `;` 或 `=`**（`#541=62=98;=4` 这类
+#: 随机口令）。卡片写的是 `;=/,` 四个分隔符都算，这里刻意只认 `;` `=`：
+#: `,` `/` 在正常文本里太常见（`1,000,000`、`and/or`），按字面收会把**真数字**
+#: 整段剔掉 —— 那是「漏拦」，比多报一条警告代价大得多。
+_GARBAGE_RUN = re.compile(r"\S{8,}")
+
+#: `N of M`（`1 of 23` / `6 of 9`）**不再需要单独分支**：`check_digits()` 按多重集合
+#: 比 token，中文倒装「23 个中的第 1 个」天然通过（两个数都在）。严格判据
+#: `digits_preserved()` 仍按序（方案 Z），分叉是有意的。
+
+#: 口令 / 密码语境：这类原文里的数字**改一位就用不了**，一律硬拦。
+_SECRET_CONTEXT = re.compile(r"(?i)\b(?:code|passcode|password|passphrase|key|pin|seed)\b")
+
+#: 分层结果的中文标签（`detail` 与报告共用一份，别再各写一份）。
+_DIGIT_KIND_LABELS = {
+    "digits_coord": "坐标",
+    "digits_numbered": "编号（#N）",
+    "digits_secret": "口令 / 密码",
+    "digits_3plus": "三位以上数字",
+    "digits_short": "一两位数字",
+    "digits_leet": "字母数字混写（leet）",
+    "digits_camel": "驼峰词内数字",
+    "digits_garbage": "乱码串",
+}
+
+def digit_kind_label(kind: object) -> str:
+    """`check_digits()` 的 `kind` ⇒ 中文标签（`validate` 写 reason / 报告用）。
+
+    标签只有 `_DIGIT_KIND_LABELS` 一份；未知 kind 原样返回，不抛错 —— 报告是旁路，
+    一个没登记的 kind 不该让整段写不出来。
+    """
+    key = str(kind)
+    return _DIGIT_KIND_LABELS.get(key, key)
+
+
+#: block 层（维持拒收）：坐标 / 编号 / 口令 / 三位以上数字。
+_DIGIT_BLOCK_KINDS = frozenset(
+    {"digits_coord", "digits_numbered", "digits_secret", "digits_3plus"}
+)
+
+#: warn 层（放行并记报告）：短数字 / leet / 驼峰 / 乱码串。
+_DIGIT_WARN_KINDS = frozenset(
+    {"digits_short", "digits_leet", "digits_camel", "digits_garbage"}
+)
+
+
+def _strip_format_codes(text: str) -> str:
+    """把 `§` 格式码替换成空格（两侧**同口径**，见 `_digit_tokens()`）。"""
+    return _FORMAT_CODE.sub(" ", text or "")
+
+
+def _ascii_run(text: str, start: int, end: int) -> Tuple[int, int]:
+    """数字所在的 ASCII alnum 连续段 `[left, right)`（`CAS3` / `Cool2Yeah` / `3D`）。"""
+    left = start
+    while left > 0 and text[left - 1].isascii() and text[left - 1].isalnum():
+        left -= 1
+    right = end
+    while right < len(text) and text[right].isascii() and text[right].isalnum():
+        right += 1
+    return left, right
+
+
+def _is_identifier_token(text: str, start: int, end: int) -> bool:
+    """该数字是不是「标识符的一部分」：所在 ASCII 段**含大写字母且全大写/数字**。
+
+    `CAS3` / `3D` / `SHA256` 属标识符，译文通常整串保留或整体改写，逐位比必然误判；
+    `Cool2Yeah` 含小写字母 ⇒ **不算**标识符（旧实现只看紧邻单个大写字母，把它豁免了，
+    真图 23 条误拒）。纯数字段（`1400`）也不算 —— 那是真数字，必须守住。
+    """
+    left, right = _ascii_run(text, start, end)
+    run = text[left:right]
+    if len(run) == end - start:  # 纯数字，两侧没有字母
+        return False
+    letters = [char for char in run if char.isalpha()]
+    return bool(letters) and all(char.isupper() for char in letters)
+
+
+def _garbage_spans(text: str) -> List[Tuple[int, int]]:
+    """乱码串的字符区间：`\\S{8,}` 且含 `;` / `=`（见 `_GARBAGE_RUN` 的取舍说明）。"""
+    spans: List[Tuple[int, int]] = []
+    for matched in _GARBAGE_RUN.finditer(text or ""):
+        chunk = matched.group(0)
+        if ";" in chunk or "=" in chunk:
+            spans.append((matched.start(), matched.end()))
+    return spans
+
+
+def _drop_garbage_spans(text: str) -> str:
+    """把乱码串整段替换成空格（长度信息不再需要，位置对齐靠重新 finditer）。"""
+    spans = _garbage_spans(text)
+    if not spans:
+        return text
+    pieces: List[str] = []
+    cursor = 0
+    for start, end in spans:
+        pieces.append(text[cursor:start])
+        pieces.append(" ")
+        cursor = end
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
+def _span_kind(
+    text: str,
+    start: int,
+    end: int,
+    garbage: Sequence[Tuple[int, int]],
+    coords: Sequence[Tuple[int, int]],
+) -> str:
+    """单个数字的出现形态：`garbage` / `coordinate` / `numbered` / `camel` / `leet` / `plain`。"""
+    if any(low <= start and end <= high for low, high in garbage):
+        return "garbage"
+    if any(low <= start and end <= high for low, high in coords):
+        return "coordinate"
+    if start > 0 and text[start - 1] == "#":
+        return "numbered"
+    left, right = _ascii_run(text, start, end)
+    if any(char.isalpha() for char in text[left:right]):
+        # 两侧都有字母 ⇒ 驼峰词内（`Cool2Yeah`）；只有一侧 ⇒ 词首 / 词尾的 leet（`Gam3`）。
+        return "camel" if (start > left and end < right) else "leet"
+    return "plain"
+
+
+def _digit_spans(text: str) -> List[Tuple[str, int, int, str]]:
+    """参与守恒的数字出现，带形态：`[(token, start, end, kind)]`。
+
+    与 `_digit_tokens()` 同口径：同样的 `\\uXXXX` 归一、占位符剔除、格式码剥离、
+    标识符豁免；**唯一区别**是不丢乱码串 —— 这里把它们的 `kind` 标成 `garbage`，
+    供 `check_digits()` 降级成警告时报出（`_digit_tokens()` 则整段剔除）。
+
+    `start` / `end` 是**归一后文本**（`text` 本身）上的下标，不是调用方原始串的下标。
+    """
+    body = _strip_format_codes(_KEEP_TOKEN.sub(" ", _unescape_literal(text or "")))
+    garbage = _garbage_spans(body)
+    coords = [(matched.start(), matched.end()) for matched in _COORD_TRIPLE.finditer(body)]
+    spans: List[Tuple[str, int, int, str]] = []
+    for matched in _NUMBER_TOKEN.finditer(body):
+        start, end = matched.start(), matched.end()
+        if _is_identifier_token(body, start, end):
+            continue
+        token = matched.group(0).replace(",", "")
+        spans.append((token, start, end, _span_kind(body, start, end, garbage, coords)))
+    return spans
+
+
+def _digit_verdict(kind: str, token: str, original: str) -> Tuple[str, str]:
+    """单个数字差异的层级：`(severity, kind)`。
+
+    顺序即优先级：坐标 / 编号 / 口令语境是「玩家照着做会出错」的硬信息，
+    哪怕只有一位也拦；三位以上数字同理（版本号、数量、坐标的后半段都在这里）。
+    """
+    if kind == "coordinate":
+        return "block", "digits_coord"
+    if kind == "numbered":
+        return "block", "digits_numbered"
+    if _SECRET_CONTEXT.search(_strip_format_codes(original or "")):
+        return "block", "digits_secret"
+    if len(token) >= 3:
+        return "block", "digits_3plus"
+    if kind == "garbage":
+        return "warn", "digits_garbage"
+    if kind == "camel":
+        return "warn", "digits_camel"
+    if kind == "leet":
+        return "warn", "digits_leet"
+    return "warn", "digits_short"
+
+
+def check_digits(original: str, translation: str) -> List[dict]:
+    """V4 数字守恒的**分层判据**：返回问题清单（空表 ⇒ 通过）。
+
+    每项 `{"severity": "block"|"warn", "kind": ..., "detail": ...}`。
+    `block` 才维持拒收；`warn` 由 `validate` 放行并记进报告（I-01）。
+
+    **先跑严格判据**（`digits_preserved`）：它已经涵盖汉字读法、量级词折算、英文数词、
+    `\\uXXXX` 归一等全部「正确译法」的出口，通过就直接返回空表 —— 分层只负责
+    **解释失败原因**，绝不另立一套更松的口径。
+
+    **按多重集合比，不按下标配对**：真图上「原文 `Tacos's 1st Button` → 译文
+    `Tacos的第一按钮`」这类丢一个短数字的情况，会让后续所有数字**下标整体错一位**，
+    于是原封不动的 `-5100 221 -10997` 被逐位判成「坐标丢了」（A3 实测 4 条假 block，
+    正是 I-01 明令「坐标不许放宽」的那一类）。改成「每个源 token 是否在译文里出现
+    （按次数）」后顺序不再影响结论：`N of M` 的中文倒装（`1 of 23` → 「23 个中的第 1 个」）
+    也一并解决，不需要单独的 N-of-M 分支。
+
+    顺序仍由 `digits_preserved()` 守着（它先跑，通过就返回空表）——分层只解释失败，
+    不承担「按序」这项判据。
+
+    **两处补充**（不在卡片四种 `kind` 里，但必须有）：
+    * `digits_extra` 不单列 —— 译文多出的数字沿用同一条长度规则（≥3 位仍 block），
+      这样「凭空写个 507」不会被降级放行；
+    * 乱码串（`garbage`）只可能落在 warn 层，因为 `digits_preserved` 已把它整段剔除。
+    """
+    if digits_preserved(original, translation):
+        return []
+    source_spans = _digit_spans(original)
+    target_spans = _digit_spans(translation)
+    if not source_spans and not target_spans:
+        return []
+    #: token ⇒ 出现形态（源优先；只在译文里出现的 token 用它自己的形态）。
+    kind_of: Dict[str, str] = {}
+    for token, _start, _end, kind in source_spans:
+        kind_of.setdefault(token, kind)
+    for token, _start, _end, kind in target_spans:
+        kind_of.setdefault(token, kind)
+    source_counts = Counter(span[0] for span in source_spans)
+    target_counts = Counter(span[0] for span in target_spans)
+
+    problems: List[dict] = []
+    for token, count in source_counts.items():
+        if target_counts.get(token, 0) >= count:
+            continue
+        severity, code = _digit_verdict(kind_of[token], token, original)
+        problems.append(
+            {
+                "severity": severity,
+                "kind": code,
+                "detail": f"{_DIGIT_KIND_LABELS[code]}：{token!r} 未在译文中出现",
+            }
+        )
+    for token, count in target_counts.items():
+        if count - source_counts.get(token, 0) <= 0:
+            continue
+        severity, code = _digit_verdict(kind_of[token], token, original)
+        problems.append(
+            {
+                "severity": severity,
+                "kind": code,
+                "detail": f"{_DIGIT_KIND_LABELS[code]}：译文多出 {token!r}",
+            }
+        )
+    return problems
+
+
+def _digit_tokens(text: str) -> List[str]:
+    """参与数字守恒的阿拉伯数字序列（两侧**同口径**剔除三类噪声）。
+
+    * **标识符里的数字**（`CAS3` / `3D` / `SHA256`）：数字所在的 ASCII 段全为大写
+      字母 / 数字时整段豁免 —— 译文通常原样保留或整体改写，逐位比必然误判。
+      旧实现只看「紧邻单个大写字母」，把 `Cool2Yeah` 这类驼峰词也豁免了（真图 23 条）。
+    * **`§` 格式码**（`§8` / `§a`）：装饰不属于可见文本，`8` / `a` 不参与守恒
+      （真图 30 条）。两侧同剥。
+    * **乱码串**（`#541=62=98;=4`）：随机口令，剔掉整段（见 `_GARBAGE_RUN` 的取舍）。
+
+    单个数字以外（`1400` / `007`）一律保留 —— 那是真数字，必须守住。
 
     **千分位归一**：`500,000` 是一个数（记作 `500000`），旧实现切成 `500` + `000`
     后译文写 `50 万` / `500000` 必然长度不等 ⇒ 误拒正确译法。
@@ -739,18 +986,13 @@ def _digit_tokens(text: str) -> List[str]:
     I-12 的「英文数词不产生约束」在 `digits_preserved()` 里单独处理（那是「原文没有
     数字、译文写了数字」的场景，不是序列剔除）。
     """
-    body = _KEEP_TOKEN.sub(" ", _unescape_literal(text))
+    body = _strip_format_codes(_KEEP_TOKEN.sub(" ", _unescape_literal(text)))
+    body = _drop_garbage_spans(body)
     tokens: List[str] = []
     for matched in _NUMBER_TOKEN.finditer(body):
-        token = matched.group(0).replace(",", "")
-        if len(token) == 1:
-            before = body[matched.start() - 1] if matched.start() else ""
-            after = body[matched.end()] if matched.end() < len(body) else ""
-            if (before.isascii() and before.isupper()) or (
-                after.isascii() and after.isupper()
-            ):
-                continue
-        tokens.append(token)
+        if _is_identifier_token(body, matched.start(), matched.end()):
+            continue
+        tokens.append(matched.group(0).replace(",", ""))
     return tokens
 
 

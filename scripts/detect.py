@@ -54,6 +54,22 @@ NAME_KEYS: Tuple[str, ...] = (
 )
 BOOK_STRING_KEYS: Tuple[str, ...] = ("raw",)
 TEXT_KEYS: Tuple[str, ...] = ("text",)
+#: 1.13 之前的告示牌行键（`Text1`–`Text4`），语义等于 `front_text.messages[]` 的四槽。
+#: **不能**并进 `TEXT_KEYS`：那个常量同时被 `text_display` 分支消费（L1026），混进去会
+#: 把「文本展示实体只认 `text`」这条语义边界糊掉，也会让 `_handle` 的两条分支争同一键。
+LEGACY_SIGN_TEXT_KEYS: Tuple[str, ...] = ("Text1", "Text2", "Text3", "Text4")
+#: 语境化名字键：`Name` 只在下列父路径下才是「玩家可见的名字」。
+#: 全局放开会命中 `Teams[].Name` / 实体 ID / 版本号，把机器标识送进翻译队列。
+_CONTEXT_NAME_PARENTS = (
+    re.compile(r"(?:^|\.)display$"),  # `…tag.display.Name`
+    re.compile(r"(?:^|\.)data\.banners\[\d+\]$"),  # `data/minecraft/maps/*.dat` 的旗帜名
+)
+#: 旧格式键的放行下限：空槽、单字符、纯数字不建条目。
+#: 旧 NBT 里 `Text1:""` 与 `Name:"3"` 极常见，不设下限会让它们占满队列。
+_LEGACY_MIN_CHARS = 2
+_NUMERIC_ONLY = re.compile(r"[-+]?\d+(?:\.\d+)?")
+#: I-04：整值被一层引号包住时，只认这两种引号。
+_WRAP_CHARS: Tuple[str, ...] = ('"', "'")
 COMMAND_KEYS: Tuple[str, ...] = ("Command", "command")
 BOOK_LIST_KEYS: Tuple[str, ...] = ("pages",)
 LIST_KEYS: Tuple[str, ...] = ("lore", "separator")
@@ -610,6 +626,83 @@ def is_component_json(raw: str) -> bool:
 
 
 
+def _is_name_key(name: str, path: str) -> bool:
+    """该键是不是「玩家可见的名字」—— 全局名字键，或语境化 `Name`。
+
+    语境化只认两处父路径（`_CONTEXT_NAME_PARENTS`）：`…display.Name`（旧容器物品名）
+    与 `data.banners[n].Name`（旗帜名）。其它位置的 `Name`（队伍内部名、实体 ID、
+    版本号）一律不认 —— 那些翻了会让命令或数据对不上号。
+    """
+    if name in NAME_KEYS:
+        return True
+    if name != "Name":
+        return False
+    parent = path.rsplit(".", 1)[0] if "." in path else ""
+    return any(pattern.search(parent) for pattern in _CONTEXT_NAME_PARENTS)
+
+
+def _legacy_text_ok(value: str) -> bool:
+    """旧格式名字 / 告示牌行的放行下限：能解析成组件 JSON，或非空且非纯数字。
+
+    旧 NBT 里 `Text1:""`（空槽）与 `Name:"3"`（编号）极常见；不设下限会让它们以
+    `todo` 身份占满队列，挤掉真正的正文。
+    """
+    text = (value or "").strip()
+    if len(text) < _LEGACY_MIN_CHARS:
+        return False
+    if is_component_json(text):
+        return True
+    return _NUMERIC_ONLY.fullmatch(text) is None
+
+
+def _strip_wrapping_quote(value: str) -> Tuple[str, str] | None:
+    """整值被**一层**引号包住 ⇒ 返回 `(内层, 引号字符)`；否则 `None`。
+
+    `display.Name` 在旧图里存成 `'"a good potion"'`（字符串内容自带首尾双引号）：
+    整串既不是组件 JSON、也不是干净的纯文本，不剥的话引号会被一起送去翻译，
+    写回后变成 `"一瓶好药水"` 之外的奇怪形态。I-04 只剥一层。
+
+    四个条件缺一不可：首尾同为 `"` / `'`；剥后非空；内层没有同种**未转义**引号；
+    原串至少 3 字符（`'"'` 单字符本身是合法内容，不许剥）。
+    """
+    text = value or ""
+    if len(text) < 3:
+        return None
+    head, tail = text[0], text[-1]
+    if head != tail or head not in _WRAP_CHARS:
+        return None
+    inner = text[1:-1]
+    if not inner.strip():
+        return None
+    escaped = False
+    for char in inner:
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\":
+            escaped = True
+            continue
+        if char == head:
+            return None
+    return inner, head
+
+
+def _unwrap_name_value(value: str) -> Tuple[str, str | None]:
+    """名字键的「有效文本 + 外层引号字符」；没被整值包裹时原样返回。"""
+    pair = _strip_wrapping_quote(value)
+    return pair if pair is not None else (value, None)
+
+
+def _name_value_allowed(name: str, value: str) -> bool:
+    """名字键的放行条件：全局名字键不设下限，语境化 `Name` 过旧格式下限。
+
+    下限对**剥引号后的内层**判 —— `'"3"'` 剥完是编号，不该以 `todo` 身份占队列。
+    """
+    if name in NAME_KEYS:
+        return True
+    return _legacy_text_ok(_unwrap_name_value(value)[0])
+
+
 def _starts_continuation(text: str) -> bool:
     """①：「明显接续」= 首字符小写，或首词去标点后 ∈ `_CONNECT`。"""
     stripped = (text or "").strip()
@@ -756,21 +849,26 @@ class _Context:
         width_px: int | None,
         fingerprint: str | None = None,
         context: str = "",
+        extra: Mapping[str, object] | None = None,
     ) -> dict:
-        """`hints` 四件套（+ 的 `width_px` 的 `item_fingerprint`）。
+        """`hints` 四件套（+ 的 `width_px` 的 `item_fingerprint` / I-04 的 `wrap`）。
 
-        两个可选字段都只在**真有值**时才写进去 —— 不写 `null`，这样既有条目的 `hints`
+        可选字段都只在**真有值**时才写进去 —— 不写 `null`，这样既有条目的 `hints`
         字节不变，`cache_key` / `stable_key` 不被扰动。
 
         `context`：本条文本所在容器的语境。物品 `id` 由 `walk()` 沿子树下传
         （`item=minecraft:stone_pickaxe`），最终写进 `hints.context`。它进 `cache_key`
         （4.2 既定口径）⇒ 只让这批物品的组缓存失效；`stable_key` 不含 `hints`，`uid` 不漂。
+        `extra`：调用方自带的附加标记（目前只有 I-04 的 `wrap` / `wrap_char`）。
+        它们既不在 `cache_key` 也不在 `stable_key` 里 —— 只影响写回形态。
         """
         hints: dict = {"segments": 1, "width": width, "terms": [], "context": context}
         if isinstance(width_px, int) and not isinstance(width_px, bool) and width_px > 0:
             hints["width_px"] = int(width_px)
         if isinstance(fingerprint, str) and fingerprint:
             hints["item_fingerprint"] = fingerprint
+        if extra:
+            hints.update(extra)
         return hints
 
     def emit(
@@ -794,6 +892,7 @@ class _Context:
         conf: str = "high",
         width_px: int | None = None,
         fingerprint: str | None = None,
+        hints_extra: Mapping[str, object] | None = None,
     ) -> dict:
         """建一条 4.2 `Entry`：先算稳定键→ `uid` → `group_id` → 校验 → 登记。
 
@@ -832,7 +931,9 @@ class _Context:
             "original": original,
             "original_component": original_component,
             "parts": [original],
-            "hints": self._hints_of(width, width_px, fingerprint, self.current_item),
+            "hints": self._hints_of(
+                width, width_px, fingerprint, self.current_item, extra=hints_extra
+            ),
             "conf": conf,
             "status": status,
             "why": why,
@@ -1039,16 +1140,25 @@ class _Context:
                     status="skipped" if obfuscated else "todo",
                     why=OBFUSCATED_WHY if obfuscated else None,
                 )
-            elif name in NAME_KEYS and value:
+            elif _is_name_key(name, path) and value and _name_value_allowed(name, value):
                 # 物品名带结构指纹 ⇒ 同款物品共用一组（译名一致）。
+                # 全局名字键（`CustomName` / `custom_name` …）行为不变；语境化 `Name`
+                # （旧容器 / 旗帜）额外过一道下限，空槽与纯数字不建条目。
+                # I-04：整值被一层引号包住时只发内层，`hints.wrap` 记原形态供写回补。
+                name_text, wrap_char = _unwrap_name_value(value)
                 self._emit_simple(
-                    value,
+                    name_text,
                     path,
                     chunk,
                     block_pos,
                     carrier="name",
                     width="name",
                     fingerprint=fingerprint,
+                    hints_extra=(
+                        {"wrap": "quote", "wrap_char": wrap_char}
+                        if wrap_char is not None
+                        else None
+                    ),
                 )
             elif name == BOOK_AUTHOR_KEY and value and book.is_book_content_path(path):
                 # / 需求 §2.4：成书 `author` 是纯字符串（两个版本都是），此前走不到
@@ -1085,6 +1195,13 @@ class _Context:
                     status="skipped" if obfuscated else "todo",
                     why=OBFUSCATED_WHY if obfuscated else None,
                     fingerprint=fingerprint,
+                )
+            elif name in LEGACY_SIGN_TEXT_KEYS and _legacy_text_ok(value):
+                # 1.13 之前的告示牌四行（`Text1`–`Text4`）：纯字符串，语义等同
+                # `front_text.messages[]`。显式单列分支、不并进 `TEXT_KEYS`
+                # —— 那里同时被 `text_display` 消费。载体取 `text`（与告示牌正文同档）。
+                self._emit_simple(
+                    value, path, chunk, block_pos, carrier="text", width="none"
                 )
             elif name in COMMAND_KEYS:
                 self._build_command(value, path, chunk, block_pos)
@@ -1193,6 +1310,7 @@ class _Context:
         conf: str = "high",
         width_px: int | None = None,
         fingerprint: str | None = None,
+        hints_extra: Mapping[str, object] | None = None,
     ) -> dict:
         """`name` / `text` 等「一个字符串一条」的载体，均属 `single` 组。"""
         return self.emit(
@@ -1209,6 +1327,7 @@ class _Context:
             conf=conf,
             width_px=width_px,
             fingerprint=fingerprint,
+            hints_extra=hints_extra,
         )
 
     def _emit_list(

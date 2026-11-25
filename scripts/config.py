@@ -6,7 +6,8 @@
   - `config.default.json`：16 个非敏感键，随 skill 分发、全局共用，
     不进产物目录、不随单图目录复制（4.8）；
   - `config.local.json`（**可选**）：允许 `api_key` / `base_url` / `proxy` 三键，
-    外加一个调优键 `concurrency`（本机并发度常常与全局默认不同），
+    外加两个调优键：`concurrency`（本机并发度）、`agent_plan`（派工批数 / 每批体量 /
+    吞吐与预算，子键见 `agentplan.DEFAULTS`；可只写要改的那几个），
     由用户自己填密钥与工作区专属端点，**不得随 skill 分发**。
 * **这三键仍不得出现在 `config.default.json` 里** ⇒ `ConfigError`
   （防把密钥配进随 skill 分发的默认文件，4.8 / 7.1）。
@@ -24,11 +25,14 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import pathlib
 import re
 from typing import Dict, Iterator, List, Mapping, Tuple
+
+import agentplan
 
 #: 官方公开端点常量，写死在代码里、不进配置文件（7.1 / 7.7，`STANDARD`）。
 DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -65,6 +69,13 @@ PROXY_MODE_FIELD = "proxy_mode"
 #: `OPTIONAL_KEYS`、`load()` 与 `config.local.json` 的允许键里。
 CONCURRENCY_FIELD = "concurrency"
 
+#: agent 派工计划的调优键（批数 / 每批体量 / 吞吐 / 预算）。
+#:
+#: 单独成**一个对象**而不是十四个平铺键：这些数是同一个模型的一组参数，改批数时
+#: 常常要连 `max_batches_cap` 一起改；平铺会把 `config.default.json` 撑成两屏。
+#: 子键与缺省值只有一份权威表 —— `agentplan.DEFAULTS`，这里不重复抄数字。
+AGENT_PLAN_FIELD = "agent_plan"
+
 #: 第二层配置文件名与它的**敏感 / 环境相关**三键（4.8）。
 #:
 #: 这三键**不得**出现在 `config.default.json` 里 —— 那个判断（`validate()` 与自测）
@@ -77,7 +88,7 @@ LOCAL_KEYS: Tuple[str, ...] = (API_KEY_FIELD, BASE_URL_FIELD, PROXY_FIELD)
 #: 场景：全局默认 12 路，但某台机器 / 某个工作区只想跑 6 路（笔记本风扇、共享出口带宽）。
 #: 让它去改随 skill 分发的 `config.default.json` 是不对的（那份是共用的），
 #: 所以放进用户自己填的 local。
-LOCAL_TUNING_KEYS: Tuple[str, ...] = (CONCURRENCY_FIELD,)
+LOCAL_TUNING_KEYS: Tuple[str, ...] = (CONCURRENCY_FIELD, AGENT_PLAN_FIELD)
 
 #: `config.local.json` **实际**允许的键全集（校验与报错文案都用它）。
 LOCAL_ALLOWED_KEYS: Tuple[str, ...] = LOCAL_KEYS + LOCAL_TUNING_KEYS
@@ -170,6 +181,28 @@ def _check_any_int(value: object) -> str | None:
     return None if _is_int(value) else "必须是整数"
 
 
+def _check_agent_plan(value: object) -> str | None:
+    """`agent_plan`：只允许 `agentplan.DEFAULTS` 里的子键，且必须是正数。
+
+    允许**只写一部分**（本机只想改批数就只写 `max_batches`），缺的由
+    `agentplan.settings()` 补 —— 这与「两层配置各写一半」的用法一致。
+    批数类子键必须是整数（`4.5 批` 没有意义）；不允许未知子键（拼错了会被缺省值
+    静默盖掉，用户以为改了其实没改）。
+    """
+    if not isinstance(value, Mapping):
+        return "必须是对象（例如 {\"max_batches\": 6}）"
+    for key, item in value.items():
+        if key not in agentplan.DEFAULTS:
+            return f"未知子键 {key!r}（只允许 {' / '.join(agentplan.DEFAULTS)}）"
+        if not _is_number(item):
+            return f"子键 {key!r} 必须是数字"
+        if item <= 0:
+            return f"子键 {key!r} 必须是正数"
+        if key in agentplan.INT_KEYS and not _is_int(item):
+            return f"子键 {key!r} 必须是整数"
+    return None
+
+
 def _check_response_format(value: object) -> str | None:
     if not isinstance(value, dict):
         return "必须是对象"
@@ -220,6 +253,8 @@ SCHEMA: Dict[str, object] = {
     "retries": _check_non_negative_int,
     "response_format": _check_response_format,
     "prompt_version": _check_model,
+    # agent 派工计划（批数 / 每批体量 / 吞吐 / 预算）；可缺省，缺省即 `agentplan.DEFAULTS`。
+    AGENT_PLAN_FIELD: _check_agent_plan,
     # 表外命令的人工放行口（只追加 structural；可缺省，老配置不会因此启动失败）
     "extra_structural_commands": _check_command_list,
 }
@@ -243,6 +278,9 @@ DEFAULT_MAX_GROUPS = 32
 OPTIONAL_KEYS: Dict[str, object] = {
     CONCURRENCY_FIELD: DEFAULT_CONCURRENCY,
     "max_groups_per_batch": DEFAULT_MAX_GROUPS,
+    # 缺省即 `agentplan.DEFAULTS`（批数首选 4 / 上限 6）。**深拷贝**：字典值若共用同一份，
+    # 谁改了 `merged["agent_plan"]` 就改掉了模块级缺省，后续所有轮次跟着漂。
+    AGENT_PLAN_FIELD: dict(agentplan.DEFAULTS),
     # 缺省即「不追加任何表外命令」，行为与改动前完全一致（老部署零改动可跑）。
     "extra_structural_commands": [],
 }
@@ -338,6 +376,9 @@ LOCAL_SCHEMA: Dict[str, object] = {
     BASE_URL_FIELD: None,
     PROXY_FIELD: None,
     CONCURRENCY_FIELD: _check_local_concurrency,
+    # 本机只改批数（例如验收时想让某张图多切两批）就写
+    # `{"agent_plan": {"max_batches": 6}}`，未写的子键沿用默认配置。
+    AGENT_PLAN_FIELD: _check_agent_plan,
 }
 
 
@@ -452,6 +493,24 @@ def _resolve_concurrency(base: Mapping[str, object], local: Mapping[str, object]
     return max(1, workers)
 
 
+def _merge_agent_plan(
+    base: object, local: Mapping[str, object]
+) -> Dict[str, float]:
+    """派工计划调优值：`DEFAULTS` → 默认配置 → `config.local.json`（逐子键覆盖）。
+
+    与三键的「整字段覆盖」不同，这里是**逐子键**合并 —— 本机常常只想改一个批数，
+    让用户把十四个数重抄一遍既啰嗦又容易抄错。返回完整字典（不缺键）。
+    """
+    merged: Dict[str, float] = dict(agentplan.DEFAULTS)
+    for layer in (base, local.get(AGENT_PLAN_FIELD)):
+        if not isinstance(layer, Mapping):
+            continue
+        for key, value in layer.items():
+            if key in merged and isinstance(value, (int, float)) and not isinstance(value, bool):
+                merged[key] = value
+    return merged
+
+
 def load(path: str | pathlib.Path | None = None, require_key: bool = True) -> Config:
     """读默认配置 → 校验 → 叠加 `config.local.json` → 叠加环境变量，返回脱敏安全的 `Config`。
 
@@ -479,9 +538,14 @@ def load(path: str | pathlib.Path | None = None, require_key: bool = True) -> Co
     merged = Config(raw)  # type: ignore[arg-type]
     # 可缺省键补默认值；`concurrency <= 0` 一律按 1 处理（夹取，不报错）。
     for key, default in OPTIONAL_KEYS.items():
-        merged.setdefault(key, default)
+        if key not in merged:
+            # 字典缺省值**深拷贝**：`OPTIONAL_KEYS` 是模块级单例，共用一份就等于
+            # 「谁改了这一轮的配置，后面所有轮次跟着漂」。
+            merged[key] = copy.deepcopy(default) if isinstance(default, dict) else default
     # `config.local.json` 可以在本机覆盖并发度（缺省 / `null` ⇒ 不覆盖）。
     merged[CONCURRENCY_FIELD] = _resolve_concurrency(merged, local)
+    # 派工计划的子键逐项覆盖（部分写就只覆盖写到的那些），未写的沿用默认。
+    merged[AGENT_PLAN_FIELD] = _merge_agent_plan(merged.get(AGENT_PLAN_FIELD), local)
     merged[API_KEY_FIELD] = _resolve_api_key(local, require_key)
     merged[BASE_URL_FIELD] = _resolve_base_url(local)
     proxy, proxy_mode = _resolve_proxy(local)
