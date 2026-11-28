@@ -618,6 +618,43 @@ def keep_shape(text: str) -> bool:
 #: 格式码（`§a` / `§l` / `§r`）。只用于「整串是否等于术语」的比较，不改写任何入口数据。
 _FORMAT_CODES = re.compile(r"§[0-9A-FK-ORa-fk-or]")
 
+#: 代号 / 玩家 ID 尾部常带的标点（中文全角冒号也在内）——判形状前先剥掉。
+_CODENAME_TAIL = "：:，,。.！!？?、"
+
+
+def is_codename_shape(text: str) -> bool:
+    """单串是否「机器代号 / 玩家 ID」形状 —— 与 `is_decoration` 同级，纯形状判据。
+
+    只认三类强形状（宁可漏，不许把普通英文词放进来，也不许碰纯全大写文案）：
+
+    ① 含阿拉伯数字（`DW47`、`BT - 30`、`OS37`、`LAMBO507__`）；
+    ② 首或尾有下划线（`_Trica_`）；
+    ③ **串内连续大写 ≥2 个字母**且有其它小写字母（`LAPTELe` 的 `LAPT`）。
+
+    **③ 刻意不认「首字母大写的驼峰」**（`JustCtlin`、`LockedCantOpenJustForDecoYesYes`）：
+    2026-11-11 用户裁决「形态豁免限键位 —— 驼峰 / 引号只有落在机制键位上才保留」，
+    把 `_UPPER_CAMEL` 也收进来就等于把那条裁决废掉（无键位的内部 ID 会静默变 kept）。
+    这类只能靠 `lists/v5-keep-candidates.txt` 人工裁决。
+
+    **前置否决**：按空白切词，含小写字母的词 ≥2 个 ⇒ 一律不是代号
+    （挡掉 `Tacos 1st Button`、`100-meter sprint`、`DW47: Some text` 这类整句）。
+    尾部冒号 / 全角标点先剥。`MUI` / `TRK` / `Crx` / `Untide` / `METALLIC` **不命中**
+    —— 纯全大写文案按 2026-11-11 裁决仍判该翻，这里一字不放。
+
+    两个消费点：`report._looks_english()` 用它把代号挡出「残留英文」（代号不是译文，
+    全角化后仍是英文形态，不该要求人工确认）；`idle_shape()` 用它把代号先判 (a) 保留。
+    """
+    value = _FORMAT_CODES.sub("", str(text or "")).strip().rstrip(_CODENAME_TAIL)
+    if not value:
+        return False
+    if sum(1 for token in value.split() if re.search(r"[a-z]", token)) >= 2:
+        return False
+    if any(char.isdigit() for char in value):
+        return True
+    if value.startswith("_") or value.endswith("_"):
+        return True
+    return re.search(r"[a-z]", value) is not None and re.search(r"[A-Z]{2,}", value) is not None
+
 
 def identity_keep(text: str, frozen: Mapping[str, str]) -> str | None:
     """整串等于术语表里的 identity 行（`Term⇥Term`）⇒ 返回命中的术语，否则 `None`。
@@ -763,11 +800,13 @@ def idle_shape(
 
     返回 `(verdict, why)`，`verdict ∈ {IDLE_KEPT, IDLE_REJECT, IDLE_PENDING}`：
 
-    * **(a) `kept`** —— 合法保留（本来就该是英文）。三类：
+    * **(a) `kept`** —— 合法保留（本来就该是英文）。四类：
       ① 内部 ID（**键位 + 形态双重确认**，形态集含 `_LOWER_CAMEL` / `_UPPER_CAMEL` /
       `_QUOTED_ID` / `_QUOTED_LOOSE`，键位表见 `_is_internal_id_slot()`）；
       ② `LastOutput` 键位（`loc.type == "nbt_path"`，R8）；③ 纯符号 / 无词 /
-      `keep_shape`（人名缩写签名、URL）/ 固定槽（`translate:` / 运行时查询 / 已有中文）。
+      `keep_shape`（人名缩写签名、URL）/ 固定槽（`translate:` / 运行时查询 / 已有中文）；
+      ④ **机器代号 / 玩家 ID 形状**（`is_codename_shape()`：含数字 / 下划线边缘 /
+      串内连续大写，如 `DW47`、`BT - 30`、`LAPTELe`、`_Trica_`；普通驼峰不算，见该函数）。
     * **(b) `reject`** —— 该翻未翻：方括号 UI、全大写短语（含 2–5 字母缩写，
       2026-11-11 用户裁决「全部该翻」）、单 / 双词人名。
     * **(c) `idle_pending`** —— 其余（有 ASCII 词、无 CJK、不命中 (a)(b)）⇒ 待人工裁决。
@@ -777,7 +816,9 @@ def idle_shape(
     **顺序铁律：先 (a) 再 (b)**。R41（不得仅告警）与 R43（保留类）会打架 ——
     键位命中的串（如 800 条引号 ID）既是「全大写/形态相近」又是保留类，必须先判 (a)；
     反过来先判 (b) 就会把内部 ID 判成「该翻未翻」，进而让 V5 把一批**合法保留**的条目拒收。
-    （(a)④ 缩写品牌档废除后，`EMU` 这类 2–5 字母串按裁决落 (b)——它是文案不是 ID。）
+    （(a)④ 缩写品牌档废除后，`EMU` 这类 2–5 字母串按裁决落 (b)——它是文案不是 ID。
+    同一条铁律也管 (a)④ 的机器代号：`BT - 30` 先命中 `is_codename_shape()` 才没被
+    `_UPPER_PHRASE` 吃掉。）
 
     `loc_type`：R8 键位豁免**必须** `loc.type == "nbt_path"`（施工单与验收口径都是
     「键位 + 载体」双确认）。三个生产调用点（`classify()` / `validate._v5()` /
@@ -805,6 +846,16 @@ def idle_shape(
         return IDLE_KEPT, "skip:nontext"
     if internal_id_shape(value, path):
         return IDLE_KEPT, "shape:id"
+    if is_codename_shape(raw):
+        # ④ 机器代号 / 玩家 ID 形状（`DW47` / `BT - 30` / `LAPTELe` / `_Trica_`）。
+        # **顺序铁律**：必须排在 (b) 的 `_UPPER_PHRASE` / `_PERSON_ONE` 之前，否则
+        # `BT - 30`、`LAPTELe` 这类仍会被判「该翻未翻」而拒收。
+        # 纯全大写文案（`MUI` / `METALLIC CROWBAR`）、首字母大写单词（`Crx` / `Untide`）
+        # 与普通驼峰（`JustCtlin` / `LockedCantOpen…`）**不命中** —— 前者按 2026-11-11
+        # 裁决仍判该翻，后者按同一条裁决「形态豁免限键位」仍落 (c)，都不在这里放宽。
+        # `why` 沿用 `shape`：`WHY_CODES` 是封闭枚举，不为这一档新增码；它与
+        # `keep_shape` 同属「形状判据 ⇒ 保留原文」，报告分档只看 verdict，不看这个 why。
+        return IDLE_KEPT, "shape"
     # 2026-11-11 用户裁决（形态豁免限键位）：**不再**给 quoted / lowerCamel / upperCamel
     # 提供无键位的「形态独立豁免」。原来这里有一个裸形态块，把无键位同形状串也保下来 ——
     # 现在收紧为「键位 + 形态双重确认」（即 `internal_id_shape()` 一道）：真图 800 条引号

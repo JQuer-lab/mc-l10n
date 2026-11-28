@@ -72,7 +72,8 @@
 
 ## 指派文件 `lists/agent-dispatch/batch-<n>.md`
 
-每批一份，由 `translate` 写、**整份**交给一个子代理：
+每批一份，由 `translate` 写、**整份**交给当前这个具名子代理（同一成员顺序处理，
+**不换人**）：
 
 - 文首是模板（角色 / 本批数量 / 体量 / 耗时估算 / 禁令 / 回填路径 / 行格式）。模板住在
   `translate.py` 的 `_DISPATCH_TEMPLATE`，与 `SYSTEM_PROMPT` 同受 `PROMPT_VERSION` 管，

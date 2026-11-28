@@ -715,6 +715,45 @@ def _write_idle_pending_list(
     return path
 
 
+def _write_v5_keep_candidates(
+    out_dir: pathlib.Path, rows: Sequence[Mapping[str, object]]
+) -> Tuple[pathlib.Path, int]:
+    """写 `lists/v5-keep-candidates.txt`：V5 判「该翻未翻」但可能是署名 / 代号的原文。
+
+    真图现场：17 条 `text:…KEEP` 逐条手写（`Untide`/`MUI`/`DW47`/`BT - 30`…），其实
+    就是「V5 说得翻、作者其实是当名字用」这一档。这里把这一档按原文分组列出来，
+    人工确认后**几行粘进 `glossary.tsv`** 即可 —— identity 行优先于 `text:` 行，
+    一条覆盖全部同名槽，不必再写 17 行。
+
+    行格式与 `glossary.tsv` 的 identity 行**逐字节同形**（`英文<TAB>英文`，严格两列）：
+    `#` 开头的是注释，粘贴时不要带上。命中条数写在上方注释行里，**不能写行尾** ——
+    `glossary` 只认两列，第三个 `#` 列会让整张表报「列数不对」。
+
+    每轮重写（含空表）：留着上一轮的内容会让人以为这一轮还有候选。
+    """
+    counts: Dict[str, int] = {}
+    for entry in rows:
+        if str(entry.get("why") or "") != "V5":
+            continue
+        original = str(entry.get("original") or "")
+        if not original or "\t" in original or "\n" in original:
+            # TSV 断列 / 断行：这类原文贴不进术语表，只能按 uid 写 override 行
+            continue
+        counts[original] = counts.get(original, 0) + 1
+    lines = [
+        "# V5 疑似署名 / 代号（按原文分组）：确认保留就把下面的「数据行」贴进 glossary.tsv",
+        "# 数据行是严格两列 `英文<TAB>英文`（identity 行）；以 # 开头的是注释，不要贴",
+        "# 每行上方注释写它命中多少个槽 / 载体",
+    ]
+    for original in sorted(counts, key=lambda key: (-counts[key], key)):
+        lines.append(f"# {counts[original]} 条")
+        lines.append(f"{original}\t{original}")
+    path = pathlib.Path(out_dir) / "lists" / "v5-keep-candidates.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path, len(counts)
+
+
 def _cross_term_failures(
     candidates: Sequence[Mapping[str, object]], frozen: Mapping[str, str]
 ) -> List[Tuple[str, List[Mapping[str, object]], str]]:
@@ -1396,17 +1435,27 @@ def _retry_rejected(payload: dict, out_dir: pathlib.Path, entries_path: pathlib.
 #: 已经是「定局」的状态：`overrides.tsv` 不许给它们翻案。
 #:
 #: `written` / `written_noop` 已经落盘，改判成 `kept` 会让报告说「保留」而磁盘上已是中文；
-#: `accepted` / `kept` / `skipped` / `unsupported` 是本轮或上一轮已定的结论，重复应用没有意义
+#: `kept` / `skipped` / `unsupported` 是本轮或上一轮已定的结论，重复应用没有意义
 #: （但也不会出错 —— 这条常量只是省下无谓的改写与提示噪声）。
+#:
+#: **`accepted` 不在其中**（issue 1）：`accepted` 是「译文已回填、尚未落盘」，人工 KEEP
+#: 必须还能拦住它；把它当终态会让 `text:` 行在「已 accepted」的载体上永远不起作用，
+#: 而 `check` 第 6 道又要求该行生效 ⇒ 闸门永远不可满足。只有**已落盘**（written）才不许翻案。
+#:
+#: `check._SETTLED_STATUSES` 是这条判据的只读镜像（check 不 import validate），改一处必须
+#: 同步另一处。
 _OVERRIDE_TERMINAL = frozenset(
-    {"written", "written_noop", "accepted", "kept", "skipped", "unsupported"}
+    {"written", "written_noop", "kept", "skipped", "unsupported"}
 )
 
 
 def _apply_overrides(
     payload: dict, out_dir: pathlib.Path, manifest: Mapping[str, object], messages: List[str]
-) -> int:
+) -> List[str]:
     """把 `overrides.tsv` 的人工决定在 `validate` 入口就地应用（P1-6：不必重扫整图）。
+
+    返回**本轮被改判的 uid 列表**（调用方据此清掉这些条目在 `rejects.json` 里的旧行 ——
+    改了状态却留着「已拒收」的历史，报告会与 `entries.json` 自相矛盾）。
 
     原先 `overrides.tsv` **只在 `scan._classify_all()` 里读**，代价是「改一行人工决定 =
     重解全部 mca + 重置条目状态 + 重算搬运 + 再跑一轮 `translate`」。真图两次都因此付出
@@ -1423,9 +1472,10 @@ def _apply_overrides(
     """
     overrides = classify.load_overrides(out_dir / "overrides.tsv")
     if not overrides:
-        return 0
+        return []
     keys = payload.get("stable_keys") or {}
     applied, hit, terminal_hit = 0, set(), set()
+    rejudged: List[str] = []
     for entry in payload["entries"]:
         uid = str(entry.get("uid"))
         key_str = str(keys.get(uid) or "") or None
@@ -1443,6 +1493,7 @@ def _apply_overrides(
         # P1-1：译文清空了，续句并入的凭据也必须撤 —— 留着会让下一次写回把它当「可置空」。
         entry.pop("null_slot", None)
         applied += 1
+        rejudged.append(uid)
     if applied:
         messages.append(
             f"overrides.tsv 本轮生效 {applied} 条（未重扫）：已按人工决定改判"
@@ -1459,22 +1510,23 @@ def _apply_overrides(
         )
     if check_gate.overrides_hash(out_dir) != str(manifest.get("overrides_hash") or ""):
         messages.append("overrides.tsv 在 check 之后有改动：建议重跑 check 更新闸门戳")
-    return applied
+    return rejudged
 
 
 def _apply_glossary_keep(
     payload: dict, frozen: Mapping[str, str], messages: List[str]
-) -> int:
+) -> List[str]:
     """术语表 identity 行（`Term⇥Term`）= 人工保留决定，在 `validate` 入口就地改判。
 
     判据只有 `classify.identity_keep()` 一份：**整串**等于该术语才生效（剥 `§` 码后）。
     改判后 `translation` 清空、`why = glossary:keep`；`status=kept` ⇒ 不计已翻、不进 `write`。
+    返回本轮被改判的 uid 列表（与 `_apply_overrides` 同口径，供清理历史拒收）。
 
     **排在 `_apply_overrides` 之后**：显式写了 `text:` 行的仍按 override 归因，
     否则那些行会在下一句里变成「没匹配到任何条目」的假告警。
-    `_OVERRIDE_TERMINAL` 里的状态照旧不动 —— 已 `accepted` / `written` 的条目不许翻案。
+    `_OVERRIDE_TERMINAL` 里的状态照旧不动 —— 已 `written` 的条目不许翻案。
     """
-    applied = 0
+    rejudged: List[str] = []
     for entry in payload["entries"]:
         if str(entry.get("status") or "") in _OVERRIDE_TERMINAL:
             continue
@@ -1484,12 +1536,12 @@ def _apply_glossary_keep(
         entry["why"] = "glossary:keep"
         entry["translation"] = None
         entry.pop("null_slot", None)  # P1-1：同上，不留下置空凭据
-        applied += 1
-    if applied:
+        rejudged.append(str(entry.get("uid")))
+    if rejudged:
         messages.append(
-            f"术语表 identity 行命中 {applied} 条：已按人工保留改判 kept（why=glossary:keep）"
+            f"术语表 identity 行命中 {len(rejudged)} 条：已按人工保留改判 kept（why=glossary:keep）"
         )
-    return applied
+    return rejudged
 
 
 def run(
@@ -1537,8 +1589,8 @@ def run(
 
     # P1-6：`overrides.tsv` 在**校验入口**生效 —— 改一行人工决定不必重扫整图。
     # 必须排在 `candidates` 之前：被改判成 kept / skipped 的条目不该再进 V1–V5。
-    _apply_overrides(payload, out_dir, manifest, messages)
-    _apply_glossary_keep(payload, frozen, messages)
+    rejudged_uids = set(_apply_overrides(payload, out_dir, manifest, messages))
+    rejudged_uids |= set(_apply_glossary_keep(payload, frozen, messages))
 
     candidates = [entry for entry in payload["entries"] if entry.get("status") == "translated"]
     # 打字机逐字帧对齐（I-02 第 3 层）：必须**先于** `_repair_echoes` 与 `check()` ——
@@ -1658,6 +1710,16 @@ def run(
     _write_face_reject_list(out_dir, face_lines)
     # 待裁决按原文分组外置（I-03）：41 条常常只是 10 个原文，逐条列没法读。
     _write_idle_pending_list(out_dir, idle_pending)
+    # V5 两档（(b) 拒收 + (c) 待裁决）合成一张「疑似署名」候选表：确认保留就是几行
+    # identity，不必逐条写 text: 行（issue 4）。
+    v5_candidates, v5_groups = _write_v5_keep_candidates(
+        out_dir, [*idle_pending, *rejected]
+    )
+    if v5_groups:
+        messages.append(
+            f"V5 疑似署名 {v5_groups} 种原文，可直接用身份行裁决"
+            f"（见 lists/{v5_candidates.name}）"
+        )
 
     # 放行条目里「同原文多种译法」收敛到基准译文（改译文、不改状态）。
     # 必须在 `entries.save()` 之前、`accepted` 定稿之后 —— 只碰已放行的条目，绝不改写
@@ -1673,6 +1735,16 @@ def run(
     normalized, normalize_details = _consistency_normalize(accepted, frozen)
 
     entries.save(entries_path, payload)
+
+    # issue 2：改判后必须清掉这些条目在 `rejects.json` 里的旧行 —— 否则报告说「有效拒收 N」、
+    # `entries.json` 说「kept」，两边自相矛盾。位置**必须在**「0 候选就跳过写 rejects」那段
+    # 之外：0 候选轮次（全图已写回后只补了几行 override）恰恰是最常见的形态。
+    if rejudged_uids:
+        dropped = entries.drop_rejects(out_dir / "rejects.json", rejudged_uids)
+        if dropped:
+            messages.append(
+                f"改判 {len(rejudged_uids)} 条，清掉其历史阶段拒收 {dropped} 行"
+            )
 
     # 统一写入口径 —— 丢 `stage=="validate"` 的旧行再追加本次行，其它阶段的行
     #（`translate` 的 RESP_TRUNCATED / `write` 的容量拒收）原样保留。

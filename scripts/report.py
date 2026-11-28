@@ -208,8 +208,15 @@ def _is_by_design(entry: Mapping[str, object]) -> bool:
 
 
 def _looks_english(text: str) -> bool:
-    """单串判据：不含 URL / `"translate"` 字面量 / CJK，且 ASCII 词数 ≥ 门限。"""
+    """单串判据：不含 URL / `"translate"` 字面量 / CJK，且 ASCII 词数 ≥ 门限。
+
+    代号 / 玩家 ID 形状（`DW47:`、`OS37：`、`BT - 30`）先放走 —— 本图 93 条
+    「残留英文」全是 `DW47:` → `DW47：` 这类只做了标点全角化的署名，它们不是
+    「该翻没翻」的译文。判据见 `classify.is_codename_shape()`（纯形状，不放宽文案）。
+    """
     if not text.strip():
+        return False
+    if classify.is_codename_shape(text):
         return False
     if _URL_IN_TEXT.search(text):
         return False
@@ -1236,6 +1243,56 @@ def _write_verify_stats(
     stats.snapshot(out_dir, "verify", payload_stats)
 
 
+#: 条目已到这些状态 ⇒ 针对它的历史拒收行「已经不成立」（issue 2）。
+#:
+#: `rejects.json` 只由 `write` / `validate` 按阶段**整体替换**，而 `validate` 在
+#: 「本轮 0 条 translated」时整段跳过（0 条候选 ≠ 0 条拒收）—— 于是人工 KEEP / 术语表
+#: identity 行把条目改判成 `kept` 之后，旧拒收行仍躺在表里，`rejects_now` 照样 >0，
+#: 判定永远不达标。这组状态就是「这条已经有人给出结论了」。
+_ACTIVE_REJECT_SETTLED = frozenset({"kept", "skipped", "written", "written_noop"})
+
+
+def _active_rejects(
+    rows: Sequence[Mapping[str, object]], payload: Mapping[str, object]
+) -> List[dict]:
+    """从 `rejects.json` 的行里剔掉**已过期**的那些（issue 2）。
+
+    判据：行内**全部** uid 的当前状态都已在 `_ACTIVE_REJECT_SETTLED` 里 ⇒ 过期。
+    组级汇总行（`uid` 是 `list[str]`）只要有一个成员还没结论就整行保留 —— 那条
+    拒收仍然指向一个待处理的槽。
+
+    `why == MISJUDGE_WHY` 的行**必须留**：`_h1_misjudge_rows()` 靠它出「检查器误判」
+    段，那一条的用途正是「记录曾判错过」，与条目现在的状态无关。
+    """
+    by_uid = {str(entry.get("uid")): entry for entry in payload["entries"]}  # type: ignore[index]
+    active: List[dict] = []
+    for row in rows:
+        if str(row.get("why") or "") == MISJUDGE_WHY:
+            active.append(dict(row))
+            continue
+        uids = [str(uid) for uid in (row.get("uid") or [])]
+        settled = bool(uids) and all(
+            str(by_uid.get(uid, {}).get("status") or "") in _ACTIVE_REJECT_SETTLED
+            for uid in uids
+        )
+        if settled:
+            continue
+        active.append(dict(row))
+    return active
+
+
+def _list_row_count(path: pathlib.Path) -> int:
+    """数外置清单的数据行（`#` 注释与空行不算）。文件不存在按 0。"""
+    target = pathlib.Path(path)
+    if not target.is_file():
+        return 0
+    try:
+        lines = target.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return 0
+    return sum(1 for line in lines if line.strip() and not line.lstrip().startswith("#"))
+
+
 def _count_status(payload: Mapping[str, object], status: str) -> int:
     """`entries.json` 里某终态的条数。"""
     return sum(
@@ -1249,15 +1306,28 @@ def _count_status(payload: Mapping[str, object], status: str) -> int:
 
 
 def _is_noop_entry(entry: Mapping[str, object]) -> bool:
-    """该条是否「零字节空转」—— `translation[0]` 与 `original` 逐字相同。
+    """该条是否「零字节空转」—— 译文与原文等价（两种等价形态都算）。
+
+    ① `translation[0] == original`（逐字相同，`NOOP_SAME_BYTES`）；
+    ② `original` 为空白**且** `translation[0]` 是 `None` / `""` —— 空槽清空：
+       源里本就没有字符，译文写成 `[null]` 也是零字节变更（本图 521 条 `written_noop`
+       全是这一形态，旧判据认不出，于是「空转累计」印 0、同一批又被算进「真实字节
+       变更」（虚报 521）—— 两个口径同时错）。
 
     这是**报告侧**的兜底判据（旧产物没有 `write.accepted_noop` 时用它现算）；
     正常路径直接读 `status == "written_noop"`（写回侧已判过 不重复判）。
+    四个消费点：`_verify_entries`（剔除「已翻」）、`_idle_tiers`（分档）、`_write_axes`
+    （分账）、`_byte_mismatch_uids`（跳过字节比对 —— 空槽期望值本就是空串，等价）。
     """
     translation = entry.get("translation")
     if not isinstance(translation, list) or not translation:
         return False
-    return translation[0] == str(entry.get("original") or "")
+    head = translation[0]
+    if head == str(entry.get("original") or ""):
+        return True
+    if not str(entry.get("original") or "").strip() and head in (None, ""):
+        return True
+    return False
 
 
 def _read_stats_group(out_dir: pathlib.Path, phase: str) -> Mapping[str, object]:
@@ -1288,10 +1358,17 @@ def _write_axes(out_dir: pathlib.Path, payload: Mapping[str, object]) -> dict:
     | 轴 | 取数 | 语义 |
     | --- | --- | --- |
     | verify 轴 | `status == "written"` 的条数 | 验收观测值：含历史累计与空转，**不是**覆盖率 |
-    | write 轴 | `entries.json` 里 `written` / `written_noop` 两态的**累计**分账 | 唯一干净的覆盖率轴 |
-    | 空转 | 同上的另一半（`_is_noop_entry()`） | 译文与原文逐字相同、源文件零字节变更 |
+    | write 轴 | `status == "written"` 的条数 | 唯一干净的覆盖率轴（真实字节变更） |
+    | 零字节变更 | `status == "written_noop"` 的条数 | 写回层实测「字节没变」，**不是**已翻 |
+    | 其中形态类 | 上者里 `_is_noop_entry()` 为真 | 译文与原文等价（含空槽清空） |
+    | 其中源值类 | 上者减形态类 | 源里本已是目标值（英文副本盖回、语言键同值等） |
 
-    **两轴恒从 `entries.json` 算，不从 `stats` 取**（I-10）：`stats.write` 记的是
+    **按状态计数，不按「译文==原文」现算**（issue 8）：本图 521 条 `written_noop` 是
+    「原文本就空 + `[None]`」，旧算法认不出来 ⇒ 空转印 0，同一批又被算进「真实字节
+    变更 2,412」（虚报 521）。现在 write 轴只数 `written`，空转只数 `written_noop`，
+    两条互斥且加总恒等于写回层统计的 2,412。
+
+    **三轴恒从 `entries.json` 算，不从 `stats` 取**（I-10）：`stats.write` 记的是
     **最后一次** `write` 调用的增量，`entries.json` 才是**累计**。以前「stats 有
     `accepted_noop` 键就整体读 stats」，只要最后一次同时有 written 和 noop，报告就会
     把「最后一次的 9 条」当成「累计 704 条」印出去（那一轮恰好最后一次 `accepted_noop`
@@ -1306,8 +1383,8 @@ def _write_axes(out_dir: pathlib.Path, payload: Mapping[str, object]) -> dict:
         for entry in rows
         if str(entry.get("status") or "") in ("written", "written_noop")
     ]
-    derived_noop = sum(1 for entry in written_rows if _is_noop_entry(entry))
-    derived_written = len(written_rows) - derived_noop
+    noop_rows = [entry for entry in written_rows if str(entry.get("status") or "") == "written_noop"]
+    noop_shape = sum(1 for entry in noop_rows if _is_noop_entry(entry))
 
     group = _read_stats_group(out_dir, "write")
     last_run = None
@@ -1319,8 +1396,10 @@ def _write_axes(out_dir: pathlib.Path, payload: Mapping[str, object]) -> dict:
         }
     return {
         "verify": verify_written,
-        "write": derived_written,
-        "noop": derived_noop,
+        "write": verify_written,
+        "noop": len(noop_rows),
+        "noop_shape": noop_shape,
+        "noop_source": len(noop_rows) - noop_shape,
         "source": "entries",
         "cumulative": len(written_rows),
         "last_run": last_run,
@@ -1336,14 +1415,15 @@ def _write_axis_line(axes: Mapping[str, object]) -> str:
     last = axes.get("last_run")
     detail = (
         f"；最后一次 `write` 调用另记 {last['written']:,} 条"  # type: ignore[index]
-        f" / 空转 {last['noop']:,} 条"  # type: ignore[index]
+        f" / 零字节变更 {last['noop']:,} 条"  # type: ignore[index]
         f"（{last['ran_at'] or '无时间戳'}）—— **不得顶替累计**）"  # type: ignore[index]
         if last
         else "；`stats.json` 无 `write` 段 ⇒ 本轮没跑写回）"
     )
     return (
         f"  - write 轴（**累计**，取自 `entries.json`）= {axes['write']:,}"
-        "（真实字节变更条数 = **唯一干净的覆盖率轴**" + detail
+        "（真实字节变更条数 = **唯一干净的覆盖率轴**；"
+        f"`written`+`written_noop` 合计 {axes['cumulative']:,}" + detail
     )
 
 
@@ -1380,14 +1460,15 @@ def _idle_tiers(payload: Mapping[str, object]) -> dict:
 
 def _idle_body(payload: Mapping[str, object], tiers: Mapping[str, object],
                out_dir: pathlib.Path) -> List[str]:
-    """D：`report.md` 的「空转」独立段（明细走这一段，不再混进「已翻」）。"""
+    """D：`report.md` 的「零字节变更」独立段（明细走这一段，不再混进「已翻」）。"""
     body: List[str] = [
-        "判据：`translation[0] == original`（译文与原文逐字相同）⇒ 源文件零字节变更，"
-        "`status = written_noop`、`why = NOOP_SAME_BYTES`。**它们不是「已翻」**。",
+        "判据：译文与原文**等价**（`translation[0] == original`，或原文为空白而译文为"
+        "`null`/空串 —— 空槽清空）⇒ 源文件零字节变更，`status = written_noop`。"
+        "**它们不是「已翻」**：一条也没产生新字符。",
         "",
         f"| 形状分档（`classify.idle_shape`） | 条数 | 处置 |",
         "| --- | --- | --- |",
-        f"| (a) 合法保留（内部 ID / `LastOutput` / 符号 / 品牌缩写） | {tiers['kept']} | 不算缺陷 |",
+        f"| (a) 合法保留（内部 ID / `LastOutput` / 符号 / 品牌缩写 / 空槽） | {tiers['kept']} | 不算缺陷 |",
         f"| (b) 该翻未翻（方括号 UI / 全大写牌面词 / 人名） | {tiers['reject']} | 计入验收门 |",
         f"| (c) 待人工裁决（自由文本） | {tiers['idle_pending']} | 计入验收门，逐条列在下面 |",
         f"| 合计 | {tiers['noop_total']} | |",
@@ -1919,6 +2000,7 @@ def merge_section(
     body: Sequence[str],
     heading: str | None = None,
     first: bool = False,
+    legacy: Sequence[str] = (),
 ) -> None:
     """把 `## <title>` 段替换为 `body`；文件或段不存在则追加（4.6 `report.md` 合并口径）。
 
@@ -1929,6 +2011,10 @@ def merge_section(
     `first=True`：新段插到**第一个 `## ` 之前**（抬头下面），用于「摘要」这类
     必须第一眼看到的段。旧段已存在时会被**搬**到最前（先删原位再插入），所以连跑两次
     报告的顺序是收敛的，不会一次前一次后。
+
+    `legacy`：改段名时的旧名（如「空转」→「零字节变更」）。新名找不到而旧名还在时，
+    就地替换那一块 —— 否则同一份 `report.md` 会同时留着旧名空段与新名段（改名前跑过的
+    产物永远带着一段过期数据）。
     """
     target = pathlib.Path(path)
     existing = target.read_text(encoding="utf-8") if target.is_file() else ""
@@ -1936,11 +2022,23 @@ def merge_section(
     prefix = f"## {title}"
     rendered = heading or prefix
 
+    def _matches(line: str, name: str) -> bool:
+        head = f"## {name}"
+        return line == head or line.startswith(head + "（") or line.startswith(head + "(")
+
     start = None
     for index, line in enumerate(lines):
-        if line == prefix or line.startswith(prefix + "（") or line.startswith(prefix + "("):
+        if _matches(line, title):
             start = index
             break
+    if start is None:
+        for alias in legacy:
+            for index, line in enumerate(lines):
+                if _matches(line, alias):
+                    start = index
+                    break
+            if start is not None:
+                break
 
     block = [rendered, ""]
     block.extend(body)
@@ -2116,6 +2214,7 @@ def run(
     tiers = _idle_tiers(payload)
     counts["write_axis"] = axes["write"]
     counts["noop"] = axes["noop"]
+    counts["noop_shape"] = axes["noop_shape"]
     counts["idle_pending"] = _count_status(payload, "idle_pending")
     # 「该翻未翻」= 已派发却没译出来（`still_english`）+ 空转里非 (a) 档 + 待人工裁决。
     # `todo_with_text` 里 `conf == "low"` 的那部分不算 —— 它们按 B1-2 的设计就是
@@ -2186,11 +2285,19 @@ def run(
     # 不计入全量达标判定 —— 达标判据只按既有六类失败 + R35 门，本段是纯告警）
     runtime_override_rows = _runtime_override_rows(payload)
     counts["runtime_override"] = len(runtime_override_rows)
+    # issue 6：同键别名里本轮没抄到译文的槽（`translate` 落的外置清单，不是 stats 键 ——
+    # `stats.COUNT_KEYS` 是封闭白名单，不为它扩键）。
+    counts["alias_unlanded"] = _list_row_count(out_dir / "lists" / "alias-unlanded.txt")
     # `rejects.json` 里的**当前有效**拒收（任何阶段、任何规则）。
     # 以前它有写没人读：`write_stage_rejects` 每轮都在维护这份清单，但没有任何判定
     # 消费它 —— 带着一串「该人工补表」的拒收照样能报「达标」（R35 的需求缺口）。
-    rejects_now = len(entries.load_rejects(out_dir / "rejects.json"))
+    # issue 2：还要剔掉「条目已被改判 kept / 已落盘」的过期行，否则人工 KEEP 之后
+    # 旧行永远留着，判定永远不达标（`rejects.json` 只在 write/validate 整段替换）。
+    all_rejects = entries.load_rejects(out_dir / "rejects.json")
+    active_rejects = _active_rejects(all_rejects, payload)
+    rejects_now = len(active_rejects)
     counts["rejects_now"] = rejects_now
+    counts["stale_rejects"] = len(all_rejects) - rejects_now
 
     full_ok, full_body = _full_status(counts, failures, not payload["entries"])
     # D：R35 的独立验收门接进全量段（「该翻未翻」= 0 才算达标）。
@@ -2207,7 +2314,9 @@ def run(
     # 拒收意味着有一条该翻的没落进源里、且需要人工补表，那正是「验收不通过」的定义。
     full_body.append(
         f"- 当前有效拒收（`rejects.json`）= {rejects_now}"
-        "（非 0 即不达标；明细见「拒收清单」段，历史见 `lists/rejects-history.jsonl`）"
+        f"（非 0 即不达标；另有 {counts['stale_rejects']} 行已过期 ——"
+        "对应条目已改判 kept / 已落盘，不计入；"
+        "明细见「拒收清单」段，历史见 `lists/rejects-history.jsonl`）"
     )
     full_ok = full_ok and rejects_now == 0
     # B1-1 / T02 E：残留英文**计入不达标**（`RESIDUAL_BLOCKS = True`，R41 不得仅告警）
@@ -2270,11 +2379,13 @@ def run(
         # 观测值（含空转），被当成覆盖率读就会虚高一大截。三行都在，且各自注明轴名。
         "- 写回口径（**三轴并列，不得互相顶替**）：",
         f"  - verify 轴 `stats.verify.written` = {axes['verify']:,}"
-        "（`entries.json` 里 `status=written` 的条数：含历史累计与空转，**不是**覆盖率；"
+        "（`entries.json` 里 `status=written` 的条数：含历史累计，**不是**覆盖率；"
         f"逐条在源里比对通过的另有 {len(done):,} 条，见「已翻」段）",
         _write_axis_line(axes),
-        f"  - 空转（**累计**，取自 `entries.json`）= {axes['noop']:,}"
-        "（译文与原文逐字相同、源文件零字节变更 ⇒ `status=written_noop`）",
+        f"  - 零字节变更（**累计**，取自 `entries.json`）= {axes['noop']:,}"
+        "（`status=written_noop`：写回层实测字节没变，**不是已翻**；"
+        f"其中译文与原文等价 {axes['noop_shape']:,}"
+        f" / 源里本已是目标值（含空槽清空）{axes['noop_source']:,}）",
         f"- 该翻未翻（**独立验收门，不是栏目**）= {counts['should_translate']:,}"
         f"（空转非 (a) 档 {counts['noop_should_translate']:,}"
         f" + `idle_pending` {counts['idle_pending']:,}"
@@ -2310,6 +2421,7 @@ def run(
     # D：三轴的机器可读版本（抬头是给人看的，这几个是给对账脚本看的）
     table.append(f"| write_axis_written | {counts['write_axis']} |")
     table.append(f"| write_axis_noop | {counts['noop']} |")
+    table.append(f"| write_axis_noop_shape | {counts['noop_shape']} |")
     # 最后一次 `write` 调用的增量（只作旁注；上面的 write_axis_* 才是累计）
     table.append(
         f"| write_last_run_written | {axes['last_run']['written'] if axes['last_run'] else '-'} |"
@@ -2320,6 +2432,11 @@ def run(
     table.append(f"| verify_axis_written | {axes['verify']} |")
     table.append(f"| idle_pending | {counts['idle_pending']} |")
     table.append(f"| should_translate | {counts['should_translate']} |")
+    # issue 2：`rejects.json` 里「条目已改判 kept / 已落盘」的过期行（不计入有效拒收）
+    table.append(f"| stale_rejects | {counts['stale_rejects']} |")
+    # issue 6：同键别名本轮没抄到译文的槽（0 时不显示，免得空表占位）
+    if counts.get("alias_unlanded"):
+        table.append(f"| alias_unlanded | {counts['alias_unlanded']} |")
     table.append(f"| noop_idle_kept | {tiers['kept']} |")
     table.append(f"| noop_idle_reject | {tiers['reject']} |")
     table.append(f"| noop_idle_pending | {tiers['idle_pending']} |")
@@ -2371,17 +2488,18 @@ def run(
             heading=heading,
         )
 
-    # D / E：空转独立成段（明细走这里；它既不进「已翻」也不算「仍英文」）
+    # D / E：零字节变更独立成段（明细走这里；它既不进「已翻」也不算「仍英文」）
     merge_section(
         report_path,
         # 段名**不含括号**（`merge_section` 的匹配规则见「书本」段的注释）
-        "空转",
+        "零字节变更",
         _idle_body(payload, tiers, out_dir),
         heading=(
-            f"## 空转（译文==原文）（{tiers['noop_total']}）"
+            f"## 零字节变更（译文==原文）（{tiers['noop_total']}）"
             f"：合法保留 {tiers['kept']} / 该翻未翻 {tiers['reject']}"
             f" / 待人工 {tiers['idle_pending']}"
         ),
+        legacy=("空转",),
     )
 
     still_body: List[str] = [

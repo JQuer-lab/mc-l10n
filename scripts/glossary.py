@@ -142,16 +142,33 @@ def _cn_number(token: str) -> Optional[str]:
     return text + ("零" + (_cn_below_10000(rest) or "") if rest < 1000 else (_cn_below_10000(rest) or ""))
 
 
+#: 中文口语会省略「一」的量级读法：`100 米 → 百米`、`1000 克 → 千克`、`10000 人 → 万人`。
+#:
+#: 只对**恰好等于量级**的数生效（`100` / `1000` / `10000`），不做「1500 → 千五」这类
+#: 猜测量 —— 那不是「省略一」，是另一套口语缩略，猜错代价更大（和 `>= 10^8` 不映射同理）。
+_SCALE_OMIT = {"10": "十", "100": "百", "1000": "千", "10000": "万"}
+
+
 def _cn_readings(token: str) -> List[str]:
-    """一个数的**可接受读法**：标准读法 + 首个「二」换「两」（`2 → 两`、`200 → 两百`）。
+    """一个数的**可接受读法**：标准读法 + 首个「二」换「两」+ 量级省略读法。
 
     中文口语里 `2 months` 是「两个月」而不是「二个月」，旧实现只认 `二` ⇒ 正确译法
     被判 V4 不守恒（真图 `... in a coma for 2 months`）。
+
+    量级省略是 2026-11-28 补的：`100-meter sprint` 译成「百米短跑」是**正确**译法，
+    而旧实现 `_cn_readings("100")` 只有「一百」⇒ 判 `digits_3plus` 硬拒（issue 5）。
+    只对恰好等于量级的数生效，见 `_SCALE_OMIT`。
     """
     base = _cn_number(token)
     if not base:
         return []
-    return [base, base.replace("二", "两", 1)] if "二" in base else [base]
+    readings = [base]
+    if "二" in base:
+        readings.append(base.replace("二", "两", 1))
+    scale = _SCALE_OMIT.get(token)
+    if scale and scale not in readings:
+        readings.append(scale)
+    return readings
 
 
 def _cn_bounded(text: str, position: int, reading: str) -> bool:
@@ -757,6 +774,8 @@ _DIGIT_KIND_LABELS = {
     "digits_leet": "字母数字混写（leet）",
     "digits_camel": "驼峰词内数字",
     "digits_garbage": "乱码串",
+    # 形态类 block 被「宽松等价」降级后的留痕（放行 + 记报告，不进拒收）。
+    "digits_loose": "数字按宽松读法视为守恒",
 }
 
 def digit_kind_label(kind: object) -> str:
@@ -774,9 +793,14 @@ _DIGIT_BLOCK_KINDS = frozenset(
     {"digits_coord", "digits_numbered", "digits_secret", "digits_3plus"}
 )
 
-#: warn 层（放行并记报告）：短数字 / leet / 驼峰 / 乱码串。
+#: **永不降级**的硬判据（issue 5）：玩家照着做会出错的坐标、`#编号`、口令语境。
+#: 其余 block（`digits_3plus`）在「宽松等价」成立时降为 warn —— 那是误拒的主要来源
+#: （`100-meter sprint` → 「百米短跑」）。
+_DIGIT_HARD_KINDS = frozenset({"digits_coord", "digits_numbered", "digits_secret"})
+
+#: warn 层（放行并记报告）：短数字 / leet / 驼峰 / 乱码串 / 宽松等价降级。
 _DIGIT_WARN_KINDS = frozenset(
-    {"digits_short", "digits_leet", "digits_camel", "digits_garbage"}
+    {"digits_short", "digits_leet", "digits_camel", "digits_garbage", "digits_loose"}
 )
 
 
@@ -926,6 +950,11 @@ def check_digits(original: str, translation: str) -> List[dict]:
     * `digits_extra` 不单列 —— 译文多出的数字沿用同一条长度规则（≥3 位仍 block），
       这样「凭空写个 507」不会被降级放行；
     * 乱码串（`garbage`）只可能落在 warn 层，因为 `digits_preserved` 已把它整段剔除。
+
+    **宽松降级**（issue 5）：`problems` 算完之后，若 `digits_loosely_preserved()` 成立
+    （数字一个没丢，只是换了汉字读法 / 换了顺序），则把**形态类** block 降为一条
+    `digits_loose` warn；坐标 / `#编号` / 口令语境三类硬判据原样返回，永不降级。
+    宽松 ≠ 放宽 R69：真丢了数字时宽松也匹配不到，仍按原层级拒收。
     """
     if digits_preserved(original, translation):
         return []
@@ -965,6 +994,35 @@ def check_digits(original: str, translation: str) -> List[dict]:
                 "detail": f"{_DIGIT_KIND_LABELS[code]}：译文多出 {token!r}",
             }
         )
+    # 坐标三元组**顺序敏感**（issue 5 反例）：`12106 66 11735` 重排成 `11735 66 12106`
+    # 时多重集完全相等（上面两轮一条问题都不报），但传送点已经指到别处。
+    # 逐条原文三元组必须在译文里原样出现 —— 这条不受下面的宽松降级影响。
+    source_body = _strip_format_codes(_KEEP_TOKEN.sub(" ", _unescape_literal(original or "")))
+    target_body = _strip_format_codes(_KEEP_TOKEN.sub(" ", _unescape_literal(translation or "")))
+    for coords in _COORD_TRIPLE.finditer(source_body):
+        triple = coords.group(0)
+        if triple not in target_body:
+            problems.append(
+                {
+                    "severity": "block",
+                    "kind": "digits_coord",
+                    "detail": f"{_DIGIT_KIND_LABELS['digits_coord']}：{triple!r} 未按原顺序出现",
+                }
+            )
+    if problems and digits_loosely_preserved(original, translation):
+        # issue 5：**只有形态类 block 允许降级**。坐标 / `#编号` / 口令语境三类硬判据
+        # 永不降级 —— 「坐标顺序被调换」这种真事故会被宽松判据放过去，那比误拒严重得多。
+        hard = [item for item in problems if item["kind"] in _DIGIT_HARD_KINDS]
+        if hard:
+            return hard
+        tokens = "、".join(repr(item_token) for item_token in sorted(source_counts))
+        return [
+            {
+                "severity": "warn",
+                "kind": "digits_loose",
+                "detail": f"{_DIGIT_KIND_LABELS['digits_loose']}：{tokens}",
+            }
+        ]
     return problems
 
 
@@ -1043,6 +1101,63 @@ def digits_preserved(original: str, translation: str) -> bool:
     # ⑤ 混写但带量级词（`500,000 → 50 万`）：折算成数值再逐位比。纯混写（`十 9`）
     #    折算前后都对不上，仍按原判据拒。
     return _scaled_values(translation) == [int(token) for token in source_numbers]
+
+
+def _chinese_numbers_unordered(source_numbers: Sequence[str], translation: str) -> bool:
+    """每个源数字都能在译文里找到**互不复用**位置的汉字读法（允许乱序）。
+
+    与 `_chinese_numbers_in_order()` 同一批读法（`_cn_readings()`，含量级省略），
+    区别只在不要求保持原序 —— `1 of 23` 译成「23 个中的第 1 个」时，按序匹配
+    会因为 `23` 跑到前面而失败，而这句话是完全正确的译法。
+    """
+    used: List[Tuple[int, int]] = []
+    for token in source_numbers:
+        readings = _cn_readings(token)
+        if not readings:
+            return False
+        found: Optional[Tuple[int, int]] = None
+        for reading in readings:
+            cursor = 0
+            while True:
+                position = translation.find(reading, cursor)
+                if position < 0:
+                    break
+                span = (position, position + len(reading))
+                if _cn_bounded(translation, position, reading) and not any(
+                    span[0] < end and span[1] > start for start, end in used
+                ):
+                    found = span
+                    break
+                cursor = position + 1
+            if found:
+                break
+        if found is None:
+            return False
+        used.append(found)
+    return True
+
+
+def digits_loosely_preserved(original: str, translation: str) -> bool:
+    """**宽松等价**判据：数字一个没丢、只是换写法 / 换了顺序。
+
+    只用来把「形态类 block」降级成 warn（`check_digits()`），**不替代**严格判据：
+    真丢了数字时这里同样匹配不到，仍按原层级拒收（R69 不放宽）。
+
+    三条：
+    ① 两侧阿拉伯数字**多重集**相等（`1 of 23` → 「23 个中的第 1 个」，数字全在、顺序变了）；
+    ② 译文无阿拉伯数字时按序匹配汉字读法（含量级省略：`100-meter` → 「百米」）；
+    ③ 再补一次无序匹配（`_chinese_numbers_unordered()`），仍受 `_cn_bounded` 约束
+       —— `五百` 不会命中 `五百万`，数量级说错照样拒。
+    """
+    source = _digit_tokens(original)
+    if not source:
+        return False
+    target = _digit_tokens(translation)
+    if target:
+        return Counter(target) == Counter(source)
+    if _chinese_numbers_in_order(source, translation):
+        return True
+    return _chinese_numbers_unordered(source, translation)
 
 
 def digits_not_reduced(original: str, translation: str) -> bool:

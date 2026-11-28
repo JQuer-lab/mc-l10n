@@ -1968,6 +1968,27 @@ def _alias_counts(aliases: Mapping[str, Sequence[dict]]) -> Dict[str, int]:
     return {owner: len(items) for owner, items in aliases.items() if items}
 
 
+def _write_alias_unlanded(
+    out_dir: pathlib.Path, rows: Sequence[Mapping[str, object]]
+) -> pathlib.Path:
+    """写 `lists/alias-unlanded.txt`：同键别名里本轮**没抄到**译文的槽（issue 6）。
+
+    每行 `uid <TAB> group_id <TAB> 原文前 80 字`。这些条目保持 `todo`，不是失败 ——
+    但「没抄到」必须可查：以前条数不一致就整组跳过、只打一行 message，于是
+    `Green Life Drink` 那类组的别名永远停在 `todo`，靠下一轮人力补漏才发现。
+
+    每轮重写（含空表）：留着上一轮的内容会让人以为这一轮还有漏抄。
+    """
+    lines = ["# 同键别名本轮没抄到译文（保持 todo）：uid\tgroup_id\t原文前 80 字"]
+    for row in rows:
+        original = str(row.get("original") or "").replace("\t", " ")
+        lines.append(f"{row.get('uid')}\t{row.get('group_id')}\t{original}")
+    path = pathlib.Path(out_dir) / "lists" / "alias-unlanded.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
 def _no_text_hint(
     payload: Mapping[str, object], only: Optional[Sequence[str]]
 ) -> Optional[str]:
@@ -4437,6 +4458,9 @@ def run(
     primaries: List[Mapping[str, object]] = []
     aliases: Dict[str, List[Mapping[str, object]]] = {}
     owners: Dict[str, Mapping[str, object]] = {}
+    #: 本轮「没能从 primary 抄到译文」的别名单槽（issue 6）：落 `lists/alias-unlanded.txt`。
+    #: 不是失败态 —— 这些条目保持 `todo`，下一轮自然成为 primary 自己重试。
+    alias_unlanded: List[dict] = []
     for group in groups:
         if _oversized_rows(group):
             primaries.append(group)  # 键在下面的逐组打标里算（不参与去重）
@@ -4575,12 +4599,13 @@ def run(
           `None`，`_land_entry` 写 `[null]`，而 `[null]` **只有 face 组合法**（4.3 #2），
           非 face 组会让 `entries.save()` 的 schema 自检抛错、整轮 translate 崩掉。
 
-        正确做法：两边都按 slot 升序排序（与 `group_cache_key` 的排序同口径）后
-        **按位置 zip**，槽位数值根本不参与。
+        正确做法：两边都按 slot 升序排序（与 `group_cache_key` 的排序同口径），再按
+        **`parts` 序列**配对 —— slot 数值根本不参与。
 
-        条数不同（键不该相同，只可能是键被谁改坏了）⇒ **整组跳过、保持 todo**，一个字
-        都不写：写半截或写 `[null]` 都会把 `entries.json` 弄成非法状态，那比「这轮没翻
-        完」严重得多。跳过只记一行 message，下一轮这些组自然成为 primary 各自重试。
+        条数不同（键不该相同，只可能是键被谁改坏了）时**按 `parts` 逐槽对齐**（issue 6）：
+        能对上的槽照抄，对不上的留 `todo` 并落 `lists/alias-unlanded.txt`。以前这里
+        整组跳过、只打一行 message —— 真图 `Green Life Drink` 组（3 vs 2）的别名于是
+        永远 `todo`，还得人工补一轮。
 
         宽度自检**不重复做**：`width` / `width_px` 都在缓存键里，别名与 primary 的判定
         逐字节相同，再报一遍只会让「698 个别名」刷出 698 条一样的告警。
@@ -4602,22 +4627,48 @@ def run(
         primary_sorted = sorted(
             primary["entries"], key=lambda member: int(member.get("slot") or 0)  # type: ignore[index,union-attr]
         )
+        # 按 `parts` 分桶：同键组之间 slot 数值不保证相同（见本函数开头），
+        # 但**同一槽的原文序列**一定相同 —— 那就是对齐键。桶内保持 slot 升序。
+        donors: Dict[Tuple[str, ...], List[Mapping[str, object]]] = {}
+        for member in primary_sorted:
+            donors.setdefault(tuple(member.get("parts") or []), []).append(member)  # type: ignore[arg-type]
         landed = 0
         for alias in group_list:
             alias_sorted = sorted(
                 alias["entries"], key=lambda member: int(member.get("slot") or 0)  # type: ignore[index,union-attr]
             )
-            if len(alias_sorted) != len(primary_sorted):
-                first_uid = ""
-                if alias_sorted:
-                    first_uid = str(alias_sorted[0].get("uid"))
-                messages.append(
-                    f"同键别名组条目数不一致（{len(alias_sorted)} vs {len(primary_sorted)}），"
-                    f"整组跳过、保持 todo：uid={first_uid}"
-                )
-                continue
-            for member, donor in zip(alias_sorted, primary_sorted):
-                _land_entry(member, texts.get(str(donor.get("uid"))))  # type: ignore[arg-type]
+            # 游标**每个别名组各一份**：同 `parts` 的多个槽（同一容器里重复的原文）
+            # 按出现顺序依次取 donor；换一个别名组要从头开始 —— 每个别名组都对应
+            # 完整的一组译文，游标跨组共享会让第二组起全部落空（真图 698 组别名）。
+            cursor = {key: 0 for key in donors}
+            for member in alias_sorted:
+                bucket = donors.get(tuple(member.get("parts") or [])) or []  # type: ignore[arg-type]
+                index = cursor.get(tuple(member.get("parts") or []), 0)  # type: ignore[arg-type]
+                if index >= len(bucket):
+                    # 本轮没人为这一槽翻过（primary 组比别名组短 / 该槽还没回填）⇒ 保持 todo。
+                    # 以前这里整组跳过：一条都抄不到，别名永远 `todo`，还得人工补一轮。
+                    alias_unlanded.append(
+                        {
+                            "uid": str(member.get("uid")),
+                            "group_id": str(alias.get("group_id")),
+                            "original": str(member.get("original") or "")[:80],
+                        }
+                    )
+                    continue
+                donor_uid = str(bucket[index].get("uid"))
+                if donor_uid not in texts:
+                    # 该 primary 本轮没拿到译文（切片 / 未回填）：**绝不能落 None** ——
+                    # 非 face 组会写成 `[null]`，`entries.save()` 的 schema 自检会整盘拒写。
+                    alias_unlanded.append(
+                        {
+                            "uid": str(member.get("uid")),
+                            "group_id": str(alias.get("group_id")),
+                            "original": str(member.get("original") or "")[:80],
+                        }
+                    )
+                    continue
+                cursor[tuple(member.get("parts") or [])] = index + 1  # type: ignore[index]
+                _land_entry(member, texts[donor_uid])  # type: ignore[arg-type]
                 counts["translated"] += 1
                 landed += 1
         return landed
@@ -5003,6 +5054,16 @@ def run(
             manifest, STAGE_TRANSLATED, produced=counts["translated"] > 0
         )
         scan.write_manifest(out_dir / "manifest.json", manifest)
+
+    # issue 6：同键别名里「本轮没抄到译文」的槽必须可见。每轮重写（含空表），
+    # 否则上一轮的清单会留着，让人以为这一轮还有漏抄。
+    counts["alias_unlanded"] = len(alias_unlanded)
+    _write_alias_unlanded(out_dir, alias_unlanded)
+    if alias_unlanded:
+        messages.append(
+            f"同键别名 {len(alias_unlanded)} 条本轮无对应 primary（保持 todo，"
+            "见 lists/alias-unlanded.txt）"
+        )
 
     # 补漏：跳过必须可见（不许静默）。
     if skips.get("component_pages"):

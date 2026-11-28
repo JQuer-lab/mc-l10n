@@ -462,6 +462,15 @@ def _override_satisfied(entry: Mapping[str, object], expected: str) -> bool:
     return status in ("kept", "skipped") and not why.startswith("override:")
 
 
+#: 「已定局」：`validate` 不会再改判、`text:` 行也拦不住的状态（issue 1）。
+#:
+#: 只读镜像 —— **不 import validate**（check 是只读闸门，反向依赖会把两个阶段绑死），
+#: 判据本体在 `validate._OVERRIDE_TERMINAL`，两处必须同步。这里的差别只有一处：
+#: `kept` / `skipped` 不列进来 —— 它们正是 `text:` 行**已经生效**的形态（由
+#: `_override_satisfied()` 判），列进来会把「已生效」和「已定局、改不动」混成一档。
+_SETTLED_STATUSES = frozenset({"written", "written_noop", "unsupported"})
+
+
 def _gate_overrides(
     out_dir: pathlib.Path,
     payload: Mapping[str, object],
@@ -516,9 +525,17 @@ def _gate_overrides(
                 )
                 continue
             expected = "kept" if record.get("flag") == "KEEP" else "skipped"
+            applied = [entry for entry in matched if _override_satisfied(entry, expected)]
             pending = [
-                entry for entry in matched if not _override_satisfied(entry, expected)
+                entry
+                for entry in matched
+                if not _override_satisfied(entry, expected)
+                and str(entry.get("status") or "") not in _SETTLED_STATUSES
             ]
+            # 已定局 = 命中项里既不满足、也不等待改判的那部分（written 等）。
+            settled = len(matched) - len(applied) - len(pending)
+            # 顺序：先报「还有载体等着改判」（最可执行），再报「这行字面完全不起作用」。
+            # 混合形态（written + todo）走前者 —— 让用户跑 validate 就能推进，比「全已定局」准确。
             if pending:
                 _fail(
                     bucket,
@@ -530,6 +547,22 @@ def _gate_overrides(
                     "（scan 阶段已判不翻的固定跳过位不计）",
                 )
                 continue
+            if not applied:
+                # 全命中项都已定局 ⇒ 这行字面完全不起作用。以前这种行被判「未生效」
+                # 永远过不了闸门（validate 又不许改判 written），人工只能删行。
+                _fail(
+                    bucket,
+                    f"第 {lineno} 行的 `text:{original}` 命中 {len(matched)} 条，"
+                    f"但全部已定局（{settled} 条已落盘 / 已终态），本行不起作用；"
+                    "要改已写回条目请按 uid 写行（改判会让报告与磁盘矛盾）",
+                )
+                continue
+            if settled:
+                _note(
+                    bucket,
+                    f"text:{original} 命中 {len(matched)} 条，其中 {settled} 条已定局"
+                    "（written 等），本行只对未定局载体生效",
+                )
             if record.get("flag") == "SKIP" and classify.visible_english(original):
                 risky.append(f"text:{original} · 命中 {len(matched)} 条")
             continue
