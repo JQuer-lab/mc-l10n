@@ -148,9 +148,9 @@ def volume_of_entries(
     只数**原文非空**的条目：空槽不产生译文，`scan` 时也还没有组的聚合形状。
     因此这是**上限估算**，比 `volume()` 略低一点点，够用来给「大概几批」一个量级。
 
-    `include_alias=False`（默认）**只数 primary**：D-01 之后 `translate` 只给 primary
+    `include_alias=False`（默认）**只数 primary**：去重前移之后 `translate` 只给 primary
     派工，别名组按位置抄 primary 的译文、一个请求都不发。旧口径把 5675 组全数进来，
-    派工单体积与耗时估算因此虚高 2–4 倍（这正是 D-01 要修的现象）。字段缺失
+    派工单体积与耗时估算因此虚高 2–4 倍（这正是去重前移要修的现象）。字段缺失
     （旧产物、未跑去重）按 primary 处理，口径与 `translate` 的过滤一致。
     """
     group_ids = set()

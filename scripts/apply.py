@@ -1,27 +1,27 @@
-"""`write` 阶段：把已 `accepted` 的译文写回 `Source`（规格 8.1–8.6 / 4.7 / 6.5）。
+"""`write` 阶段：把已 `accepted` 的译文写回 `Source`。
 
-本模块是 3.4 模块表里 `write` 阶段的**唯一实现处**（不另建 `write.py`）。
+本模块是 `write` 阶段的**唯一实现处**（不另建 `write.py`）。
 
-载体覆盖（8.1 的三条路线，M5 起全开）：
+载体覆盖（三条路线，全开）：
 
 * 存档 `.mca` / `.dat` / `level.dat` / `.nbt`：`nbt_path` + `line_key` / `cmd_*`
   （后三者字段里存的是**整行命令**，写回必须先整行重建再 `set_str`，见 `_rebuild_lines`）。
 * 数据包 `.mcfunction` / `.json`：`line_key` / `cmd_*`（纯文本整行重建）与
   `json_string`（JSON 路径定位后重新序列化整份文档）。
-* 资源包 / 光影包 `lang_key`：**不写源文件**，按 8.5 生成同目录同扩展名的
+* 资源包 / 光影包 `lang_key`：**不写源文件**，按资源包语言文件的路径规则生成同目录同扩展名的
   `zh_cn.*`；合并规则（只补缺失键 / 不覆盖已有 `zh_cn` / 不删现有键 / `FORCED` 三键）
   全部落在 `packs.plan_lang`，本模块只负责定位与落盘。
-* zip 容器：**整包重打包**（8.1），非目标条目连 `ZipInfo` 原样带回，新增条目固定
+* zip 容器：**整包重打包**，非目标条目连 `ZipInfo` 原样带回，新增条目固定
   `date_time`，三条校验全过才替换原归档。
 
 职责边界：
 
-* `ref_current()` 是 8.6「三接受」的**全项目唯一实现**，幂等性的实现前提：
+* `ref_current()` 是「三接受」的**全项目唯一实现**，幂等性的实现前提：
   第一次写完后源里已是中文，二次写靠第 2 条命中；刻意清空槽靠第 3 条命中。
 * `apply_one()` 是**纯函数**：不给 `current_value` 之外的输入，不改条目、不读文件。
 * 单文件事务：临时文件（`sources.TMP_SUFFIX`）→ `fsync` → 读回比对 → `os.replace`
   → 再读回比对；任何文件级失败**立即中止后续文件**，不留半截内容、不静默跳过。
-* 8.6 文件级事实**落盘**到 `manifest.write_failures` / `manifest.write_replaced`
+*  文件级事实**落盘**到 `manifest.write_failures` / `manifest.write_replaced`
   （与 `manifest.scan_failures` 同形状）：`report.md` 的「已替换文件清单 / 失败文件清单」
   是 `verify` 写的，而 `write` 与 `verify` 在 `run` 里是两次独立调用 —— 不落盘就没有
   数据源，只能退化成「只有条数」。这两项由 `write` 每次重写（幂等）。
@@ -31,7 +31,7 @@
   被改写（典型：用户开过游戏）就**整轮拒绝**，`counts` 全零、`ok=False`、一个文件都不写。
   写回成功后把指纹刷新到 `stage="written"`（否则下一次 `write` 会被自己刚才的写回拦住）。
   与 `check` 第 0 道共用 `fingerprint.drift()` 与同一段文案（一份判定，两个调用方）。
-* **不做备份**（10 M5 硬约束）。
+* **不做备份**（硬约束）。
 """
 
 from __future__ import annotations
@@ -60,21 +60,21 @@ import scan
 import sources
 import stats as stats_mod
 
-#: 4.6 `manifest.stage` 的写回完成值。
+#: `manifest.stage` 的写回完成值。
 STAGE_WRITTEN = "written"
 #: `rejects.json` 行里的阶段名（各阶段只替换自己阶段的旧行）。
 REJECT_STAGE = "write"
 
-#: 8.6 / 4.7：本阶段会用到的两个 `rejects.json` 规则码。
+#: 本阶段会用到的两个 `rejects.json` 规则码。
 RULE_NBT_LEN = "NBT_LEN"
 RULE_CHUNK_SECTORS = "CHUNK_SECTORS"
-#: 8.4 行级体检不过时的规则码（`rejects.json` 的 `rule`；`why` 见下面三档）。
+#: 行级体检不过时的规则码（`rejects.json` 的 `rule`；`why` 见下面三档）。
 RULE_H1_LINE = "H1_LINE"
-#: 行级体检（H1）的三档归因码，与 `classify.WHY_CODES` 同名同义。
+#: 行级体检的三档归因码，与 `classify.WHY_CODES` 同名同义。
 #: * `H1_LINE_BAD_TRANSLATION` —— 单点修补定位到真凶槽：译文自己把结构弄坏了
 #: * `H1_LINE_UNLOCALIZED`     —— 定位不到真凶槽（多槽相互作用）⇒ 整行退回英文
 #: * `H1_CHECKER_MISJUDGE`     —— 原行本来就有同样的结构问题（不是本次译文引入）
-#:                              ⇒ **放行写回**，只记 warning，`status` 照常 `written`
+#: ⇒ **放行写回**，只记 warning，`status` 照常 `written`
 H1_WHY_BAD_TRANSLATION = "H1_LINE_BAD_TRANSLATION"
 H1_WHY_UNLOCALIZED = "H1_LINE_UNLOCALIZED"
 H1_WHY_MISJUDGE = "H1_CHECKER_MISJUDGE"
@@ -83,13 +83,13 @@ H1_WHY_MISJUDGE = "H1_CHECKER_MISJUDGE"
 #: 与 `classify.WHY_CODES` 同名同义（那边登记了同一个串，写 `why` 前要过封闭枚举校验）。
 NOOP_SAME_BYTES = "NOOP_SAME_BYTES"
 
-#: 8.6 文件级失败原因码（4.4 `FILE_FAILURE_CODES` 的写回分支）。
+#: 文件级失败原因码（`FILE_FAILURE_CODES` 的写回分支）。
 REASON_FS_WRITE = "FS_WRITE"
-#: 8.1：zip 容器三条校验不过的原因码（4.7「失败文件清单」）。
+#: zip 容器三条校验不过的原因码（「失败文件清单」）。
 REASON_ZIP_CHECK = "ZIP_CHECK"
 
 #: UTF-8 BOM 字节。Minecraft 资源包里的 `assets/**/lang/en_us.json` 常带 BOM
-#: （真图 `resourcepacks/resources.zip` 就是），而 `json.loads()` 见到 U+FEFF 直接抛
+#: （实测 `resourcepacks/resources.zip` 就是），而 `json.loads()` 见到 U+FEFF 直接抛
 #: `Unexpected UTF-8 BOM` —— 读侧不剥，`check` 第 4 道与 `write` 会整片失败。
 BOM_BYTES = b"\xef\xbb\xbf"
 
@@ -111,21 +111,21 @@ def encode_text(raw: bytes, text: str) -> bytes:
     data = text.encode("utf-8")
     return BOM_BYTES + data if bytes(raw).startswith(BOM_BYTES) else data
 
-#: 本模块支持的 `loc.type`（8.1 三条路线的全集，M5 起不再筛载体）。
+#: 本模块支持的 `loc.type`（三条路线的全集，不再筛载体）。
 SUPPORTED_LOCS = frozenset(
     {"nbt_path", "json_string", "lang_key", "line_key", "cmd_component", "cmd_snbt"}
 )
 
-#: 8.4 的「整行重建」载体：`loc.type` 落在这些值上时，写回单元是一整行文本。
+#: 的「整行重建」载体：`loc.type` 落在这些值上时，写回单元是一整行文本。
 LINE_LOCS = frozenset({"line_key", "cmd_component", "cmd_snbt"})
 
 #: 不经整行重建、直接把字符串写回字段的载体（裸字符串没有行语法）。
 BLOCK_LOCS = frozenset({"nbt_path", "json_string", "lang_key"})
 
-#: zip 新增条目的固定时间戳（8.1 MUST：不得取当前时间，否则破坏 8.6 幂等）。
+#: zip 新增条目的固定时间戳（MUST：不得取当前时间，否则破坏 zip 条目的字节幂等）。
 FIXED_ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 
-#: `line[n]` 的 `field_path` 形态（4.5 行身份落到行号上）。
+#: `line[n]` 的 `field_path` 形态（行身份落到行号上）。
 _LINE_PATH = re.compile(r"^line\[(\d+)\]$")
 
 
@@ -134,7 +134,7 @@ class ApplyError(Exception):
 
 
 class FileFailure(Exception):
-    """文件级失败（8.6）：`reason` 只取 `FS_WRITE`。"""
+    """文件级失败：`reason` 只取 `FS_WRITE`。"""
 
     def __init__(self, detail: str, reason: str = REASON_FS_WRITE) -> None:
         self.reason = reason
@@ -151,7 +151,7 @@ class RefMismatch(Exception):
 
 
 # --------------------------------------------------------------------------
-# 8.6 三接受（全项目唯一实现）
+#  三接受（全项目唯一实现）
 # --------------------------------------------------------------------------
 
 
@@ -162,7 +162,7 @@ def _translation_list(entry: Mapping[str, object]) -> List[object] | None:
     return None
 
 
-#: I-04：`hints.wrap == "quote"` 允许的引号字符。
+#: `hints.wrap == "quote"` 允许的引号字符。
 _WRAP_CHARS: Tuple[str, str] = ('"', "'")
 
 
@@ -199,9 +199,9 @@ def _unwrap_quoted(entry: Mapping[str, object], raw: str) -> str:
 
 
 def ref_current(entry: Mapping[str, object], source_value: object) -> bool:
-    """8.6 三接受：`original` / 已写译文 / 刻意清空，三者之一即幂等命中。
+    """三接受：`original` / 已写译文 / 刻意清空，三者之一即幂等命中。
 
-    「刻意清空」的白名单是 `entries.null_slot_allowed()`（`face` 组 4.3 #2，或 P1-1
+    「刻意清空」的白名单是 `entries.null_slot_allowed()`（`face` 组，或
     打了 `null_slot="sibling"` 的续句槽）—— 与 schema 自检共用同一份判据，不另写。
 
     **不按 status 分支、不额外放宽**：`accepted` 与 `written` 走同一判据，
@@ -219,7 +219,7 @@ def ref_current(entry: Mapping[str, object], source_value: object) -> bool:
         return True
     if isinstance(translation[0], str) and _is_book_page(entry):
         # 书页写回的是**首块**（其余块在紧跟其后的溢出页里）⇒ 二次写时必须拿
-        # 首块比，否则每一条多页译文都会被判 `ref_mismatch`（破坏 8.6 幂等）。
+        # 首块比，否则每一条多页译文都会被判 `ref_mismatch`（破坏二次写幂等）。
         head = translation[0]
         if head and value == book.stored_value(head):
             return True
@@ -230,8 +230,8 @@ def apply_one(entry: Mapping[str, object], current_value: str) -> str | None:
     """纯函数：算出该条应写入的新值；`None` 表示内容未变、不必记录。
 
     `translation[0] is None`（刻意清空）⇒ 写空串，属**有效变更**；但只有
-    `entries.null_slot_allowed()` 认可的条目可得 —— `face` 组（4.3 #2 / 6.4 V1）
-    或 P1-1 打了 `null_slot="sibling"` 的续句槽（`validate` 已用结构判据复核过）。
+    `entries.null_slot_allowed()` 认可的条目可得 —— `face` 组（V1）
+    或显式打了 `null_slot="sibling"` 的续句槽（`validate` 已用结构判据复核过）。
     其余非 `face` 组的 `[null]` 一律拒收，绝不折成 `""` 静默清空原文。
     与源里当前值相同则返回 `None`（这就是二次写的幂等命中）。
     """
@@ -242,13 +242,13 @@ def apply_one(entry: Mapping[str, object], current_value: str) -> str | None:
     translation = _translation_list(entry)
     if translation is None or len(translation) != 1:
         # `len(translation) == len(parts) == 1`；`null` 列表表示未翻译、无可写目标
-        raise ApplyError("translation 必须是长度 1 的数组（D4 / E2）")
+        raise ApplyError("translation 必须是长度 1 的数组（E2）")
     target = translation[0]
     if target is None:
         if not entries.null_slot_allowed(entry):
             raise ApplyError(
                 "translation[0] 为 null 但该条既非 face 组、也没有 null_slot 标记"
-                "（4.3 #2 / 6.4 V1）"
+                "（`face` 组续句槽）"
             )
         target = ""
     if not isinstance(target, str):
@@ -268,7 +268,7 @@ def apply_one(entry: Mapping[str, object], current_value: str) -> str | None:
 
 
 def _chunk_index(chunk: object) -> int | None:
-    """`Entry.chunk = [x, z]` ⇒ header 索引（`x + z * 32`，6.1）。"""
+    """`Entry.chunk = [x, z]` ⇒ header 索引（`x + z * 32`）。"""
     if not isinstance(chunk, (list, tuple)) or len(chunk) != 2:
         return None
     chunk_x, chunk_z = int(chunk[0]), int(chunk[1])
@@ -278,7 +278,7 @@ def _chunk_index(chunk: object) -> int | None:
 
 
 def _string_at(node: nbt.Node, path: str) -> str:
-    """按 `field_path` 取当前可见字符串值（8.2）。
+    """按 `field_path` 取当前可见字符串值。
 
     26.3 的 `front_text.messages[n]` / `back_text.messages[n]` 可以是
     `TAG_Compound` 文本组件；此时返回组件内 `text` 或空键 `""` 的
@@ -314,7 +314,7 @@ def _nbt_value_of(node: nbt.Node, entry: Mapping[str, object]) -> str:
     """NBT 字段里该条目的当前值。
 
     `line_key` / `cmd_component` / `cmd_snbt` 的字段存的是**整行命令**，条目值是该行
-    第 `slot` 个字面量，必须先整行解析再取槽（8.4：字面量值只作 `ref` 比对）。
+    第 `slot` 个字面量，必须先整行解析再取槽（字面量值只作 `ref` 比对）。
 
     书页先按内容锚**重新对齐页下标** —— 写回会往列表中间插溢出页，`field_path`
     记的是扫描时的下标，二次写时它已不是那一页（详见 `_book_page_index()`）。
@@ -326,7 +326,7 @@ def _nbt_value_of(node: nbt.Node, entry: Mapping[str, object]) -> str:
     raw = _string_at(node, str(entry.get("field_path") or ""))
     if entries.loc_type(entry) in LINE_LOCS:
         return _line_literal(entry, raw)
-    # I-04：带 `hints.wrap` 的名字键存的是「整值被一层引号包住」，读侧剥回内层，
+    #: 带 `hints.wrap` 的名字键存的是「整值被一层引号包住」，读侧剥回内层，
     # 这样 `ref_current` / `verify` 拿到的始终是「可见文本」（与 `original` 同口径）。
     return _unwrap_quoted(entry, raw)
 
@@ -411,7 +411,7 @@ def _shift_lectern_page(
     overflow: Mapping[int, int],
     page_count: int,
 ) -> None:
-    """讲台 `Page` 指针按「**它前面**插了几个溢出页」偏移（需求 §四 caveat）。
+    """讲台 `Page` 指针按「**它前面**插了几个溢出页」偏移（只加页不重排 ⇒ 指针要跟着挪）。
 
     只增页、不删不重排 ⇒ 原第 P 页的内容仍在，只是前面多插了 k 页，下标变成 P+k；
     插在 P 之后的溢出页不影响 P 自己（讲台打开的那页内容不变）。
@@ -532,7 +532,7 @@ def _lang_target_name(source: sources.Source) -> str:
 
 
 def _lang_target_rel(source: sources.Source) -> str:
-    """目标语言文件在本工具路径空间里的 `rel`（zip 成员为 `<归档>::<条目>`）。"""
+    """目标语言文件在本工具路径空间里的 `rel`（zip 成员为 `<归档>：<条目>`）。"""
     name = _lang_target_name(source)
     if source.is_zip_member:
         return f"{source.rel.rsplit('::', 1)[0]}::{name}"
@@ -549,7 +549,7 @@ def _lang_target_raw(source: sources.Source) -> bytes | None:
 
 
 def _zip_names(archive: pathlib.Path) -> List[str]:
-    """归档内全部条目名（保持 `infolist()` 顺序；8.1 校验 ① 要比这个顺序）。"""
+    """归档内全部条目名（保持 `infolist()` 顺序；校验 ① 要比这个顺序）。"""
     try:
         with zipfile.ZipFile(archive, "r") as handle:
             return [info.filename for info in handle.infolist()]
@@ -565,7 +565,7 @@ def _zip_read(archive: pathlib.Path, name: str) -> bytes | None:
                 return None
             return handle.read(name)
     except (OSError, KeyError, zipfile.BadZipFile) as exc:
-        raise FileFailure(f"zip 条目无法读取: {archive.name}::{name}: {exc}", REASON_ZIP_CHECK) from exc
+        raise FileFailure(f"zip 条目无法读取: {archive.name}：{name}: {exc}", REASON_ZIP_CHECK) from exc
 
 
 def _zip_repack(
@@ -573,7 +573,7 @@ def _zip_repack(
     changes: Mapping[str, bytes],
     creates: Mapping[str, bytes],
 ) -> bytes:
-    """8.1 整包重打包 + 三条校验，返回新归档字节（**不落盘**）。
+    """整包重打包 + 三条校验，返回新归档字节（**不落盘**）。
 
     流程：逐个 `infolist()` 读出 → 目标条目换新字节、非目标条目连 `ZipInfo` 原样带回
     → `creates` 里的新条目用固定 `date_time` 追加在末尾 → 在内存包上校验三条：
@@ -619,7 +619,7 @@ def _check_repack(
     creates: Mapping[str, bytes],
     new_bytes: bytes,
 ) -> None:
-    """8.1 的三条校验（任一不过 ⇒ `FileFailure(ZIP_CHECK)`）。"""
+    """的三条校验（任一不过 ⇒ `FileFailure(ZIP_CHECK)`）。"""
     try:
         with zipfile.ZipFile(io.BytesIO(new_bytes), "r") as handle:
             rebuilt = list(handle.infolist())
@@ -649,16 +649,16 @@ def _check_repack(
             or fresh.external_attr != info.external_attr
             or fresh.comment != info.comment
         ):
-            raise FileFailure(f"zip 校验②ZipInfo 字段不一致: {label}::{name}", REASON_ZIP_CHECK)
+            raise FileFailure(f"zip 校验②ZipInfo 字段不一致: {label}：{name}", REASON_ZIP_CHECK)
         if name not in changes and contents[name] != originals[name]:
-            raise FileFailure(f"zip 校验②非目标条目内容被改动: {label}::{name}", REASON_ZIP_CHECK)
+            raise FileFailure(f"zip 校验②非目标条目内容被改动: {label}：{name}", REASON_ZIP_CHECK)
     for name, expected in list(changes.items()) + list(creates.items()):
         if contents.get(name) != expected:
-            raise FileFailure(f"zip 校验③目标条目内容不符: {label}::{name}", REASON_ZIP_CHECK)
+            raise FileFailure(f"zip 校验③目标条目内容不符: {label}：{name}", REASON_ZIP_CHECK)
 
 
 # --------------------------------------------------------------------------
-# 8.4 整行重建（一行只重建一次，不过则整行退回英文）
+#  整行重建（一行只重建一次，不过则整行退回英文）
 # --------------------------------------------------------------------------
 
 
@@ -678,9 +678,9 @@ def _rebuild_lines(
 
     `raw_line_of(entry)` 给出该行**当前整行原文**（`.mcfunction` 取该行，NBT 取字段值）。
 
-    T01 的核心：**体检必须相对原行做差分**，不能只看重建行。原行自己就可能有结构问题
-    （真图里作者写坏的 `tellraw` 行确实存在），只判重建行会把每一版译文都判死 ——
-    这正是 issue 16/17 的机制（32 条 `syntax_bad` 里 EN / ZH 判定完全相同）。
+     的核心：**体检必须相对原行做差分**，不能只看重建行。原行自己就可能有结构问题
+    （实测里作者写坏的 `tellraw` 行确实存在），只判重建行会把每一版译文都判死 ——
+    这正是「原行基线差分」的机制（32 条 `syntax_bad` 里 EN / ZH 判定完全相同）。
 
     ```
     baseline = set(cmd_issue(raw)); after = set(cmd_issue(rebuilt)); fresh = after - baseline
@@ -769,7 +769,7 @@ def _rebuild_lines(
 
         # ③ 定位不到真凶槽（多槽相互作用）⇒ 整行退回英文
         #
-        # **可达性说明（施工单要求保留三级，故不删；但当前判据下这一档走不到）**：
+        # **可达性说明（要求保留三级，故不删；但当前判据下这一档走不到）**：
         # 走 ③ 需要「`fresh` 非空，却没有任何单个槽独自产生 fresh 问题」。实测与推演都
         # 指向它不可达 ——
         #   * 本图 426 条命令载体重建后 `baseline` 全为空（15/17 条放宽后 `cmd_issue` 已
@@ -912,7 +912,7 @@ class Reader:
             self._trees[source.rel] = nbt.parse(data)
         return self._trees[source.rel]
 
-    # ---- 文本 / JSON 载体（8.4 整行重建与 8.5 patch 用） ----
+    # ---- 文本 / JSON 载体（整行重建与 patch 用） ----
 
     def text_of(self, source: sources.Source) -> str:
         """文本载体的原文（`.mcfunction` / `.json` / `.lang`），按 `source_file` 缓存。
@@ -948,7 +948,7 @@ class Reader:
         return self._nbt_node(source)
 
     def chunk_node(self, source: sources.Source, index: int) -> nbt.Node | None:
-        """该 chunk 解析后的 NBT 树，按 `(source.rel, index)` 缓存（6.1 预筛后真正解的就这几个）。
+        """该 chunk 解析后的 NBT 树，按 `(source.rel, index)` 缓存（预筛后真正解的就这几个）。
 
         返回的是**只读模板**：要改值必须先 `nbt.clone()`。第 4 道闸门对同一个文件逐组
         复用同一个 `Reader`，原地改缓存会让后一组读到前一组写过的值。
@@ -979,12 +979,12 @@ class Reader:
 
 
 # --------------------------------------------------------------------------
-# 8.6 单文件落盘协议
+#  单文件落盘协议
 # --------------------------------------------------------------------------
 
 
 def write_bytes_atomic(path: pathlib.Path, new_bytes: bytes) -> None:
-    r"""同目录临时文件 → `fsync` → 读回比对 → `os.replace` → 再读回比对（8.6）。
+    r"""同目录临时文件 → `fsync` → 读回比对 → `os.replace` → 再读回比对。
 
     五处 IO 一律经 `sources.fs_path()` 拿**带 `\\?\` 前缀的路径串**（Windows）：临时
     文件名比目标多 `TMP_SUFFIX`（12 字符），目标接近 MAX_PATH=260 时只有临时文件
@@ -1049,7 +1049,7 @@ def _verdicts_of(
         if target is None:
             verdicts.append({"entry": entry, "kind": "equal", "current": current, "target": None})
             continue
-        # 长度按**实际落盘形态**量（I-04 的 `wrap` 会多两个引号字节）。
+        # 长度按**实际落盘形态**量（`wrap` 会多两个引号字节）。
         stored = _wrap_back(entry, target)
         if len(nbt._encode_modified(stored)) > nbt.MAX_STRING_BYTES:  # noqa: SLF001
             verdicts.append(
@@ -1070,7 +1070,7 @@ def _verdicts_of(
 
 
 def _drop_blocked_groups(verdicts: List[dict]) -> set:
-    """8.2 末句：`NBT_LEN` 命中 ⇒ **该条所在组整组不写**（其它条保持 `accepted`）。"""
+    """末句：`NBT_LEN` 命中 ⇒ **该条所在组整组不写**（其它条保持 `accepted`）。"""
     blocked = {
         str(item["entry"]["group_id"]) for item in verdicts if item["kind"] == "toolong"
     }
@@ -1093,7 +1093,7 @@ def plan_file(
 
     分派按**载体**而不是按扩展名：`.json` 既可能是语言文件也可能不是，`.lang`
     与 `.properties` 都映射到 `file_kind == "lang"`，只有 `loc.type == "lang_key"`
-    能确定「这条走 8.5 的 `zh_cn.*` 生成路径」。
+    能确定「这条走语言文件的 `zh_cn.*` 生成路径」。
     """
     if any(entries.loc_type(entry) == "lang_key" for entry in file_entries):
         # 语言文件**不写源文件**：它的 `writes` 指向同目录的 `zh_cn.*`，由 plan_lang_file 给
@@ -1119,7 +1119,7 @@ def _plan_single(
 
 
 def plan_container(container: pathlib.Path, member_plans: Sequence[dict]) -> dict:
-    """8.1：把若干条 zip 成员的变更整包重打包成一个归档级计划。
+    """：把若干条 zip 成员的变更整包重打包成一个归档级计划。
 
     非目标条目连 `ZipInfo` 原样带回；成员计划里的 `writes` 若指向归档里**原本不存在**
     的条目（典型：新建 `zh_cn.json`），按新增条目补写在末尾、时间戳固定。
@@ -1210,7 +1210,7 @@ def plan_mca(
     verdicts = _verdicts_of(file_entries, value_of)
 
     def raw_line_of(entry: Mapping[str, object]) -> str:
-        """行载体的**当前整行原文**：`Command` / `command` 字段里存的就是整行（8.4）。"""
+        """行载体的**当前整行原文**：`Command` / `command` 字段里存的就是整行。"""
         index = _chunk_index(entry.get("chunk"))
         node = node_of(index) if index is not None else None
         if node is None:
@@ -1239,7 +1239,7 @@ def plan_mca(
         # 普通字段逐条写、书页整本重建（`_write_node` 一次分派，两处调用点同源）。
         done, refused = _write_node(node, targets, rebuilt_lines)
         if refused:
-            # 整本超容 ⇒ 该组其余条目也不写（8.2 整组不写）；主循环后统一翻状态
+            # 整本超容 ⇒ 该组其余条目也不写（整组不写）；主循环后统一翻状态
             _drop_blocked_groups(verdicts)
         if done:
             applied.extend(done)
@@ -1268,7 +1268,7 @@ def plan_mca(
             new_bytes = region.rebuild(plane, changed)
             break
         except region.OversizedChunk as exc:
-            # 8.3：chunk 级拒收。剔除该 chunk 的全部参与条目后重压复验，源里该 chunk 原样保留
+            #: chunk 级拒收。剔除该 chunk 的全部参与条目后重压复验，源里该 chunk 原样保留
             victims = [
                 item
                 for item in applied
@@ -1306,7 +1306,7 @@ def _field_writes(
     targets: Sequence[dict],
     rebuilt_lines: Mapping[Tuple[str, str, str], str],
 ) -> Dict[str, str]:
-    """`field_path -> 应写入的字符串`（同一个字段只写一次，8.4「不得逐条重建整行」）。
+    """`field_path -> 应写入的字符串`（同一个字段只写一次，「不得逐条重建整行」）。
 
     行载体写的是**整行重建结果**；`json_string` / `nbt_path` 写的是裸字符串值。
     """
@@ -1317,7 +1317,7 @@ def _field_writes(
         if entries.loc_type(entry) in LINE_LOCS:
             writes[path] = rebuilt_lines[_line_identity(entry)]
         elif entries.loc_type(entry) == "nbt_path":
-            # I-04：源里被一层引号整包的值，写回按原形态补回（只补一层）。
+            #: 源里被一层引号整包的值，写回按原形态补回（只补一层）。
             writes[path] = _wrap_back(entry, str(item["target"]))
         else:
             writes[path] = str(item["target"])
@@ -1342,7 +1342,7 @@ def plan_nbt(
     verdicts = _verdicts_of(file_entries, lambda entry: _nbt_value_of(base, entry))
 
     def raw_line_of(entry: Mapping[str, object]) -> str:
-        """行载体的当前整行原文（NBT 字段里存的就是整行，8.4）。"""
+        """行载体的当前整行原文（NBT 字段里存的就是整行）。"""
         return _string_at(base, str(entry.get("field_path") or ""))
 
     _drop_blocked_groups(verdicts)
@@ -1375,14 +1375,14 @@ def plan_nbt(
 
 
 # --------------------------------------------------------------------------
-# 8.4 整行重建载体（`.mcfunction`）与 JSON 载体
+#  整行重建载体（`.mcfunction`）与 JSON 载体
 # --------------------------------------------------------------------------
 
 
 def check_line(
     entry: Mapping[str, object], new_value: str, *, line: str | None = None
 ) -> List[str]:
-    """8.4 单点行级体检（**原行基线差分**口径）：只返回该槽**新引入**的问题。
+    """单点行级体检（**原行基线差分**口径）：只返回该槽**新引入**的问题。
 
     * `loc.type` 属 `LINE_LOCS`（`line_key` / `cmd_component` / `cmd_snbt`）⇒ 真判；
     * 其余（`nbt_path` / `json_string` / `lang_key`）⇒ 返回 `[]`。
@@ -1416,7 +1416,7 @@ def check_line(
 def _rebuilt_line(
     line: str, group: Sequence[Mapping[str, object]], targets: Mapping[str, str]
 ) -> str:
-    """按组一次性重建整行（8.4：**不得逐条重建**，后写会覆盖先写）。"""
+    """按组一次性重建整行（**不得逐条重建**，后写会覆盖先写）。"""
     texts = [literal["text"] for literal in cmdkit.scan_line(line)["literals"]]
     for entry in group:
         slot = entry.get("slot")
@@ -1439,7 +1439,7 @@ def plan_text(
     text = reader.text_of(source) if reader is not None else decode_text(raw)
     lines = text.splitlines()
     # 行尾换行符沿用原文件：`splitlines()` 会把它吃掉，拼回去时必须用原来那一种。
-    # 否则「一行都没改」也会把 CRLF 全换成 LF —— 那是静默重排 `Source`，违反 I11。
+    # 否则「一行都没改」也会把 CRLF 全换成 LF —— 那是静默重排 `Source`，违反「源文件不得静默重排」。
     newline = "\r\n" if "\r\n" in text else "\n"
     trailing = newline if text.endswith(("\n", "\r\n")) else ""
     new_lines = list(lines)
@@ -1570,7 +1570,7 @@ def _json_set(document: object, path: str, value: str) -> None:
     """按 `field_path` 把 `value` 写进已解析的 JSON。
 
     取值与写值走**同一套路径 token 规则**（与 `_json_value_at` 一致），所以「定位到的
-    位置」与「写回的位置」不可能错位 —— 8.4 禁止字符偏移 splice 的同一理由在 JSON 上
+    位置」与「写回的位置」不可能错位 ——  禁止字符偏移 splice 的同一理由在 JSON 上
     成立：重新序列化后字节位置全变，偏移必然过期。
     """
     tokens = [token for token in re.split(r"\.", path) if token]
@@ -1605,7 +1605,7 @@ def _json_set(document: object, path: str, value: str) -> None:
 def plan_json(
     source: sources.Source, file_entries: List[dict], reader: "Reader | None" = None
 ) -> dict:
-    """`.json`：按 `field_path` 定位字符串值 → 改值 → 重新序列化整份文档（8.1）。
+    """`.json`：按 `field_path` 定位字符串值 → 改值 → 重新序列化整份文档。
 
     **不做字符偏移 splice**：JSON 重新序列化后字节位置全变，偏移必然过期；整份文档
     重新 `dumps` 才能保证「只有目标值变、兄弟字段的值不变」。缩进与末尾换行沿用原
@@ -1666,7 +1666,7 @@ def plan_lang_file(
     reader: "Reader | None" = None,
     vanilla_keys: Iterable[str] | None = None,
 ) -> dict:
-    """`lang_key`（8.5）：算出目标 `zh_cn.*` 的完整新字节（**不写源文件**）。
+    """`lang_key`：算出目标 `zh_cn.*` 的完整新字节（**不写源文件**）。
 
     `translations` 只取本次 `apply` 的键；合并规则全部交给 `packs.plan_lang`
     （只补缺失键 / 不覆盖已有 `zh_cn` / 不删现有键 / `FORCED` 三键）。目标文件原本
@@ -1700,7 +1700,7 @@ def plan_lang_file(
 
     target_raw = _lang_target_raw(source) if file_entries else None
     # 判为原版的键（`scope:vanilla`）没有译文，**不得进新建的目标文件** ——
-    # 以源文件为模板会把英文抄进 `zh_cn.*`，那比不写更差（8.5 交付目标）。
+    # 以源文件为模板会把英文抄进 `zh_cn.*`，那比不写更差（交付目标）。
     # 这些条目是 `skipped`，不参与本次写回、因此不在 `file_entries` 里，
     # 由 `run` 按 `source_file` 预先汇总后传进来。
     omit = {str(key) for key in (vanilla_keys or ())}
@@ -1729,9 +1729,9 @@ def plan_lang_file(
         loc = item["entry"].get("loc")
         key = str(loc.get("key")) if isinstance(loc, Mapping) else ""
         if key in kept:
-            # 8.5：已有非空 `zh_cn` 值一律不覆盖 ⇒ 该条保持 accepted，不算写入
+            #: 已有非空 `zh_cn` 值一律不覆盖 ⇒ 该条保持 accepted，不算写入
             item["kind"] = "skipped_existing"
-            item["detail"] = "目标语言文件里该键已有非空译文，按 8.5 不覆盖"
+            item["detail"] = "目标语言文件里该键已有非空译文，按不覆盖规则保留现值"
             continue
         if key in same:
             item["kind"] = "equal"
@@ -1806,9 +1806,9 @@ def _chunk_reject_row(summary: Mapping[str, object]) -> dict:
 
 
 def _line_reject_row(summary: Mapping[str, object]) -> dict:
-    """8.4 行级体检：按**组**写一条 `rule = H1_LINE`（`uid` 为 `list[str]`）。
+    """行级体检：按**组**写一条 `rule = H1_LINE`（`uid` 为 `list[str]`）。
 
-    `why` 区分 T01 的三档（`apply._rebuild_lines` 的原行基线差分）：
+    `why` 区分行级体检的三档（`apply._rebuild_lines` 的原行基线差分）：
 
     * `H1_LINE_BAD_TRANSLATION` —— 译文自己把结构弄坏了（已定位到真凶槽）
     * `H1_LINE_UNLOCALIZED`     —— 定位不到真凶槽 ⇒ 整行退回英文
@@ -1848,7 +1848,7 @@ def _line_reject_row(summary: Mapping[str, object]) -> dict:
 def _plan_path(plan: Mapping[str, object], source_map: Mapping[str, sources.Source]) -> pathlib.Path:
     """该计划要替换的**落盘单元**的绝对路径。
 
-    目录文件就是文件自身；zip 成员计划的目标是**整个归档**（8.1 整包重打包）。
+    目录文件就是文件自身；zip 成员计划的目标是**整个归档**（整包重打包）。
     """
     rel = str(plan.get("source_file") or "")
     source = source_map.get(rel)
@@ -1866,7 +1866,7 @@ def _plan_writes(
 ) -> List[Tuple[pathlib.Path, bytes, str]]:
     """该计划要落盘的 `(绝对路径, 字节, 显示名)` 清单。
 
-    zip 容器计划写的是**整个归档**（8.1 整包重打包）；其它计划写 `writes` 里列出的
+    zip 容器计划写的是**整个归档**（整包重打包）；其它计划写 `writes` 里列出的
     文件（语言文件写的是目标 `zh_cn.*`，不是源文件）。
     """
     if "members" in plan:  # plan_container 的产物
@@ -1910,11 +1910,11 @@ def _refuse_if_save_changed(
     「一个字节都不许写」。
 
     为什么值得单独拦：`write` 内部对每条都有 `ref_current` 三重验收，存档被改写时它会
-    逐条报 `ref_mismatch`，**但那时前面的文件已经 `os.replace` 过了**（8.6 的单文件事务
+    逐条报 `ref_mismatch`，**但那时前面的文件已经 `os.replace` 过了**（单文件事务
     只管一个文件）。真事故里 1,159 条 `ref 不符` 就是这么来的：一份掺了半截译文的存档，
     谁也说不清哪几个文件是干净的。所以在第一个字节之前一次性拦住。
 
-    `dry_run=True` 只报告不落盘（3.6：一个字节不落），但结论同样给 `ok=False` ——
+    `dry_run=True` 只报告不落盘（一个字节不落），但结论同样给 `ok=False` ——
     「会拒绝」和「已拒绝」是同一件事的两面，只是没有人真的被改动。
 
     指纹**缺失**（老产物）⇒ 放行，但加一条 message：这道检测本该在却不在，用户有权知道。
@@ -1969,7 +1969,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
     messages: List[str] = []
     try:
         # `write` 也要认配置追加的 structural 词 —— 整行重建时 `_detect` 与本轮
-        # `scan` 必须同口径，否则同一行会算出不同的字面量集合（H1 体检会整行退回英文）。
+        # `scan` 必须同口径，否则同一行会算出不同的字面量集合（体检会整行退回英文）。
         registry.apply_config(config.load(require_key=False))
     except config.ConfigError as exc:
         raise ApplyError(f"默认配置不可用: {exc}") from exc
@@ -1978,7 +1978,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
     entries_path = out_dir / "entries.json"
     if not entries_path.is_file():
         raise ApplyError(f"缺少 {entries_path.name}，请先跑 scan")
-    # R4：旧产物（schema 1）拒跑 —— 阶段链与 `attempts` 在旧结构里不存在。
+    #: 旧产物（schema 1）拒跑 —— 阶段链与 `attempts` 在旧结构里不存在。
     schema_problem = scan.schema_error(scan.read_manifest(out_dir))
     if schema_problem:
         raise ApplyError(schema_problem)
@@ -1997,7 +1997,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
     if refused is not None:
         return refused
 
-    # B1-2：`conf == "low"` 不写回（保持 `accepted` 等人工确认），口径统一取
+    #: `conf == "low"` 不写回（保持 `accepted` 等人工确认），口径统一取
     # `entries.conf_of()`，与 `translate` 的派发口径同源。
     write_set = [
         item
@@ -2027,7 +2027,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
             key = str(loc.get("type")) if isinstance(loc, Mapping) else "null"
             tally[key] = tally.get(key, 0) + 1
         summary = " / ".join(f"{key} {value} 条" for key, value in sorted(tally.items()))
-        messages.append(f"载体不在 8.1 清单内：{summary} 保持 accepted（不编造状态）")
+        messages.append(f"载体类型不在写回支持清单内：{summary} 保持 accepted（不编造状态）")
 
     protected = [
         item
@@ -2038,8 +2038,8 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         messages.append(f"保护集再查命中 {len(protected)} 条，已跳过（不改状态）")
     candidates = [item for item in supported if item not in protected]
 
-    # **不再按组连坐**。判据（V1–V5）是对**单条译文**下的结论，同组另一条被
-    # 拒收不代表这条也翻坏了 —— 旧逻辑按 `group_id` 把整组从 `candidates` 剔除，真图
+    # **不再按组连坐**。判据（–V5）是对**单条译文**下的结论，同组另一条被
+    # 拒收不代表这条也翻坏了 —— 旧逻辑按 `group_id` 把整组从 `candidates` 剔除，实测
     # 因此白丢 12 条好译文。`write_set` 只收 `accepted`，`rejected` 本身进不来，无需过滤。
     # 容量类（`NBT_LEN` / `CHUNK_SECTORS` / 整本超容）的「整组不写」规则**保持原样**：
     # 那是「写不下」，不是「判据不过」，见 `plan_file()` 内的整组处理。
@@ -2063,7 +2063,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
     if missing:
         raise ApplyError(f"entries.json 引用的源文件不在输入中: {missing[:3]}")
 
-    # 按**落盘单元**分组：zip 内条目共用一个归档（8.1 整包重打包），其它文件各自一组
+    # 按**落盘单元**分组：zip 内条目共用一个归档（整包重打包），其它文件各自一组
     by_unit: Dict[str, List[dict]] = {}
     for item in candidates:
         source = source_map[str(item["source_file"])]
@@ -2125,7 +2125,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
                 rejects.append(_reject_row(item["entry"], RULE_NBT_LEN, item["detail"]))
         for summary in plan["chunk_rejects"]:
             rejects.append(_chunk_reject_row(summary))
-        # 8.4：行级体检不过 ⇒ 真凶槽 / 整行 `syntax_bad`（`why` 见 三档）
+        #: 行级体检不过 ⇒ 真凶槽 / 整行 `syntax_bad`（`why` 见行级体检三档）
         for summary in plan.get("syntax_bad", []):
             rejects.append(_line_reject_row(summary))
             syntax_bad.extend(summary["entries"])
@@ -2139,7 +2139,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
     if lang_summaries:
         messages.append(
             f"语言文件 {len(lang_summaries)} 个：新建 {created_files} 个 `zh_cn.*`，"
-            f"已有非空译文不覆盖 {kept_existing} 键（8.5）"
+            f"已有非空译文不覆盖 {kept_existing} 键"
         )
 
     replaced: List[str] = []
@@ -2180,7 +2180,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
                 planned.append(plan["source_file"])
                 planned_files.extend(label for _path, _blob, label in writes)
 
-    # 8.6 中断语义：任一文件失败 ⇒ 该文件与其后文件的条目状态一律不动
+    #  中断语义：任一文件失败 ⇒ 该文件与其后文件的条目状态一律不动
     halted = bool(failed)
     reached: set = {plan["source_file"] for plan in plans} if not halted else set(replaced)
 
@@ -2206,7 +2206,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
                     item["entry"]["status"] = "capacity_rejected"
                     item["entry"]["why"] = RULE_NBT_LEN
                 elif item["kind"] == "skipped_existing":
-                    # 目标语言文件里该键已有非空译文（8.5 不覆盖）⇒ 这条**已经
+                    # 目标语言文件里该键已有非空译文（不覆盖）⇒ 这条**已经
                     # 处理完了**，但一个字节都没改。以前它停在 `accepted`，于是「accepted 却
                     # 永远不变成 written」在报告里既不算完成也不算失败，看起来像漏写。
                     # 复用既有终态 `written_noop`（「已处理、零字节变更」），不新增状态。
@@ -2255,7 +2255,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         "file_failed": file_failed,
         "files_replaced": len(replaced_files) if not dry_run else len(planned_files),
         "cleared_slots": len(cleared),
-        # 8.5 的两个口径：新建了几个 `zh_cn.*`、有多少键因已有译文而不覆盖
+        # 语言文件的两个口径：新建了几个 `zh_cn.*`、有多少键因已有译文而不覆盖
         "lang_created": created_files,
         "lang_kept_existing": kept_existing,
         # 组内混排的组数（有 rejected 也有写回的组）
@@ -2288,7 +2288,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         manifest_path = out_dir / "manifest.json"
         if manifest_path.is_file():
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            # 8.6 / 4.7：文件级事实落盘（`report.md` 的两段清单的唯一数据源）。
+            # 文件级事实落盘（`report.md` 的两段清单的唯一数据源）。
             # 每次重写 ⇒ 幂等：上次的失败不会留在这次，这次成功也不留残影。
             manifest["write_replaced"] = list(replaced_files)
             manifest["write_failures"] = [

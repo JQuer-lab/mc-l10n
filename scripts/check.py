@@ -1,4 +1,4 @@
-"""`check` 阶段：5.5 的七道闸门（翻译前覆盖闸门）+ P0-1 的第 0 道。
+"""`check` 阶段：的七道闸门（翻译前覆盖闸门）+  的第 0 道。
 
 **第 0 道先跑、先报**：存档在 `scan` 之后有没有被改过。真事故里 `scan` 23:55
 跑完，用户凌晨开游戏跑了一局，`level.dat` / `region/*.mca` / `entities/*.mca` /
@@ -38,7 +38,7 @@
 * **只有 `check` 能写** `gate` / `glossary_hash` / `overrides_hash` / `registry_hash` /
   `empty_input`；其余 `manifest` 键一律不碰。
 
-**容器字节不参与第 4 道比对**（8.2 / 8.3 / 5.5 #4）：`.mca` 首部会被 `region.rebuild`
+**容器字节不参与第 4 道比对**：`.mca` 首部会被 `region.rebuild`
 重排、chunk 按统一 zlib 6 重压，`.dat` 的 gzip 级别与 `mtime` 由我们固定，源文件不可能
 满足这些参数 —— 比容器字节只会得到「必然不等」的假阴性。因此比的是 **NBT 载荷**
 （`nbt.dump(nbt.parse(payload))` 与源载荷逐字节相同）与 **文本载体的整行**。
@@ -68,12 +68,12 @@ import scan
 import sources
 import stats as stats_mod
 
-#: 4.6 `manifest.gate` 的两个取值。
+#: `manifest.gate` 的两个取值。
 GATE_UNSET = "unset"
 GATE_PASS = "pass"
 GATE_BLOCKED = "blocked"
 
-#: 4.6 `manifest.stage` 的闸门完成值。
+#: `manifest.stage` 的闸门完成值。
 STAGE_CHECKED = "checked"
 
 #: 第 5 道闸门报「0 行表 + 有候选」时，建议先冻结多少条。
@@ -110,12 +110,12 @@ def _note(bucket: dict, text: str) -> None:
 
 
 def known_prefixes() -> frozenset:
-    """`census` 的合法桶键：`registry.COMMAND_FAMILIES` 的全部命令首词（K1）。
+    """`census` 的合法桶键：`registry.COMMAND_FAMILIES` 的全部命令首词。
 
     本函数与 `cmdkit._detect()`（第 1 道 `unsupported` 的识别口径）**共用同一份
-    登记表** `registry.COMMAND_FAMILIES` —— 表里 `"pattern"` 八族即 A.3 七条正则 +
-    三条自有前缀的族名，另两类是真图实测登记的 `component` / `structural` 族。
-    不在表中即**表外前缀**（5.5 #2）。首词归一化走 `registry.command_word()`，
+    登记表** `registry.COMMAND_FAMILIES` —— 表里 `"pattern"` 八族即 `cmdkit` 的七条正则 +
+    三条自有前缀的族名，另两类是实测登记的 `component` / `structural` 族。
+    不在表中即**表外前缀**。首词归一化走 `registry.command_word()`，
     与 `detect.count_command()` 同源，不做正则反解。
 
     `registry.MACRO_FAMILY`（`.mcfunction` 宏行 `$…`）也是合法桶键 —— 它不在
@@ -160,11 +160,11 @@ def _payload_identity(
 ) -> Tuple[bool, str]:
     """载荷层往返恒等式：`dump(parse(载荷))` 必须与源载荷逐字节相同。
 
-    **不比容器字节**：压缩参数由 8.2 / 8.3 统一固定，源文件不可能满足（见模块头）。
+    **不比容器字节**：压缩参数由写入侧统一固定，源文件不可能满足（见模块头）。
 
     `.mca` **只校验「本次有条目参与的 chunk」**（`chunk_indices`）：本道闸门验的是
     「定位 + 重建」这条链是否忠实，而**只有写回会碰到的 chunk** 的载荷才可能被我们改坏；
-    没建条目的 chunk 由 `region.rebuild` 原样搬字节，逐块重解只会把 6.1 预筛（只在
+    没建条目的 chunk 由 `region.rebuild` 原样搬字节，逐块重解只会把预筛（只在
     有文本的 chunk 上建条目）白省下来的开销又还回去 —— 67194 个 chunk 只 276 个有文本，
     全量重解等于每次 check 多解 66918 棵无关的树。
     `.dat` / `level.dat` / `.nbt` / `.mcfunction` / `.json` 是整文件载体，仍整份校验。
@@ -174,7 +174,7 @@ def _payload_identity(
         for index in sorted(set(chunk_indices or ())):
             chunk = plane.chunks.get(index)
             if chunk is None or not chunk.nbt_bytes:
-                continue  # 解析不了的 chunk 不建条目（4.6 scan_failures 另管）
+                continue  # 解析不了的 chunk 不建条目（scan_failures 另管）
             try:
                 # 走 reader 缓存：本轮 plan_file 已经把参与 chunk 解过了，这里不再重解
                 node = reader.chunk_node(source, index)
@@ -207,7 +207,7 @@ def _payload_identity(
         return True, ""
 
     if source.file_kind == "lang":
-        # `.lang` / `.properties` 不是 JSON（8.5）：按扩展名分派编码解析一遍，
+        # `.lang` / `.properties` 不是 JSON：按扩展名分派编码解析一遍，
         # 确认「读得回来」即可；真正的写回由 `packs.plan_lang` 负责。
         name = apply._lang_source_name(source)  # noqa: SLF001 - 单一来源
         try:
@@ -245,7 +245,7 @@ def _rebuild_copy(member: Mapping[str, object]) -> dict:
     1. `lang_key`：写回目标是同目录的 `zh_cn.*`，源 `en_us.*` 一个字节都不该动 ⇒
        副本永远取 `original`。这与 status 无关，是本道「源逐字节不变」的判据本体。
     2. 已 `written` 的其它载体：`apply.run()` 是 `written` 的**唯一**设置点，它等于
-       「这些字已经进了源」。而 `apply.ref_current()` 是 8.6 三接受、**不按 status
+       「这些字已经进了源」。而 `apply.ref_current()` 是三种状态一律接受、**不按 status
        分支**—— 副本硬塞 `original` 就成了「源里中文、期望值英文」⇒ 必然
        `mismatch`（真产物 4249 项），补翻一次就再也过不去。这类条目保留真实译文。
     3. 其余（`accepted` / `translated` / `todo` / `skipped`）：源里仍是英文 ⇒ 必须用
@@ -332,7 +332,7 @@ def _gate_rebuild(
             recorder.append(group_id)
             continue
         if plan["new_bytes"] != plan["old_bytes"] and not plan.get("langs"):
-            # 语言文件（8.5）例外：译文写进**同目录的 `zh_cn.*`**，源 `en_us.*` 一个字节
+            # 语言文件例外：译文写进**同目录的 `zh_cn.*`**，源 `en_us.*` 一个字节
             # 都不该动。它的「往返恒等」体现在 `verdicts` 全是 `equal`（下面已独立断言）
             # 与 `writes` 不指向源文件，而不是「新字节 == 源字节」——拿后者判必然误报。
             _fail(bucket, f"{group_id}（{rel}）重建往返仍改动了文件字节")
@@ -355,26 +355,26 @@ def _gate_rebuild(
 
 
 def _gate_glossary(out_dir: pathlib.Path, bucket: dict, empty_input: bool) -> str:
-    """第 5 道：冻结术语表（5.5 #5 +a 三档 / R45）。
+    """第 5 道：冻结术语表（+a 三档）。
 
     | 情形 | 判定 |
     | --- | --- |
-    | 文件不存在 | fail（空输入时只记 note，5.5 空输入段） |
+    | 文件不存在 | fail（空输入时只记 note，见「空输入」段） |
     | 存在但格式坏 | fail（带行号） |
     | 存在、0 行、候选表**非空** | **fail** —— 0 字节表等于「没建表」，等于把未定稿伪装成已冻结 |
-    | 存在、0 行、候选表不可读 / 非 UTF-8 | **fail** —— 表坏了不等于没有候选（R45 的反面） |
+    | 存在、0 行、候选表不可读 / 非 UTF-8 | **fail** —— 表坏了不等于没有候选（反面） |
     | 存在、0 行、候选表也空 | pass —— 本图没有专名要冻结，空表是**唯一可能**的表（唯一例外） |
 
-    为什么 0 行也要拦（issue 4 / R45）：`translate` 只比 `glossary_hash`，空表的哈希
+    为什么 0 行也要拦：`translate` 只比 `glossary_hash`，空表的哈希
     也「一致」⇒ 一路放行；于是 `term_violations()` 空表直接 `return []`，V4 与跨条目
-    一致性全部静默失效，人名 243 处一字未译（issue 14）就是这么来的。
+    一致性全部静默失效，人名 243 处一字未译就是这么来的。
     """
     path = out_dir / "glossary.tsv"
     candidates_path = out_dir / "glossary.candidates.tsv"
     digest = glossary.frozen_hash(path)
     if not path.is_file():
         if empty_input:
-            # 5.5 空输入段：`gate = pass（不是 blocked）`；0 条 todo 不发提示词、
+            #  空输入段：`gate = pass（不是 blocked）`；0 条 todo 不发提示词、
             # V4 术语子项天然跳过，术语表无从作用，故不阻断
             _note(bucket, f"空输入：未建术语表，跳过（{path.name} 可后续再建）")
             return digest
@@ -433,9 +433,9 @@ def _reverse_stable_keys(payload: Mapping[str, object]) -> Dict[str, str]:
 
 
 def overrides_hash(out_dir: str | pathlib.Path) -> str:
-    """`overrides.tsv` 的内容哈希（4.6 的唯一实现；文件不存在按空字节串哈希）。
+    """`overrides.tsv` 的内容哈希（唯一实现；文件不存在按空字节串哈希）。
 
-    `--only` 重放 `run` 要复验 `overrides_hash` 未变（3.6），而它**不得**重跑第 6 道
+    `--only` 重放 `run` 要复验 `overrides_hash` 未变，而它**不得**重跑第 6 道
     闸门（那会重新校验反查关系）—— 所以哈希取法必须是可独立调用的公开函数，
     不能只埋在闸门里（同一口径只写一份）。
     """
@@ -462,7 +462,7 @@ def _override_satisfied(entry: Mapping[str, object], expected: str) -> bool:
     return status in ("kept", "skipped") and not why.startswith("override:")
 
 
-#: 「已定局」：`validate` 不会再改判、`text:` 行也拦不住的状态（issue 1）。
+#: 「已定局」：`validate` 不会再改判、`text:` 行也拦不住的状态。
 #:
 #: 只读镜像 —— **不 import validate**（check 是只读闸门，反向依赖会把两个阶段绑死），
 #: 判据本体在 `validate._OVERRIDE_TERMINAL`，两处必须同步。这里的差别只有一处：
@@ -491,7 +491,7 @@ def _gate_overrides(
         _fail(bucket, str(exc))
         return digest, 0
     if not overrides:
-        _note(bucket, "overrides.tsv 不存在或为空，视为无人工决定（5.5 #6）")
+        _note(bucket, "overrides.tsv 不存在或为空，视为无人工决定")
         return digest, 0
 
     reverse = _reverse_stable_keys(payload)
@@ -504,7 +504,7 @@ def _gate_overrides(
     risky: List[str] = []
     for key, record in overrides.items():
         lineno = record.get("line")
-        # I-03：`text:<原文>` 行按原文命中所有载体，不进 stable_key 反查（那里必然查不到，
+        #: `text:<原文>` 行按原文命中所有载体，不进 stable_key 反查（那里必然查不到，
         # 会多报一条假错）。只做两件事：ref 自校验 + 「决定确实生效了」。
         if record.get("kind") == "text":
             original = str(record.get("text") or "")
@@ -571,7 +571,7 @@ def _gate_overrides(
             _fail(
                 bucket,
                 f"第 {lineno} 行的 stable_key 在 entries.json 的 stable_keys 里反查不到 uid；"
-                f"建议用本轮 entries.json 顶层 stable_keys 的值重写该行（4.7 / D17）",
+                f"建议用本轮 entries.json 顶层 stable_keys 的值重写该行",
             )
             continue
         entry = by_uid.get(uid)
@@ -680,7 +680,7 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
         raise CheckError(str(exc)) from exc
 
     manifest = entries.read_json_map(out_dir / "manifest.json")
-    # R4：旧产物（schema 1）拒跑并提示重扫 —— 阶段链无法从旧结构推出。
+    #: 旧产物（schema 1）拒跑并提示重扫 —— 阶段链无法从旧结构推出。
     schema_problem = scan.schema_error(manifest)
     if schema_problem:
         raise CheckError(schema_problem)
@@ -702,7 +702,7 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
             _fail(
                 bucket,
                 f"`{entry.get('uid')}` {entry.get('source_file')}：{entry.get('original')!r}"
-                f"（why={entry.get('why')}）—— 须补 registry 或显式登记 exempt（5.5 #1）",
+                f"（why={entry.get('why')}）—— 须补 registry 或显式登记 exempt",
             )
     # 原版闸门：**信息项**，不参与本道判定。它们不是 `unsupported`（有正式条目、
     # 有 why），所以只如实报条数，让人知道「为什么这些语言键没翻」。
@@ -711,11 +711,11 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     ]
     tier = manifest.get("snapshot_tier")
     if tier is None:
-        _note(bucket, "原版闸门（D30）未生效：词库档位未定（A.8 不得按包格式号猜档）")
+        _note(bucket, "原版闸门未生效：词库档位未定（不得按包格式号猜档）")
     else:
         _note(
             bucket,
-            f"原版闸门（D30，档位 {tier}）：{len(vanilla_rows)} 条语言键与官方词库同键同值"
+            f"原版闸门（档位 {tier}）：{len(vanilla_rows)} 条语言键与官方词库同键同值"
             " ⇒ skipped / scope:vanilla（不删键、不写译文、回落官方中文；不计 unsupported）",
         )
     checks.append(bucket)
@@ -731,7 +731,7 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
             continue
         _fail(
             bucket,
-            f"表外前缀 {word!r} × {count}：补 registry.COMMAND_PATTERNS 或显式登记 exempt（5.5 #2）",
+            f"表外前缀 {word!r} × {count}：补 registry.COMMAND_PATTERNS 或显式登记 exempt",
         )
     _note(bucket, f"表内前缀 {len(known)} 个；census {len(census)} 个桶")
     checks.append(bucket)
@@ -770,7 +770,7 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
             _fail(
                 bucket,
                 f"{item.get('source_file')} chunk {item.get('chunk_index')}"
-                f"（{item.get('reason', 'SCAN_PARSE')}）—— 不得静默跳过（5.5 #7）",
+                f"（{item.get('reason', 'SCAN_PARSE')}）—— 不得静默跳过",
             )
     checks.append(bucket)
 
@@ -819,10 +819,10 @@ def gate_stamp(root: str, out_dir: pathlib.Path, result: Mapping[str, object]) -
     """把本次闸门结论连同**失效条件**一起记下来。
 
     为什么必须记「凭什么还能用」：`translate` 每轮开头重跑七道闸门，其中第 4 道要对
-    每个组调 `apply.plan_file` 做重建往返 —— 真图 5,675 组，这是每轮最贵的一块固定
+    每个组调 `apply.plan_file` 做重建往返 —— 实测 5,675 组，这是每轮最贵的一块固定
     开销，而它在「输入与产物都没变」时给出的结论必然相同。
 
-    凭据里**只放判据，不放路径**（R18 的同一条路子）：`entries.json` 的
+    凭据里**只放判据，不放路径**（同一条路子）：`entries.json` 的
     `(size, mtime_ns)`、存档指纹 digest、三个哈希、schema 号。任何一项变了，
     `gate_stamp_reusable()` 立刻判「不可复用」并退回全量闸门。
     """
@@ -842,7 +842,7 @@ def gate_stamp(root: str, out_dir: pathlib.Path, result: Mapping[str, object]) -
 
 
 def save_state_gate(root: str, out_dir: pathlib.Path) -> dict:
-    """第 0 道：存档在 `scan` 之后未被改写。**永远跑，不许省**（R10）。
+    """第 0 道：存档在 `scan` 之后未被改写。**永远跑，不许省**。
 
     闸门结论可以复用，这一道不行：它读的是 `fingerprint.json` 的 `(size, mtime_ns)`，
     是毫秒级的 stat 比对，而它挡住的是「半新半旧的存档」这类会毁掉整轮工作的情形。
@@ -917,7 +917,7 @@ def _notes_body(result: Mapping[str, object]) -> List[str]:
     """`report.md` 的「闸门提示」段：各道闸门的**信息项**（该道通过时也照列）。
 
     以前这些 `notes` 只活在 `gate()` 的返回值里：`run()` 不吐 message、`report.md` 不写。
-    真图验收时「存档指纹缺失，跳过检测」就这样被吞掉 —— `grep -c 指纹 report.md` = 0，
+    实测验收时「存档指纹缺失，跳过检测」就这样被吞掉 —— `grep -c 指纹 report.md` = 0，
     用户看到「8 道闸门、1 道不通过」只会以为一切正常。信息项不该因为该道通过而消失。
     """
     body: List[str] = ["各道闸门的信息项，不参与判定；该道通过时也照列。"]
@@ -945,7 +945,7 @@ def _note_messages(result: Mapping[str, object]) -> List[str]:
 def _gap_body(result: Mapping[str, object], out_dir: pathlib.Path | None = None) -> List[str]:
     """`report.md` 缺口清单段正文（明细走 `_section_body()` 外置）。
 
-    外置的理由与 `report._section_body()` 完全同一份实现：真图第 4 道一次能报
+    外置的理由与 `report._section_body()` 完全同一份实现：实测第 4 道一次能报
     上千条「按组重建往返」缺口，全内联会把 `report.md` 撑到几 MB、编辑器直接打不开，
     而人要看的只是「哪一道、几项、头几条长什么样」。超出 `INLINE_LIMIT` 的部分写进
     `lists/gate-<no>.txt`（一行一项，可直接 grep），段尾补一行「其余 N 条见 …」。
@@ -978,7 +978,7 @@ def _gap_body(result: Mapping[str, object], out_dir: pathlib.Path | None = None)
 
 
 def _gap_line(item: object) -> str:
-    """缺口段的一行明细（与 之前逐字节一致：`- <item>`）。"""
+    """缺口段的一行明细（与旧版逐字节一致：`- <item>`）。"""
     return f"- {item}"
 
 
@@ -1032,12 +1032,12 @@ def run(root: str, work: str = scan.DEFAULT_WORK) -> dict:
 
     if result["empty_input"]:
         report.merge_section(report_path, "无可译文本", ["`entries == []` 或 `todo == 0`：本图没有待译文本。"])
-        messages.append("无可译文本（空输入）：闸门照跑、产物照写（5.5）")
+        messages.append("无可译文本（空输入）：闸门照跑、产物照写")
     for bucket in result["gaps"]:
         messages.append(f"第 {bucket['no']} 道不通过：{bucket['title']}（{len(bucket['items'])} 项）")
     # 缺口在前、信息项在后：先给「必须处理的事」，再给「你应该知道的事」。
     messages.extend(_note_messages(result))
-    # 报告体积预算**只告警**，不影响 `ok` / `gate`（明细早已外置到 lists/）。
+    # 报告体积预算**只告警**，不影响 `ok` / `gate`（明细早已外置到 lists）。
     messages.extend(report.budget_warnings(out_dir))
     messages.append(
         f"check：gate={result['gate']}，{len(result['checks'])} 道闸门，"

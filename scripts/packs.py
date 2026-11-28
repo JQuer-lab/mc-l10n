@@ -1,12 +1,12 @@
-"""资源包 / 光影包语言文件支线（规格 8.5 / 9.3 / 10 M5）。
+"""资源包 / 光影包语言文件支线。
 
 本模块是**语言文件读写的唯一实现处**：路径白名单、语言代码别名、三种格式的
 编码分派、`FORCED` 三键、以及「只补缺失键 / 不覆盖已有 `zh_cn` / 不删现有键」的合并
 规则都在这里，`apply` 只负责调用与落盘。
 
-三条硬规则（8.5，全部 MUST）：
+三条硬规则（全部 MUST）：
 
-* **路径白名单（G1）**：`^(?:assets/[^/]+|shaders)/lang/([A-Za-z_]+)\\.(json|lang|properties)$`。
+* **路径白名单**：`^(?:assets/[^/]+|shaders)/lang([A-Za-z_]+)\\.(json|lang|properties)$`。
   不匹配的一律不当语言文件，避免误收同目录下其它 `.json`。
 * **zip 顶层前缀归一化**：`mypack/assets/...` 先剥掉那层唯一前缀再比对白名单，
   不得因前缀导致整包语言文件被静默跳过。
@@ -14,7 +14,7 @@
   `.lang` = **UTF-8 无 BOM 且直接写中文**、`.properties` = **ISO-8859-1 + `\\uXXXX`**。
   三者混成一条会把中文写成字面量 `\\u4F60\\u597D` 或产生乱码。
 
-`FORCED` 三键写死（G2）：`language.name` ⇒ `简体中文`、`language.region` ⇒ `中国`、
+`FORCED` 三键写死：`language.name` ⇒ `简体中文`、`language.region` ⇒ `中国`、
 `language.code` ⇒ `zh_cn`。从 `en_us` 抄会让中文语言菜单显示 `English`。
 """
 
@@ -26,17 +26,17 @@ from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
 import classify
 
-#: 语言文件路径白名单（8.5 G1）：捕获语言代码与扩展名。
+#: 语言文件路径白名单：捕获语言代码与扩展名。
 LANG_PATH_RE = re.compile(
     r"^(?:assets/[^/]+|shaders)/lang/([A-Za-z_]+)\.(json|lang|properties)$"
 )
 
-#: 源语言代码别名（8.5 G4）；比较时统一转小写。
+#: 源语言代码别名；比较时统一转小写。
 SOURCE_CODES = frozenset({"en_us", "en_us_legacy"})
-#: 目标语言代码（8.5 G4）。
+#: 目标语言代码。
 TARGET_CODE = "zh_cn"
 
-#: `FORCED` 三键（8.5 G2）：写死，不从 `en_us` 抄。
+#: `FORCED` 三键：写死，不从 `en_us` 抄。
 FORCED: Dict[str, str] = {
     "language.name": "简体中文",
     "language.region": "中国",
@@ -66,7 +66,7 @@ PACK_ROOTS = ("assets/", "shaders/", "data/", "pack.mcmeta")
 
 
 def strip_pack_prefix(name: str) -> str:
-    """剥掉 zip 内条目的唯一顶层目录前缀（8.5 MUST）。
+    """剥掉 zip 内条目的唯一顶层目录前缀（MUST）。
 
     只在**剥完之后确实是包内路径**（以 `PACK_ROOTS` 之一开头）时才剥一层：
     `assets/...` / `data/...` / `shaders/...` 本身就在根级，不能把首段当顶层前缀。
@@ -91,12 +91,12 @@ def lang_path_info(name: str) -> Optional[Tuple[str, str]]:
 
 
 def is_lang_path(name: str) -> bool:
-    """是否为语言文件路径（8.5 G1）。"""
+    """是否为语言文件路径。"""
     return lang_path_info(name) is not None
 
 
 def normalize_code(code: str) -> str:
-    """语言代码别名归一化（8.5 G4）：`en_US` / `en_us_legacy` 都认。"""
+    """语言代码别名归一化：`en_US` / `en_us_legacy` 都认。"""
     lowered = str(code).strip().lower()
     return "en_us" if lowered in SOURCE_CODES else lowered
 
@@ -127,10 +127,10 @@ def target_name_of(name: str) -> str:
 
 
 def keep_shape(text: str) -> bool:
-    """形状保护（8.5 末条）：人名缩写 / URL 命中即应 `kept`，不得一律翻或一律留。
+    """形状保护（末条）：人名缩写 / URL 命中即应 `kept`，不得一律翻或一律留。
 
-    **的两条正则只有一份实现，在 `classify.keep_shape`**。这里只做转发，
-    因为 8.5 把 `keep_shape()` 写进了语言文件规则；`packs` 再造一份正则会让
+    **这两条正则只有一份实现，在 `classify.keep_shape`**。这里只做转发，
+    因为 `classify` 把 `keep_shape()` 写进了语言文件规则；`packs` 再造一份正则会让
     「什么算本来就该是英文」出现第二个判据，`scan` 与 `write` 两侧就会不一致。
     """
     return classify.keep_shape(text)
@@ -157,7 +157,7 @@ def encode(name: str, text: str, bom: bool = False) -> bytes:
     """按扩展名编码：`.lang` **无 BOM**，`.properties` **ISO-8859-1 + `\\uXXXX`**。
 
     `bom=True`：`.json` 按源 / 目标文件的 BOM 形态补回 `\\ufeff`。**只对 `.json`
-    生效** —— `.lang` 的合法形态是「UTF-8 无 BOM」（9.4 #7 的 `lang:bom` 判据会拒收带
+    生效** —— `.lang` 的合法形态是「UTF-8 无 BOM」（`lang:bom` 判据会拒收带
     BOM 的 `.lang`），`.properties` 是 ISO-8859-1 根本没有 BOM 概念。
 
     为什么 `.json` 要跟着源走：目标文件若带 BOM 而我们写成无 BOM，整文件 diff 会多出
@@ -244,7 +244,7 @@ def _unescape_properties(text: str) -> str:
 
 
 def read_back(name: str, raw: bytes) -> "Dict[str, str]":
-    """按该格式的**规定编码**把文件读回成 `key -> value`（9.4 #7 判据用）。
+    """按该格式的**规定编码**把文件读回成 `key -> value`（判据用）。
 
     `.properties` 先按 ISO-8859-1 解码再去转义，所以「读回的值 == 译文」才算编码正确。
     """
@@ -264,7 +264,7 @@ def _json_style(template: str) -> "tuple[object, bool]":
     字符串（`"  "` / `"    "` / `"\\t"`）或 `None`（模板是单行，我们也输出单行）。
 
     动机：以前固定 `indent=2` + 结尾补换行，于是「4 空格缩进」或「tab 缩进」的原文件
-    只改 3 个键也会整篇重排 —— 交付时 diff 上千行，人工没法审（这也是 R38「不虚报
+    只改 3 个键也会整篇重排 —— 交付时 diff 上千行，人工没法审（这也是「不虚报
     改动」在文件层面的延伸）。
     """
     text = str(template or "")
@@ -341,19 +341,19 @@ def plan_lang(
     target_name: Optional[str] = None,
     omit_keys: Optional[Iterable[str]] = None,
 ) -> dict:
-    """算出 `zh_cn.*` 的完整新字节与逐键去向（**不落盘**，8.5 / 9.3）。
+    """算出 `zh_cn.*` 的完整新字节与逐键去向（**不落盘**）。
 
     `translations` 是 `key -> 中文`（来自 `entries.json` 的 `lang_key` 条目）。
     `omit_keys` 是**判为原版（`scope:vanilla`）**因此不该出现在中文文件里的键。
     规则：
 
-    * `FORCED` 三键**始终**写死（G2），不看 `translations` 也不看源文件；
+    * `FORCED` 三键**始终**写死，不看 `translations` 也不看源文件；
     * 目标文件已存在 ⇒ **只往缺失的键上写**，已有非空 `zh_cn` 值一律不覆盖（唯一例外：
       该值与源文逐字相同，说明它只是上次「新建模板」留下的英文副本，必须允许覆盖，
       否则判失败/无译文的键会永远停在英文）；现有键一个都不删；
     * 目标文件不存在 ⇒ 以源文件为模板（保留顺序与注释）新建：有译文用译文，
       没译文保留源值，最后补 `FORCED`；`omit_keys` 的键**不进模板** —— 写进去就是
-      英文，会把本条资源包变成「比不写更差」（8.5 交付目标：玩家必须看到中文）；
+      英文，会把本条资源包变成「比不写更差」（交付目标：玩家必须看到中文）；
     * 同键同值（目标值已等于要写的中文）⇒ 计入 `equal`，不产生变更（幂等）。
     """
     extension = _extension_of(source_name)
@@ -378,7 +378,7 @@ def plan_lang(
             continue
         if key in omitted:
             # 判为原版 ⇒ 不写译文、不进新建模板（回落官方中文）。已有目标文件里的
-            # 同名键仍**保留不删**（8.5 MUST），所以这里只是不新增、不覆盖。
+            # 同名键仍**保留不删**（MUST），所以这里只是不新增、不覆盖。
             if key in existing_map:
                 omitted_present.append(key)
             continue
@@ -391,10 +391,10 @@ def plan_lang(
             continue
         current = existing_map.get(key)
         if target_raw is not None and current is not None and str(current).strip():
-            # 已有 zh_cn 非空值 ⇒ 不覆盖（8.5 MUST）——**但有一种例外**：该值与源文
+            # 已有 zh_cn 非空值 ⇒ 不覆盖（MUST）——**但有一种例外**：该值与源文
             # （`en_us`）逐字相同。那是上一次「新建模板」时留下的英文副本（那次该键还没
             # 译文、或被 validate 拒收），不是真正的 `zh_cn` 译文。挡住它就等于「英文
-            # 永远盖不回去」：真图 `resourcepacks/resources.zip` 有 7 键（`Finish
+            # 永远盖不回去」：实测 `resourcepacks/resources.zip` 有 7 键（`Finish
             # Chapter 1!` / `Pertus the Scientist.…` 等）正是这样卡住，第二次 write
             # 报「已有非空译文不覆盖 7 键」，游戏里照旧显示英文。
             if str(current) == str(wanted):
@@ -451,7 +451,7 @@ def plan_lang(
 
 
 def verify_roundtrip(target_name: str, raw: bytes, expected: Mapping[str, str]) -> List[str]:
-    """9.4 #7 判据：按该格式的编码读回后，`expected` 里每个键的值必须**逐字符相等**。
+    """读回判据：按该格式的编码读回后，`expected` 里每个键的值必须**逐字符相等**。
 
     返回不一致的键清单（空表示全等）。顺带校验 `.lang` 不得含 BOM、不得留字面量
     `\\uXXXX`；`.properties` 的中文必须以 `\\uXXXX` 出现。

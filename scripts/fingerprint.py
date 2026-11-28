@@ -17,7 +17,7 @@
 * **只登记「扫描真正读过的源文件」**：`sources.iter_sources()` 产出的那批（world 的
   `level.dat` / `*.mca` / `data/*.dat` / datapack 与资源包成员）。`screenshots/`、
   `icon.png` 这类压根不是输入，玩家截个图不该被拦。
-* **只 stat，不读内容**：每条记 `(size, mtime_ns)`。真图 300+ 个 `.mca`，读一遍要几十秒，
+* **只 stat，不读内容**：每条记 `(size, mtime_ns)`。实测 300+ 个 `.mca`，读一遍要几十秒，
   而「被游戏重写」一定会同时动 mtime；用 size 做二级证据足够定位。
 * **排除 `session.lock`**：游戏每次进出世界都会重写它（内容是一把锁），比对它必然假漂移。
 * **单文件输入（`root` 自己就是 zip / `.mcpack`）**：登记的是**这个归档**一条，`rel` 取
@@ -32,7 +32,7 @@
  "digest": "<sha256>", "count": 313, "files": {"level.dat": [1234, 1762...]}}
 ```
 
-就这六项，**不加别的**；也**不往 `manifest.json` 塞键**（4.6 的 manifest 结构是冻结的）。
+就这六项，**不加别的**；也**不往 `manifest.json` 塞键**（manifest 结构是冻结的）。
 """
 
 from __future__ import annotations

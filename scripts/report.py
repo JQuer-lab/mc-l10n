@@ -1,15 +1,15 @@
-"""`verify` 阶段：验收判据 + `report.md`（规格 6.6 的完整版属 M6）。
+"""`verify` 阶段：验收判据 + `report.md`。
 
 本模块只做一件事：**重读源文件，确认每条有译文的条目在当前源里真的变成了译文**。
-核心判据是「该翻未翻 = 0」（3.1 / 9.6），其余分段只是把条目按去向摊开给人看。
+核心判据是「该翻未翻 = 0」，其余分段只是把条目按去向摊开给人看。
 
 职责边界：
 
 * 只**读**，不改任何源文件、不改条目状态（`verify` 是验收，不是写回）。
-* 覆盖 8.1 的全部载体：`nbt_path` / `json_string` 读同一份文件；`line_key` / `cmd_*`
-  反解整行后取该槽；`lang_key` 读**同目录的 `zh_cn.*`**（译文不写回 `en_us`，见 8.5）。
+* 覆盖全部载体：`nbt_path` / `json_string` 读同一份文件；`line_key` / `cmd_*`
+  反解整行后取该槽；`lang_key` 读**同目录的 `zh_cn.*`**（译文不写回 `en_us`）。
   载体判定直接引用 `apply.SUPPORTED_LOCS`（不另抄一份清单）。
-* `manifest` 只改 `stage`（4.6：`gate` / 三个 hash / `counts` / `census` 一律不碰）。
+* `manifest` 只改 `stage`（`gate` / 三个 hash / `counts` / `census` 一律不碰）。
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ import scan
 import sources
 import stats
 
-#: 4.6 `manifest.stage` 的验收完成值。
+#: `manifest.stage` 的验收完成值。
 STAGE_VERIFIED = "verified"
 
 #: 报告抬头用的**互斥 verdict 枚举** —— 任意时刻只有一个值（不并列、不叠加）。
@@ -102,12 +102,12 @@ def _verdict_note(manifest: Mapping[str, object], verdict: str) -> str:
         return "本轮验收未达标，依据见「全量达标状态」段"
     return f"闸门 {gate}、阶段链停在 `{stage}`：写回或验收尚未跑完"
 
-#: 4.4 的失败态（verify 只统计，不改状态）。
+#: 失败态（verify 只统计，不改状态）。
 FAILED_STATUSES = ("ref_mismatch", "capacity_rejected", "syntax_bad", "rejected", "translate_failed")
 
-#: B1-1 残留英文审计的判据常量（`_verify_entries` 的第六组）。
+#: 残留英文审计的判据常量（`_verify_entries` 的第六组）。
 #: 语义：**有译文、但译文本身看着还是英文** —— 与「仍英文」(`status == todo`) 是两回事：
-#: 前者是「翻了个英文回来」，后者是「压根没翻」。混在一起时「仍英文 0」不可信（真图实测
+#: 前者是「翻了个英文回来」，后者是「压根没翻」。混在一起时「仍英文 0」不可信（实测
 #: 就是 0，而玩家看到的仍是英文）。
 _CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 #: 说话人前缀 `[Caretakerio] Hello` —— 方括号内的名字本就该保留，剥掉再判。
@@ -115,7 +115,7 @@ _SPEAKER_PREFIX = re.compile(r"^\s*\[[^\]\n]{1,40}\]\s*")
 _URL_IN_TEXT = re.compile(r"https?://|www\.", re.IGNORECASE)
 _ASCII_WORD = re.compile(r"[A-Za-z][A-Za-z'\-]+")
 
-#: 修正 3 的空白归一：拆页会重新折行，存档里的 `\n` 位置与 `split_pages()` 的结果
+#: 空白归一：拆页会重新折行，存档里的 `\n` 位置与 `split_pages()` 的结果
 #: 不一定逐字相同（同一段译文可能在第 13 行还是第 14 行断开），所以「逐字不丢」比的是
 #: **非空白字符序列**。这也正是玩家实际能看到的字。
 _WHITESPACE = re.compile(r"\s+")
@@ -123,12 +123,12 @@ _WHITESPACE = re.compile(r"\s+")
 #: 残留英文的门限：≥1 个 ASCII 单词即算「像没翻」。
 #:
 #: E：**3 → 1**。3 词门限把 `Iskerside` / `Welcome to` / `[CLICK HERE]`
-#: 这类 1–2 词的残留全放过去了 —— 而真图 2,717 条空转里绝大多数正是 1–2 词（人名、牌面词、
+#: 这类 1–2 词的残留全放过去了 —— 而实测 2,717 条空转里绝大多数正是 1–2 词（人名、牌面词、
 #: 方括号 UI）。「1–2 词多为专名」这个假设在**译文==原文**的前提下不成立：原样返回的英文
 #: 无论几个词都是没翻。分档看词数由 `_no_cjk_word_count()` 的统计表负责，不需要靠门限。
 RESIDUAL_MIN_WORDS = 1
 
-#: B1-1 / T02 E 门禁开关：**True**（R41 明令「不得仅告警」）。
+#: 残留英文是否计入不达标：**True**（不得仅告警）。
 #: 置 False 会退回「只列不拦」，等于默认接受「翻了但仍是英文」。
 RESIDUAL_BLOCKS = True
 
@@ -162,7 +162,7 @@ def _collect_component_text(node: object, out: List[str]) -> None:
 def _payload_text(raw: str) -> str:
     """判据用的文本 —— 能解析成 JSON 对象就只取它的**文本载荷**，否则原样返回。
 
-    解析失败 / 不是 dict ⇒ 原样（保持 的口径）。这是**结构化**修正，不是
+    解析失败 / 不是 dict ⇒ 原样（保持原有口径）。这是**结构化**修正，不是
     「`translation == original` 就跳过」那种特判：同一条规则也管「翻了一半」的组件。
     """
     stripped = raw.strip()
@@ -197,7 +197,7 @@ def _is_by_design(entry: Mapping[str, object]) -> bool:
     """该条是否属于「本来就该留英文」（残留段不该报它）。
 
     以前只看译文「像不像英文」，于是 `protect:border` 的边框串、`coupled` 的实体名、
-    人工 `override:KEEP` 全被算进「残留英文（需人工确认）」—— 真图上千条正确结果被
+    人工 `override:KEEP` 全被算进「残留英文（需人工确认）」—— 实测上千条正确结果被
     报成待确认，人工只能一条条对着 `why` 反查。状态与 `why` 本来就是判定结论，
     这里直接复用，不新增第三套口径。
     """
@@ -228,7 +228,7 @@ def _looks_english(text: str) -> bool:
 
 
 def _residual_text(entry: Mapping[str, object]) -> str | None:
-    """B1-1：若该条的译文「看着还是英文」则返回判据用的文本，否则 `None`。
+    """若该条的译文「看着还是英文」则返回判据用的文本，否则 `None`。
 
     判据（全部满足）：`translation` 是非空 list 且 `translation[0]` 是 `str`；
     不含 URL、不含 `"translate"` 组件字面量、不含 CJK，且**文本载荷**的 ASCII 单词数
@@ -238,11 +238,11 @@ def _residual_text(entry: Mapping[str, object]) -> str | None:
 
     E：**不再只判剥前缀后的串**。原来先剥 `[说话人]` 再判，
     于是 `[Caretakerio] Hello` 剥完只剩 1 个词、被 3 词门限放走 —— 说话人名字本身
-    恰恰是**最该译却没译**的那部分（issue 14）。现在改成「剥前剥后各判一次，
+    恰恰是**最该译却没译**的那部分。现在改成「剥前剥后各判一次，
     任一判成英文就入列」：前缀里若还留着 `Caretakerio`，剥前的判据会把它抓住。
     """
-    #: `kept` / `skipped` 是 A.6 的保护终态，`why` 又落在几类「本来就该留英文」
-    #: 的成因上 —— 它们进残留段等于把正确结果当成缺陷报（真图 6,000+ 条 `protect:border`）。
+    #: `kept` / `skipped` 是保护终态，`why` 又落在几类「本来就该留英文」
+    #: 的成因上 —— 它们进残留段等于把正确结果当成缺陷报（实测 6,000+ 条 `protect:border`）。
     #: 判据只看状态与本条自己的 `why`，不猜别的条目。
     if _is_by_design(entry):
         return None
@@ -264,8 +264,8 @@ def _residual_text(entry: Mapping[str, object]) -> str | None:
 #: `verify` 的指纹缓存文件名 / schema 号。
 #:
 #: 缓存的是「每个源文件下、每条条目的比对结论」，失效条件是**双侧**的：
-#:   * 源文件 `(size, mtime_ns)` 变了（用户改了存档 / 上一轮 write 改过它）；
-#:   * 条目的「期望值 / 状态 / `lang_kept`」变了（重翻、重写、人工改）。
+#: * 源文件 `(size, mtime_ns)` 变了（用户改了存档 / 上一轮 write 改过它）；
+#: * 条目的「期望值 / 状态 / `lang_kept`」变了（重翻、重写、人工改）。
 #: 两侧都没变时，比对结论必然相同 —— 这是把结论复用，不是把判据放宽：
 #: 统计范围仍是**全量** `entries.json`，缓存只省掉「把文件读回来」这一步。
 VERIFY_CACHE = "verify.cache.json"
@@ -404,7 +404,7 @@ def _verify_entries(
         if _residual_text(entry) is not None:
             residual.append(entry)
         if isinstance(translation, list) and translation:
-            # R38（QA 复核修正）：`translation[0] == original` 的**零字节空转**不得进
+            # `translation[0] == original` 的**零字节空转**不得进
             # 「已翻」—— 源里没动过、译文就是原文，「比对通过」是同义反复。它们的明细
             # 一律由「空转」段（`_idle_body`）承载，这里只做剔除，不另开明细。
             # 判据与 `_idle_tiers()` / `_write_axes()` **共用同一谓词** `_is_noop_entry`
@@ -579,7 +579,7 @@ def _first_difference(expected: str, actual: str, width: int = 24) -> str:
 def _book_completeness(
     payload: Mapping[str, object], reader: apply.Reader
 ) -> List[str]:
-    """修正 3：**逐本**核对「拆页写回后一个字都没丢」（需求 §四 不可妥协项）。
+    """**逐本**核对「拆页写回后一个字都没丢」（不可妥协项）。
 
     为什么要单独一道判据：`_verify_entries()` 只比「原页那一条的当前值 == 译文首块」——
     它证明的是**首块**写对了，完全看不到溢出页。溢出页被误删 / 被挤到别人书里 / 拆页
@@ -654,7 +654,7 @@ def _book_completeness(
 
         # 页数核对。`cursor` 只走到「最后一条条目所在的原始页 + 它拆出的溢出页」为止；
         # 它**之后**的原始页（未建条目的 translate 页 / 空页）不该被算进 cursor，
-        # 所以不能拿 `cursor != len(pages)` 直接判（真图规则书整本都是 translate 页，
+        # 所以不能拿 `cursor != len(pages)` 直接判（实测规则书整本都是 translate 页，
         # 整本一条条目都没有，那样判必然误报）。能核的是两条恒等式：
         #   ① 存档页数 − 溢出页数 = 原始页数 ⇒ 最后一条条目的原始下标必须落在其中；
         #   ② 按条目推算消耗的格数不得比存档还多（多算 = 溢出页被吞了）。
@@ -674,10 +674,10 @@ def _book_completeness(
 
 
 def _lang_satisfied(entry: Mapping[str, object], current: object) -> bool:
-    """语言文件（8.5）的「已翻」判据：**目标 `zh_cn.*` 里该键有非空值**即算数。
+    """语言文件的「已翻」判据：**目标 `zh_cn.*` 里该键有非空值**即算数。
 
-    8.5 MUST「不覆盖已有 `zh_cn`」下，作者自译的值与我们的译文必然不同；若仍按
-    逐字相等判，这些键会被永久列进「该翻未翻」，把真正的缺口埋掉。8.6 的「已写译文」
+    「不覆盖已有 `zh_cn`」下，作者自译的值与我们的译文必然不同；若仍按
+    逐字相等判，这些键会被永久列进「该翻未翻」，把真正的缺口埋掉。「已写译文」
     在本载体上就只能理解成「目标文件里这个键不空」。
     """
     if entries.loc_type(entry) != "lang_key":
@@ -691,7 +691,7 @@ def _cell(text: object, limit: int = 48) -> str:
 
 
 def _low_conf_rows(payload: Mapping[str, object]) -> List[dict]:
-    """B1-2：低置信条目（`conf == "low"`）。
+    """：低置信条目（`conf == "low"`）。
 
     它们**不派发、不写回**（`translate` 不进候选、`apply` 不进 `write_set`），所以既
     不会出现在「已翻」，也不该被算进「该翻未翻」——单独一段给人确认。与 residual 严格
@@ -707,7 +707,7 @@ def _low_conf_rows(payload: Mapping[str, object]) -> List[dict]:
 def digits_warn_body(rows: Sequence[Mapping[str, object]]) -> List[str]:
     """「数字差异（未拒收）」段正文：逐条列 uid / 原文 / 译文 / kind。
 
-    这些条目走的是 V4 分层的 warn 层（I-01）：`status` 仍是 `accepted`，会被写回，
+    这些条目走的是 V4 分层的 warn 层：`status` 仍是 `accepted`，会被写回，
     但译文里的数字与原文不完全一致。单独列出是为了让人能**抽查**——「放行」不等于
     「没问题」，1–2 位数字改动在数量类原文里仍可能是真错误。
 
@@ -733,7 +733,7 @@ def digits_warn_body(rows: Sequence[Mapping[str, object]]) -> List[str]:
 
 
 def _no_cjk_word_count(entry: Mapping[str, object]) -> int | None:
-    """B1-1 统计用：译文无 CJK 且含 ≥1 个 ASCII 词 ⇒ 返回词数，否则 `None`。
+    """统计用：译文无 CJK 且含 ≥1 个 ASCII 词 ⇒ 返回词数，否则 `None`。
 
     与 `_residual_text()` 的区别：这里**不**排 URL / `"translate"` 字面量、**不**设
     ≥3 词门限 —— 这张表是给用户看「全图整体干净度」的，口径越宽越好对账。
@@ -759,7 +759,7 @@ def _residual_body(
     payload: Mapping[str, object],
     out_dir: pathlib.Path | None = None,
 ) -> List[str]:
-    """B1-1：`report.md` 的「残留英文（需人工确认）」段正文（三个子节）。
+    """`report.md` 的「残留英文（需人工确认）」段正文（三个子节）。
 
     两个子清单同样受 `INLINE_LIMIT` 约束，超出部分外置成
     `lists/residual-manual.txt` / `lists/residual-others.txt`。
@@ -771,7 +771,7 @@ def _residual_body(
     others = [entry for entry in residual if str(entry.get("uid")) not in manual_uids]
 
     body: List[str] = [
-        # 文案必须**跟着常量走** —— 原来写死「≥3 个」，而 T02 E 已把门限改成 1，
+        # 文案必须**跟着常量走** —— 原来写死「≥3 个」，而门限已改到 1，
         # 报告正文与代码判据对不上，读的人按 3 词去核会以为漏了几千条。
         f"判据：有译文 && 译文不含中文 && 译文含 ≥{RESIDUAL_MIN_WORDS} 个 ASCII 单词"
         "（先剥 `[说话人]` 前缀；排除 URL、`\"translate\"` 组件字面量；"
@@ -859,13 +859,13 @@ def _audit_body(
         "",
         "已知边界：`.mcfunction` 只扫**引号串**（组件 JSON 取内层 `text`）。裸位置参数"
         "（`say Hello` / `title @p title Victory`）不在本审计范围内，那类漏扫由 `entries` "
-        "侧的提取路径负责（见既有 issue「四族引号位置参数」）。",
+        "侧的提取路径负责（见「四族引号位置参数」那条已知缺陷）。",
         "",
     ]
     body.extend(_section_body(list(rows), out_dir, "residual-audit", render=audit.row_line))
     # **总是**落一份全量清单（`_section_body` 只在超出内联上限时才写，且只写后半截）。
     # 审计的用途就是「照着这份名单逐条处理」，只给前 200 条等于没给。
-    # `full=True`（I-06）：外置清单不打码 —— 白名单要能被照抄，而 684 字符的载荷串
+    # `full=True`：外置清单不打码 —— 白名单要能被照抄，而 684 字符的载荷串
     # 按 120 字截断后永远抄不全（`audit._allowed()` 已同步支持「前缀 32 字」）。
     _write_list(
         out_dir, "residual-audit", list(rows), render=lambda row: audit.row_line(row, full=True)
@@ -887,18 +887,17 @@ def _audit_body(
     return body
 
 
-#: 6.6 / 3.1：全量段要求同时为 0 的五类终态（`version_exempt` 不计，另列清单）。
+#: 全量段要求同时为 0 的五类终态（`version_exempt` 不计，另列清单）。
 FIVE_FAILURES = ("rejected", "translate_failed", "ref_mismatch", "syntax_bad", "capacity_rejected")
 
-#: 6.6 ③「固定条目」：固定槽的原因码（翻译键 / 运行时查询 / 作者已写好的中文）。
+#: ③「固定条目」：固定槽的原因码（翻译键 / 运行时查询 / 作者已写好的中文）。
 FIXED_WHY = ("exempt:translate", "exempt:runtime_query", "skip:nontext")
 
-#: 6.6 ⑥ 失败态清单的六类终态：五类失败态 + `unsupported`。
-#: `unsupported` **只**出现在这一段与 5.5 #1 的闸门里；它既不是「该翻未翻」（3.1 明说
-#: 交付口径不是 `unsupported = 0`），也不进 6.6 的两段达标判定（`FIVE_FAILURES`）。
+#: ⑥ 失败态清单的六类终态：五类失败态 + `unsupported`。
+#: `unsupported` **只**出现在这一段与第 1 道闸门里；它既不是「该翻未翻」（#: 交付口径不是 `unsupported = 0`），也不进两段达标判定（`FIVE_FAILURES`）。
 FAILURE_STATUSES = ("unsupported",) + FIVE_FAILURES
 
-#: `--export-unsupported` 的产物名（3.6 辅助开关 / 6.6「必须可导出 unsupported 清单」）。
+#: `--export-unsupported` 的产物名（辅助开关 / 「必须可导出 unsupported 清单」）。
 UNSUPPORTED_NAME = "unsupported.tsv"
 
 
@@ -921,12 +920,12 @@ def _h1_misjudge_rows(out_dir: pathlib.Path) -> List[dict]:
 
 
 def _syntax_bad_body(payload: Mapping[str, object], out_dir: pathlib.Path) -> List[str]:
-    """6.6「命令结构异常」正文：按 T01 的三档 `why` 分列 + 单列「体检器误判（已放行）」。
+    """「命令结构异常」正文：按三档 `why` 分列 + 单列「体检器误判（已放行）」。
 
     为什么必须分列：三档的处置完全不同 —— `H1_LINE_BAD_TRANSLATION` 是真坏译文
     （该槽退回英文），`H1_LINE_UNLOCALIZED` 是定位不到槽（整行退回），
     `H1_CHECKER_MISJUDGE` **已经写回去了**（只是留痕）。混在一个数字里会让人以为
-    「32 条结构异常」都是要人工兜的坏译文，实际上它们全是体检器误判（issue 16/17）。
+    「32 条结构异常」都是要人工兜的坏译文，实际上它们全是体检器误判。
     """
     rows = [
         entry
@@ -934,7 +933,7 @@ def _syntax_bad_body(payload: Mapping[str, object], out_dir: pathlib.Path) -> Li
         if str(entry.get("status") or "") == "syntax_bad"
     ]
     body: List[str] = [
-        "三档按 `why` 分列（T01 原行基线差分）：只有前两档是**真的没写回去**。",
+        "三档按 `why` 分列（原行基线差分）：只有前两档是**真的没写回去**。",
         "",
     ]
     buckets = (
@@ -963,7 +962,7 @@ def _syntax_bad_body(payload: Mapping[str, object], out_dir: pathlib.Path) -> Li
         body.append("无")
     else:
         for row in warned[:INLINE_LIMIT]:
-            # I-08 起 `uid` 恒为 `list[str]`（组级 / 逐条只看 `scope`），不再判类型
+            # `uid` 恒为 `list[str]`（组级 / 逐条只看 `scope`），不再判类型
             ids = "、".join(str(item) for item in row.get("uid") or [])
             body.append(f"- `{ids}` {_cell(row.get('original'))!r}（{row.get('reason')}）")
         if len(warned) > INLINE_LIMIT:
@@ -973,7 +972,7 @@ def _syntax_bad_body(payload: Mapping[str, object], out_dir: pathlib.Path) -> Li
 
 
 def _failure_counts(payload: Mapping[str, object]) -> Dict[str, int]:
-    """五类失败态各自的条数（4.4 的正常终态，`verify` 只统计不改状态）。"""
+    """五类失败态各自的条数（正常终态，`verify` 只统计不改状态）。"""
     tally = {name: 0 for name in FIVE_FAILURES}
     for entry in payload["entries"]:  # type: ignore[index]
         status = str(entry.get("status") or "")
@@ -983,7 +982,7 @@ def _failure_counts(payload: Mapping[str, object]) -> Dict[str, int]:
 
 
 def _fixed_rows(payload: Mapping[str, object]) -> List[dict]:
-    """6.6 ③ 固定条目：固定槽（翻译键 / 运行时查询 / 作者原有中文）条目。"""
+    """③ 固定条目：固定槽（翻译键 / 运行时查询 / 作者原有中文）条目。"""
     return [
         entry
         for entry in payload["entries"]  # type: ignore[index]
@@ -992,7 +991,7 @@ def _fixed_rows(payload: Mapping[str, object]) -> List[dict]:
 
 
 def _by_design_rows(payload: Mapping[str, object]) -> List[dict]:
-    """6.6 ② 「本来不该翻」：`kept` / `skipped` 且原文非空 —— 属**正确结果**。"""
+    """② 「本来不该翻」：`kept` / `skipped` 且原文非空 —— 属**正确结果**。"""
     return [
         entry
         for entry in payload["entries"]  # type: ignore[index]
@@ -1002,9 +1001,9 @@ def _by_design_rows(payload: Mapping[str, object]) -> List[dict]:
 
 
 def _mixed_rows(payload: Mapping[str, object]) -> List[dict]:
-    """6.6 ④ 中英混排：译文里**同时**含中文与 2 个以上连续 ASCII 字母（供人工抽检）。
+    """④ 中英混排：译文里**同时**含中文与 2 个以上连续 ASCII 字母（供人工抽检）。
 
-    规格未给形式化定义，这里取最保守的可判定口径：只列出来给人看，**不算失败**、
+    没有形式化定义，这里取最保守的可判定口径：只列出来给人看，**不算失败**、
     不进闸门、不影响 `ok`。
     """
     picked: List[dict] = []
@@ -1020,11 +1019,13 @@ def _mixed_rows(payload: Mapping[str, object]) -> List[dict]:
 def _file_failed_rows(
     out_dir: pathlib.Path, manifest: Mapping[str, object]
 ) -> Dict[str, object]:
-    """6.6 ⑦ / 8.6：失败文件清单 + 已替换文件清单（数据源＝`manifest.write_*`）。
+    """⑦ 失败文件清单 + 已替换文件清单（数据源＝`manifest.write_*`）。
+
+    原说明：失败文件清单 + 已替换文件清单（数据源＝`manifest.write_*`）。
 
     `write` 与 `verify` 在 `run` 里是两次独立调用，文件级事实必须由 `write` 落到
     `manifest.write_failures` / `manifest.write_replaced`（与 `manifest.scan_failures`
-    同形状），否则 `report.md` 只能写出条数、列不出文件名 —— 而 4.7 要求两段清单。
+    同形状），否则 `report.md` 只能写出条数、列不出文件名 —— 而两段清单都必须能列出来。
     原因码只取 `FILE_FAILURE_CODES`（`FS_WRITE` / `ZIP_CHECK`），文件缺失时不猜。
     """
     rows: List[str] = []
@@ -1078,15 +1079,15 @@ def _failure_body(
     failures: Mapping[str, int],
     out_dir: pathlib.Path | None = None,
 ) -> List[str]:
-    """6.6 ⑥ 失败态清单：六类终态逐条摊开（只有 `unsupported` 进 5.5 #1 的闸门）。
+    """⑥ 失败态清单：六类终态逐条摊开（只有 `unsupported` 进第 1 道闸门）。
 
     每类明细改走 `_section_body()` 外置（`lists/failed-<status>.txt`）。
-    真图里 `translate_failed` / `rejected` 各能上千条，全内联是这个段最容易撑爆报告的
+    实测里 `translate_failed` / `rejected` 各能上千条，全内联是这个段最容易撑爆报告的
     地方；段头 `### rejected（1234）` 里的数字仍是**全量**。
     """
     body: List[str] = [
         "五类失败态（`rejected` / `translate_failed` / `ref_mismatch` / `syntax_bad` / "
-        "`capacity_rejected`）计入 6.6 的两段达标判定；`unsupported` 只在此列出。",
+        "`capacity_rejected`）计入两段达标判定；`unsupported` 只在此列出。",
         "",
     ]
     rows = list(payload["entries"])  # type: ignore[index]
@@ -1101,7 +1102,7 @@ def _failure_body(
 
 
 def _failure_line(entry: object) -> str:
-    """失败态明细行（与 之前逐字节一致）。"""
+    """失败态明细行（与旧版逐字节一致）。"""
     item = entry if isinstance(entry, Mapping) else {}
     return (
         f"- `{item.get('uid')}` {_cell(item.get('original'))!r}"
@@ -1110,19 +1111,19 @@ def _failure_line(entry: object) -> str:
     )
 
 
-#: R46：除失败态外，还视作「运行时会被英文覆盖」风险的两态。
+#: 除失败态外，还视作「运行时会被英文覆盖」风险的两态。
 #: `todo` = 命令侧还没翻；`idle_pending` = 空转待人工 —— 两者都不是失败态
 #: （`FAILED_STATUSES` 不收），但对「命令会整面盖英文」这件事同样致命。
 RUNTIME_OVERRIDE_EXTRA_STATUSES: frozenset = frozenset({"todo", "idle_pending"})
 
 
 def _runtime_override_rows(payload: Mapping[str, object]) -> List[dict]:
-    """R46：「运行时会被英文覆盖」的命中行（**只报不改**，R16）。
+    """「运行时会被英文覆盖」的命中行（**只报不改**）。
 
-    取 `scan.runtime_override_map()`（命令侧文本 → 静态牌 的唯一实现），
+    取 `scan.runtime_override_map()`（命令侧文本 → 静态牌位置的唯一实现），
     对命令侧再筛状态：`status ∈ FAILED_STATUSES ∪ {todo, idle_pending}`，
     且该文本确实也出现在静态 `front_text.messages` 里 —— 两个条件缺一不可。
-    每行一个**去重后的文本值**（施工单验收口径「N 个去重值」）。
+    每行一个**去重后的文本值**（按「N 个去重值」口径）。
     """
     mapping = scan.runtime_override_map(payload)
     risky = set(FAILED_STATUSES) | RUNTIME_OVERRIDE_EXTRA_STATUSES
@@ -1139,7 +1140,7 @@ def _runtime_override_rows(payload: Mapping[str, object]) -> List[dict]:
 
 
 def _runtime_override_body(rows: Sequence[Mapping[str, object]]) -> List[str]:
-    """R46 段正文。每行：文本 ← 命令条目（状态、来源） ↔ 静态牌位置。"""
+    """运行时覆盖段正文。每行：文本 ← 命令条目（状态、来源） ↔ 静态牌位置。"""
     if not rows:
         return ["无"]
     body: List[str] = [
@@ -1163,11 +1164,11 @@ def _runtime_override_body(rows: Sequence[Mapping[str, object]]) -> List[str]:
 
 
 def _export_unsupported(out_dir: pathlib.Path, payload: Mapping[str, object]) -> int:
-    """6.6 / 3.6「必须可导出 `unsupported` 清单」：写 `unsupported.tsv`（补表输入）。
+    """「必须可导出 `unsupported` 清单」：写 `unsupported.tsv`（补表输入）。
 
     列口径面向「补 `registry` 条目」：`uid` / `source_file` / `field_path` /
     `pattern`（`loc = null` 时原文首词即未认领的结构入口）/ `stable_key` / `original`。
-    `stable_key` 取 `entries.json` 顶层 `stable_keys[uid]`（4.7 唯一口径，不重算）。
+    `stable_key` 取 `entries.json` 顶层 `stable_keys[uid]`（唯一口径，不重算）。
     制表符与换行在值内一律折成空格，保证 TSV 每行恰好六列。
     """
     rows = [
@@ -1214,16 +1215,18 @@ def _write_verify_stats(
     counts: Mapping[str, int],
     failures: Mapping[str, int],
 ) -> None:
-    """`stats.json` 的 `verify` 段（4.7）：记**验收时的观测值**（`set`，幂等）。
+    """`stats.json` 的 `verify` 段：记**验收时的观测值**（`set`，幂等）。
 
     `verify` 是只读阶段，不改条目状态 —— 所以本段记的是「此刻 `entries.json` 里各终态
     有多少条」，同一份 `entries.json` 重跑得到完全相同的值。`file_failed` /
-    `scan_failed` 不在此重记（文件级事实，产出方是 `write` / `scan`）；其余 12 个键
-    在本段都有观测值，4.7 的 14 键无死键（对照表见 `stats.COUNT_PRODUCERS`）。
+    `scan_failed` 不在此重记（文件级事实，产出方是 `write` / `scan`）；本段观测 14 个键，
+    其余 8 个键由 `scan` / `write` 产出（对照 `stats.COUNT_PRODUCERS`）。其中
+    `audit_residual` / `rejects_now` / `stale_rejects` 三个键在 0 时也留痕 —— 0 是
+    「读档一致、没有成立的拒收行」这个结论本身，不能整键消失。
 
     `protected_skipped` 取 `status = skipped` 的条数，与 `scan` 的
     `scan.protected_skipped` **同口径**（`scope:level-dat` / `scope:vanilla` 都是
-    `skipped`）；`kept` 是 A.6 的另一类保护终态（边框 / 形状 / `exempt`），不在本键内 ——
+    `skipped`）；`kept` 是另一类保护终态（边框 / 形状 / `exempt`），不在本键内 ——
     两段数字可直接对照，不引入第三套口径。
     """
     counter = stats.Stats()
@@ -1237,13 +1240,16 @@ def _write_verify_stats(
     counter.set("verify", "written", _count_status(payload, "written"))
     # 残留审计（A 漏扫 + B 漏写）是 `verify` 的只读观测值
     counter.set("verify", "audit_residual", int(counts.get("audit_residual", 0)))
+    # 拒收两轴：`rejects_now` 是验收门（非 0 即不达标），`stale_rejects` 是诊断值。
+    counter.set("verify", "rejects_now", int(counts.get("rejects_now", 0)))
+    counter.set("verify", "stale_rejects", int(counts.get("stale_rejects", 0)))
     # 只替换 `verify` 段，其余段原样保留（`stats.merge()` 是唯一写入口）
     payload_stats = stats.merge(out_dir, "verify", counter.to_dict()["verify"])
     # 阶段收尾追加一行快照（`stats.verify.jsonl`）
     stats.snapshot(out_dir, "verify", payload_stats)
 
 
-#: 条目已到这些状态 ⇒ 针对它的历史拒收行「已经不成立」（issue 2）。
+#: 条目已到这些状态 ⇒ 针对它的历史拒收行「已经不成立」。
 #:
 #: `rejects.json` 只由 `write` / `validate` 按阶段**整体替换**，而 `validate` 在
 #: 「本轮 0 条 translated」时整段跳过（0 条候选 ≠ 0 条拒收）—— 于是人工 KEEP / 术语表
@@ -1255,7 +1261,7 @@ _ACTIVE_REJECT_SETTLED = frozenset({"kept", "skipped", "written", "written_noop"
 def _active_rejects(
     rows: Sequence[Mapping[str, object]], payload: Mapping[str, object]
 ) -> List[dict]:
-    """从 `rejects.json` 的行里剔掉**已过期**的那些（issue 2）。
+    """从 `rejects.json` 的行里剔掉**已过期**的那些。
 
     判据：行内**全部** uid 的当前状态都已在 `_ACTIVE_REJECT_SETTLED` 里 ⇒ 过期。
     组级汇总行（`uid` 是 `list[str]`）只要有一个成员还没结论就整行保留 —— 那条
@@ -1315,7 +1321,7 @@ def _is_noop_entry(entry: Mapping[str, object]) -> bool:
        变更」（虚报 521）—— 两个口径同时错）。
 
     这是**报告侧**的兜底判据（旧产物没有 `write.accepted_noop` 时用它现算）；
-    正常路径直接读 `status == "written_noop"`（写回侧已判过 不重复判）。
+    正常路径直接读 `status == "written_noop"`（写回侧已判过，不重复判）。
     四个消费点：`_verify_entries`（剔除「已翻」）、`_idle_tiers`（分档）、`_write_axes`
     （分账）、`_byte_mismatch_uids`（跳过字节比对 —— 空槽期望值本就是空串，等价）。
     """
@@ -1363,12 +1369,12 @@ def _write_axes(out_dir: pathlib.Path, payload: Mapping[str, object]) -> dict:
     | 其中形态类 | 上者里 `_is_noop_entry()` 为真 | 译文与原文等价（含空槽清空） |
     | 其中源值类 | 上者减形态类 | 源里本已是目标值（英文副本盖回、语言键同值等） |
 
-    **按状态计数，不按「译文==原文」现算**（issue 8）：本图 521 条 `written_noop` 是
+    **按状态计数，不按「译文==原文」现算**：本图 521 条 `written_noop` 是
     「原文本就空 + `[None]`」，旧算法认不出来 ⇒ 空转印 0，同一批又被算进「真实字节
     变更 2,412」（虚报 521）。现在 write 轴只数 `written`，空转只数 `written_noop`，
     两条互斥且加总恒等于写回层统计的 2,412。
 
-    **三轴恒从 `entries.json` 算，不从 `stats` 取**（I-10）：`stats.write` 记的是
+    **三轴恒从 `entries.json` 算，不从 `stats` 取**：`stats.write` 记的是
     **最后一次** `write` 调用的增量，`entries.json` 才是**累计**。以前「stats 有
     `accepted_noop` 键就整体读 stats」，只要最后一次同时有 written 和 noop，报告就会
     把「最后一次的 9 条」当成「累计 704 条」印出去（那一轮恰好最后一次 `accepted_noop`
@@ -1407,7 +1413,7 @@ def _write_axes(out_dir: pathlib.Path, payload: Mapping[str, object]) -> dict:
 
 
 def _write_axis_line(axes: Mapping[str, object]) -> str:
-    """抬头里的「write 轴」那一行：**累计为主，最后一次只作旁注**（I-10）。
+    """抬头里的「write 轴」那一行：**累计为主，最后一次只作旁注**。
 
     单列成函数是为了让用例能直接断言文案（数值对了但话说不清，读的人照样会把
     「最后一次 9 条」当成「累计 704 条」）。
@@ -1430,8 +1436,8 @@ def _write_axis_line(axes: Mapping[str, object]) -> str:
 def _idle_tiers(payload: Mapping[str, object]) -> dict:
     """把「零字节空转」按 `classify.idle_shape()` 重新分层（各档条数 + 待人工明细）。
 
-    只对**空转条目**跑（真图 6,673 条，秒级），不碰其余 16 万条。
-    `reject` / `idle_pending` 两档是「该翻未翻」的输入（R35 独立验收门）。
+    只对**空转条目**跑（实测 6,673 条，秒级），不碰其余 16 万条。
+    `reject` / `idle_pending` 两档是「该翻未翻」的输入（独立验收门）。
     """
     tally = {classify.IDLE_KEPT: 0, classify.IDLE_REJECT: 0, classify.IDLE_PENDING: 0}
     pending_rows: List[dict] = []
@@ -1485,9 +1491,9 @@ def _idle_body(payload: Mapping[str, object], tiers: Mapping[str, object],
 
 
 def _command_health(root: str) -> List[dict]:
-    """6.6「全图命令体检（1，只读）」：对**全部命令文件与 NBT 命令槽**跑一次 `cmd_issue`。
+    """「全图命令体检（1，只读）」：对**全部命令文件与 NBT 命令槽**跑一次 `cmd_issue`。
 
-    与 8.4 的分工：8.4 只验本次重建的行，本项验**全量现状** —— 本次一个字节没碰的文件
+    与写回自检的分工：那边只验本次重建的行，本项验**全量现状** —— 本次一个字节没碰的文件
     也要查，那些文件根本没有条目（无可译文本）。只读：不改 `entries.json`、不写回。
     """
     problems: List[dict] = []
@@ -1547,7 +1553,7 @@ VISUAL_PNG_SUFFIX = ".png"
 #: 字体相关的两个目录特征：`assets/<ns>/font/*.json`（provider 引用）与
 #: `assets/<ns>/textures/font/*`（字形图 / 位图字体）。
 VISUAL_FONT_HINTS = ("/font/", "/textures/font/")
-#: 附录里每类最多列多少条路径（真图 PNG 可能上百张，全量列会把 report.md 撑爆）。
+#: 附录里每类最多列多少条路径（实测 PNG 可能上百张，全量列会把 report.md 撑爆）。
 VISUAL_LIST_CAP = 60
 #: 「按目录归组」表格最多列多少行。
 VISUAL_TABLE_CAP = 30
@@ -1564,7 +1570,7 @@ def _visual_kind_of(rel: str) -> str | None:
 
 
 def _visual_dir_of(rel: str) -> str:
-    """路径的目录部分；zip 内的条目保留 `<zip 名>::` 前缀，便于人直接去翻包。"""
+    """路径的目录部分；zip 内的条目保留 `<zip 名>：` 前缀，便于人直接去翻包。"""
     head, _sep, _tail = rel.rpartition("/")
     return head or "."
 
@@ -1576,7 +1582,7 @@ def _visual_text_assets(root: str) -> dict:
 
     * 存档 / 资源包目录里落地的 `assets/**`（`os.walk` 只在目录名恰为 `assets` 时下钻，
       不遍历整个存档，避免拖慢 `verify`）；
-    * `resourcepacks/*.zip` 的 `namelist()`（zip 内的路径加 `包名::` 前缀）。
+    * `resourcepacks/*.zip` 的 `namelist()`（zip 内的路径加 `包名：` 前缀）。
 
     刻意**不**做的事：OCR、判断贴图里有没有英文、把 PNG 建条目。贴图上的字（标题图 /
     期刊插图 / 说明板）机器判不了，这份清单的唯一用途是「翻完不再被问『图里那块英文呢』」。
@@ -1635,7 +1641,7 @@ def _visual_body(assets: Mapping[str, object]) -> List[str]:
         counts.setdefault(_visual_dir_of(rel), {"png": 0, "font": 0})["font"] += 1
 
     body: List[str] = [
-        "B4：**只看路径**的可视化文字素材清单 —— 不做 OCR、不判是否含英文，"
+        "**只看路径**的可视化文字素材清单 —— 不做 OCR、不判是否含英文，"
         "也**不进**翻译流水线（贴图上的字只能人工核对）。",
         "",
         f"- PNG：{len(png)} 张，分布在 {len(counts)} 个目录；其余 `resourcepacks/*.zip` {zips} 个",
@@ -1669,18 +1675,18 @@ def _full_status(
     failures: Mapping[str, int],
     empty_input: bool,
 ) -> Tuple[bool, List[str]]:
-    """6.6 全量段：`该翻未翻 = 0` **且** 五类失败态全为 0 才算达标。
+    """全量段：`该翻未翻 = 0` **且** 五类失败态全为 0 才算达标。
 
-    修正 3 追加 `book_gaps = 0`：拆页写回的书必须能逐字拼回译文（需求 §四
-    「绝不丢字」是不可妥协项）。它和 `missing` **同级** —— 溢出页丢了一片字，
+    另外 `book_gaps = 0`：拆页写回的书必须能逐字拼回译文
+    （「绝不丢字」是不可妥协项）。它和 `missing` **同级** —— 溢出页丢了一片字，
     「该翻未翻」照样是 0，只有这道判据能看见。
     """
     lines: List[str] = []
     ok = True
     if empty_input:
-        lines.append("- 空输入（5.5）：无可译文本，本段按 0 条计")
+        lines.append("- 空输入：无可译文本，本段按 0 条计")
     # 两个名字必须分清 —— `missing` 是「有译文但与源里现值不符」的明细，
-    # R35 门是 `should_translate`（在下面单列）。同一个词指两个集合是本条 issue 的根因。
+    # 验收门是 `should_translate`（在下面单列）。同一个词指两个集合是历史上的根因。
     for name, label in (
         ("missing", "missing（已识别未翻明细）"),
         ("still_english", "still_english（已派发未翻）"),
@@ -1736,7 +1742,7 @@ def _replay_status(
     replay: Mapping[str, object],
     reader: Optional[apply.Reader] = None,
 ) -> Tuple[bool, List[str]]:
-    """6.6 重放段：**本次重放集合内**五类为 0，被扩展的同组条目全部 `written`，
+    """重放段：**本次重放集合内**五类为 0，被扩展的同组条目全部 `written`，
     且**集合内字节不符为 0**（`written` 的标不算数，源里的字节才算）。
     """
     expanded = {str(uid) for uid in replay.get("expanded") or []}
@@ -1790,7 +1796,7 @@ def _replay_status(
 
 #: 单段最多**内联**多少条明细；超出的写进 `lists/<slug>.txt`。
 #:
-#: 真图的 `## 已翻` 有 5,000+ 行、`## 该翻未翻` 上千行 —— `report.md` 涨到几 MB，
+#: 实测的 `## 已翻` 有 5,000+ 行、`## 该翻未翻` 上千行 —— `report.md` 涨到几 MB，
 #: 编辑器打开就卡，而真正要看的只有「有多少条、头几条长什么样」。前 200 条足够
 #: 判断性质，剩下的外置成 TSV 供 `grep` / Excel 打开。
 INLINE_LIMIT = 200
@@ -1877,7 +1883,7 @@ def _section_body(
 
 
 def _entry_line(entry: object) -> str:
-    """条目行（`_section_body` 的默认渲染，与 时期逐字节一致）。"""
+    """条目行（`_section_body` 的默认渲染，与旧版逐字节一致）。"""
     item = entry if isinstance(entry, Mapping) else {}
     return (
         f"- `{item.get('uid')}` [{item.get('status')}] "
@@ -2002,7 +2008,7 @@ def merge_section(
     first: bool = False,
     legacy: Sequence[str] = (),
 ) -> None:
-    """把 `## <title>` 段替换为 `body`；文件或段不存在则追加（4.6 `report.md` 合并口径）。
+    """把 `## <title>` 段替换为 `body`；文件或段不存在则追加（`report.md` 合并口径）。
 
     `check` / `validate` / `verify` 各自只负责自己那几段，**不得重写**别人的段。
     段头允许带计数后缀（`## 拒收清单（3）`），匹配以 `## <title>` 为前缀，
@@ -2104,12 +2110,12 @@ def run(
 ) -> dict:
     """执行 `verify`；返回 `{"ok", "out_dir", "counts", "messages"}`。
 
-    `replay`（3.6 / 6.6）：带 `--only` 的重放 `run` 传 `entries.prepare_replay()` 的返回值，
+    `replay`：带 `--only` 的重放 `run` 传 `entries.prepare_replay()` 的返回值，
     此时 `ok` 按**重放集合段**判，全量段仍照常写出、但不作为本次成败依据。
     `export_unsupported`：把 `unsupported` 清单导出成补表输入（`unsupported.tsv`）。
 
-    输出分类照 6.6 七类 + `version_exempt` 清单 + D28 的两段组清单（由 `translate` 写）+
-    E11 全图命令体检 + 6.6 的两段达标状态（全量 / 重放）。
+    输出分类照七类 + `version_exempt` 清单 + 两段组清单（由 `translate` 写）+
+    全图命令体检 + 两段达标状态（全量 / 重放）。
     """
     messages: List[str] = []
     out_dir = scan.out_dir_for(root, work)
@@ -2132,7 +2138,7 @@ def run(
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             manifest = {}
-    # R4：旧产物（schema 1）拒跑 —— 抬头阶段与 verdict 都从阶段链派生。
+    # 旧产物（schema 1）拒跑 —— 抬头阶段与 verdict 都从阶段链派生。
     schema_problem = scan.schema_error(manifest)
     if schema_problem:
         raise apply.ApplyError(schema_problem)
@@ -2149,7 +2155,7 @@ def run(
             f"verify 指纹缓存：命中 {cache.hits} 条 / 重算 {cache.misses} 条"
             f"（`{VERIFY_CACHE}`；统计范围仍是全量 entries.json，缓存只省读取）"
         )
-    # 修正 3：逐本完整性（拆页写回后逐字拼回必须等于译文）。放在 `_verify_entries`
+    # 逐本完整性（拆页写回后逐字拼回必须等于译文）。放在 `_verify_entries`
     # 之后 —— 后者判「每条首块写对了没」，这里判「整本一个字都没丢」，两道互补。
     book_gaps = _book_completeness(payload, reader)
     low_conf = _low_conf_rows(payload)
@@ -2157,7 +2163,7 @@ def run(
     cleared = [
         entry
         for entry in payload["entries"]
-        # P1-1：非 face 的续句槽也会被刻意写空，凭据是 `null_slot` 标记 ——
+        #: 非 face 的续句槽也会被刻意写空，凭据是 `null_slot` 标记 ——
         # 与 `apply` 侧同一判据（`_expected()` 已把 null 折成空串比对）。
         if entries.null_slot_allowed(entry)
         and str(entry.get("original") or "")
@@ -2209,7 +2215,7 @@ def run(
     # 而 `todo` 里其实还挂着几百条翻不出来的空槽。`verify` 一般在 `write` 之后跑，
     # 那时这两个数多半是 0 —— 0 也是一句实话：状态已全部离开 `todo`。
     counts["todo_with_text"], counts["todo_empty"] = scan.todo_split(payload["entries"])
-    # D：写回三轴 + 空转分层 + R35 独立验收门（只作门，不是栏目）
+    # 写回三轴 + 空转分层 + 独立验收门（只作门，不是栏目）
     axes = _write_axes(out_dir, payload)
     tiers = _idle_tiers(payload)
     counts["write_axis"] = axes["write"]
@@ -2217,8 +2223,8 @@ def run(
     counts["noop_shape"] = axes["noop_shape"]
     counts["idle_pending"] = _count_status(payload, "idle_pending")
     # 「该翻未翻」= 已派发却没译出来（`still_english`）+ 空转里非 (a) 档 + 待人工裁决。
-    # `todo_with_text` 里 `conf == "low"` 的那部分不算 —— 它们按 B1-2 的设计就是
-    # 「不派发、单列待人工」（见「低置信」段），把它计进 R35 门会让「低置信」这个既有
+    # `todo_with_text` 里 `conf == "low"` 的那部分不算 —— 它们按设计就是
+    # 「不派发、单列待人工」（见「低置信」段），把它计进验收门会让「低置信」这个既有
     # 分档失去意义。这个差额在下面单独显示，不藏。
     counts["noop_should_translate"] = int(tiers["reject"]) + int(tiers["idle_pending"])
     counts["should_translate"] = (
@@ -2256,7 +2262,7 @@ def run(
         if str(entry.get("why") or "") == "consistency:normalized"
     )
     # 四槽全空的告示牌面 —— 状态是 `todo` 但没有原文可翻（不是「该翻未翻」）。
-    # 它们不进 R35 门，也不该让人在 `todo` 计数里找不着解释。
+    # 它们不进验收门，也不该让人在 `todo` 计数里找不着解释。
     empty_slots = sum(
         1
         for entry in payload["entries"]  # type: ignore[index]
@@ -2281,17 +2287,17 @@ def run(
     ]
     scan_failures = [item for item in (manifest.get("scan_failures") or []) if isinstance(item, dict)]
     file_failed = _file_failed_rows(out_dir, manifest)
-    # R46：命令侧文本命中静态牌 ⇒「运行时会被英文覆盖」（只报不改，R16；
-    # 不计入全量达标判定 —— 达标判据只按既有六类失败 + R35 门，本段是纯告警）
+    # 命令侧文本命中静态牌 ⇒「运行时会被英文覆盖」（只报不改；
+    # 不计入全量达标判定 —— 达标判据只按既有六类失败 + 验收门，本段是纯告警）
     runtime_override_rows = _runtime_override_rows(payload)
     counts["runtime_override"] = len(runtime_override_rows)
-    # issue 6：同键别名里本轮没抄到译文的槽（`translate` 落的外置清单，不是 stats 键 ——
+    # 同键别名里本轮没抄到译文的槽（`translate` 落的外置清单，不是 stats 键 ——
     # `stats.COUNT_KEYS` 是封闭白名单，不为它扩键）。
     counts["alias_unlanded"] = _list_row_count(out_dir / "lists" / "alias-unlanded.txt")
     # `rejects.json` 里的**当前有效**拒收（任何阶段、任何规则）。
     # 以前它有写没人读：`write_stage_rejects` 每轮都在维护这份清单，但没有任何判定
-    # 消费它 —— 带着一串「该人工补表」的拒收照样能报「达标」（R35 的需求缺口）。
-    # issue 2：还要剔掉「条目已被改判 kept / 已落盘」的过期行，否则人工 KEEP 之后
+    # 消费它 —— 带着一串「该人工补表」的拒收照样能报「达标」（这本该是一道门）。
+    # 还要剔掉「条目已被改判 kept / 已落盘」的过期行，否则人工 KEEP 之后
     # 旧行永远留着，判定永远不达标（`rejects.json` 只在 write/validate 整段替换）。
     all_rejects = entries.load_rejects(out_dir / "rejects.json")
     active_rejects = _active_rejects(all_rejects, payload)
@@ -2300,7 +2306,7 @@ def run(
     counts["stale_rejects"] = len(all_rejects) - rejects_now
 
     full_ok, full_body = _full_status(counts, failures, not payload["entries"])
-    # D：R35 的独立验收门接进全量段（「该翻未翻」= 0 才算达标）。
+    # 独立验收门接进全量段（「该翻未翻」= 0 才算达标）。
     # `_full_status()` 的最后一行是「判定：…」，先把这行取出来，等下面的新判据
     # 都并完、`ok` 定了再放回去 —— 否则判定行会出现在依据之前（读起来是倒的）。
     judgement_line = full_body.pop() if full_body and full_body[-1].startswith("- 判定：") else ""
@@ -2310,7 +2316,7 @@ def run(
         f" + 已派发未翻 {counts['still_english']}）"
     )
     full_ok = full_ok and counts["should_translate"] == 0
-    # / R35：当前有效拒收非 0 ⇒ 不达标。它进的是**判定**（不是新栏目）：
+    # 当前有效拒收非 0 ⇒ 不达标。它进的是**判定**（不是新栏目）：
     # 拒收意味着有一条该翻的没落进源里、且需要人工补表，那正是「验收不通过」的定义。
     full_body.append(
         f"- 当前有效拒收（`rejects.json`）= {rejects_now}"
@@ -2319,7 +2325,7 @@ def run(
         "明细见「拒收清单」段，历史见 `lists/rejects-history.jsonl`）"
     )
     full_ok = full_ok and rejects_now == 0
-    # B1-1 / T02 E：残留英文**计入不达标**（`RESIDUAL_BLOCKS = True`，R41 不得仅告警）
+    # 残留英文**计入不达标**（`RESIDUAL_BLOCKS = True`，不得仅告警）
     if residual:
         if RESIDUAL_BLOCKS:
             full_ok = False
@@ -2330,8 +2336,8 @@ def run(
             full_body.append(
                 f"- residual = {len(residual)}（仅告警：RESIDUAL_BLOCKS=False，不计入不达标）"
             )
-    # / R41：残留审计（A 漏扫 + B 漏写）**计入不达标** —— 它兜的正是「整段没建条目」
-    # 与「有条目始终没写回」这两类，只告警就等于把 R41 又放宽回去。
+    # 残留审计（A 漏扫 + B 漏写）**计入不达标** —— 它兜的正是「整段没建条目」
+    # 与「有条目始终没写回」这两类，只告警就等于又放宽回去。
     # 不并进 `should_translate`：B 里绝大多数条目已在「仍英文 / 明细」里统计过，相加会
     # 重复计数；门的效果相同（非 0 即不达标），数字却不虚高。
     full_body.append(
@@ -2391,7 +2397,7 @@ def run(
         f" + `idle_pending` {counts['idle_pending']:,}"
         f" + 已派发未翻 {counts['still_english']:,}；"
         f"`todo_with_text` {counts['todo_with_text']:,} 里另有 `conf=low`"
-        f" {counts['low_conf']:,} 条按 B1-2 单列待人工，不计入本门）",
+        f" {counts['low_conf']:,} 条按低置信口径单列待人工，不计入本门）",
     ]
 
     table: List[str] = [
@@ -2432,9 +2438,9 @@ def run(
     table.append(f"| verify_axis_written | {axes['verify']} |")
     table.append(f"| idle_pending | {counts['idle_pending']} |")
     table.append(f"| should_translate | {counts['should_translate']} |")
-    # issue 2：`rejects.json` 里「条目已改判 kept / 已落盘」的过期行（不计入有效拒收）
+    # `rejects.json` 里「条目已改判 kept / 已落盘」的过期行（不计入有效拒收）
     table.append(f"| stale_rejects | {counts['stale_rejects']} |")
-    # issue 6：同键别名本轮没抄到译文的槽（0 时不显示，免得空表占位）
+    # 同键别名本轮没抄到译文的槽（0 时不显示，免得空表占位）
     if counts.get("alias_unlanded"):
         table.append(f"| alias_unlanded | {counts['alias_unlanded']} |")
     table.append(f"| noop_idle_kept | {tiers['kept']} |")
@@ -2442,11 +2448,11 @@ def run(
     table.append(f"| noop_idle_pending | {tiers['idle_pending']} |")
     for name in FIVE_FAILURES:
         table.append(f"| {name} | {failures[name]} |")
-    # 单列一行，不新增 stats 计数键（进 protected_skipped，4.7 不动）
+    # 单列一行，不新增 stats 计数键（进 protected_skipped，计数键不动）
     table.append(f"| scope:vanilla | {len(vanilla_rows)} |")
     table.append(f"| scan_failed | {len(scan_failures)} |")
     table.append(f"| file_failed | {file_failed['count']} |")
-    # R46：去重后的命中文本个数（明细见「运行时会被英文覆盖」段）
+    # 去重后的命中文本个数（明细见「运行时会被英文覆盖」段）
     table.append(f"| runtime_override | {counts['runtime_override']} |")
     # 残留审计五桶（机器可读；`audit_residual = A + B`）
     table.append(f"| audit_missing | {counts['audit_missing']} |")
@@ -2456,7 +2462,7 @@ def run(
     table.append(f"| audit_unsettled | {counts['audit_unsettled']} |")
     table.append(f"| audit_residual | {counts['audit_residual']} |")
 
-    # `report.md` 只合并自己这几段：`check` / `validate` 写的段原样保留（4.6）
+    # `report.md` 只合并自己这几段：`check` / `validate` 写的段原样保留
     report_path = out_dir / "report.md"
     write_header(report_path, lines)
     # 摘要段**置顶**（`first=True`）。跑完一轮 `run` 之后 `report.md` 里先后有
@@ -2465,7 +2471,7 @@ def run(
     merge_section(report_path, "摘要", table, heading="## 摘要（计数）", first=True)
     for title, rows, slug in (
         ("已翻", done, "done"),
-        # `missing` 与 R35 门（`should_translate`）**不是同一个集合**：
+        # `missing` 与验收门（`should_translate`）**不是同一个集合**：
         # 前者是「有译文、但与源里现值不符」的明细（翻过却没落到源里），后者是
         # 「该翻未翻」的验收门。同名会让人以为是同一个数（CLI 一度打 23、报告门是 12）。
         ("已识别未翻（明细）", missing, "missing"),
@@ -2475,7 +2481,7 @@ def run(
         # D：`已翻` 的段头**必须点明它是什么**。以前就是一个孤立的「已翻（20,561）」，
         # 读者会当成「翻了多少条」；它其实是「译文在**当前源文件**里逐条比对通过」的条数
         # —— 与 `stats.verify.written`（状态计数）和 `stats.write.written`（字节变更）
-        # 都不是同一个口径，所以三个数必须各自带名字（这就是 issue 10 的教训）。
+        # 都不是同一个口径，所以三个数必须各自带名字（三个数必须各自带名字的原因）。
         heading = (
             f"## 已翻（源内比对通过，{len(rows)}）"
             if title == "已翻"
@@ -2505,17 +2511,17 @@ def run(
     still_body: List[str] = [
         "### 本来不该翻（正确结果）",
         "",
-        f"共 {len(by_design)} 条：`kept` / `skipped`，按 A.6 的保护规则本就该留英文。",
+        f"共 {len(by_design)} 条：`kept` / `skipped`，按保护规则本就该留英文。",
         "",
         f"非英文源（西里尔 / 希腊 / 假名 / 谚文）条目 {non_english_source} 条："
-        "按 I-03e **照翻**，只把数字判据放宽成「个数不得减少」（时刻形态改写不算不守恒）。",
+        "**照翻**，只把数字判据放宽成「个数不得减少」（时刻形态改写不算不守恒）。",
         "",
         f"未被引用的 objective 显示名 {scoreboard_unreferenced} 条：全图既没有 "
         "`scoreboard objectives setdisplay` 指向它、也没有 `objectives list` 会打印它 ⇒ "
-        "玩家看不到，按 I-03b **不翻**。",
+        "玩家看不到，**不翻**。",
         "",
         f"归一化重写 {normalized_entries} 条：同一原文在全图出现了多种译法，"
-        "按 I-06 已统一到 uid 最小的那条（`why = consistency:normalized`，状态仍 accepted，"
+        "已统一到 uid 最小的那条（`why = consistency:normalized`，状态仍 accepted，"
         "不拒收）。多义短词（`Set` / `Ready` 等）按语境保留各自译法。",
         "",
         f"空槽 todo（`face:empty-slot`）{empty_slots} 条：四槽全空的告示牌面，本来就没有"
@@ -2545,7 +2551,7 @@ def run(
         report_path, "仍英文分类", still_body, heading=f"## 仍英文分类（{len(by_design) + len(still_english)}）"
     )
 
-    # B1-1：残留英文单列一段（不并入「仍英文」—— 后者是没翻，前者是翻了但仍是英文）
+    # 残留英文单列一段（不并入「仍英文」—— 后者是没翻，前者是翻了但仍是英文）
     merge_section(
         report_path,
         "残留英文（需人工确认）",
@@ -2564,7 +2570,7 @@ def run(
             f" / E 未写成 {counts['audit_unsettled']}）"
         ),
     )
-    # B1-2：低置信单列一段（不派发 / 不写回，等人工确认；与 residual 分账）
+    #: 低置信单列一段（不派发 / 不写回，等人工确认；与 residual 分账）
     merge_section(
         report_path,
         "低置信（未派发，待人工确认）",
@@ -2605,7 +2611,7 @@ def run(
         heading=f"## 失败态清单（{sum(failures.values())}）",
     )
 
-    # R46：命令侧文本会在运行时被英文整面覆盖的告警段（只报不改，R16）
+    # 命令侧文本会在运行时被英文整面覆盖的告警段（只报不改）
     merge_section(
         report_path,
         "运行时会被英文覆盖",
@@ -2662,7 +2668,7 @@ def run(
             "这些语言键的英文值与原版词库同名键逐字节相同、且原版有中文 ⇒ "
             "`status = skipped`、`why = scope:vanilla`：游戏按键合并回落官方 `zh_cn`，"
             "玩家看到的是官方中文而非英文，因此**不算「该翻未翻」**。"
-            "原版值被作者改过的键照常翻（D30 边界 ①）；原版无中文的键照常翻（边界 ②）；"
+            "原版值被作者改过的键照常翻；原版无中文的键照常翻；"
             "`.properties` 不套本闸门（边界 ③）。",
         ],
         heading=f"## 原版闸门（scope:vanilla，{len(vanilla_rows)} 条）",
@@ -2674,7 +2680,7 @@ def run(
     book_body.extend(["", "### 逐本完整性（拆页后逐字拼回）", ""])
     if book_gaps:
         book_body.append(
-            f"**{len(book_gaps)} 处对不上**（需求 §四「绝不丢字」不成立，全量段因此不达标）："
+            f"**{len(book_gaps)} 处对不上**（「绝不丢字」不成立，全量段因此不达标）："
         )
         book_body.extend(f"- {gap}" for gap in book_gaps)
     else:
@@ -2716,7 +2722,7 @@ def run(
         report_path,
         "全图命令体检",
         _e11_body(_command_health(root)),
-        heading="## 全图命令体检（E11 只读）",
+        heading="## 全图命令体检（只读）",
     )
 
     # 可视化文字素材清单（附录）—— 只列路径 + 数量，不建条目、不进流水线。
@@ -2752,7 +2758,7 @@ def run(
         messages.append(f"已导出 unsupported 清单 {exported} 条 → {UNSUPPORTED_NAME}")
     if unverified:
         messages.append(
-            f"未校验 {len(unverified)} 条（loc.type 不在 8.1 清单内，没有对应写回器）"
+            f"未校验 {len(unverified)} 条（loc.type 不在载体清单内，没有对应写回器）"
         )
     _write_verify_stats(out_dir, payload, counts, failures)
     # 体积预算**只告警**（`ok` 与 `full_ok` 都不受它影响 —— 见 `budget_warnings`）。
@@ -2766,7 +2772,7 @@ def run(
         scan.write_manifest(manifest_path, manifest)
 
     # 两个「该翻未翻」必须各带名字、同时出现 —— 只打一个数就会让人以为
-    # R35 门过了（或没过），而另一个数其实是「已识别但没落到源里」的明细。
+    # 验收门过了（或没过），而另一个数其实是「已识别但没落到源里」的明细。
     messages.append(
         f"verify：已翻 {counts['translated']} / 该翻未翻(验收门) {counts['should_translate']}"
         f" / 已识别未翻(明细) {counts['missing']}"

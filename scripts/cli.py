@@ -2,19 +2,19 @@
 
 **阶段命令面就是这七个，不得新增**：`scan` / `check` / `translate` / `validate` /
 `write` / `verify` / `run`。`check` / `translate` / `validate` / `write` /
-`verify` 允许一个**可选位置参数** `<图名_hash>`（4.9 多图显式指定），
+`verify` 允许一个**可选位置参数** `<图名_hash>`（多图显式指定），
 该位置参数不是开关、不扩命令面。
 
-`dedup`（D-01）是**维护命令**，不属六个阶段：它只对已有 `entries.json` 重打
+`dedup` 是**维护命令**，不属六个阶段：它只对已有 `entries.json` 重打
 `dedup_role` / `dedup_of` / `dedup_key` 三个字段（先 `clear` 再 `mark`），不写 `stats`
 段、不进 `run` 编排、不改状态。`scan` 末尾已自动打标，只有在「旧产物」「改了
 `prompt_version` / `model`」或「怀疑标错」时才需要它。
 
-本批（M6）已接入全部七个命令：六个阶段各自真实执行并打印一行摘要，`run` 按 3.1 / 3.6
-串六阶段（常规路径与 `--only` 重放路径两套判据）。
+本批已接入全部七个命令：六个阶段各自真实执行并打印一行摘要，`run` 按两套判据
+串六阶段（常规路径与 `--only` 重放路径）。
 
-`write` / `verify` 不传输入路径：输入路径记录在 `manifest.root`（4.6），产物目录
-由 `--work` 或可选位置参数 `<图名_hash>` 按 4.9 自识别。
+`write` / `verify` 不传输入路径：输入路径记录在 `manifest.root`，产物目录
+由 `--work` 或可选位置参数 `<图名_hash>` 按产物目录结构自识别。
 
 退出码（`--help` 与 `SKILL.md` 同口径）：
 `0` 成功、`1` 阶段判据不通过、`2` 用法 / 配置错误、`3` 阶段未实现。
@@ -48,7 +48,7 @@ EXIT_NOT_IMPLEMENTED = 3
 #: 六个阶段名（0.3：实现状态一律登记为阶段名）。
 STAGES = ("scan", "check", "translate", "validate", "write", "verify")
 #: `run` 为六阶段编排；`dedup` 是维护命令，**不是第七阶段** —— 它不写 `stats` 段、
-#: 不进 `run` 编排，只给已有产物补打 primary / alias 标记（D-01）。
+#: 不进 `run` 编排，只给已有产物补打 primary / alias 标记。
 COMMANDS = STAGES + ("run", "dedup")
 
 DEFAULT_WORK = "./.mc-l10n"
@@ -71,14 +71,14 @@ _EPILOG = """\
   2  用法 / 配置错误
   3  阶段未实现（本里程碑占位）
 
-产物根：--work（默认 ./.mc-l10n），可指向产物根或单图目录两种形态（4.9）。
+产物根：--work（默认 ./.mc-l10n），可指向产物根或单图目录两种形态。
 多图显式指定：check/translate/validate/write/verify 均接受一个可选位置参数
 <图名_hash>，或把 --work 直接指向单图目录；存在多个图目录时不传会报错并列候选。
 """
 
 
 def _common_parent() -> argparse.ArgumentParser:
-    """通用开关：`--work` / `--mcver` / `--export-unsupported`（3.6 辅助开关）。"""
+    """通用开关：`--work` / `--mcver` / `--export-unsupported`（辅助开关）。"""
     parent = argparse.ArgumentParser(add_help=False)
     parent.add_argument(
         "--work",
@@ -136,7 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
             nargs="?",
             default=None,
             metavar="图名_hash",
-            help="可选位置参数：多图时显式指定单图目录（4.9）；单图可省略",
+            help="可选位置参数：多图时显式指定单图目录；单图可省略",
         )
         if name == "write":
             stage.add_argument(
@@ -179,23 +179,23 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         default=None,
         metavar="图名_hash",
-        help="可选位置参数：多图时显式指定单图目录（4.9）；单图可省略",
+        help="可选位置参数：多图时显式指定单图目录；单图可省略",
     )
 
     return parser
 
 
 class CliError(Exception):
-    """产物根 / 图目录解析失败（4.9）⇒ 退出码 2。"""
+    """产物根 / 图目录解析失败⇒ 退出码 2。"""
 
 
 def _is_map_dir(path: pathlib.Path) -> bool:
-    """单图目录判据（4.9 自识别）：同时含 `entries.json` 与 `manifest.json`。"""
+    """单图目录判据（自识别）：同时含 `entries.json` 与 `manifest.json`。"""
     return (path / "entries.json").is_file() and (path / "manifest.json").is_file()
 
 
 def _resolve_map_dir(work: str, explicit: str | None) -> pathlib.Path:
-    """按 4.9 解析出唯一单图目录：显式位置参数 > `--work` 自身 > 产物根下唯一子目录。"""
+    """按产物目录结构解析出唯一单图目录：显式位置参数 > `--work` 自身 > 产物根下唯一子目录。"""
     base = pathlib.Path(work)
     if explicit is not None:
         named = pathlib.Path(explicit)
@@ -217,7 +217,7 @@ def _resolve_map_dir(work: str, explicit: str | None) -> pathlib.Path:
 
 
 def _root_of(map_dir: pathlib.Path) -> str:
-    """从 `manifest.root` 取回输入路径（4.6：`manifest.root` 只记录调用方传入值）。"""
+    """从 `manifest.root` 取回输入路径（`manifest.root` 只记录调用方传入值）。"""
     manifest = map_dir / "manifest.json"
     try:
         payload = json.loads(manifest.read_text(encoding="utf-8"))
@@ -242,7 +242,7 @@ def _run_scan(args: argparse.Namespace) -> int:
         work = str(args.work)
         base = pathlib.Path(work)
         notes: List[str] = []
-        # 4.9：`--work` 可以指向单图目录。另外五个阶段由 `_stage_work()` 解析，只有
+        #: `--work` 可以指向单图目录。另外五个阶段由 `_stage_work()` 解析，只有
         # `scan` 是**建目录**的那一步 —— 必须在 `out_dir_for()` 拼层之前归一，否则
         # `<图名>_<hash>` 会被再套一层（`--work .mc-l10n/<图>_<hash>` ⇒
         # `.mc-l10n/<图>_<hash>/<图>_<hash>`），与 SKILL.md 的写法不符。
@@ -250,7 +250,7 @@ def _run_scan(args: argparse.Namespace) -> int:
         # 若不归一就会又落进一个新子目录，两个半成品并排躺着。
         if _is_map_dir(base) or (base / "manifest.json").is_file():
             work = str(base.parent if str(base.parent) else ".")
-            notes.append(f"`--work` 指向单图目录，产物根按 4.9 取父目录：{work}")
+            notes.append(f"`--work` 指向单图目录，产物根按上跳一级取父目录：{work}")
         result = scan.run(args.path, work=work, mcver=args.mcver)
     except scan.ScanError as exc:
         print(f"scan 失败: {exc}", file=sys.stderr)
@@ -290,7 +290,7 @@ def _run_write(args: argparse.Namespace) -> int:
 
 
 def _run_verify(args: argparse.Namespace) -> int:
-    """`verify` 的真实实现（M2 最小版）。"""
+    """`verify` 的真实实现（最小版）。"""
     try:
         root, work = _stage_work(args)
         result = report.run(root, work=work)
@@ -300,9 +300,9 @@ def _run_verify(args: argparse.Namespace) -> int:
     for message in result["messages"]:
         print(f"提示: {message}")
     counts = result["counts"]
-    # 两个数各带名字 —— `missing` 是「已识别未翻明细」，不是 R35 门。
-    # 残留审计（A+B）必须出现在这一行里（I-07）：它同样计入全量达标，只印 R35 门
-    # 会让人读成「该翻未翻 0 ⇒ 翻完了」，而 A 桶恰恰是「R35 门永远看不见」的那一类。
+    # 两个数各带名字 —— `missing` 是「已识别未翻明细」，不是验收门。
+    # 残留审计（A+B）必须出现在这一行里：它同样计入全量达标，只印验收门
+    # 会让人读成「该翻未翻 0 ⇒ 翻完了」，而 A 桶恰恰是「验收门永远看不见」的那一类。
     print(
         f"verify 完成：已翻 {counts['translated']}"
         f" / 该翻未翻(验收门) {counts['should_translate']}"
@@ -337,7 +337,7 @@ def _run_check(args: argparse.Namespace) -> int:
 
 
 def _run_dedup(args: argparse.Namespace) -> int:
-    """`dedup` 的真实实现：对已有产物重打 primary / alias 标记（D-01）。
+    """`dedup` 的真实实现：对已有产物重打 primary / alias 标记。
 
     两步都只碰 `dedup_*` 三个字段：先 `clear()` 摘干净，再 `mark()` 重算 —— 这样
     「上次算错了」与「配置里的 `prompt_version` / `model` 变了」都能靠同一条命令收敛。
@@ -397,7 +397,7 @@ def _run_validate(args: argparse.Namespace) -> int:
 def _run_translate(args: argparse.Namespace) -> int:
     """`translate` 的真实实现：前置检查 → 切批 → 请求 / 回填 / 落盘。
 
-    `only` 与 `transport` **不挂 CLI**（3.6：`--only` 只挂 `run`；`transport`
+    `only` 与 `transport` **不挂 CLI**（`--only` 只挂 `run`；`transport`
     仅供测试注入）。缺密钥由 `config.load` 抛 `ConfigError`，按退出码 2 处理。
     """
     try:
@@ -405,7 +405,7 @@ def _run_translate(args: argparse.Namespace) -> int:
         result = translate_mod.run(
             root,
             work=work,
-            # 逐批进度走 stderr（可被 `2>/dev/null` 关掉）。T08 起进度行还带
+            # 逐批进度走 stderr（可被 `2>/dev/null` 关掉）。进度行还带
             # `attempts=`（本批真实请求数）与 `workers=`（当前并发），`run` 编排同样打开。
             progress=True,
             retry_failed=bool(getattr(args, "retry_failed", False)),
@@ -455,10 +455,10 @@ def _run_translate(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------
-# `run` 编排（3.1 / 3.6）
+# `run` 编排
 # --------------------------------------------------------------------------
 
-#: 3.6：`--only` 重放**跳过 `scan`**（不重扫、不重建 `entries.json`）。
+#: `--only` 重放**跳过 `scan`**（不重扫、不重建 `entries.json`）。
 REPLAY_SKIP_STAGE = "scan"
 
 
@@ -494,7 +494,7 @@ def _emit(result: dict) -> None:
 
 
 def _replay_gate(root: str, work: str) -> dict:
-    """3.6 重放分支的 `check` 复验：**只比对，不重跑闸门、不重新冻结**。
+    """重放分支的 `check` 复验：**只比对，不重跑闸门、不重新冻结**。
 
     三件事：`manifest.gate == "pass"`、`glossary_hash` / `overrides_hash` /
     `registry_hash` 逐项与当前值一致。任一不符 ⇒ 终止并提示先跑常规 `check`
@@ -513,7 +513,7 @@ def _replay_gate(root: str, work: str) -> dict:
     except (OSError, json.JSONDecodeError) as exc:
         raise _Stop("check", EXIT_USAGE, f"manifest.json 无法读取: {exc}") from exc
 
-    # R4：重放分支同样不许跑在 schema 1 产物上（阶段链不存在）。
+    #: 重放分支同样不许跑在 schema 1 产物上（阶段链不存在）。
     schema_problem = scan.schema_error(manifest)
     if schema_problem:
         raise _Stop("check", EXIT_USAGE, schema_problem)
@@ -603,7 +603,7 @@ def _stage_translate(root: str, work: str, only: Sequence[str] | None, gate_chec
         f" / 缺组 {counts.get('missing_groups', 0)}"
     )
     _emit(result)
-    # 7.4：批次失败只落状态、不中止整轮 —— `run` 也照此，把失败留给 `verify` 判。
+    #: 批次失败只落状态、不中止整轮 —— `run` 也照此，把失败留给 `verify` 判。
     return result
 
 
@@ -666,7 +666,7 @@ def _say(text: str) -> None:
 
 
 def _run_pipeline(args: argparse.Namespace) -> int:
-    """`run <路径>`：串六阶段，任一不过即停并给出固定修复命令（3.1 / 3.6）。"""
+    """`run <路径>`：串六阶段，任一不过即停并给出固定修复命令。"""
     root = args.path
     work = args.work
     only = list(args.only) if getattr(args, "only", None) else None
@@ -675,7 +675,7 @@ def _run_pipeline(args: argparse.Namespace) -> int:
     _say(f"run 开始：{root}（产物根 {work}）")
 
     if only:
-        # 3.6 重放：跳过 scan、check 只复验、按起始阶段截取流水线后缀。
+        #  重放：跳过 scan、check 只复验、按起始阶段截取流水线后缀。
         out_dir = scan.out_dir_for(root, work)
         entries_path = out_dir / "entries.json"
         if not entries_path.is_file():
@@ -709,7 +709,7 @@ def _run_pipeline(args: argparse.Namespace) -> int:
             else ("write", "verify")
         )
         if replay["start"] == "write":
-            _say("起始阶段为 write（syntax_bad）：跳过 translate，不重调 API（3.6）")
+            _say("起始阶段为 write（syntax_bad）：跳过 translate，不重调 API")
     else:
         stages = STAGES
         try:
@@ -753,7 +753,7 @@ def _run_pipeline(args: argparse.Namespace) -> int:
             _err(f"run 在 {name} 停止：{exc}")
             return EXIT_USAGE
 
-    # `verify` 是唯一验收口径（6.6 首句）：成否由它的 `ok` 给出，`run` 不自行改判、
+    # `verify` 是唯一验收口径（首句）：成否由它的 `ok` 给出，`run` 不自行改判、
     # 也不看 `stats.json` 计数（那只是它的输入之一）。
     ok = bool((results.get("verify") or {}).get("ok"))
     if ok:
@@ -768,7 +768,7 @@ def _run_pipeline(args: argparse.Namespace) -> int:
 
 
 def _print_fix(stage: str, root: str, work: str, replay: dict | None) -> None:
-    """每个停止点给一条**可直接粘贴**的固定命令（3.4 末句 / 6.6）。"""
+    """每个停止点给一条**可直接粘贴**的固定命令（末句）。"""
     base = f"python cli.py run {root} --work {work}"
     if stage == "verify":
         fix = (

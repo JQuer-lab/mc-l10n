@@ -1,4 +1,4 @@
-"""`.mca` 区域文件读写（规格 8.3，证据等级 `STANDARD`）。
+"""`.mca` 区域文件读写（证据等级 `STANDARD`）。
 
 格式要点：
 
@@ -6,13 +6,13 @@
   后 1024 格为 4 字节 timestamp 表；扇区 4 KiB。
 * 每个 chunk 的 payload 前 4 字节为长度（含类型字节），第 5 字节为压缩类型。
 
-实现要点（与 8.3 逐条对应）：
+实现要点（与区域文件二进制格式逐条对应）：
 
-* **整文件重建**：`rebuild()` 产出重排后的完整 `.mca` 字节，调用方按 8.6 整体替换；
-  本模块**不**实现 `write_atomic`（属 M2 事务，8.6）。
+* **整文件重建**：`rebuild()` 产出重排后的完整 `.mca` 字节，调用方按整文件整体替换；
+  本模块**不**实现 `write_atomic`（事务型写回由落盘层负责）。
 * 未改 chunk **保留原始压缩字节**（连压缩类型字节一起），改后 chunk 统一写
   zlib 级别 `6` + 类型字节 `2`。
-* **timestamp 表原样保留**：header 第 4096–8191 字节逐字节沿用原值（8.3 MUST）。
+* **timestamp 表原样保留**：header 第 4096–8191 字节逐字节沿用原值（MUST）。
 * 单 chunk 压缩后**不得超过 255 扇区**；超限抛 `OversizedChunk(index, sectors)`，
   由调用方按 chunk 整体拒收，本模块只抛异常、不做状态处置。
 * 压缩类型 `4`（LZ4）/ `127`（custom）**不解压、不重压**，`nbt_bytes = None`
@@ -32,9 +32,9 @@ import nbt
 SECTOR_BYTES = 4096
 HEADER_BYTES = 8192
 ENTRIES = 1024
-#: sector count 只有 1 字节，压缩后单 chunk 不得超过 255 扇区（8.3 MUST）。
+#: sector count 只有 1 字节，压缩后单 chunk 不得超过 255 扇区（MUST）。
 MAX_SECTORS = 255
-#: 改后 chunk 的压缩参数写死（8.2）。
+#: 改后 chunk 的压缩参数写死。
 ZLIB_LEVEL = 6
 
 COMPRESSION_GZIP = 1
@@ -43,7 +43,7 @@ COMPRESSION_NONE = 3
 COMPRESSION_LZ4 = 4
 COMPRESSION_CUSTOM = 127
 
-#: 可读可改写的压缩类型；`4` / `127` 只原样保留（8.2 读侧 MUST）。
+#: 可读可改写的压缩类型；`4` / `127` 只原样保留（读侧 MUST）。
 SUPPORTED_COMPRESSION = (COMPRESSION_GZIP, COMPRESSION_ZLIB, COMPRESSION_NONE)
 
 #: 长度字段不可信时可以「整段重试」的类型：这两种都自带校验和，重试不会误收脏数据。
@@ -58,7 +58,7 @@ class RegionError(Exception):
 
 
 class OversizedChunk(RegionError):
-    """压缩后单 chunk 超过 255 扇区（8.3）。"""
+    """压缩后单 chunk 超过 255 扇区。"""
 
     def __init__(self, index: int, sectors: int) -> None:
         self.index = int(index)
@@ -144,7 +144,7 @@ def _salvage(
 ) -> Tuple[bytes, bytes] | None:
     """长度字段不可信时的兜底：把整段候选都喂进去，成功则返回 `(解压结果, 精确载荷)`。
 
-    只在「按声明的长度解压失败」时才走这里（真图 Timeless 有 422 个 chunk 的 4 字节
+    只在「按声明的长度解压失败」时才走这里（实测 Timeless 有 422 个 chunk 的 4 字节
     长度字段比实际 zlib 流短：声明 507 字节、实际流 4231 字节，`zlib.decompress`
     报 `Error -5 incomplete or truncated stream`，正文其实完好）。
     zlib / gzip 自带 Adler-32 / CRC 校验，喂进来的尾巴是邻块数据或补零都只会解出
@@ -208,7 +208,7 @@ def read(path: str | pathlib.Path) -> Region:
         declared = max(0, min(declared_raw, allowance))
         payload = data[start + 5:start + 5 + declared]
         nbt_bytes = _decompress(compression, payload)
-        # 长度字段与「本块被分配的字节数」对不上就说明它不可信（真图 Timeless
+        # 长度字段与「本块被分配的字节数」对不上就说明它不可信（实测 Timeless
         # `r.1.-2.mca` / `r.0.-2.mca` 共 422 个 chunk 声明得比实际 zlib 流短）：
         # 声明短了 ⇒ 上面必然解压失败，用整段重试；声明长了 ⇒ 载荷里混进了补零，
         # 用 `unused_data` 修回精确长度。声明正好时一步都不多做。
@@ -234,7 +234,7 @@ def read(path: str | pathlib.Path) -> Region:
 
 
 def _payload_block(compression: int, payload: bytes) -> bytes:
-    """拼出「4 字节长度 + 1 字节类型 + 载荷」；长度含类型字节（8.3）。"""
+    """拼出「4 字节长度 + 1 字节类型 + 载荷」；长度含类型字节。"""
     return (len(payload) + 1).to_bytes(4, "big") + bytes([compression]) + payload
 
 
@@ -251,7 +251,7 @@ def rebuild(region: Region, changed: Dict[int, bytes]) -> bytes:
         if not chunk.compression_supported:
             raise RegionError(
                 f"chunk 索引 {index} 的压缩类型 {chunk.compression} 不支持改写"
-                "（只原样保留，4.4 / 8.2）"
+                "（只原样保留原始压缩字节）"
             )
 
     blocks: List[Tuple[int, bytes, int]] = []

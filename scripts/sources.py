@@ -1,17 +1,17 @@
-"""唯一的「去哪找文件」迭代器（规格 2.1 / 3.4 / 8.5 / 8.6）。
+"""唯一的「去哪找文件」迭代器。
 
-所有阶段都从这里拿文件，**不得**在其它模块重复实现目录遍历（3.4）。
+所有阶段都从这里拿文件，**不得**在其它模块重复实现目录遍历。
 
-* `detect_kind()` 按 2.1 的目录结构判定四类输入；判不出抛 `SourcesError`
+* `detect_kind()` 按输入根的目录结构判定四类输入；判不出抛 `SourcesError`
   （**不猜**）。`pack.mcmeta` 同时存在 `data/` 与 `assets/` 时按 `assets/` 优先
   判 `resourcepack`；证据串由 `detect_kind_detail()` 返回，供 `report.md` 用。
 * `Source` 是唯一的文件句柄形状：目录文件与 zip 内条目同形，
-  zip 内条目的 `rel` 为 `<归档相对路径>::<条目路径>`。
-* `iter_sources()` 的顺序即 6.1 的扫描顺序：按 `rel` **字典序**逐个产出
-  （zip 内条目按归档内路径字典序，随 `::` 前缀一起参与字典序）。
-* 跳过 8.6 #5 的残留临时文件 `*.mcl10n.tmp`、`__MACOSX/`、`.DS_Store`、
+  zip 内条目的 `rel` 为 `<归档相对路径>：<条目路径>`。
+* `iter_sources()` 的顺序即最终扫描顺序：按 `rel` **字典序**逐个产出
+  （zip 内条目按归档内路径字典序，随 `：` 前缀一起参与字典序）。
+* 跳过落盘中间态的残留临时文件 `*.mcl10n.tmp`、`__MACOSX/`、`.DS_Store`、
   隐藏文件 / 隐藏目录；这些既不是输入，也不得当成备份。
-* 8.5 的 zip 顶层前缀归一化只用于**白名单匹配**：`mypack/assets/...` 先剥掉
+*  的 zip 顶层前缀归一化只用于**白名单匹配**：`mypack/assets/...` 先剥掉
   唯一顶层前缀再比对，`rel` 仍保留原始条目名，写回侧据此定位。
 """
 
@@ -24,7 +24,7 @@ import zipfile
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Tuple
 
-#: 2.1 的四类输入。
+#: 的四类输入。
 KINDS: tuple = ("world", "datapack", "resourcepack", "shaderpack")
 
 #: `Source.file_kind` 的封闭枚举。
@@ -40,7 +40,7 @@ FILE_KINDS: tuple = (
     "other",
 )
 
-#: 8.6 #5：落盘中间态临时文件的后缀，绝不可被当成输入。
+#: 落盘中间态临时文件的后缀，绝不可被当成输入。
 TMP_SUFFIX = ".mcl10n.tmp"
 
 #: Windows 长路径前缀。**字面量别手打**：`"\\" * 2` 只是为了让这里一眼看出是
@@ -78,7 +78,7 @@ _EXT_KINDS = {
     ".properties": "lang",
 }
 
-#: 数据包 / 资源包内部纳入的文件扩展名（2.1 的「纳入」清单）。
+#: 数据包 / 资源包内部纳入的文件扩展名（「纳入」清单）。
 _PACK_SUFFIXES = {
     "datapack": (".json", ".mcfunction"),
     "resourcepack": (".json", ".lang", ".properties"),
@@ -99,9 +99,9 @@ class SourcesError(Exception):
 
 @dataclass(frozen=True)
 class Source:
-    """统一输入句柄：目录文件与 zip 内条目同形（3.4）。"""
+    """统一输入句柄：目录文件与 zip 内条目同形。"""
 
-    #: 相对 `root` 的路径；zip 内条目为 `<归档相对路径>::<条目路径>`
+    #: 相对 `root` 的路径；zip 内条目为 `<归档相对路径>：<条目路径>`
     rel: str
     #: 目录文件为文件自身；zip 内条目为**归档文件**的绝对路径
     abs_path: pathlib.Path
@@ -114,7 +114,7 @@ class Source:
 
     @property
     def is_zip_member(self) -> bool:
-        """是否为 zip 内条目（8.1 整包重打包路径）。"""
+        """是否为 zip 内条目（整包重打包路径）。"""
         return self.container is not None
 
     @property
@@ -198,7 +198,7 @@ def file_kind_of(name: str) -> str:
 
 
 def _is_skipped(rel: str) -> bool:
-    """8.6 #5 与 macOS 垃圾：不得作为输入。"""
+    """残留临时文件与 macOS 垃圾：不得作为输入。"""
     path = rel.replace("::", "/")
     if path.endswith(TMP_SUFFIX):
         return True
@@ -211,7 +211,7 @@ def _is_skipped(rel: str) -> bool:
 
 
 def _top_prefix(names: List[str]) -> str:
-    """取 zip 的唯一顶层目录前缀（8.5 归一化）；根级有文件时返回空串。"""
+    """取 zip 的唯一顶层目录前缀（归一化）；根级有文件时返回空串。"""
     heads = set()
     for name in names:
         if not name or name.endswith("/"):
@@ -251,11 +251,11 @@ def _detect_kind_from_names(names: List[str]) -> Tuple[str, List[str]]:
     has_assets = any(name.startswith("assets/") for name in normalized)
     has_shaders = any(name.startswith("shaders/") for name in normalized)
     if has_meta and has_assets:
-        return "resourcepack", [f"pack.mcmeta+assets/（前缀 {prefix or '无'}）"]
+        return "resourcepack", [f"pack.mcmeta+assets（前缀 {prefix or '无'}）"]
     if has_meta and has_data:
-        return "datapack", [f"pack.mcmeta+data/（前缀 {prefix or '无'}）"]
+        return "datapack", [f"pack.mcmeta+data（前缀 {prefix or '无'}）"]
     if has_shaders:
-        return "shaderpack", [f"shaders/（前缀 {prefix or '无'}）"]
+        return "shaderpack", [f"shaders（前缀 {prefix or '无'}）"]
     raise SourcesError("无法判定的包类型：既无 assets/ 与 data/，也无 shaders/")
 
 
@@ -271,14 +271,14 @@ def detect_kind_detail(path: str | pathlib.Path) -> Dict[str, Any]:
         has_assets = (target / "assets").is_dir()
         has_data = (target / "data").is_dir()
         if has_meta and has_assets:
-            note = " 同时存在 data/，按 2.1 以 assets/ 优先" if has_data else ""
+            note = " 同时存在 data/，以 assets/ 优先" if has_data else ""
             return {"kind": "resourcepack", "evidence": [f"pack.mcmeta+assets/{note}"]}
         if has_meta and has_data:
             return {"kind": "datapack", "evidence": ["pack.mcmeta+data/"]}
         if (target / "shaders").is_dir():
             return {"kind": "shaderpack", "evidence": ["shaders/"]}
         raise SourcesError(
-            f"无法判定输入类型（需 level.dat / pack.mcmeta+data/ / pack.mcmeta+assets/ / shaders/）: "
+            f"无法判定输入类型（需 level.dat / pack.mcmeta+data/ / pack.mcmeta+assets/ / shaders）: "
             f"{target.name}"
         )
     if zipfile.is_zipfile(target):
@@ -288,7 +288,7 @@ def detect_kind_detail(path: str | pathlib.Path) -> Dict[str, Any]:
 
 
 def detect_kind(path: str | pathlib.Path) -> str:
-    """按 2.1 判定 `world` / `datapack` / `resourcepack` / `shaderpack`。"""
+    """按目录结构判定 `world` / `datapack` / `resourcepack` / `shaderpack`。"""
     return detect_kind_detail(path)["kind"]
 
 
@@ -317,7 +317,7 @@ def _file_source(path: pathlib.Path, rel: str) -> Source:
 
 
 def _accepts_in_pack(kind: str, normalized: str, name: str) -> bool:
-    """数据包 / 资源包 / 光影包的纳入判据（2.1）。"""
+    """数据包 / 资源包 / 光影包的纳入判据。"""
     if normalized == "pack.mcmeta" or name.rsplit("/", 1)[-1] == "pack.mcmeta":
         return True
     prefixes = _PACK_PREFIXES.get(kind, ())
@@ -371,7 +371,7 @@ def _world_sources(root: pathlib.Path) -> List[Source]:
     sources: List[Source] = []
     # `resourcepacks/` 由下面的整包分支统一展开：放进 `skip_dirs` 是为了**不重复**纳入
     # （通用遍历只认 level.dat / *.mca / *.nbt / data/*.dat，包内的同名文件不是世界数据，
-    # 2.1 也要求 `resourcepacks/` 下的一级子项按整包处理、其它文件忽略）。
+    #  也要求 `resourcepacks/` 下的一级子项按整包处理、其它文件忽略）。
     for path in _walk(root, skip_dirs=("datapacks", "resourcepacks")):
         rel = path.relative_to(root).as_posix()
         if _is_skipped(rel):
@@ -379,9 +379,9 @@ def _world_sources(root: pathlib.Path) -> List[Source]:
         if rel == "resources.zip":
             continue  # 资源包容器，按整包展开
         suffix = path.suffix.lower()
-        # 2.1 的 world 纳入清单：level.dat / region/*.mca / data/*.dat / *.nbt。
+        #  的 world 纳入清单：level.dat / region/*.mca / data/*.dat / *.nbt。
         # `.mca` 递归纳入（下界 / 末地 / 自定义维度的 region 目录同名，只认一级会漏图）；
-        # `.dat` 限 `data/` 下（`players/*.dat` 等玩家数据不在 2.1 清单内）。
+        # `.dat` 限 `data/` 下（`players/*.dat` 等玩家数据不在扫描清单内）。
         if path.name == "level.dat" or suffix in (".mca", ".nbt"):
             sources.append(_file_source(path, rel))
         elif suffix == ".dat" and rel.startswith("data/"):
@@ -433,7 +433,7 @@ def _world_sources(root: pathlib.Path) -> List[Source]:
 
 
 def iter_sources(root: str | pathlib.Path) -> Iterator[Source]:
-    """按 `rel` 字典序产出全部输入（6.1 的扫描顺序口径）。"""
+    """按 `rel` 字典序产出全部输入（扫描顺序口径）。"""
     target = pathlib.Path(root)
     detail = detect_kind_detail(target)
     kind = detail["kind"]

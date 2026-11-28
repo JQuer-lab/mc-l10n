@@ -1,4 +1,4 @@
-"""成书汉化：载体识别、拆页、整本 `pages` 重建（需求 §一~§四）。
+"""成书汉化：载体识别、拆页、整本 `pages` 重建。
 
 ## 为什么书要单开一个模块
 
@@ -11,13 +11,13 @@
 ## 三条硬约束（与需求逐条对应）
 
 * **绝不丢字**：超长译文由 `layout.split_pages()` 切成整页，第 2 页起作为**新页**
-  插在原页正后方 ⇒ 每一个字都在存档里、都看得见（§四）。
+  插在原页正后方 ⇒ 每一个字都在存档里、都看得见。
 * **只加页、不删页、不重排**：`rebuild_pages()` 只做「原位改写 + 插入」，原页顺序不变、
   未命中的页连 Tag 对象都不换（`is` 相等），作者的分页 / 留白意图原样保留。
 * **`translate` 页零字节改动**：这类页里只有键名（英文在材质包），书页不能动，写回落在
   资源包的 `zh_cn.*`（既有 `lang_key` 路径）。本模块**不**碰它，只负责把它识别出来
   （`page_kind() == "translate"` / `translate_keys()`）。注意「有没有键」优先于
-  「有没有可见字面」—— 真图规则书的分隔页是「一段 `---` + `extra` 里的键」，
+  「有没有可见字面」—— 实测规则书的分隔页是「一段 `---` + `extra` 里的键」，
   先判可见文本会把它误判成 `text` 页并写书页（见 `page_kind()`）。
 
 ## 层号
@@ -49,11 +49,11 @@ _PAGE_INDEX = re.compile(r"(?:^|\.)pages\[(\d+)\]$")
 
 #: 讲台方块实体的两种路径写法：
 #:
-#: * 需求 §2.1 写的 `Lectern.Book` / `Lectern.Page` —— 把「讲台」当成路径前缀的写法；
+#: * 早期把「讲台」当路径前缀时写的 `Lectern.Book` / `Lectern.Page`；
 #: * 真存档里讲台 BE 的字段是**直接** `Book` / `Page`（没有 `Lectern` 这一层复合），
-#:   我们的 `field_path` 是 `block_entities[i].<字段>`，所以实际是 `block_entities[i].Book`。
+#: 我们的 `field_path` 是 `block_entities[i].<字段>`，所以实际是 `block_entities[i].Book`。
 #:
-#: 两种都要认，否则真图里一个讲台都修不到指针。
+#: 两种都要认，否则实测里一个讲台都修不到指针。
 _LECTERN_MARKERS: Tuple[Tuple[str, str], ...] = (
     ("Lectern.Book", "Lectern.Page"),
     ("Book", "Page"),
@@ -69,7 +69,7 @@ class BookError(Exception):
 
 
 class BookCapacity(BookError):
-    """拆页后总页数超过 `MAX_PAGES`（100）⇒ 该组整本不写（8.2 整组不写口径）。"""
+    """拆页后总页数超过 `MAX_PAGES`（100）⇒ 该组整本不写（整组不写口径）。"""
 
     def __init__(self, pages: int, limit: int = MAX_PAGES) -> None:
         self.pages = int(pages)
@@ -91,7 +91,7 @@ def page_index(path: str | None) -> int | None:
 def is_page_path(path: str | None) -> bool:
     """该 `field_path` 是否指向**某一页**（`…pages[N]`）。
 
-    真图形态（`.mc-l10n/s4` 的 `entries.json` 实证）：
+    实测形态（`.mc-l10n/s4` 的 `entries.json` 实证）：
     `block_entities[9].Items[0].components.minecraft:written_book_content.pages[0]`
     —— 纯点号路径，键名 `minecraft:written_book_content` 含冒号但不含 `.` / `[`。
     """
@@ -132,7 +132,7 @@ def lectern_path(path: str | None) -> str | None:
 
     `…Lectern.Book.components.minecraft:written_book_content.pages` ⇒ `…Lectern.Page`；
     真存档的写法 `block_entities[3].Book.…pages` ⇒ `block_entities[3].Page`（两种都认，
-    见 `_LECTERN_MARKERS`）。只因「插入溢出页会让后面页的下标 +1」才需要它（需求 §四）。
+    见 `_LECTERN_MARKERS`）。只因「插入溢出页会让后面页的下标 +1」才需要它。
 
     判据是**路径形态**（`Book` 是讲台物品栈的唯一挂点），调用方还须确认目标字段确实是
     `TAG_Int` 才动手 —— 那是讲台 `Page` 的类型签名，两者合起来足够把误判压到 0。
@@ -224,7 +224,7 @@ def _iter_components(tag: nbt.Tag) -> Iterator[nbt.Tag]:
 def visible_text(tag: nbt.Tag) -> str:
     """该页**渲染出来的全部可见文本**：页首槽 + 按渲染顺序的 `extra` 槽。
 
-    修正 2：`extra` **必须**算进来（需求 §2.3「复合 ⇒ 抽可见文本」）。真图 5/8 的
+    `extra` **必须**算进来（复合页的可见文本 = 页首槽 + 按渲染顺序的 `extra`）。实测 5/8 的
     `text` 页带 `extra`，其中新闻书第 0 页是
     `{text:"…标题…", extra:[{color:dark_gray, bold:0, text:"\\n Recently …"}]}` ——
     只取页首槽的话，这一整段英文**永远抽不到、永远翻不了**（`detect` 建条目时就丢了）。
@@ -284,7 +284,7 @@ def translate_keys(tag: nbt.Tag) -> List[str]:
     """该页里所有 `translate` 键名（页首组件 + 各 `extra` 组件，按渲染顺序去重保序）。
 
     `translate` 页的英文在材质包语言文件里，书里只有键名 ⇒ 这是「按**键名**去定位」
-    的输入（需求 §一.1）。书页本身一个字节都不改，中文写进 `zh_cn.*` 的同名键。
+    的输入。书页本身一个字节都不改，中文写进 `zh_cn.*` 的同名键。
     """
     keys: List[str] = []
     for component in _iter_components(tag):
@@ -312,11 +312,11 @@ def page_kind(tag: nbt.Tag) -> str:
     * `bare` —— 整页就是个 `TAG_String`（旧版形态），值即文本；
     * `empty` —— 没有任何带字的可见槽（空页 / `{raw:""}` / 非文本类型）。
 
-    **`translate` 必须最先判（修正 1）**：真图规则书的分隔页形态是
+    **`translate` 必须最先判**：实测规则书的分隔页形态是
     `{raw:{text:"-------------------\\n", extra:[{translate:"book.iskerside.rules.madeby"}]}}`
     —— 页首有可见字面（分隔线）、`extra` 里是键。若按「先判可见文本」的顺序，这页会被
     判成 `text`、建出一条「分隔线」条目，模型一旦返回非空译文就会**写书页**，
-    直接违反需求 §一.1「`translate` 页书页一个字节都不改」。判定顺序是这条不变量的
+    直接违反「`translate` 页书页一个字节都不改」。判定顺序是这条不变量的
     唯一实现点，不可调换。
 
     原先的 `extra` 分类已删除：只有 `extra` 有字的页也属 `text`（它有可写槽，见
@@ -378,11 +378,11 @@ def rewrite_page(page: nbt.Tag, text: str) -> nbt.Tag:
     * **`extra[i]` 里的槽** ← 空串 —— 它们的英文已被译文的正文覆盖，不清空就会
       **重复显示**（页首是整段中文，`extra` 后面再跟一段英文原文）。
 
-    这就是「`extra` 的英文既被抽取、又不会被重复渲染」的解法（修正 2）：抽取侧
+    这就是「`extra` 的英文既被抽取、又不会被重复渲染」的解法：抽取侧
     靠 `visible_text()` 并入 `extra`，写回侧靠这里清空其余槽。两侧必须成对。
 
     `translate` 页（含「分隔线 + `extra` 里的键」的混合页）⇒ `BookError`：那类页的书页
-    必须一个字节都不改（需求 §一.1 / §三「不做覆盖」）。
+    必须一个字节都不改（「不做覆盖」）。
     """
     if has_translate(page):
         raise BookError(
@@ -402,7 +402,7 @@ def rewrite_page(page: nbt.Tag, text: str) -> nbt.Tag:
 
 
 def _overflow_page(sample: nbt.Tag, text: str) -> nbt.Tag:
-    """按源页的**版本形态**造一个只含 `text` 的溢出页（需求 §2.2「保持原版本形态」）。
+    """按源页的**版本形态**造一个只含 `text` 的溢出页（保持源页的版本形态）。
 
     * 源页是 `TAG_String` ⇒ 新页也是 `TAG_String`（旧版形态）；
     * 源页是 `{raw: <组件>}` ⇒ 新页 `{raw: {text: …}}`（1.21.5+ 的 SNBT 复合形态）；
@@ -432,7 +432,7 @@ def rebuild_pages(
     """重建整本书的 `pages` 元素列表：原位改写 + 在其后插入溢出页。
 
     返回 `(新元素列表, {源页下标: 该页后插入的溢出页数})`。第二个返回值供讲台
-    `Page` 指针按「前面插了几页」修正（需求 §四 caveat）。
+    `Page` 指针按「前面插了几页」修正（只加页不重排 ⇒ 指针要跟着挪）。
 
     行为约定（逐条可测）：
 

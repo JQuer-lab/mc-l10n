@@ -1,6 +1,6 @@
-"""`validate` 阶段：6.4 的 V1–V4 逐条判定 + 阶段入口的整组 / 跨条目扫描。
+"""`validate` 阶段：的 V1–V4 逐条判定 + 阶段入口的整组 / 跨条目扫描。
 
-职责边界（6.4 头段 MUST）：
+职责边界（头段 MUST）：
 
 * `check()` 是**纯函数**：不读文件、不调 `cmdkit`、不调模型、不改 `entry` / `frozen`；
   只返回问题列表，空列表 = 通过。
@@ -35,17 +35,17 @@ import report
 import scan
 import stats as stats_mod
 
-#: 4.6 `manifest.stage` 的校验完成值。
+#: `manifest.stage` 的校验完成值。
 STAGE_VALIDATED = "validated"
 #: `rejects.json` 行里的阶段名（各阶段只替换自己阶段的旧行）。
 STAGE_NAME = "validate"
 
-#: 6.4 四条规则的优先级（数字小 = 优先）。T02 追加 V5（空转），**低于** V4 ——
+#: 四条规则的优先级（数字小 = 优先）。追加 V5（空转），**低于** V4 ——
 #: 术语/数字都对了但根本没有翻（译文==原文）才是最后一档问题。
 RULE_PRIORITY: Dict[str, int] = {"V1": 0, "V2": 1, "V3": 2, "V4": 3, "V5": 4}
 
-#: `__MC_KEEP_n__` 残留（V2）。
-_PLACEHOLDER_LEFT = layout._PLACEHOLDER  # noqa: SLF001 - 6.4 V2 与排版共用同一条正则
+#: `__MC_KEEP_n__` 残留。
+_PLACEHOLDER_LEFT = layout._PLACEHOLDER  # noqa: SLF001 -  V2 与排版共用同一条正则
 
 
 class ValidateError(Exception):
@@ -53,7 +53,7 @@ class ValidateError(Exception):
 
 
 # --------------------------------------------------------------------------
-# 6.4 V1–V4（纯函数）
+#  V1–V4（纯函数）
 # --------------------------------------------------------------------------
 
 
@@ -69,10 +69,10 @@ def _head(entry: Mapping[str, object]) -> Optional[str]:
     return None
 
 
-#: P1-1 结构判据用的常量与正则（续句并入）。
+#: 结构判据用的常量与正则（续句并入）。
 #: 句末标点：前槽原文以它结尾就说明「这一句已经说完」，不再允许把后槽并进去。
 #: **名字必须与下面 `_is_proper_noun()` 那套的 `_SENTENCE_END` 区分开**：本文件后段
-#: （专名候选判据）有一份同名但更宽的集合（含 `，、：:,`）。Python 模块级是「后定义覆盖
+#: （专名候选判据）有一份同名但更宽的集合（含 `，、：,`）。Python 模块级是「后定义覆盖
 #: 前定义」，同名会让本判据在运行时悄悄换成宽集合 —— 通道 A 把 `…,` 当成收句（该放行的
 #: 被拒）、通道 B 把中文逗号当完整句（不该放行的被放）。改名而不是改对方，是因为专名那侧
 #: 的宽度有它自己的理由（`Death Counter:` 这类标签）。
@@ -131,7 +131,7 @@ def _is_short_tail(text: str) -> bool:
 def _null_slot_covered(
     entry: Mapping[str, object], siblings: Sequence[Mapping[str, object]]
 ) -> bool:
-    """P1-1 唯一出口：本条 `translation=[null]` 是否算「已被相邻槽覆盖」。
+    """唯一出口：本条 `translation=[null]` 是否算「已被相邻槽覆盖」。
 
     放行需**同时**满足：容器内 `slot-1` 的兄弟存在（同一容器）、本条原文是短尾、
     兄弟的有效文本非空，且满足两条通道之一：
@@ -139,7 +139,7 @@ def _null_slot_covered(
     * **A 前槽未收句** —— 兄弟原文不以句末标点结尾，且兄弟有译文。对应「模型把两句
       并成一句中文」，本条已无独立文字可写。
     * **B 残留尾词** —— 兄弟有效文本是中文、并以句末标点结尾，本条原文以小写字母或
-      标点开头。对应「上一轮已并入、源里只剩英文尾词」（真图那两条走这条）。
+      标点开头。对应「上一轮已并入、源里只剩英文尾词」（实测那两条走这条）。
 
     成书页一律不放行：页边界是硬换行，把一页并进前一页等于丢一整页（`book` 不自动
     拆页、也不合并页）。
@@ -203,10 +203,9 @@ def _v1(entry: Mapping[str, object], face: bool, covered: bool = False) -> List[
     """V1 分段完整性 + 空串 + 单条换行守恒（三条 `face` 例外 + 成书页例外）。
 
     成书页不走换行守恒：换行在书页里是排版（`book.split_pages()` 只在硬换行处断页、
-    不丢字；页数由 `book.pages_needed()` 按折行算）—— I-04。
+    不丢字；页数由 `book.pages_needed()` 按折行算）——。
 
-    `covered=True` 由 `check()` 透传：本条已被同容器相邻槽覆盖（P1-1 的
-    `_null_slot_covered()` 判过），非 face 组也允许 `translation[0] is None`。
+    `covered=True` 由 `check()` 透传：本条已被同容器相邻槽覆盖（`_null_slot_covered()` 判过），非 face 组也允许 `translation[0] is None`。
     """
     original = str(entry.get("original") or "")
     parts = entry.get("parts")
@@ -214,7 +213,7 @@ def _v1(entry: Mapping[str, object], face: bool, covered: bool = False) -> List[
     problems: List[dict] = []
 
     if not isinstance(parts, list) or len(parts) != 1:
-        problems.append({"rule": "V1", "reason": "parts 长度必须恒为 1（D4 逐行建模）"})
+        problems.append({"rule": "V1", "reason": "parts 长度必须恒为 1（逐行建模）"})
         return problems
     if not isinstance(translation, list) or len(translation) != 1:
         problems.append(
@@ -242,7 +241,7 @@ def _v1(entry: Mapping[str, object], face: bool, covered: bool = False) -> List[
         elif head == "":
             problems.append({"rule": "V1", "reason": "原文非空段对应译文不得为空串"})
     else:
-        # 原文空段：D11 ① 允许 face 组给非空译文（把文本分布到空槽）
+        # 原文空段： ① 允许 face 组给非空译文（把文本分布到空槽）
         if head is not None and head != "" and not face:
             problems.append(
                 {"rule": "V1", "reason": "原文为空段却给出非空译文，仅 face 组可写空槽"}
@@ -250,7 +249,7 @@ def _v1(entry: Mapping[str, object], face: bool, covered: bool = False) -> List[
 
     # 成书页的换行是**排版**，不是分段：`book.pages_needed()` 按折行算页数、
     # `split_pages()` 只在硬换行处断页且不丢字，所以「多一个换行」既不会漏字也不会
-    # 撑破页数（真图规则书首页 20 行本就是源页自己折出来的）。守恒判据对书页纯误拒。
+    # 撑破页数（实测规则书首页 20 行本就是源页自己折出来的）。守恒判据对书页纯误拒。
     if (
         head is not None
         and not book.is_book_page_entry(entry)
@@ -290,7 +289,7 @@ def _measured_head(head: str) -> str:
 
 
 def _v3(entry: Mapping[str, object]) -> List[dict]:
-    """V3 排版：按 `hints.width` 查 A.5；`hard` 拒收、`soft` 只告警；`book` 判折行行数。"""
+    """V3 排版：按 `hints.width` 查；`hard` 拒收、`soft` 只告警；`book` 判折行行数。"""
     head = _head(entry)
     if head is None:
         return []
@@ -308,7 +307,7 @@ def _v3(entry: Mapping[str, object]) -> List[dict]:
         kind, width_px if isinstance(width_px, int) else None
     )
     if layout.checks_wrapped_lines(kind):
-        # D40（原 第二步已改口径）：`book` **不再**因「折行超过 14 行」拒收 ——
+        # （原第二步已改口径）：`book` **不再**因「折行超过 14 行」拒收 ——
         # 超一页的译文由 `apply` 拆成「原页 + 紧接其后的溢出页」，所以 14 行不是上限
         # 而是**分页单位**。唯一还该拒收的是「拆出来超过成书 100 页上限」（客户端
         # `WrittenBookContent` 的 `pages` codec 上限），那种书写出来整本读不出。
@@ -317,7 +316,7 @@ def _v3(entry: Mapping[str, object]) -> List[dict]:
         # 避免「自检说超宽、终判说过得去」这种两边不一致。
         if cmdkit.is_component_literal(head):
             # 补漏：`pages` 的元素是 `Filterable<Component>`，组件字面量页的真实宽度
-            # 要解析组件后才算得出，按 JSON 源码折行只会得到假溢出（真图 5025fb5f… 即此
+            # 要解析组件后才算得出，按 JSON 源码折行只会得到假溢出（实测 5025fb5f… 即此
             # 类）⇒ 跳过行数判据。守卫只此一份（`cmdkit.is_component_literal`）。
             return []
         needed = book.pages_needed(head)
@@ -351,11 +350,11 @@ def _v3(entry: Mapping[str, object]) -> List[dict]:
 def _v4(entry: Mapping[str, object], frozen: Mapping[str, str]) -> List[dict]:
     """V4 术语 + 数字守恒（判定本体在 `glossary`，此处只搬运）。
 
-    数字走 `glossary.check_digits()` 的**两层口径**（I-01）：`block` 才进 `problems`
+    数字走 `glossary.check_digits()` 的**两层口径**：`block` 才进 `problems`
     （拒收），`warn` 带 `warning=True` 由 `run()` 送进 `soft`（放行、进报告）。
     分层的理由：坐标 / 编号 / 口令 / 三位以上数字改一位玩家就照做错；而颜色码、
     leet（`Cool2Yeah`）、驼峰、1–2 位孤立数字的差异多为**译文形态**不同，一律拒收
-    等于把正确译法打回重译（真图 95 条里约 2/3 是这类）。
+    等于把正确译法打回重译（实测 95 条里约 2/3 是这类）。
     """
     head = _head(entry)
     if head is None:
@@ -415,19 +414,19 @@ def _v4(entry: Mapping[str, object], frozen: Mapping[str, str]) -> List[dict]:
 
 
 def _v5(entry: Mapping[str, object]) -> List[dict]:
-    """空转 —— `translation[0] == original` 且 `idle_shape` 判 (b)/(c)。
+    """空转 —— `translation[0] == original` 且 `idle_shape` 判 (b)(c)。
 
     为什么需要这一条：`V1`–`V4` 全都只看「译文自身合不合法」，一条原样抄回来的英文
     在 V1–V4 下**全部通过**（长度不变、占位符干净、宽度够、术语和数字都「守恒」）。
-    真图 2,717 条空转就是这么被计成「已翻」的。
+    实测 2,717 条空转就是这么被计成「已翻」的。
 
-    为什么只判 (b)/(c)：`idle_shape` 的 (a) 档是**合法保留**（内部 ID / `LastOutput` /
+    为什么只判 (b)(c)：`idle_shape` 的 (a) 档是**合法保留**（内部 ID / `LastOutput` /
     符号 / 品牌缩写）—— 那些条目在 `classify` 阶段就已经是 `kept`，根本到不了本阶段；
     万一到了（老产物、人工改状态），此处也**不得**报 V5，否则会误杀 800 条引号 ID 与
-    129 条驼峰（R7/R8）。判据只有 `classify.idle_shape()` 一份。
+    129 条驼峰。判据只有 `classify.idle_shape()` 一份。
 
     返回的 problem 上带 `tier`：`reject`（(b) 该翻未翻 ⇒ `rejected`）/ `idle_pending`
-    （(c) 拿不准 ⇒ 待人工裁决）。`tier` 只在本模块内部流转，不写进 `rejects.json`（4.7 schema）。
+    （(c) 拿不准 ⇒ 待人工裁决）。`tier` 只在本模块内部流转，不写进 `rejects.json`（schema）。
     """
     original = str(entry.get("original") or "")
     head = _head(entry)
@@ -450,11 +449,11 @@ def _v5(entry: Mapping[str, object]) -> List[dict]:
 def _covered_null_slots(
     candidates: Sequence[Mapping[str, object]], pool: Sequence[Mapping[str, object]]
 ) -> set:
-    """P1-1：一次算出「候选里哪些 uid 的 `[null]` 算已被相邻槽覆盖」。
+    """：一次算出「候选里哪些 uid 的 `[null]` 算已被相邻槽覆盖」。
 
     桶按 `_slot_container()` 建在**全量条目**上（`pool`）：前槽常常不是本轮候选 ——
     上一轮并入后重扫会把前槽收成中文 `skipped`，它不在 `candidates` 里，只拿候选建桶
-    就永远找不到兄弟、真图那两条永远过不了。
+    就永远找不到兄弟、实测那两条永远过不了。
 
     只对 `_head()` 为 `None` 的候选判，其余（正常有译文的）不必论证。
     """
@@ -484,9 +483,9 @@ def check(
 
     带 `"warning": True` 的项**不改状态**（`run()` 收进 `soft`）：V3 的 `soft` 档与
     V4 的 `warn` 层（1–2 位数字 / leet / 驼峰 / 乱码串，见 `glossary.check_digits`）。
-    空列表 = 通过。**不读文件、不调 `cmdkit`、不调模型、不改入参**（6.4 头段）。
+    空列表 = 通过。**不读文件、不调 `cmdkit`、不调模型、不改入参**（头段）。
 
-    `covered=True`：本条已被同容器相邻槽覆盖（P1-1），非 face 组也允许 null。
+    `covered=True`：本条已被同容器相邻槽覆盖，非 face 组也允许 null。
     只有 `run()` 在整组上下文里判过 `_null_slot_covered()` 才传 `True`；三处
     「改写后回跑 `check()`」的内部调用一律用默认 `False`（它们只改写文本，
     不负责重新论证「该不该为空」）。
@@ -582,9 +581,9 @@ def _face_reject_rows(
     entry_rules: Mapping[str, Sequence[Mapping[str, object]]],
     group_failures: Sequence[Mapping[str, object]],
 ) -> Tuple[List[dict], List[str]]:
-    """/ P-1：face 组的拒收按 `group_id` 聚合成**一条**，附同面各槽原文与译文。
+    """face 组的拒收按 `group_id` 聚合成**一条**，附同面各槽原文与译文。
 
-    逐条 reject 行照旧保留（4.7「同一 uid 一条」），这里补的是**组级**那一条：人工不必
+    逐条 reject 行照旧保留（「同一 uid 一条」），这里补的是**组级**那一条：人工不必
     再从 `block_pos` / `slot` 反推几何，直接看到整面的原文 / 译文对照。规则与理由取组内
     优先级最高的那条（有组级失败记录时以它为准 —— 那是整组被判死的直接原因）。
 
@@ -677,9 +676,9 @@ def _write_face_reject_list(out_dir: pathlib.Path, lines: Sequence[str]) -> path
 def _write_idle_pending_list(
     out_dir: pathlib.Path, rows: Sequence[Mapping[str, object]]
 ) -> pathlib.Path:
-    """写 `lists/idle-pending.tsv`：待人工裁决（V5 的 (c) 档）按**原文**分组。
+    """写 `lists/idle-pending.tsv`：待人工裁决（(c) 档）按**原文**分组。
 
-    逐条列没有可读性（真图 41 条只对应 10 个原文，22 条是同一个 `PooPooPunisher`），
+    逐条列没有可读性（实测 41 条只对应 10 个原文，22 条是同一个 `PooPooPunisher`），
     按原文分组后人工只需做 10 个决定：每个原文要么写 `override:KEEP`（保留），要么
     改译文重放。列：`原文 / 条数 / 载体 / 示例路径`。
 
@@ -698,7 +697,7 @@ def _write_idle_pending_list(
         if not bucket["example"]:
             bucket["example"] = f"{entry.get('source_file')} · {entry.get('field_path')}"
     lines = [
-        "# 待人工裁决（V5 的 (c) 档，`status = idle_pending`）：按原文分组",
+        "# 待人工裁决（(c) 档，`status = idle_pending`）：按原文分组",
         "# 处置：该保留整串（品牌 / 密码 / 人名）⇒ 在 overrides.tsv 写 `text:<原文>\\tKEEP\\t<原文>`"
         "，重跑 scan；否则改译文重放",
         "# 原文\t条数\t载体\t示例路径",
@@ -720,7 +719,7 @@ def _write_v5_keep_candidates(
 ) -> Tuple[pathlib.Path, int]:
     """写 `lists/v5-keep-candidates.txt`：V5 判「该翻未翻」但可能是署名 / 代号的原文。
 
-    真图现场：17 条 `text:…KEEP` 逐条手写（`Untide`/`MUI`/`DW47`/`BT - 30`…），其实
+    实测现场：17 条 `text:…KEEP` 逐条手写（`Untide`/`MUI`/`DW47`/`BT - 30`…），其实
     就是「V5 说得翻、作者其实是当名字用」这一档。这里把这一档按原文分组列出来，
     人工确认后**几行粘进 `glossary.tsv`** 即可 —— identity 行优先于 `text:` 行，
     一条覆盖全部同名槽，不必再写 17 行。
@@ -757,21 +756,21 @@ def _write_v5_keep_candidates(
 def _cross_term_failures(
     candidates: Sequence[Mapping[str, object]], frozen: Mapping[str, str]
 ) -> List[Tuple[str, List[Mapping[str, object]], str]]:
-    """6.4 步骤 5：同一英文专名出现两种以上中文定译 ⇒ 缺定译的条目拒收。
+    """步骤 5：同一英文专名出现两种以上中文定译 ⇒ 缺定译的条目拒收。
 
     「两种以上」的判据：`frozen` 里登记了 `英文 → 定译`，全图里含该专名的条目中，
     一部分译文含定译、另一部分不含 ⇒ 说明同图出现了第二个译名（`Gate` 分别译成
     「大门」「城门」）。只对 `frozen` 登记过的专名判。
 
     **只拒缺定译的那几条**：`frozen` 已把正确写法钉死，含定译的条目本身就是正确结果，
-    连坐只会让它们被重译一遍（真图 36 条连锁拒收，最终译文与被拒时逐字相同 ⇒ 纯损耗）。
+    连坐只会让它们被重译一遍（实测 36 条连锁拒收，最终译文与被拒时逐字相同 ⇒ 纯损耗）。
 
     收窄后它与 `term_violations()` 落在同一侧：真正缺定译的条目本来就由 V4 术语子项逐条
     拒收，这一条不再拒掉任何 `term_violations()` 没拒的条目。保留它是第二道防线 ——
     两者口径万一分叉（比如以后放宽术语子项的形状匹配）时仍能出声，且明细里带得出
     「放行了几条」。
 
-    **：原样抄回英文的条目不算「第二种定译」。** 真图 `渔网`（译对）与
+    **：原样抄回英文的条目不算「第二种定译」。** 实测 `渔网`（译对）与
     同名的 `["",{"text":"Fishing Net","italic":false}]`（模型原样返回、一个字没翻）
     撞在一起，两边一起被拒 —— 而后者根本不是一次翻译选择，它只是没翻。所以先把
     `译文 == 原文` 的成员剔掉再判「两种以上」：它们要么由 V5 另行处理，要么本来就是
@@ -828,14 +827,14 @@ def _cross_term_failures(
 #
 # 处置（用户 2026-11-14 裁决）：**重写而不拒收** —— 同 `original` 的多个译文按归一化
 # 后分组，组数 ≥2 时以 **uid 最小的那条**为基准，其余条目逐字改成基准译文，状态仍
-# `accepted`，`why = consistency:normalized` 留痕（R38：不虚报覆盖）。
+# `accepted`，`why = consistency:normalized` 留痕（不虚报覆盖）。
 #
 # 作用域刻意收窄到「专名候选」：单行、首字母大写、≤4 词、无句末标点、不在冻结表里。
 # `Set` / `Ready` 这类多义词在不同句子里译法不同是**正确**的，硬统一会译错。
 
 #: 同原文共识回填留下的 `why`（状态仍是 `accepted`，与 `consistency:normalized` 同族）。
-#: 语义：这条译文不是模型为它单独给的，而是从同原文的另一条搬来的 —— 留痕以免 R38
-#: 把「零 API 补齐」读成「模型翻过」。
+#: 语义：这条译文不是模型为它单独给的，而是从同原文的另一条搬来的 ——
+#: 留痕以免把「零 API 补齐」读成「模型翻过」。
 WHY_ECHO_REPAIRED = "consistency:echo-repaired"
 
 #: 归一化时统一成全角→半角（只影响比较，不改写进存档的字节）。
@@ -851,7 +850,7 @@ _PROPER_NOUN_MAX_WORDS = 4
 #: `Ready` = 就绪 / 准备好了）。逐条按语境译才对，硬统一会把它译错，所以整类跳过。
 #:
 #: 这张表只影响「要不要归一化重写」，**不影响该不该翻**：命中它只意味着「保留模型给的
-#: 两种写法」，覆盖率一点不减（R1 / R34）。
+#: 两种写法」，覆盖率一点不减。
 _AMBIGUOUS_WORDS = frozenset(
     {
         "set", "ready", "start", "stop", "go", "run", "play", "open", "close",
@@ -864,7 +863,7 @@ _AMBIGUOUS_WORDS = frozenset(
 def _norm(text: str) -> str:
     """归一化比较口径：全角数字转半角、**去掉全部空白**。
 
-    「去掉全部空白」是刻意的（比「合并连续空格」更狠）：真图上不一致的两种写法常常只差
+    「去掉全部空白」是刻意的（比「合并连续空格」更狠）：实测上不一致的两种写法常常只差
     一个空格（`第 6 关` / `第6关`），而中文排版里空格本就不是语义。副作用只会把「差一个
     空格」的两种写法判成同一种 —— 那一侧正是我们想要的（不重写、不拒收）。
     """
@@ -884,7 +883,7 @@ def _is_short_label(original: str) -> bool:
     """「短标签」判据（3b 的作用域）：≤24 字符、≤3 词、不以句末标点结尾。
 
     为什么不能对**所有**同原文都硬统一：一句话（`the gate is open` / `Ready to go.`）
-    在同一个文件里可能同时对白、同时是告示牌，两种译法都成立（I-06 的既有裁决）。
+    在同一个文件里可能同时对白、同时是告示牌，两种译法都成立（既有裁决）。
     而 ` | HP : ` / `[ Stage ` 这种短标签没有语境差异 —— 同一文件里出现两种写法
     只可能是模型在不同批次漂了，玩家看到的就是同一个 HUD 换着叫法。
     """
@@ -914,7 +913,7 @@ def _is_proper_noun(original: str) -> bool:
 # 同原文共识回填（零 API）
 # --------------------------------------------------------------------------
 #
-# 背景（真图 I-01 / I-02）：同一串英文在**不同载体**上落进不同批次 —— 命令里的
+# 背景（实测）：同一串英文在**不同载体**上落进不同批次 —— 命令里的
 # `tellraw … "Horror Noor"` 与实体 `custom_name.text` 上的同一句，模型一批译对、
 # 另一批原样抄回。V5 把抄回的那批判成空转，钱白花、还得再跑一轮。
 #
@@ -924,7 +923,7 @@ def _is_proper_noun(original: str) -> bool:
 #
 # 为什么不改提示词：模型「只回一组」是已知行为（`_repair_missing()` 已兜），与本条
 # 无关；改提示词要重跑全图冒烟，收益不明。
-# 为什么不做「无空格 + 内部大写 ⇒ 保留」的形状规则：R42 是硬线，`LaToya` / `McChunky`
+# 为什么不做「无空格 + 内部大写 ⇒ 保留」的形状规则：专名判据是硬线，`LaToya` / `McChunky`
 # 这类人名会被误判成 ID 保成英文。
 
 
@@ -941,7 +940,7 @@ def _echo_carrier(entry: Mapping[str, object]) -> str:
 
 
 # --------------------------------------------------------------------------
-# I-02 第 3 层：打字机逐字帧的确定性对齐
+#  第 3 层：打字机逐字帧的确定性对齐
 # --------------------------------------------------------------------------
 #
 # 背景（CherryParadise 复盘）：打字机动画把一句英文按「逐字加长」写进 15~20 条
@@ -962,7 +961,7 @@ def _prefix_chains(rows: Sequence[Mapping[str, object]]) -> List[List[Mapping[st
     """同文件内找「逐字加长」链：后一条原文是前一条的前缀、长度差 ≤3、成员 ≥3。
 
     按长度升序贪心匹配，成员用过即出队 —— 一条 `Th→Thanks for Playing` 的链只应
-    产出**一条**链，而不是它的每个后缀各算一条（真图 15 帧会变 13 条重叠链）。
+    产出**一条**链，而不是它的每个后缀各算一条（实测 15 帧会变 13 条重叠链）。
     """
     unique: Dict[str, Mapping[str, object]] = {}
     for entry in sorted(rows, key=lambda item: (_line_no_of(item), str(item.get("uid")))):
@@ -999,9 +998,9 @@ def _frame_prefix(base: str, index: int, total: int) -> str:
     按帧序均分与原文字符数无关，只由「第几帧 / 共几帧」决定，任何帧数都成立：
 
     ===== ============================ ====================================
-    帧/字 各帧显示的字数               说明
+    帧/字 各帧显示的字数 说明
     ===== ============================ ====================================
-    16/4  每字 4 帧                    真图形态，均匀推进
+    16/4  每字 4 帧 实测形态，均匀推进
     17/3  5 / 6 / 6                    不整除必然不均，差 ≤1 帧，末帧取满
     4/4   1 / 2 / 3 / 4                一帧一字
     4/2   1 / 1 / 2 / 2                每字 2 帧
@@ -1026,7 +1025,7 @@ def _align_typewriter_frames(
 
     1. 只在「同一文件 + 严格前缀 + ≥3 个不同原文」这一签名下动作，面组一律不碰；
     2. 改写后**必过 `check()`**：任何非 `warning` 问题就退回模型原值 —— 宁可留着不连贯，
-       也不能写进一条撑破显示位的译文（R11 / R19）；
+       也不能写进一条撑破显示位的译文；
     3. 长度**单调不减**：模型给的若已经比按帧序算出的前缀更短、且确实是 `base` 的前缀，
        就保留（更保守），但绝不接受比前帧更长的倒退；**空串不算「更短」**（它是任何
        字符串的前缀，放行就等于让这一帧永久空着）。
@@ -1097,12 +1096,12 @@ def _align_typewriter_frames(
 
 
 def _align_edge_space(text: str, template: str) -> str:
-    """把 `text` 的首尾空白换成 `template` 的（P2）。
+    """把 `text` 的首尾空白换成 `template` 的。
 
     首尾空白不属于「译文内容」，而属于这条串在原文里的位置：`[ PVP ` 尾部那个空格是
     与下一片拼接用的，` [Delivery Anywhere]` 前导空格是缩进。模型（或同原文的 donor）
     给的译文若自带别的空白，写回后**原文形态就变了** —— 第二遍 `write` 按
-    `entries.original` 去源文件里定位会找不到，报 `ref_mismatch`。真图 `[ PVP ` 被写成
+    `entries.original` 去源文件里定位会找不到，报 `ref_mismatch`。实测 `[ PVP ` 被写成
     ` [ PVP ` 正是这条路。所以一律以原文的首尾空白为准，只搬中间的文字。
     """
     body = text.strip()
@@ -1128,7 +1127,7 @@ def _repair_echoes(
        （把 `{"text":…}` 整段搬进 `…custom_name.text` 这类纯字符串槽会写坏 NBT）。
 
     写入前跑一遍 `check(entry, frozen)`：任何非 `warning` 问题就回退成原文 —— 宁可
-    留着让 V5 照旧报出来，也不能写进一条撑破显示位的译文（R11 / R19）。
+    留着让 V5 照旧报出来，也不能写进一条撑破显示位的译文。
     """
     donors: Dict[str, List[Mapping[str, object]]] = {}
     for entry in candidates:
@@ -1175,7 +1174,7 @@ def _repair_echoes(
         head = _head(donor)
         if head is None or not isinstance(entry.get("translation"), list):
             continue
-        # P2：donor 的译文可能自带与目标原文不一致的首尾空白 ⇒ 按原文的空白归一，
+        #: donor 的译文可能自带与目标原文不一致的首尾空白 ⇒ 按原文的空白归一，
         # 否则写回后原文形态变了，下一轮 `write` 会 ref_mismatch。
         head = _align_edge_space(head, original)
         entry["translation"] = [head]  # type: ignore[index]
@@ -1198,15 +1197,15 @@ def _consistency_normalize(
     两轮，作用域不同：
 
     * **① 专名档（原口径）**：同一原文全图归并，基准取 `uid` 最小 —— 专名与载体无关。
-    * **② 同文件档（B 批 I-02 的 3b）**：`(source_file, 原文, 宽度档)` 相同的条目归并。
-      真图 `tick.mcfunction` 里 ` | HP : ` 被译成「生命」×5 /「生命值」×5、` | Score : `
+    * **② 同文件档**：`(source_file, 原文, 宽度档)` 相同的条目归并。
+      实测 `tick.mcfunction` 里 ` | HP : ` 被译成「生命」×5 /「生命值」×5、` | Score : `
       被译成「分数」×5 /「得分」×5 —— 同一个 HUD 在不同分支上叫法不同，玩家看得见。
       这一轮**不要求专名**（`_is_proper_noun` 只用于①），但要同文件 + 同宽度档：
       跨文件或跨宽度档的同一串可能本来就该译得不一样（`ON` 在按钮上是「开启」、
       在告示牌上受 88px 限制该写「开」）。
 
     宽度兜底：基准译文可能比被替换的长，改写后**重跑 V3**，出现硬问题就放弃这一条
-    （宁可留两种写法，也不能写进去撑破告示牌 —— R11 / R19 是硬要求）。
+    （宁可留两种写法，也不能写进去撑破告示牌 —— 宽度是硬要求）。
     """
     proper: Dict[str, List[dict]] = {}
     same_file: Dict[Tuple[str, str, str], List[dict]] = {}
@@ -1222,11 +1221,11 @@ def _consistency_normalize(
             continue
         if original.strip().lower() in _AMBIGUOUS_WORDS:
             # 多义短词（`Set` / `Open` / `ON`）在同一个文件里合法地有两种译法：
-            # 一个是动词、一个是状态。I-06 的既有裁决就是「不得硬统一」，这里沿用。
+            # 一个是动词、一个是状态。既有裁决就是「不得硬统一」，这里沿用。
             continue
         if not _is_short_label(original):
             # 句子（`the gate is open` / `Ready to go.`）不进同文件档：语境不同，
-            # 两种译法都可能对 —— 与 I-06 的既定边界一致。
+            # 两种译法都可能对 —— 与既定边界一致。
             continue
         hints = entry.get("hints")
         width = str((hints or {}).get("width") or "") if isinstance(hints, Mapping) else ""
@@ -1283,7 +1282,7 @@ def _merge_translations(
     frozen: Mapping[str, str],
     base_of,
 ) -> Tuple[int, List[str]]:
-    """把每个桶里与基准不一致的条目改成基准译文（V3 兜底，过不了就退回）。"""
+    """把每个桶里与基准不一致的条目改成基准译文（兜底，过不了就退回）。"""
     rewritten = 0
     details: List[str] = []
     for original, members in buckets:
@@ -1304,12 +1303,12 @@ def _merge_translations(
             before = _head(entry)
             if not isinstance(entry.get("translation"), list):
                 continue
-            # P2：基准译文的文字来自别的条目，首尾空白仍须对回**本条**的原文形态。
+            #: 基准译文的文字来自别的条目，首尾空白仍须对回**本条**的原文形态。
             own = str(entry.get("original") or original)
             entry["translation"] = [_align_edge_space(base, own)]
             if any(not item.get("warning") for item in _v3(entry)):
                 if isinstance(before, str):
-                    entry["translation"] = [before]  # 撑破显示位 ⇒ 不改（R11 / R19）
+                    entry["translation"] = [before]  # 撑破显示位 ⇒ 不改
                 continue
             entry["why"] = "consistency:normalized"
             rewritten += 1
@@ -1326,7 +1325,7 @@ def _is_clear_predicate(entry: Mapping[str, object]) -> bool:
 def _clear_predicate_failures(
     candidates: Sequence[Mapping[str, object]],
 ) -> List[Tuple[List[Mapping[str, object]], str]]:
-    """I-01（P0）：`clear` 谓词的文本必须与物品端同原文同译法，否则只拒 `clear` 侧。
+    """：`clear` 谓词的文本必须与物品端同原文同译法，否则只拒 `clear` 侧。
 
     为什么必须同侧：`clear … glass_bottle[lore=[{"text":"A dusty bottle"}]]` 是**按文本
     匹配**的谓词。物品端（`Items[*].components` / `summon` 的 `equipment`）翻了，谓词
@@ -1336,7 +1335,7 @@ def _clear_predicate_failures(
     基准取**非 clear 侧**的多数译文（物品端才是物品真实属性的来源，平票取先出现者）；
     `clear` 侧与基准不一致即拒收 —— 只拒 `clear` 条目，不连坐物品端。
 
-    **已知限制**（R54，不展开）：只能挡「同图出现两种译法」。若物品完全由流水线之外
+    **已知限制**（不展开）：只能挡「同图出现两种译法」。若物品完全由流水线之外
     生成（战利品表 / 数据包给物），全图没有同原文的物品端条目可比，本判据不触发。
     """
     failures: List[Tuple[List[Mapping[str, object]], str]] = []
@@ -1375,11 +1374,11 @@ def _clear_predicate_failures(
 #:
 #: `capacity_rejected` 一并重置：它是 `write` 阶段的「译文比原文字节更长、写不下」，
 #: 上一轮之所以在 `write` 就被挡住，往往是因为译文被 V3 放宽过一次；重翻（translate）
-#: 会有新的译文，两条状态一起退回 `todo` 才是「重来一遍」。这也是 3.6 的重放分态表
+#: 会有新的译文，两条状态一起退回 `todo` 才是「重来一遍」。这也是重放分态表
 #: 里两条同归「起始 `translate`」的原因。
 #:
 #: 补 `idle_pending`：V5 的 (c) 档「待人工裁决」原先**没有任何命令能清掉**
-#: （不在重放集合、也不在本集合）⇒ 真图 12 条永久卡住、R35 永远不达标。
+#: （不在重放集合、也不在本集合）⇒ 实测 12 条永久卡住、永远不达标。
 #: 它的处置本来就是「要么判它该翻、要么重翻一遍」，重翻是唯一能自动收敛的选项。
 RETRY_REJECTED_STATUSES: tuple = ("rejected", "capacity_rejected", "idle_pending")
 
@@ -1438,7 +1437,7 @@ def _retry_rejected(payload: dict, out_dir: pathlib.Path, entries_path: pathlib.
 #: `kept` / `skipped` / `unsupported` 是本轮或上一轮已定的结论，重复应用没有意义
 #: （但也不会出错 —— 这条常量只是省下无谓的改写与提示噪声）。
 #:
-#: **`accepted` 不在其中**（issue 1）：`accepted` 是「译文已回填、尚未落盘」，人工 KEEP
+#: **`accepted` 不在其中**：`accepted` 是「译文已回填、尚未落盘」，人工 KEEP
 #: 必须还能拦住它；把它当终态会让 `text:` 行在「已 accepted」的载体上永远不起作用，
 #: 而 `check` 第 6 道又要求该行生效 ⇒ 闸门永远不可满足。只有**已落盘**（written）才不许翻案。
 #:
@@ -1452,13 +1451,13 @@ _OVERRIDE_TERMINAL = frozenset(
 def _apply_overrides(
     payload: dict, out_dir: pathlib.Path, manifest: Mapping[str, object], messages: List[str]
 ) -> List[str]:
-    """把 `overrides.tsv` 的人工决定在 `validate` 入口就地应用（P1-6：不必重扫整图）。
+    """把 `overrides.tsv` 的人工决定在 `validate` 入口就地应用（不必重扫整图）。
 
     返回**本轮被改判的 uid 列表**（调用方据此清掉这些条目在 `rejects.json` 里的旧行 ——
     改了状态却留着「已拒收」的历史，报告会与 `entries.json` 自相矛盾）。
 
     原先 `overrides.tsv` **只在 `scan._classify_all()` 里读**，代价是「改一行人工决定 =
-    重解全部 mca + 重置条目状态 + 重算搬运 + 再跑一轮 `translate`」。真图两次都因此付出
+    重解全部 mca + 重置条目状态 + 重算搬运 + 再跑一轮 `translate`」。实测两次都因此付出
     整轮重扫：一次为 37 行 `text:…KEEP`，一次为补翻被重扫盖掉。
 
     判据与 scan 侧同源（`classify.override_of()` 是唯一实现）：
@@ -1466,7 +1465,7 @@ def _apply_overrides(
     `translation` 一律清空 —— 与 `scan` 侧 `KEEP` 条的形态保持一致。
 
     **不动的**：`_OVERRIDE_TERMINAL` 里的状态（见常量注释）。`SKIP` 只是「不翻」，
-    不是「删译文」—— 与 scan 侧同义。命中查询排在终态判断**之前**（P2-1）：先认人、
+    不是「删译文」—— 与 scan 侧同义。命中查询排在终态判断**之前**：先认人、
     再决定动不动手，否则「已写过盘的条目」这轮压根不记命中，末尾会把整张表报成
     「N 行没匹配到任何条目」的假告警。
     """
@@ -1490,7 +1489,7 @@ def _apply_overrides(
         entry["status"] = "kept" if record["flag"] == "KEEP" else "skipped"
         entry["why"] = f"override:{record['flag']}"
         entry["translation"] = None
-        # P1-1：译文清空了，续句并入的凭据也必须撤 —— 留着会让下一次写回把它当「可置空」。
+        #: 译文清空了，续句并入的凭据也必须撤 —— 留着会让下一次写回把它当「可置空」。
         entry.pop("null_slot", None)
         applied += 1
         rejudged.append(uid)
@@ -1535,7 +1534,7 @@ def _apply_glossary_keep(
         entry["status"] = "kept"
         entry["why"] = "glossary:keep"
         entry["translation"] = None
-        entry.pop("null_slot", None)  # P1-1：同上，不留下置空凭据
+        entry.pop("null_slot", None)  # 同上，不留下置空凭据
         rejudged.append(str(entry.get("uid")))
     if rejudged:
         messages.append(
@@ -1557,7 +1556,7 @@ def run(
     entries_path = out_dir / "entries.json"
     if not entries_path.is_file():
         raise ValidateError(f"缺少 {entries_path.name}，请先跑 scan")
-    # R4：旧产物（schema 1）拒跑 —— 阶段链与 `attempts` 在旧结构里不存在。
+    #: 旧产物（schema 1）拒跑 —— 阶段链与 `attempts` 在旧结构里不存在。
     schema_problem = scan.schema_error(scan.read_manifest(out_dir))
     if schema_problem:
         raise ValidateError(schema_problem)
@@ -1575,11 +1574,11 @@ def run(
     current = glossary.frozen_hash(glossary_path)
     if recorded is None:
         raise ValidateError(
-            "manifest.glossary_hash 缺失：术语表尚未冻结，请先跑 check（4.7 第 3 条）"
+            "manifest.glossary_hash 缺失：术语表尚未冻结，请先跑 check（第 3 条）"
         )
     if recorded != current:
         raise ValidateError(
-            "术语表在 check 之后被改动（4.7 第 3 条）："
+            "术语表在 check 之后被改动（第 3 条）："
             f"记录 {str(recorded)[:12]}…，当前 {current[:12]}…；请重跑 check"
         )
     try:
@@ -1587,19 +1586,19 @@ def run(
     except glossary.GlossaryError as exc:
         raise ValidateError(f"术语表不可用: {exc}") from exc
 
-    # P1-6：`overrides.tsv` 在**校验入口**生效 —— 改一行人工决定不必重扫整图。
+    #: `overrides.tsv` 在**校验入口**生效 —— 改一行人工决定不必重扫整图。
     # 必须排在 `candidates` 之前：被改判成 kept / skipped 的条目不该再进 V1–V5。
     rejudged_uids = set(_apply_overrides(payload, out_dir, manifest, messages))
     rejudged_uids |= set(_apply_glossary_keep(payload, frozen, messages))
 
     candidates = [entry for entry in payload["entries"] if entry.get("status") == "translated"]
-    # 打字机逐字帧对齐（I-02 第 3 层）：必须**先于** `_repair_echoes` 与 `check()` ——
+    # 打字机逐字帧对齐（第 3 层）：必须**先于** `_repair_echoes` 与 `check()` ——
     # 改写后的值要照常过 V1–V5；对不齐的帧留着让 V5 报出来，比写一条断档的动画好。
     aligned, align_details = _align_typewriter_frames(candidates, frozen)
     # 同原文共识回填：必须在 `entry_rules` 构建**之前** —— 否则 V5 仍按「译文==原文」判，
-    # 回填等于没做（I-01 / I-02）。
+    # 回填等于没做。
     repaired, repair_details = _repair_echoes(candidates, frozen)
-    # P1-1：续句并入的结构判据要跟「同容器兄弟」比。必须在 `_repair_echoes()` **之后**
+    #: 续句并入的结构判据要跟「同容器兄弟」比。必须在 `_repair_echoes()` **之后**
     # 算 —— 回填会改写前槽译文，判据要看最终值；也必须在 `check()` 之前算 —— 结论要
     # 透传进去。桶建在全量条目上，理由见 `_covered_null_slots()` 文档串。
     covered_slots = _covered_null_slots(candidates, payload["entries"])
@@ -1649,7 +1648,7 @@ def run(
         for entry in members:
             entry_rules.setdefault(str(entry.get("uid")), []).append({"rule": "V4", "reason": reason})
 
-    # 步骤 6（P0）：`clear` 谓词必须与物品端同原文同译法，否则只拒 clear 侧
+    # 步骤 6：`clear` 谓词必须与物品端同原文同译法，否则只拒 clear 侧
     for members, detail in _clear_predicate_failures(candidates):
         reason = f"`clear` 谓词与物品端同原文两译法，谓词会匹配不上（rule=V4）：{detail}"
         for entry in members:
@@ -1668,7 +1667,7 @@ def run(
             if isinstance(entry, dict):
                 entry["status"] = "accepted"
                 entry["why"] = None
-                # P1-1：放行的 `[null]` 必须带上凭据，否则 `write` 侧 schema 自检会把
+                #: 放行的 `[null]` 必须带上凭据，否则 `write` 侧 schema 自检会把
                 # 它判成「非 face 组的 null」整盘拒写。
                 if uid in covered_slots and _head(entry) is None:
                     entry["null_slot"] = "sibling"
@@ -1695,23 +1694,23 @@ def run(
                 "reason": reason,
                 "stage": STAGE_NAME,
                 "scope": entries.REJECT_SCOPE_ENTRY,
-                # P2-7：只进 `lists/rejects-history.jsonl`（`write_stage_rejects()` 写
+                #: 只进 `lists/rejects-history.jsonl`（`write_stage_rejects()` 写
                 # `rejects.json` 时把这一键剔掉）。V5 的 (c) 档是「待人工裁决」而不是
                 # 「拒收」，全记成 reject 会让读历史的人以为这批原文都被拒了。
                 "event": "idle_pending" if status == "idle_pending" else "reject",
             }
         )
 
-    # / P-1：face 组的拒收按组聚合成一条，附同面各槽原文与译文（`uid` 为 list[str]，
-    # 4.7 既有形态）。明细另落 `lists/rejects-faces.txt` —— 人工不必再从 `block_pos` /
+    # face 组的拒收按组聚合成一条，附同面各槽原文与译文（`uid` 为 list[str]，
+    #  既有形态）。明细另落 `lists/rejects-faces.txt` —— 人工不必再从 `block_pos` /
     # `slot` 反推几何。**同一组只一条**：组级 V1 失败与逐条 V1/V4 都汇总到这一条里。
     face_rows, face_lines = _face_reject_rows(by_group, entry_rules, group_failures)
     rejects.extend(face_rows)
     _write_face_reject_list(out_dir, face_lines)
-    # 待裁决按原文分组外置（I-03）：41 条常常只是 10 个原文，逐条列没法读。
+    # 待裁决按原文分组外置：41 条常常只是 10 个原文，逐条列没法读。
     _write_idle_pending_list(out_dir, idle_pending)
     # V5 两档（(b) 拒收 + (c) 待裁决）合成一张「疑似署名」候选表：确认保留就是几行
-    # identity，不必逐条写 text: 行（issue 4）。
+    # identity，不必逐条写 text: 行。
     v5_candidates, v5_groups = _write_v5_keep_candidates(
         out_dir, [*idle_pending, *rejected]
     )
@@ -1736,7 +1735,7 @@ def run(
 
     entries.save(entries_path, payload)
 
-    # issue 2：改判后必须清掉这些条目在 `rejects.json` 里的旧行 —— 否则报告说「有效拒收 N」、
+    #: 改判后必须清掉这些条目在 `rejects.json` 里的旧行 —— 否则报告说「有效拒收 N」、
     # `entries.json` 说「kept」，两边自相矛盾。位置**必须在**「0 候选就跳过写 rejects」那段
     # 之外：0 候选轮次（全图已写回后只补了几行 override）恰恰是最常见的形态。
     if rejudged_uids:
@@ -1753,7 +1752,7 @@ def run(
     # 是「本次判定的结果替换上次判定」，而 0 条候选意味着「这次没判」而不是「一条都没
     # 拒收」。照旧传空列表会把上一轮 281 条有效拒收整片清空（`report.md` 的
     # 「拒收清单」段同时变成「无」），`rejects_now` 也跟着归零、达标判定凭空少一道门。
-    # 真图实证：写回完成后重跑一次 `validate`（0 条 translated）就把 281 条拒收洗掉了。
+    # 实测实证：写回完成后重跑一次 `validate`（0 条 translated）就把 281 条拒收洗掉了。
     if candidates:
         entries.write_stage_rejects(out_dir / "rejects.json", rejects, STAGE_NAME)
     else:
@@ -1767,7 +1766,7 @@ def run(
     counter.set("validate", "accepted", len(accepted))
     counter.set("validate", "rejected", len(rejected))
     # `idle_pending` 走 `stats` 的 `todo` 位不合适（它不是「没翻」而是「待裁决」），
-    # 4.7 的计数键是封闭集合 ⇒ 只落 `rejects.json` 与本阶段 messages，不新增计数键。
+    #  的计数键是封闭集合 ⇒ 只落 `rejects.json` 与本阶段 messages，不新增计数键。
     # `digits_warn` 同理：只进 `validate` 段的 `extra`，不进 `COUNT_KEYS`（给报告对账用）。
     digits_warn = [item for item in soft if item.get("severity") == "warn"]
     width_warn = [item for item in soft if item.get("severity") != "warn"]
@@ -1827,7 +1826,7 @@ def run(
         messages.append(f"V3 soft 告警 {len(width_warn)} 条（不改状态，见 report.md）")
     if digits_warn:
         messages.append(
-            f"数字差异放行 {len(digits_warn)} 条（V4 warn 层，不改状态；"
+            f"数字差异放行 {len(digits_warn)} 条（warn 层，不改状态；"
             "见 report.md「数字差异（未拒收）」）"
         )
     if repaired:
@@ -1892,7 +1891,7 @@ def _reject_row_split(rows: Sequence[Mapping[str, object]]) -> Tuple[int, int, i
     """`rejects.json` 的行按来源分账：`(逐条拒收, 待裁决, 组级聚合)`。
 
     行数 ≠ 条目数（组级聚合一行代表整面所有槽、待裁决不是拒收），报告里两个口径
-    必须并排出现才不会让读者以为数字互相矛盾（I-08）。
+    必须并排出现才不会让读者以为数字互相矛盾。
     """
     grouped = sum(
         1 for row in rows if str(row.get("scope")) == entries.REJECT_SCOPE_GROUP
@@ -1906,7 +1905,7 @@ def _reject_row_split(rows: Sequence[Mapping[str, object]]) -> Tuple[int, int, i
 def _reject_line(row: Mapping[str, object]) -> str:
     """`rejects.json` 一行 → 报告内联行（与 `lists/rejects-<rule>.txt` 的外置行逐字节相同）。
 
-    I-08：`uid` 恒为 `list[str]`，单条 / 组级只看 `scope`（不再判类型）。
+：`uid` 恒为 `list[str]`，单条 / 组级只看 `scope`（不再判类型）。
     """
     uids = [str(item) for item in row.get("uid") or []]
     label = (
@@ -1926,7 +1925,7 @@ def _write_report_sections(
 ) -> None:
     """`report.md` 只追加 / 替换三段：拒收清单、V3 宽度告警、数字差异（未拒收）。
 
-    数字差异单独一段（I-01）：它们 `status = accepted`、会被写回，只是译文里的数字
+    数字差异单独一段：它们 `status = accepted`、会被写回，只是译文里的数字
     与原文不完全一致 —— 混在「V3 宽度告警」里会让人以为都是排版问题。
     """
     report_path = out_dir / "report.md"
@@ -1937,7 +1936,7 @@ def _write_report_sections(
     if not rejects:
         body.append("无")
     else:
-        # I-08：同页出现「当前 396」与「累积 1287」时必须说明口径，否则读的人第一反应
+        #: 同页出现「当前 396」与「累积 1287」时必须说明口径，否则读的人第一反应
         # 是数字对不上。累积历史在 `lists/rejects-history.jsonl`（`rejects.json` 每次
         # 按阶段替换，只反映**当前**有效拒收）。
         body.append(
@@ -1951,7 +1950,7 @@ def _write_report_sections(
             body.append("")
             # 走 `report._section_body` 的统一外置通路：单条规则超过 `INLINE_LIMIT`
             # （200）就把余下的写 `lists/rejects-<rule>.txt` 并在段尾留指引行。
-            # 原先这里直接 `for row in rejects: body.append(...)`，真图 281 条拒收
+            # 原先这里直接 `for row in rejects: body.append(...)`，实测 281 条拒收
             # 让 V4 一块内联 215 条 —— `report.report_budget()` 会报「有明细块超过上限
             # 且未外置」，那是**绕过外置通路**的唯一违规形态，不是误报。
             body.extend(

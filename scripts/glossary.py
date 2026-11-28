@@ -1,4 +1,4 @@
-"""术语表：候选提取、冻结读取与 V4 纯判定（规格 4.7「术语表来源与冻结」/ 6.4 V4）。
+"""术语表：候选提取、冻结读取与 V4 纯判定（「术语表来源与冻结」/ V4）。
 
 职责边界：
 
@@ -10,8 +10,8 @@
   三列）与 `glossary.tsv`（人工定稿并冻结的正式表，两列）。
 * 术语表**允许显式空文件**：空表即通过闸门，V4 的术语子项自动跳过，数字守恒照常。
 
-停用词表与缩写表是 `glossary.py` 的内置常量（4.7 第 1 条：`SOURCE` 旧实现的
-`STOPWORDS` / `ACRONYMS` 判据，按 2.6 只继承知识、不复制代码）。
+停用词表与缩写表是 `glossary.py` 的内置常量（第 1 条：`SOURCE` 旧实现的
+`STOPWORDS` / `ACRONYMS` 判据，按其口径只继承知识、不复制代码）。
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ import re
 from collections import Counter
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-#: 候选正则。4.7 原文给的是 `{0,2}`（最多 3 个词），I-11 放宽到 `{0,4}`（最多 5 个词）。
+#: 候选正则。原文给的是 `{0,2}`（最多 3 个词），放宽到 `{0,4}`（最多 5 个词）。
 #:
 #: 为什么要放宽：`You obtained the Purifying Cherry Blossom Sword.` 里的剑名是 4 个词，
 #: `{0,2}` 会在第 4 个词处切断，产出 `Purifying Cherry Blossom` + `Sword` 两个残片。
@@ -30,7 +30,7 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 #: V4 会全图强推这个半截译名。候选表只是建议、不进闸门，但「建议错了」代价是真的。
 #:
 #: 词间分隔必须写成 `[ \t]+` 而**不是** `\s+`：`\s` 吃换行，打字机逐字帧 / 多行书页
-#: 的每行首词会连成一个跨行的假专名（真图实测：`Tha\nThan\nThank\nThanks\nThanks`、
+#: 的每行首词会连成一个跨行的假专名（实测：`Tha\nThan\nThank\nThanks\nThanks`、
 #: `Stage \nPackage Distribution Center`）。放宽到 5 个词后这种拼接会更长，所以在这里
 #: 一并收掉——候选名必须是**一行之内**的连续词。
 #:
@@ -41,7 +41,7 @@ CANDIDATE_RE = r"\b([A-Z][a-z]{2,}(?:[ \t]+[A-Z][a-z]{2,}){0,4}|[A-Z]{3,})\b"
 
 _CANDIDATE = re.compile(CANDIDATE_RE)
 
-#: 句首高频虚词 / 界面动词：形如专名但不是专名（4.7「排除停用词」）。
+#: 句首高频虚词 / 界面动词：形如专名但不是专名（「排除停用词」）。
 STOPWORDS: frozenset = frozenset(
     """
     the this that these those there their them then than they
@@ -63,7 +63,7 @@ STOPWORDS: frozenset = frozenset(
     """.split()
 )
 
-#: 全大写但只是通用缩写 / 标识符，不当专名（4.7「排除缩写表」）。
+#: 全大写但只是通用缩写 / 标识符，不当专名（「排除缩写表」）。
 ACRONYMS: frozenset = frozenset(
     """
     OK ID HP MP SP XP HPMAX FPS TPS API URL URI HTTP HTTPS JSON SNBT NBT
@@ -73,10 +73,10 @@ ACRONYMS: frozenset = frozenset(
     """.split()
 )
 
-#: / 6.4：术语长度阈值，`≤` 该长度不查（默认 3，M4 试译校准值）。
+#: 术语长度阈值，`≤` 该长度不查（默认 3，试译校准值）。
 TERM_MIN_LEN = 3
 
-#: 6.4 V2 的占位符形状（保护片段的数字不必在译文中重现）。
+#: V2 的占位符形状（保护片段的数字不必在译文中重现）。
 _KEEP_TOKEN = re.compile(r"__MC_KEEP_\d+__")
 
 #: 阿拉伯数字序列（数字守恒的最小口径，不认汉字数字与序数词）。
@@ -153,10 +153,10 @@ def _cn_readings(token: str) -> List[str]:
     """一个数的**可接受读法**：标准读法 + 首个「二」换「两」+ 量级省略读法。
 
     中文口语里 `2 months` 是「两个月」而不是「二个月」，旧实现只认 `二` ⇒ 正确译法
-    被判 V4 不守恒（真图 `... in a coma for 2 months`）。
+    被判 V4 不守恒（实测 `... in a coma for 2 months`）。
 
     量级省略是 2026-11-28 补的：`100-meter sprint` 译成「百米短跑」是**正确**译法，
-    而旧实现 `_cn_readings("100")` 只有「一百」⇒ 判 `digits_3plus` 硬拒（issue 5）。
+    而旧实现 `_cn_readings("100")` 只有「一百」⇒ 判 `digits_3plus` 硬拒。
     只对恰好等于量级的数生效，见 `_SCALE_OMIT`。
     """
     base = _cn_number(token)
@@ -242,7 +242,7 @@ _SENTENCE_DELIMS = frozenset(".!?;:\n\r")
 _MIN_CANDIDATE_SENTENCES = 3
 
 #: 英文数词表（原文只有数词、译文写阿拉伯数字**不算**不守恒）。
-#: 收「明确是数量」的词 + `quarter`（`Quarter → 25 美分` 是真图被误拒的一条）。
+#: 收「明确是数量」的词 + `quarter`（`Quarter → 25 美分` 是实测被误拒的一条）。
 _NUMBER_WORD = re.compile(
     r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|"
     r"fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|"
@@ -250,7 +250,7 @@ _NUMBER_WORD = re.compile(
     re.IGNORECASE,
 )
 
-#: 纯 ASCII 字母判定（单字母 / 纯数字 / 占位符片段一律不查，6.4 细则）。
+#: 纯 ASCII 字母判定（单字母 / 纯数字 / 占位符片段一律不查）。
 _HAS_LETTER = re.compile(r"[A-Za-z]")
 
 
@@ -264,7 +264,7 @@ class GlossaryError(Exception):
 
 
 def _is_checkable_term(term: str) -> bool:
-    """V4 是否该对这条登记做判定（6.4 细则：短词 / 单字母 / 纯数字 / 占位符不查）。"""
+    """V4 是否该对这条登记做判定（细则：短词 / 单字母 / 纯数字 / 占位符不查）。"""
     stripped = term.strip()
     if len(stripped) <= TERM_MIN_LEN:
         return False
@@ -293,7 +293,7 @@ def _normalize_term(raw: str) -> str | None:
 
 
 def extract_terms(text: str) -> List[str]:
-    """按 4.7 正则抽专名候选，去停用词 / 缩写 / 缩写签名（纯函数、保序、含重复）。"""
+    """按专名正则抽专名候选，去停用词 / 缩写 / 缩写签名（纯函数、保序、含重复）。"""
     return [term for term, _start in _term_spans(text or "")]
 
 
@@ -343,11 +343,11 @@ def _example_of(text: str) -> str:
 def _candidate_pool(
     entries_of_payload: Iterable[Mapping[str, object]]
 ) -> List[Mapping[str, object]]:
-    """候选提取吃哪一批条目：优先 `todo`，全空时回退全量（P1-4）。
+    """候选提取吃哪一批条目：优先 `todo`，全空时回退全量。
 
     重扫会把 `written` / `accepted` 的译文搬回来（`todo` 归零，属正常现象），这时
     只吃 `todo` 会让候选表变成 0 字节 —— 等于把「这张图有哪些专名」这份人工输入
-    一并抹掉（真图三张全空，操作者被迫另写盘点脚本）。`original` 永远是英文原文，
+    一并抹掉（实测三张全空，操作者被迫另写盘点脚本）。`original` 永远是英文原文，
     与是否已写回无关，所以回退全量是安全的；首扫（有 `todo`）行为逐字节不变。
     """
     entries = list(entries_of_payload)
@@ -405,21 +405,21 @@ def _term_stats(pool: Iterable[Mapping[str, object]]) -> List[dict]:
 
 
 def candidates(entries_of_payload: Iterable[Mapping[str, object]]) -> List[dict]:
-    """只对 `status == "todo"` 的条目提候选（4.7 第 1 条）；`todo` 全空时回退全量。
+    """只对 `status == "todo"` 的条目提候选（第 1 条）；`todo` 全空时回退全量。
 
     返回 `[{"term", "count", "example"}]`，按频次降序、同频按字母序（确定性）。
 
-    **I-09：噪声过滤（只降噪声，不放松任何闸门）** —— 一个 token 要进候选表，必须同时满足
+    **：噪声过滤（只降噪声，不放松任何闸门）** —— 一个 token 要进候选表，必须同时满足
 
     1. **至少有一次不在句首**：句首大写的词绝大多数只是句子开头（`Ready` / `Welcome`），
        不是专名；真正专名总会在句中再出现一次；
     2. **在 ≥3 个不同句子里出现**：只出现一两次的大写词是自造词 / 一次性道具名，
-       冻进术语表反而会把同形普通词按专名硬译（真图候选表 200+ 行，人工根本读不完）。
+       冻进术语表反而会把同形普通词按专名硬译（实测候选表 200+ 行，人工根本读不完）。
 
     口径注意：候选表**只影响「建议冻结哪些词」**，不影响 `V4` 术语校验 —— 冻结表由人工
     定稿，`check` 第 5 道仍按「非空候选 ⇒ 必须给冻结表」判，行数变少不会让闸门变松。
 
-    **P1-4**：重扫后 `todo` 归零时回退全量原文（见 `_candidate_pool()`），否则候选表
+    ****：重扫后 `todo` 归零时回退全量原文（见 `_candidate_pool()`），否则候选表
     会变成 0 字节。
     """
     return [
@@ -432,9 +432,9 @@ def candidates(entries_of_payload: Iterable[Mapping[str, object]]) -> List[dict]
 def low_frequency_candidates(
     entries_of_payload: Iterable[Mapping[str, object]], exclude: Iterable[str]
 ) -> List[dict]:
-    """非句首、但只出现在 1–2 个句子里的大写词：进 filtered 表，不进主表（P1-4）。
+    """非句首、但只出现在 1–2 个句子里的大写词：进 filtered 表，不进主表。
 
-    主表门槛（≥3 句 + 非句首）不动 —— 降到 2 句会让真图候选从十来行涨到 40+，人工读不完。
+    主表门槛（≥3 句 + 非句首）不动 —— 降到 2 句会让实测候选从十来行涨到 40+，人工读不完。
     低频候选另走 `glossary.candidates.filtered.tsv`（该文件本就是「被剔掉的候选 + 原因」），
     `reason` 记 `rare:<n>`，让人能看见「这个人名只出现一次」而不是彻底消失。
     **只影响「建议看哪些词」，不参与任何闸门**（与 `filter_candidates()` 同性质）。
@@ -459,7 +459,7 @@ def write_candidates(path: str | pathlib.Path, rows: Sequence[Mapping[str, objec
 
     读入端（`load_candidates`）对带不带 BOM 都能吃：BOM 会被剥掉，不算错。
 
-    空候选 ⇒ 写零字节文件（不是报错）：空输入也须产出完整产物（5.5）。
+    空候选 ⇒ 写零字节文件（不是报错）：空输入也须产出完整产物。
     """
     lines: List[str] = []
     for row in rows:
@@ -470,9 +470,9 @@ def write_candidates(path: str | pathlib.Path, rows: Sequence[Mapping[str, objec
     pathlib.Path(path).write_text(text, encoding="utf-8")
 
 
-#: 过滤阈值（I-12）：`X's <Term>` 占比 **`>=` 0.80** 判为普通名词。
+#: 过滤阈值：`X's <Term>` 占比 **`>=` 0.80** 判为普通名词。
 #:
-#: 必须用 `>=`：真图 `Journal` 恰好 4/5 = 0.80，改成 `>` 就漏掉它。
+#: 必须用 `>=`：实测 `Journal` 恰好 4/5 = 0.80，改成 `>` 就漏掉它。
 _POSSESSIVE_RATIO = 0.8
 
 
@@ -501,7 +501,7 @@ def _lowercase_hits(corpus: str, term: str) -> int:
 def _possessive_hits(corpus: str, term: str) -> int:
     """语料里「`X's <Term>`」的次数（**前置所有格**）。
 
-    方向别写反：查的是词**前**有没有 `'s `，不是词自己带 `'s`。真图 `Boots` /
+    方向别写反：查的是词**前**有没有 `'s `，不是词自己带 `'s`。实测 `Boots` /
     `Pants` / `Suit` 自己从不带 `'s`，却 100% 出现在 `Doctor's Boots` 这种位置；
     写成 `Term's` 会 0 命中，一条都剔不掉。
     """
@@ -511,7 +511,7 @@ def _possessive_hits(corpus: str, term: str) -> int:
 def filter_candidates(
     rows: Sequence[Mapping[str, object]], corpus: str
 ) -> Tuple[List[dict], List[dict]]:
-    """剔除候选表里的普通名词 / 品牌（I-12），返回 `(保留, 剔除)`。
+    """剔除候选表里的普通名词 / 品牌，返回 `(保留, 剔除)`。
 
     两条**确定性**判据（任一命中即剔，不看语义、不调模型）：
 
@@ -619,10 +619,10 @@ def load_candidates(path: str | pathlib.Path) -> List[dict]:
     带上 `\ufeff` —— 只有真正解不出来的字节（GBK / Latin-1 等）才走上面第二档。
 
     后两种**绝不能静默当成空清单**：那会把「表坏了」伪装成「没有候选」，正好放行一张
-    本该被拦下的 0 行冻结表（R45 的反面）。而且调用方（`check` 第 5 道）必须能把它变成
+    本该被拦下的 0 行冻结表（反面）。而且调用方（`check` 第 5 道）必须能把它变成
     blocked 缺口，不能让它冒成 traceback。
 
-    为什么需要它（a / R45）：0 字节的冻结表只有在「本图没有候选」时才算「没跑」；
+    为什么需要它（a）：0 字节的冻结表只有在「本图没有候选」时才算「没跑」；
     有候选却交一张空表，等于把「未定稿」伪装成「已冻结」，翻译阶段就再也没人管专名了。
     """
     target = pathlib.Path(path)
@@ -675,7 +675,7 @@ def load_candidates(path: str | pathlib.Path) -> List[dict]:
 
 
 def frozen_hash(path: str | pathlib.Path) -> str:
-    """冻结表的 `sha256`；文件不存在按空字节串哈希（`sha256(b"")`，4.6）。"""
+    """冻结表的 `sha256`；文件不存在按空字节串哈希（`sha256(b"")`）。"""
     target = pathlib.Path(path)
     data = target.read_bytes() if target.is_file() else b""
     return hashlib.sha256(data).hexdigest()
@@ -687,26 +687,57 @@ def frozen_hash(path: str | pathlib.Path) -> str:
 
 
 def term_pattern(term: str) -> "re.Pattern":
-    """6.4 V4 的专名整体匹配正则（**唯一来源**，`mentions` / `term_violations` 共用）。"""
+    """V4 的专名整体匹配正则（**唯一来源**，`mentions` / `term_violations` 共用）。"""
     return re.compile(r"(?<![A-Za-z0-9_])" + re.escape(str(term).strip()) + r"(?![A-Za-z0-9_])")
+
+
+#: 账号 / URL 等「引用语境」标记：这些位置上的英文是标识符，不是正文专名。
+#: 只认**紧邻**专名的前缀（窗口内且以标记收尾），避免把正文里的 `@` 装饰或
+#: 普通冒号误判成引用。
+_REFERENCE_BEFORE = re.compile(
+    r"(?:user\s*name|username|handle|profile|用户名|账号|帐号)\s*[:：]\s*$"
+    r"|@\s*$"
+    r"|https?://\S*$"
+    r"|www\.\S*$",
+    re.IGNORECASE,
+)
+
+
+def _is_reference_site(text: str, start: int, window: int = 48) -> bool:
+    """该次出现是否落在账号 / URL 引用语境里（只看**紧邻**前缀）。"""
+    return bool(_REFERENCE_BEFORE.search((text or "")[max(0, start - window) : start]))
+
+
+def mention_spans(text: str, term: str) -> List[Tuple[int, int]]:
+    """专名在文本里**作为正文**整体出现的位置（账号 / URL 引用不计）。
+
+    与 `term_pattern()` 同一条正则；只过滤「引用语境」这一种，正文里的专名
+    照常返回 —— 全图一致性与定译要求不受影响。
+    """
+    source = text or ""
+    return [
+        match.span()
+        for match in term_pattern(term).finditer(source)
+        if not _is_reference_site(source, match.start())
+    ]
 
 
 def mentions(text: str, term: str) -> bool:
     """原文 / 译文里是否**整体**出现该专名（`Controller` 不被 `Control` 命中）。
 
-    与 `term_violations` 同一条正则；`_is_checkable_term` 的过滤也一致，
-    因此「哪些专名参与判定」只有一份口径。
+    账号 / URL 引用语境里的出现不算（`username: Dream World Team` 是账号串，
+    不是正文专名）；其余口径与 `term_violations` 完全一致。
     """
     candidate = str(term).strip()
     if not candidate or not _is_checkable_term(candidate):
         return False
-    return term_pattern(candidate).search(text or "") is not None
+    return bool(mention_spans(text, candidate))
 
 
 def term_violations(
     original: str, translation: str, frozen: Mapping[str, str]
 ) -> List[str]:
-    """6.4 V4 术语子项：原文含已登记英文专名 ⇒ 译文须含该专名的中文定译。
+    """V4 术语子项：原文含已登记英文专名 ⇒ 译文须含该专名的中文定译。
 
     英文专名用 `(?<![A-Za-z0-9_])<专名>(?![A-Za-z0-9_])` **整体匹配**，不得子串
     （`Controller` 不得被 `Control` 命中）；中文定译用**子串精确包含**（`\\b` 对
@@ -744,8 +775,8 @@ def _unescape_literal(text: str) -> str:
     return _ESCAPE.sub(lambda match: chr(int(match.group(1), 16)), text or "")
 
 
-#: 6.4 V4 的 `§` 格式码（`§8Not…` / `§aHello`）：装饰不属于玩家可见文本，
-#: 它的 `8` / `a` 绝不能参与数字守恒（真图 30 条误拒由此而来）。
+#: V4 的 `§` 格式码（`§8Not…` / `§aHello`）：装饰不属于玩家可见文本，
+#: 它的 `8` / `a` 绝不能参与数字守恒（实测 30 条误拒由此而来）。
 _FORMAT_CODE = re.compile(r"§[0-9a-fk-or]", re.I)
 
 #: 坐标三元组（`12106 66 11735`）：改一位就是「传到别的地方」，属硬拦。
@@ -793,7 +824,7 @@ _DIGIT_BLOCK_KINDS = frozenset(
     {"digits_coord", "digits_numbered", "digits_secret", "digits_3plus"}
 )
 
-#: **永不降级**的硬判据（issue 5）：玩家照着做会出错的坐标、`#编号`、口令语境。
+#: **永不降级**的硬判据：玩家照着做会出错的坐标、`#编号`、口令语境。
 #: 其余 block（`digits_3plus`）在「宽松等价」成立时降为 warn —— 那是误拒的主要来源
 #: （`100-meter sprint` → 「百米短跑」）。
 _DIGIT_HARD_KINDS = frozenset({"digits_coord", "digits_numbered", "digits_secret"})
@@ -825,7 +856,7 @@ def _is_identifier_token(text: str, start: int, end: int) -> bool:
 
     `CAS3` / `3D` / `SHA256` 属标识符，译文通常整串保留或整体改写，逐位比必然误判；
     `Cool2Yeah` 含小写字母 ⇒ **不算**标识符（旧实现只看紧邻单个大写字母，把它豁免了，
-    真图 23 条误拒）。纯数字段（`1400`）也不算 —— 那是真数字，必须守住。
+    实测 23 条误拒）。纯数字段（`1400`）也不算 —— 那是真数字，必须守住。
     """
     left, right = _ascii_run(text, start, end)
     run = text[left:right]
@@ -930,16 +961,16 @@ def check_digits(original: str, translation: str) -> List[dict]:
     """V4 数字守恒的**分层判据**：返回问题清单（空表 ⇒ 通过）。
 
     每项 `{"severity": "block"|"warn", "kind": ..., "detail": ...}`。
-    `block` 才维持拒收；`warn` 由 `validate` 放行并记进报告（I-01）。
+    `block` 才维持拒收；`warn` 由 `validate` 放行并记进报告。
 
     **先跑严格判据**（`digits_preserved`）：它已经涵盖汉字读法、量级词折算、英文数词、
     `\\uXXXX` 归一等全部「正确译法」的出口，通过就直接返回空表 —— 分层只负责
     **解释失败原因**，绝不另立一套更松的口径。
 
-    **按多重集合比，不按下标配对**：真图上「原文 `Tacos's 1st Button` → 译文
+    **按多重集合比，不按下标配对**：实测上「原文 `Tacos's 1st Button` → 译文
     `Tacos的第一按钮`」这类丢一个短数字的情况，会让后续所有数字**下标整体错一位**，
-    于是原封不动的 `-5100 221 -10997` 被逐位判成「坐标丢了」（A3 实测 4 条假 block，
-    正是 I-01 明令「坐标不许放宽」的那一类）。改成「每个源 token 是否在译文里出现
+    于是原封不动的 `-5100 221 -10997` 被逐位判成「坐标丢了」（实测 4 条假 block，
+    正是既定口径明令「坐标不许放宽」的那一类）。改成「每个源 token 是否在译文里出现
     （按次数）」后顺序不再影响结论：`N of M` 的中文倒装（`1 of 23` → 「23 个中的第 1 个」）
     也一并解决，不需要单独的 N-of-M 分支。
 
@@ -951,10 +982,10 @@ def check_digits(original: str, translation: str) -> List[dict]:
       这样「凭空写个 507」不会被降级放行；
     * 乱码串（`garbage`）只可能落在 warn 层，因为 `digits_preserved` 已把它整段剔除。
 
-    **宽松降级**（issue 5）：`problems` 算完之后，若 `digits_loosely_preserved()` 成立
+    **宽松降级**：`problems` 算完之后，若 `digits_loosely_preserved()` 成立
     （数字一个没丢，只是换了汉字读法 / 换了顺序），则把**形态类** block 降为一条
     `digits_loose` warn；坐标 / `#编号` / 口令语境三类硬判据原样返回，永不降级。
-    宽松 ≠ 放宽 R69：真丢了数字时宽松也匹配不到，仍按原层级拒收。
+    宽松 ≠ 放宽：真丢了数字时宽松也匹配不到，仍按原层级拒收。
     """
     if digits_preserved(original, translation):
         return []
@@ -994,7 +1025,7 @@ def check_digits(original: str, translation: str) -> List[dict]:
                 "detail": f"{_DIGIT_KIND_LABELS[code]}：译文多出 {token!r}",
             }
         )
-    # 坐标三元组**顺序敏感**（issue 5 反例）：`12106 66 11735` 重排成 `11735 66 12106`
+    # 坐标三元组**顺序敏感**（反例）：`12106 66 11735` 重排成 `11735 66 12106`
     # 时多重集完全相等（上面两轮一条问题都不报），但传送点已经指到别处。
     # 逐条原文三元组必须在译文里原样出现 —— 这条不受下面的宽松降级影响。
     source_body = _strip_format_codes(_KEEP_TOKEN.sub(" ", _unescape_literal(original or "")))
@@ -1010,7 +1041,7 @@ def check_digits(original: str, translation: str) -> List[dict]:
                 }
             )
     if problems and digits_loosely_preserved(original, translation):
-        # issue 5：**只有形态类 block 允许降级**。坐标 / `#编号` / 口令语境三类硬判据
+        #: **只有形态类 block 允许降级**。坐标 / `#编号` / 口令语境三类硬判据
         # 永不降级 —— 「坐标顺序被调换」这种真事故会被宽松判据放过去，那比误拒严重得多。
         hard = [item for item in problems if item["kind"] in _DIGIT_HARD_KINDS]
         if hard:
@@ -1031,9 +1062,9 @@ def _digit_tokens(text: str) -> List[str]:
 
     * **标识符里的数字**（`CAS3` / `3D` / `SHA256`）：数字所在的 ASCII 段全为大写
       字母 / 数字时整段豁免 —— 译文通常原样保留或整体改写，逐位比必然误判。
-      旧实现只看「紧邻单个大写字母」，把 `Cool2Yeah` 这类驼峰词也豁免了（真图 23 条）。
+      旧实现只看「紧邻单个大写字母」，把 `Cool2Yeah` 这类驼峰词也豁免了（实测 23 条）。
     * **`§` 格式码**（`§8` / `§a`）：装饰不属于可见文本，`8` / `a` 不参与守恒
-      （真图 30 条）。两侧同剥。
+      （实测 30 条）。两侧同剥。
     * **乱码串**（`#541=62=98;=4`）：随机口令，剔掉整段（见 `_GARBAGE_RUN` 的取舍）。
 
     单个数字以外（`1400` / `007`）一律保留 —— 那是真数字，必须守住。
@@ -1041,7 +1072,7 @@ def _digit_tokens(text: str) -> List[str]:
     **千分位归一**：`500,000` 是一个数（记作 `500000`），旧实现切成 `500` + `000`
     后译文写 `50 万` / `500000` 必然长度不等 ⇒ 误拒正确译法。
 
-    I-12 的「英文数词不产生约束」在 `digits_preserved()` 里单独处理（那是「原文没有
+     的「英文数词不产生约束」在 `digits_preserved()` 里单独处理（那是「原文没有
     数字、译文写了数字」的场景，不是序列剔除）。
     """
     body = _strip_format_codes(_KEEP_TOKEN.sub(" ", _unescape_literal(text)))
@@ -1061,7 +1092,7 @@ def _has_number_word(text: str) -> bool:
 
 
 def digits_preserved(original: str, translation: str) -> bool:
-    """6.4 V4 数字守恒：原文中**未被占位符保护**的阿拉伯数字序列，按序等量出现在译文。
+    """V4 数字守恒：原文中**未被占位符保护**的阿拉伯数字序列，按序等量出现在译文。
 
     「按序 + 等量」即两条序列逐位相等；`__MC_KEEP_n__` 内的数字由译前片段清单负责
     原样还原，不参与守恒（译文中也不该残留占位符，V2 另行拒收）。
@@ -1141,7 +1172,7 @@ def digits_loosely_preserved(original: str, translation: str) -> bool:
     """**宽松等价**判据：数字一个没丢、只是换写法 / 换了顺序。
 
     只用来把「形态类 block」降级成 warn（`check_digits()`），**不替代**严格判据：
-    真丢了数字时这里同样匹配不到，仍按原层级拒收（R69 不放宽）。
+    真丢了数字时这里同样匹配不到，仍按原层级拒收（不放宽）。
 
     三条：
     ① 两侧阿拉伯数字**多重集**相等（`1 of 23` → 「23 个中的第 1 个」，数字全在、顺序变了）；

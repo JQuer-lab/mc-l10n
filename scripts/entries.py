@@ -1,29 +1,29 @@
-"""`Entry` schema、身份生成与产物读写（规格 4.2 / 4.3 / 4.7 / 8.6）。
+"""`Entry` schema、身份生成与产物读写。
 
 本模块是**身份与序列化口径的唯一实现处**：
 
-* `canon()` —— 全项目唯一序列化口径（4.7 MUST）：`json.dumps(obj, ensure_ascii=False,
+* `canon()` —— 全项目唯一序列化口径（MUST）：`json.dumps(obj, ensure_ascii=False,
   sort_keys=True, separators=(',',':')).encode('utf-8')`。`uid` / `group_id` /
   `registry_hash` / `cache_key` / `group_cache_key` 全部走它，不得用默认 `json.dumps`。
-* `make_uid()` —— 4.2 唯一公式 `sha256(canon([source_file, stable_key, slot]))[:16]`。
+* `make_uid()` ——  唯一公式 `sha256(canon([source_file, stable_key, slot]))[:16]`。
   `group_id` / `ref` / `original` / `translation` **都不是**输入（无循环定义）；
   `loc = null` 分支同样走这一条公式。
-* `make_group_id()` —— 4.3 组类型表四类（`face` / `book` / `line` / `single`），
+* `make_group_id()` —— 组类型表四类（`face` / `book` / `line` / `single`），
   不由 `uid` 派生，也不接受其它凑组条件。
-* `stable_key()` —— 4.7 五档稳定键，任何一档都不含可变 `[n]` 下标；与 8.6 重扫搬运
+* `stable_key()` —— 五档稳定键，任何一档都不含可变 `[n]` 下标；与 `carry()` 重扫搬运
   的对齐键同源、只一份实现。`line_key` / `cmd_*` / `loc = null` 三档的行身份依赖
   `detect` 现算的 `pattern_key` / `hit_no`，缺参直接抛错（不静默退化）。
   `nbt_path` / `json_string` 且 `block_pos = null` 的分档为
   `[source_file, chunk, 剥掉 [n] 的 field_path, slot]`；`chunk` 是稳定区块坐标
   （与 `block_pos` 分档同源，非 `.mca` 载体取 `None`），不是可变下标。
-* `stable_key_str()` / `new_payload()` / `record()` / `append()` —— D17：稳定键
+* `stable_key_str()` / `new_payload()` / `record()` / `append()` ——：稳定键
   **落盘**为 `entries.json` 顶层 `stable_keys`（`uid → 序列化串`），不进 `Entry`、
   不动 `field_path` / `hints`；从磁盘读回即可复原行身份。
-* `check_group_collision()` —— D20：`book` / 无坐标 `face` 的 `group_id` 去 `slot`
+* `check_group_collision()` ——：`book` / 无坐标 `face` 的 `group_id` 去 `slot`
   后的撞组拦截清单，供 `scan` 置 `unsupported` + 写 `manifest.scan_failures`。
-* `cache_key()` / `group_cache_key()` —— 4.7 缓存键口径。
-* `is_face_entry()` —— 4.3 组类型判据的唯一实现（6.4 V1 与 共用）。
-* `carry()` —— 8.6 重扫搬运，按 `(source_file, stable_key, ref)` 三元组对齐；
+* `cache_key()` / `group_cache_key()` —— 缓存键口径。
+* `is_face_entry()` ——  组类型判据的唯一实现（与 `detect` 共用）。
+* `carry()` ——  重扫搬运，按 `(source_file, stable_key, ref)` 三元组对齐；
   旧侧稳定键**只从旧 payload 的 `stable_keys` 取**，不重算、不按数组下标对齐；
   命中带译文即归一为 `translated` + `why = null`。
 """
@@ -38,17 +38,17 @@ from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 
 import layout
 
-#: 短哈希长度（4.2 / 4.3 / 4.7 三处均为 16 位十六进制）。
+#: 短哈希长度（三处均为 16 位十六进制）。
 HASH_LEN = 16
 
-#: 4.4 的 `status` 封闭枚举。
+#: 的 `status` 封闭枚举。
 #:
 #: 增补两个：
 #: * `written_noop` —— 写回层**内容未变**（译文与原文逐字相同，源文件零字节变更）。
-#:   与 `written`（真实字节变更）分账，`stats.write.written` 才是干净的覆盖率轴。
+#: 与 `written`（真实字节变更）分账，`stats.write.written` 才是干净的覆盖率轴。
 #: * `idle_pending` —— 空转里 (c) 档「待人工裁决」。**不是失败态**：不进五类失败计数、
-#:   不进 `FAILED_STATUSES`，只作为 R35 那个独立验收门的输入。它**可以重放**：
-#:   重翻一遍是唯一能自动收敛的处置。
+#: 不进 `FAILED_STATUSES`，只作为空转验收门的输入。它**可以重放**：
+#: 重翻一遍是唯一能自动收敛的处置。
 STATUSES: tuple = (
     "todo",
     "translated",
@@ -67,7 +67,7 @@ STATUSES: tuple = (
     "version_exempt",
 )
 
-#: 4.5 的 `loc.type` 封闭枚举。
+#: 的 `loc.type` 封闭枚举。
 LOC_TYPES: tuple = (
     "nbt_path",
     "lang_key",
@@ -77,10 +77,10 @@ LOC_TYPES: tuple = (
     "json_string",
 )
 
-#: 4.3 组类型封闭枚举（`Entry` 不存组类型字段，D.5 #2）。
+#: 组类型封闭枚举（`Entry` 不存组类型字段）。
 GROUP_TYPES: tuple = ("face", "book", "line", "single")
 
-#: 3.6 `--only` 的重放集合按 4.4 分态处置表分两档（起始阶段不同）。
+#: `--only` 的重放集合按状态迁移表分两档（起始阶段不同）。
 #: `todo` 也归「起始 `translate`」——一次在冒烟阶段就早退的 `run --only` 会把条目
 #: 留在 `todo`（`cli` 在进流水线**之前**就做好了重置），此前它不在集合内 ⇒ 永久卡死。
 #: 对 `todo` 的重置（清 `translation` / `why` → `todo`）是**等价 no-op**，不改状态机。
@@ -95,13 +95,13 @@ REPLAY_FROM_WRITE: tuple = ("syntax_bad",)
 #: `written_noop` **故意不收录** —— 它已经走完 `write`（源文件零字节变更），
 #: 进重放集合会让 `run --only` 重写已 noop 的条目。
 #:
-#: 改口：`idle_pending` **收录**（V5 (c) 档「待人工裁决」）。原来写的是「故意不收录，
+#: 改口：`idle_pending` **收录**（(c) 档「待人工裁决」）。原来写的是「故意不收录，
 #: 要重翻请走 `--retry-rejected`」—— 而它同时也不在 `RETRY_REJECTED_STATUSES` 里，
-#: 两条路都是死路：真图 12 条既清不掉也重放不了，R35 永远不达标。它不是「已完成」，
+#: 两条路都是死路：实测 12 条既清不掉也重放不了，永远不达标。它不是「已完成」，
 #: 只是「没得出结论」，重放（重翻一遍）正是唯一能自动收敛的处置。
 REPLAY_STATUSES: tuple = REPLAY_FROM_TRANSLATE + REPLAY_FROM_WRITE
 
-#: 4.2 的字段顺序；`save()` 按此顺序输出，便于人工比对。
+#: 的字段顺序；`save()` 按此顺序输出，便于人工比对。
 FIELD_ORDER: tuple = (
     "uid",
     "group_id",
@@ -120,16 +120,16 @@ FIELD_ORDER: tuple = (
     "conf",
     "status",
     "why",
-    # P1-1：续句并入标记（可选字段，旧产物没有）。`"sibling"` = 本槽文本已并入同容器
+    #: 续句并入标记（可选字段，旧产物没有）。`"sibling"` = 本槽文本已并入同容器
     # 相邻槽，写回时置空串。放在 `why` 之后、其余扩展字段之前。
     "null_slot",
-    # D-01：去重归属标记（可选字段，旧产物没有）。放在 `why` 之后、其余扩展字段之前。
+    # 去重归属标记（可选字段，旧产物没有）。放在 `why` 之后、其余扩展字段之前。
     "dedup_role",
     "dedup_of",
     "dedup_key",
 )
 
-#: 4.2 必填字段。
+#: 必填字段。
 REQUIRED_FIELDS: tuple = (
     "uid",
     "group_id",
@@ -144,19 +144,19 @@ REQUIRED_FIELDS: tuple = (
     "status",
 )
 
-#: A.5 的 `hints.width` 允许取值：A.5 键或 `"none"`。
+#: `hints.width` 允许取值：档位键或 `"none"`。
 WIDTH_VALUES: frozenset = frozenset(layout.LIMITS) | {"none"}
 
-#: B1-2：`conf` 的封闭枚举 —— 这一条译文有多可信。
+#: `conf` 的封闭枚举 —— 这一条译文有多可信。
 #: `high` = 正常派发；`low` = 判据拿不准（人名 / 未知专名 / 短标签歧义），
 #: **不派发、不写回、单列给人看**。缺省 `high`（老条目与未标记条目照常走）。
 CONF_VALUES: tuple = ("high", "low")
 
-#: B1-2：`entries.json` 的顶层 schema 版本。`2` 比 `1` 多一个可选字段 `conf`；
+#: `entries.json` 的顶层 schema 版本。`2` 比 `1` 多一个可选字段 `conf`；
 #: 按既定政策**不做向下兼容** —— 读旧文件直接报「重跑 scan」，不猜 `conf`。
 SCHEMA_VERSION = 2
 
-#: 4.3 组类型判据（6.4 唯一依据）。
+#: 组类型判据（唯一依据）。
 _FACE_PATH = re.compile(r"(?:^|\.)(?:front_text|back_text)\.messages\[\d+\]$")
 _INDEX = re.compile(r"\[\d+\]")
 _TRAILING_INDEX = re.compile(r"\[\d+\]$")
@@ -164,7 +164,7 @@ _TRAILING_INDEX = re.compile(r"\[\d+\]$")
 _PAGES = re.compile(r"(?:^|\.)pages\[\d+\]$")
 _CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 
-#: 8.6 对齐键用的三元组元素个数。
+#: 对齐键用的三元组元素个数。
 ALIGN_FIELDS = ("source_file", "stable_key", "ref")
 
 
@@ -173,7 +173,7 @@ class EntriesError(Exception):
 
 
 class SchemaError(EntriesError):
-    """`entries.json` IO schema 自检不过（6.4 `rule=SCHEMA`）。"""
+    """`entries.json` IO schema 自检不过（`rule=SCHEMA`）。"""
 
     def __init__(self, detail: str = "", rule: str = "SCHEMA") -> None:
         self.rule = rule
@@ -187,7 +187,7 @@ class SchemaError(EntriesError):
 
 
 def canon(obj: object) -> bytes:
-    """4.7 MUST 序列化口径；全项目只此一份。"""
+    """MUST 序列化口径；全项目只此一份。"""
     return json.dumps(
         obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
@@ -202,7 +202,7 @@ def _short(payload: object) -> str:
 
 
 def strip_indices(path: str) -> str:
-    """把 `a[3].b[12]` 归一为 `a.b`（4.7：稳定键不得含可变下标）。"""
+    """把 `a[3].b[12]` 归一为 `a.b`（稳定键不得含可变下标）。"""
     return _INDEX.sub("", path or "")
 
 
@@ -217,7 +217,7 @@ def stem_path(field_path: str | None) -> str:
     `slot` 又往往都是 0 ⇒ `uid` 撞车 ⇒ `validate_schema` 抛 `uid 重复` ⇒ **整盘 `scan`
     中止、一个条目都产不出**。
 
-    真图 Timeless（26.1.2 / DataVersion 4790）实测：`region/r.0.-2.mca` 一个文件
+    实测 Timeless（26.1.2 / DataVersion 4790）实测：`region/r.0.-2.mca` 一个文件
     558 处重复 / 159 个重复 uid，最严重的一条 uid 出现 25 次；
     `entities/r.1.-2.mca` 的 `Entities[0].CustomName.extra[0].text` 与
     `Entities[1].CustomName.extra[0].text` 也撞在一起。
@@ -256,7 +256,7 @@ def side_of(field_path: str | None) -> str | None:
 
 
 def is_face_entry(entry: Mapping[str, object]) -> bool:
-    """4.3 组类型判据：`face` 组的唯一实现（6.4 V1 与 共用）。"""
+    """组类型判据：`face` 组的唯一实现（与 `detect` 共用）。"""
     loc = entry.get("loc")
     if not isinstance(loc, Mapping):
         return False
@@ -265,7 +265,7 @@ def is_face_entry(entry: Mapping[str, object]) -> bool:
     return _FACE_PATH.search(str(entry.get("field_path") or "")) is not None
 
 
-#: P1-1：`null_slot` 的封闭枚举。`"sibling"` = 本槽原文是短续句（`battlefield.`），
+#: `null_slot` 的封闭枚举。`"sibling"` = 本槽原文是短续句（`battlefield.`），
 #: 语义已并入同容器的前一个槽，写回置空串而不是留英文。
 NULL_SLOT_VALUES: tuple = ("sibling",)
 
@@ -273,7 +273,7 @@ NULL_SLOT_VALUES: tuple = ("sibling",)
 def null_slot_allowed(entry: Mapping[str, object]) -> bool:
     """`translation` 允许出现 `None` 的唯一依据（schema 自检与 `apply` 共用）。
 
-    两类：`face` 组（4.3 #2 原有例外）与显式打了 `null_slot="sibling"` 的续句槽。
+    两类：`face` 组（原有例外）与显式打了 `null_slot="sibling"` 的续句槽。
     后者必须在 `validate` 侧过 `_null_slot_covered()` 的结构判据，才会被写成空串 ——
     这里只回答「形状上是否合法」，不回答「该不该放行」。
     """
@@ -287,7 +287,7 @@ _TITLE_WIDTHS: tuple = ("title", "subtitle")
 
 
 def is_title_slot(entry: Mapping[str, object]) -> bool:
-    """标题类槽位判据（P1-2）：这一行会被玩家读成标题，而不是正文。
+    """标题类槽位判据：这一行会被玩家读成标题，而不是正文。
 
     三类，与 `layout.LIMITS` 的显示口径对齐：
 
@@ -323,7 +323,7 @@ def is_title_slot(entry: Mapping[str, object]) -> bool:
 
 
 def make_uid(source_file: str, stable_key_value: Sequence[object], slot: int) -> str:
-    """4.2 唯一 `uid` 公式：`sha256(canon([source_file, stable_key, slot]))[:16]`。"""
+    """唯一 `uid` 公式：`sha256(canon([source_file, stable_key, slot]))[:16]`。"""
     if not isinstance(source_file, str) or not source_file:
         raise EntriesError("make_uid 需要非空 source_file")
     if not isinstance(slot, int) or isinstance(slot, bool) or slot < 0:
@@ -334,10 +334,10 @@ def make_uid(source_file: str, stable_key_value: Sequence[object], slot: int) ->
 
 
 def make_group_id(group_type: str, **kwargs: object) -> str:
-    """4.3 组类型表四类的 `group_id` 生成；未知类型抛错。"""
+    """组类型表四类的 `group_id` 生成；未知类型抛错。"""
     if group_type not in GROUP_TYPES:
         raise EntriesError(
-            f"未知组类型 {group_type!r}；4.3 只允许 {list(GROUP_TYPES)}（不得另设凑组条件）"
+            f"未知组类型 {group_type!r}；只允许 {list(GROUP_TYPES)}（不得另设凑组条件）"
         )
     source_file = _require(kwargs, "source_file")
 
@@ -360,11 +360,11 @@ def make_group_id(group_type: str, **kwargs: object) -> str:
         return _short([source_file, stem_path(str(field_path))])
 
     if group_type == "book":
-        # 4.3：`book` 组**不含 slot**，稳定前缀必须唯一标识一本书。
+        #: `book` 组**不含 slot**，稳定前缀必须唯一标识一本书。
         #
         # **不要给它加指纹合组**（我试过、已撤销）：`book` 组的 `slot` 是**页序号**
         #（同一本书的 0/1/2），两本不同的书页序号都从 0 起，按指纹合组后 E3
-        #「group_id 内 slot 重复」立刻抛错；若按 `single` 那样唯一化 slot，则真图 46 本书
+        #「group_id 内 slot 重复」立刻抛错；若按 `single` 那样唯一化 slot，则实测 46 本书
         # 的 `uid` 会集体漂移、已译缓存全部落空（`detect.emit` 里那段长注释写的就是这个）。
         # 对书的正确收益是**页内文本**拿到指纹（供 `single` 路径聚类用），不是合组。
         return _short([source_file, _book_prefix(kwargs)])
@@ -381,7 +381,7 @@ def make_group_id(group_type: str, **kwargs: object) -> str:
     if isinstance(fingerprint, str) and fingerprint:
         # **同款物品共用一组** —— 组键只由「文件 + 指纹」决定，与 `stable_key` /
         # `slot` 无关。这正是本项的目的：模型一次看到「同一件物品在 N 个箱子里」的
-        # 全部出现，译名才会一致（真图 6 条 `Научный труд` 是同一本村民卖的书）。
+        # 全部出现，译名才会一致（实测 6 条 `Научный труд` 是同一本村民卖的书）。
         #
         # 注意：同组多条的 `slot` 可能相同，`check_group_collision()` 会把它们判成撞车。
         # 所以 `_group_discriminator()` 对带指纹的条目改用**完整路径**做区分依据
@@ -433,7 +433,7 @@ def _book_prefix(kwargs: Mapping[str, object]) -> object:
         stem = _book_container_path(str(field_path))
         chunk = kwargs.get("chunk")
         # 同一 `.mca` 内不同 chunk 的 `Entities[0]` 是**不同的书**：chunk 必须进组前缀，
-        # 否则页序号 0 相撞 ⇒ 两次 `validate_schema` 抛 E3、整盘中止（真图 5 本成书分布
+        # 否则页序号 0 相撞 ⇒ 两次 `validate_schema` 抛 E3、整盘中止（实测 5 本成书分布
         # 在 5 个 chunk 上）。`chunk is None`（结构 NBT / 数据包）保持旧值，组键逐字节不变。
         return ["field_path", list(chunk), stem] if chunk is not None else ["field_path", stem]
     raise EntriesError("book 组缺少稳定前缀（block_pos / entity_id / field_path 三选一）")
@@ -444,12 +444,12 @@ def stable_key(
     pattern_key: str | None = None,
     hit_no: int | None = None,
 ) -> List[object]:
-    """4.7 五档稳定键。
+    """五档稳定键。
 
     `line_key` / `cmd_component` / `cmd_snbt` 与 `loc = null` 三档取「行身份」，
     必须由 `detect` 现算的 `pattern_key`（行骨架哈希）与 `hit_no`（该骨架第几次
     出现）传入；缺参 ⇒ 抛 `EntriesError`，**不得静默退化为含 `field_path` 的猜测键**
-    （4.7「行身份」）。这两个值本身按 4.2 不持久化 —— 持久化的是算好的
+    （「行身份」）。这两个值本身按设计不持久化 —— 持久化的是算好的
     `stable_key` 序列化串（见 `stable_key_str` / `record`）。
 
     路径词干（`nbt_path` / `json_string`）取 `stem_path()`：**只去末尾** `[n]`，保留
@@ -460,9 +460,9 @@ def stable_key(
     `nbt_path` / `json_string` 且 `block_pos = null` 的分档为
     `[source_file, chunk, 路径词干, slot]`。`chunk` 是区块坐标（不是可变下标，与
     `block_pos` 分档同源），用于分开**同一 `.mca` 内不同 chunk**、但路径词干与 `slot`
-    都相同的实体条目（真图 `Entities[0].CustomName` 在多个 chunk 各出现一次）。
+    都相同的实体条目（实测 `Entities[0].CustomName` 在多个 chunk 各出现一次）。
     非 `.mca` 载体 `chunk = null`，仍是确定值。
-    `uid` 公式不变（4.2）：仍只有 `sha256([source_file, stable_key, slot])[:16]`
+    `uid` 公式不变：仍只有 `sha256([source_file, stable_key, slot])[:16]`
     一条，本函数只是让 `stable_key` 的分档输入多一个稳定字段。
     """
     source_file = str(entry.get("source_file") or "")
@@ -476,7 +476,7 @@ def stable_key(
         if pattern_key is None or hit_no is None:
             raise EntriesError(
                 "loc = null 的稳定键取 [source_file, pattern_key, hit_no, slot]，"
-                "必须由 detect 传入 pattern_key 与 hit_no（4.7 / D17）"
+                "必须由 detect 传入 pattern_key 与 hit_no"
             )
         return [source_file, str(pattern_key), int(hit_no), slot]
 
@@ -488,9 +488,9 @@ def stable_key(
 
     if loc_type in ("nbt_path", "json_string"):
         # 路径词干一律走 `stem_path()`（只去末尾下标），**不再按 carrier 分流**：
-        # 全剥下标会让「同容器多对象」的 uid 撞车、整盘中止（真图 Timeless 实测
+        # 全剥下标会让「同容器多对象」的 uid 撞车、整盘中止（实测 Timeless 实测
         # 558 处重复），见 `stem_path()` 的注释。唯一的例外是告示牌面 —— 它的身份就是
-        # `front_text` / `back_text` **两面**，行号由 `slot` 承载，真图 2208 条告示牌的
+        # `front_text` / `back_text` **两面**，行号由 `slot` 承载，实测 2208 条告示牌的
         # uid 必须逐条不变。
         block_pos = entry.get("block_pos")
         if block_pos is not None:
@@ -506,17 +506,17 @@ def stable_key(
     if loc_type == "lang_key":
         return [source_file, field_path or ""]
 
-    # line_key / cmd_component / cmd_snbt：行身份 = 行骨架哈希.hit_no#slot（4.5）
+    # line_key / cmd_component / cmd_snbt：行身份 = 行骨架哈希.hit_no#slot
     if pattern_key is None or hit_no is None:
         raise EntriesError(
             f"{loc_type} 条目的行身份只能由 detect 现算，"
-            "必须传入 pattern_key（行骨架哈希）与 hit_no（4.5 / 4.7）"
+            "必须传入 pattern_key（行骨架哈希）与 hit_no"
         )
     return [source_file, f"{pattern_key}.{int(hit_no)}#{slot}"]
 
 
 def stable_key_str(key: Sequence[object]) -> str:
-    """4.7：`stable_key` 的序列化文本。
+    """：`stable_key` 的序列化文本。
 
     单行、无 Tab / 换行，可安全作为 `overrides.tsv` 的列值；与 `canon()` 同口径
     （`ensure_ascii=False, sort_keys=True, separators=(',',':')`），全项目只此一份。
@@ -527,12 +527,12 @@ def stable_key_str(key: Sequence[object]) -> str:
 
 
 def new_payload() -> dict:
-    """4.1 合法最小实例：`{"schema": 2, "entries": [], "stable_keys": {}}`。"""
+    """合法最小实例：`{"schema": 2, "entries": [], "stable_keys": {}}`。"""
     return {"schema": SCHEMA_VERSION, "entries": [], "stable_keys": {}}
 
 
 def conf_of(entry: Mapping[str, object]) -> str:
-    """B1-2：该条的置信档，返回 `"high"` / `"low"`（缺省 `high`）。
+    """：该条的置信档，返回 `"high"` / `"low"`（缺省 `high`）。
 
     唯一实现：`translate` 的候选集合、`apply` 的写回集合、`report` 的审计口径
     都调这里，三处不各写一份判定。大小写与空白宽松：`"LOW"` / `" low "` 都算 low。
@@ -548,7 +548,7 @@ def record(
 ) -> str:
     """把该条算好的稳定键写入顶层 `stable_keys[uid]`，返回序列化串。
 
-    由 `scan` 在**建条目时立即调用**，不得延后到 `check` / `write` 补算（6.1 MUST）。
+    由 `scan` 在**建条目时立即调用**，不得延后到 `check` / `write` 补算（MUST）。
     """
     uid = entry.get("uid")
     if not isinstance(uid, str) or not uid:
@@ -577,7 +577,7 @@ def append(
 
 
 def _group_discriminator(entry: Mapping[str, object]) -> str:
-    """4.3：组内成员的区分依据（`face` 按 `block_pos` + `side`，`book` 按稳定前缀）。
+    """：组内成员的区分依据（`face` 按 `block_pos` + `side`，`book` 按稳定前缀）。
 
     追加第三档：带 `hints.item_fingerprint` 的条目按**完整路径 + 位置**区分。
     它们会因「同款物品共组」而落进同一个 `group_id`（组键只由指纹决定），而组内多条的
@@ -633,7 +633,7 @@ def check_group_collision(entries_of_payload: Iterable[Mapping[str, object]]) ->
                         "group_id": group_id,
                         "members": [seen[marker], uid],
                         "reason": (
-                            "稳定前缀相同的两条不同条目落入同一 group_id（D20 去 slot 后撞车）"
+                            "稳定前缀相同的两条不同条目落入同一 group_id（去 slot 后撞车）"
                         ),
                     }
                 )
@@ -643,7 +643,7 @@ def check_group_collision(entries_of_payload: Iterable[Mapping[str, object]]) ->
 
 
 def align_key(entry: Mapping[str, object], key_str: str | None = None) -> str:
-    """8.6 搬运对齐键的文本形式：`canon([source_file, stable_key_str, ref])`。
+    """搬运对齐键的文本形式：`canon([source_file, stable_key_str, ref])`。
 
     `key_str` 由调用方给出（`carry` 从 `stable_keys` 映射取，**不重算**）；
     未给出且该条属行身份档位时 `stable_key()` 会抛错 —— 这是有意的，避免
@@ -665,7 +665,7 @@ def cache_key(
     model: str,
     glossary_hash: str,
 ) -> str:
-    """4.7 单条缓存键；`loc = null` 时 `loc.type` 取字符串 `"unsupported"`。"""
+    """单条缓存键；`loc = null` 时 `loc.type` 取字符串 `"unsupported"`。"""
     loc = entry.get("loc")
     loc_type = loc.get("type") if isinstance(loc, Mapping) else "unsupported"
     hints = entry.get("hints") or {}
@@ -690,7 +690,7 @@ def group_cache_key(
     model: str,
     glossary_hash: str,
 ) -> str:
-    """4.7 组级缓存键：组内按 `slot` 升序取 `cache_key` 再哈希。只此一份。"""
+    """组级缓存键：组内按 `slot` 升序取 `cache_key` 再哈希。只此一份。"""
     ordered = sorted(entries_of_group, key=lambda item: int(item.get("slot") or 0))
     return _short(
         [cache_key(entry, prompt_version, model, glossary_hash) for entry in ordered]
@@ -761,7 +761,7 @@ def _check_entry(entry: Mapping[str, object], index: int) -> None:
     _check_optional(entry, "field_path", (str,), "字符串")
     _check_optional(entry, "original_component", (str,), "字符串")
     _check_optional(entry, "why", (str,), "字符串")
-    # P1-1：`null_slot` 是可选字段（不进 REQUIRED_FIELDS），出现时必须落在封闭枚举内
+    #: `null_slot` 是可选字段（不进 REQUIRED_FIELDS），出现时必须落在封闭枚举内
     _check_optional(entry, "null_slot", (str,), "字符串")
     if "null_slot" in entry and entry["null_slot"] is not None:
         if entry["null_slot"] not in NULL_SLOT_VALUES:
@@ -770,7 +770,7 @@ def _check_entry(entry: Mapping[str, object], index: int) -> None:
                 f"实际 {entry['null_slot']!r}"
             )
 
-    # B1-2：`conf` 是可选字段（不进 REQUIRED_FIELDS），出现时必须落在封闭枚举内
+    #: `conf` 是可选字段（不进 REQUIRED_FIELDS），出现时必须落在封闭枚举内
     _check_optional(entry, "conf", (str,), "字符串")
     if "conf" in entry and entry["conf"] is not None and entry["conf"] not in CONF_VALUES:
         raise SchemaError(
@@ -782,13 +782,13 @@ def _check_entry(entry: Mapping[str, object], index: int) -> None:
         if not isinstance(loc, Mapping):
             raise SchemaError(f"{where}.loc 必须是对象或 null")
         if loc.get("type") not in LOC_TYPES:
-            raise SchemaError(f"{where}.loc.type 不在 4.5 枚举内: {loc.get('type')!r}")
+            raise SchemaError(f"{where}.loc.type 不在载体类型枚举内: {loc.get('type')!r}")
         if not isinstance(loc.get("carrier"), str) or not loc.get("carrier"):
-            raise SchemaError(f"{where}.loc.carrier 必须是非空字符串（A.1 载体名）")
+            raise SchemaError(f"{where}.loc.carrier 必须是非空字符串（载体名）")
 
     status = entry.get("status")
     if status not in STATUSES:
-        raise SchemaError(f"{where}.status 不在 4.4 枚举内: {status!r}")
+        raise SchemaError(f"{where}.status 不在状态枚举内: {status!r}")
     # loc = null ⟺ status = unsupported
     if loc is None and status != "unsupported":
         raise SchemaError(f"{where} 违反 E5：loc = null 时 status 必须为 unsupported")
@@ -799,7 +799,7 @@ def _check_entry(entry: Mapping[str, object], index: int) -> None:
     if not isinstance(parts, list):
         raise SchemaError(f"{where}.parts 必须是数组")
     if len(parts) != 1:
-        raise SchemaError(f"{where}.parts 长度必须恒为 1（D4 逐行建模）")
+        raise SchemaError(f"{where}.parts 长度必须恒为 1（逐行建模）")
     if not all(isinstance(item, str) for item in parts):
         raise SchemaError(f"{where}.parts 元素必须是字符串")
 
@@ -809,7 +809,7 @@ def _check_entry(entry: Mapping[str, object], index: int) -> None:
             raise SchemaError(f"{where}.translation 必须是数组或 null")
         if len(translation) != len(parts):
             raise SchemaError(
-                f"{where}.translation 长度 {len(translation)} 与 parts 长度 {len(parts)} 不等（E2）"
+                f"{where}.translation 长度 {len(translation)} 与 parts 长度 {len(parts)} 不等"
             )
         for element in translation:
             if element is not None and not isinstance(element, str):
@@ -817,12 +817,12 @@ def _check_entry(entry: Mapping[str, object], index: int) -> None:
                     f"{where}.translation 元素必须是 str 或 null，实际 {type(element).__name__}"
                 )
         if any(element is None for element in translation) and not null_slot_allowed(entry):
-            # 4.3 #2：null 仅在 face 组合法；P1-1 追加 `null_slot="sibling"` 的续句槽。
+            # null 仅在 face 组合法；另追加 `null_slot="sibling"` 的续句槽。
             # validate 阶段按 rule=V1 判「有没有被前槽覆盖」，读文件时的结构自检只拦
-            # 形状上根本不成立的（6.4 末尾「entries.py IO schema 自检」）。
+            # 形状上根本不成立的（末尾「entries.py IO schema 自检」）。
             raise SchemaError(
                 f"{where}.translation 出现 null 元素但该条既非 face 组、"
-                f"也没有 null_slot 标记（4.3 #2 / P1-1）"
+                f"也没有 null_slot 标记"
             )
 
     hints = entry.get("hints")
@@ -835,7 +835,7 @@ def _check_entry(entry: Mapping[str, object], index: int) -> None:
         raise SchemaError(f"{where}.hints.segments 必须恒为 1")
     if hints.get("width") not in WIDTH_VALUES:
         raise SchemaError(
-            f"{where}.hints.width 必须是 A.5 键或 \"none\"，实际 {hints.get('width')!r}"
+            f"{where}.hints.width 必须是宽度档位键或 \"none\"，实际 {hints.get('width')!r}"
         )
     terms = hints.get("terms")
     if not isinstance(terms, list) or not all(isinstance(item, str) for item in terms):
@@ -851,7 +851,7 @@ def _check_entry(entry: Mapping[str, object], index: int) -> None:
         fingerprint = hints.get("item_fingerprint")
         if not isinstance(fingerprint, str) or not fingerprint:
             raise SchemaError(
-                f"{where}.hints.item_fingerprint 必须是非空字符串（P1-E 物品指纹）"
+                f"{where}.hints.item_fingerprint 必须是非空字符串（物品指纹）"
             )
     if "width_px" in hints:
         width_px = hints.get("width_px")
@@ -861,9 +861,9 @@ def _check_entry(entry: Mapping[str, object], index: int) -> None:
             or width_px <= 0
         ):
             raise SchemaError(
-                f"{where}.hints.width_px 必须是正整数（P1-C 逐实例行宽），实际 {width_px!r}"
+                f"{where}.hints.width_px 必须是正整数（逐实例行宽），实际 {width_px!r}"
             )
-    # `hints.wrap` / `hints.wrap_char` 是**可选**字段（I-04）：值在 NBT 里被一层引号
+    # `hints.wrap` / `hints.wrap_char` 是**可选**字段：值在 NBT 里被一层引号
     # 整包（`'"a good potion"'`），`detect` 剥掉后把原形态记在这里，`apply` 写回时补回。
     # 两者必须成对出现 —— 只有 `wrap` 没有 `wrap_char` 时写回无从知道用哪种引号。
     if "wrap" in hints:
@@ -881,14 +881,14 @@ def _check_entry(entry: Mapping[str, object], index: int) -> None:
         if "wrap" not in hints:
             raise SchemaError(f"{where}.hints.wrap_char 必须与 wrap 成对出现")
 
-    # `dedup_role` / `dedup_of` / `dedup_key` 是**可选**字段（D-01 去重前移）。旧产物
+    # `dedup_role` / `dedup_of` / `dedup_key` 是**可选**字段（去重前移）。旧产物
     # 没有它们，消费侧按 `primary` 处理，所以「三字段全缺」是合法的；一旦出现就必须
     # 自成一套：`alias` 必须指得出抄谁（`dedup_of` 非空组 id）且带着同键（`dedup_key`）。
     if any(name in entry for name in ("dedup_role", "dedup_of", "dedup_key")):
         role = entry.get("dedup_role")
         if role not in ("primary", "alias"):
             raise SchemaError(
-                f'{where}.dedup_role 必须是 "primary" / "alias" 之一（D-01），实际 {role!r}'
+                f'{where}.dedup_role 必须是 "primary" / "alias" 之一，实际 {role!r}'
             )
         dedup_key = entry.get("dedup_key")
         if not isinstance(dedup_key, str) or not dedup_key:
@@ -906,9 +906,9 @@ def _check_entry(entry: Mapping[str, object], index: int) -> None:
 
 
 def validate_schema(payload: object) -> None:
-    """顶层结构 + 每条 `Entry` + 顶层 `stable_keys` 自检（6.4 `rule=SCHEMA`）。
+    """顶层结构 + 每条 `Entry` + 顶层 `stable_keys` 自检（`rule=SCHEMA`）。
 
-    D17 的两条 MUST：`stable_keys` 必须存在且为 `uid → 非空字符串`；
+     的两条 MUST：`stable_keys` 必须存在且为 `uid → 非空字符串`；
     其键集合必须与 `entries` 的 `uid` 集合**一一对应**（多一条 / 少一条均判错）。
     """
     if not isinstance(payload, Mapping):
@@ -924,15 +924,15 @@ def validate_schema(payload: object) -> None:
         raise SchemaError("顶层 entries 必须是数组")
     stable_keys = payload.get("stable_keys")
     if not isinstance(stable_keys, Mapping):
-        raise SchemaError("顶层 stable_keys 必须是对象（uid → stable_key，D17）")
+        raise SchemaError("顶层 stable_keys 必须是对象（uid → stable_key）")
     for uid, value in stable_keys.items():
         if not isinstance(uid, str) or not uid:
-            raise SchemaError("stable_keys 的键必须是非空 uid 字符串（D17）")
+            raise SchemaError("stable_keys 的键必须是非空 uid 字符串")
         if not isinstance(value, str) or not value:
-            raise SchemaError(f"stable_keys[{uid}] 必须是非空序列化串（D17）")
+            raise SchemaError(f"stable_keys[{uid}] 必须是非空序列化串")
         if "\t" in value or "\n" in value or "\r" in value:
             raise SchemaError(
-                f"stable_keys[{uid}] 不得含 Tab / 换行（4.7 要求可安全作为 TSV 列）"
+                f"stable_keys[{uid}] 不得含 Tab / 换行（要求可安全作为 TSV 列）"
             )
 
     seen: Dict[str, int] = {}
@@ -950,7 +950,7 @@ def validate_schema(payload: object) -> None:
         # 撞组处置（`scan._apply_group_collisions()`）会把整组标 `unsupported`，而撞车的
         # 定义就是「同组同 slot 出现两条」⇒ 组内 slot 必然重复。`unsupported` 永不写回，
         # slot 唯一性只服务于「按 slot 定位回写」，对整组都不可写的组没有意义；不放行的话
-        # 这条处置路径永远走不到落盘（E5 修好后立刻撞 E3）。
+        # 这条处置路径永远走不到落盘（修好后立刻撞 E3）。
         if all(status == "unsupported" for _slot, status in members):
             continue
         slots = [slot for slot, _status in members]
@@ -961,7 +961,7 @@ def validate_schema(payload: object) -> None:
     extra = sorted(set(stable_keys) - set(seen))
     if missing or extra:
         raise SchemaError(
-            "stable_keys 与 entries 的 uid 集合必须一一对应（D17）："
+            "stable_keys 与 entries 的 uid 集合必须一一对应："
             f"缺 {len(missing)} 条 {missing[:3]}，多 {len(extra)} 条 {extra[:3]}"
         )
 
@@ -972,7 +972,7 @@ def validate_schema(payload: object) -> None:
 
 
 def new_entry(**kwargs: object) -> dict:
-    """按 4.2 表构造并校验一条 `Entry`；`parts` 恒为长度 1 的数组。"""
+    """按字段表构造并校验一条 `Entry`；`parts` 恒为长度 1 的数组。"""
     entry: dict = {
         "chunk": None,
         "block_pos": None,
@@ -1024,7 +1024,7 @@ def load(path: str | pathlib.Path) -> dict:
 def save(path: str | pathlib.Path, payload: Mapping[str, object]) -> None:
     """写 `entries.json`：UTF-8 无 BOM、`ensure_ascii=False`、缩进 2；写前过 schema 自检。
 
-    顶层固定三段 `schema` / `entries` / `stable_keys`（4.1 +），`stable_keys`
+    顶层固定三段 `schema` / `entries` / `stable_keys`（+），`stable_keys`
     按 `uid` 升序输出，便于人工比对与 diff。
     """
     validate_schema(payload)
@@ -1062,16 +1062,16 @@ def read_json_map(path: str | pathlib.Path) -> dict:
 
 
 def write_json(path: str | pathlib.Path, payload: object) -> None:
-    """产物 JSON 落盘口径：UTF-8 无 BOM、`ensure_ascii=False`、缩进 2、末尾换行（8.1）。"""
+    """产物 JSON 落盘口径：UTF-8 无 BOM、`ensure_ascii=False`、缩进 2、末尾换行。"""
     text = json.dumps(payload, ensure_ascii=False, indent=2)
     pathlib.Path(path).write_text(text + "\n", encoding="utf-8")
 
 
 # --------------------------------------------------------------------------
-# `rejects.json` 写入口径（4.7）
+# `rejects.json` 写入口径
 # --------------------------------------------------------------------------
 
-#: 拒收行的**作用域**（I-08）：`entry` = 一条条目一行，`group` = 整组聚合成一行。
+#: 拒收行的**作用域**：`entry` = 一条条目一行，`group` = 整组聚合成一行。
 #:
 #: 老产物曾经靠 `uid` 的**类型**双关区分（`str` / `list[str]`），读的人必须先摸清
 #: 「这行是数组吗」才知道在看什么，写的人也容易在同一处混着塞。现在 `uid` 恒为
@@ -1124,13 +1124,13 @@ def load_rejects(path: str | pathlib.Path) -> List[dict]:
 
 #: 拒收**历史**的旁路文件（相对产物目录，**只追加、不重写**）。
 #:
-#: 两条通道分工，不得合并（R35 依赖前者）：
+#: 两条通道分工，不得合并（依赖前者）：
 #:
 #: * `rejects.json` = **当前有效**的拒收（按阶段替换）—— `verify` 的
-#:   `rejects_now != 0 ⇒ 不达标` 读它；
+#: `rejects_now != 0 ⇒ 不达标` 读它；
 #: * `lists/rejects-history.jsonl` = **留痕**：每一条被写下的拒收、以及每一次
-#:   「这一阶段清掉了 N 条旧行」，都追加一行。没有它，「上一轮 9 条这一轮 0 条」
-#:   到底是修好了还是被覆盖掉了，事后无从回答。
+#: 「这一阶段清掉了 N 条旧行」，都追加一行。没有它，「上一轮 9 条这一轮 0 条」
+#: 到底是修好了还是被覆盖掉了，事后无从回答。
 REJECTS_HISTORY = "lists/rejects-history.jsonl"
 
 
@@ -1195,7 +1195,7 @@ def write_stage_rejects(
 ) -> None:
     """按阶段替换写 `rejects.json`（**的唯一写入口径**）。
 
-    规则（4.7）：**写前丢弃 `stage == 本阶段` 的旧行，再追加本次产生的行；其它阶段的
+    规则：**写前丢弃 `stage == 本阶段` 的旧行，再追加本次产生的行；其它阶段的
     行原样保留。** 三个写入方必须走这一条：
 
     * `translate` ⇒ `stage="translate"`（本次没失败就传空 `rows`，等于**清掉**上一轮
@@ -1223,7 +1223,7 @@ def write_stage_rejects(
     target = pathlib.Path(path)
     # `event` 只进历史，**不许进 `rejects.json`**：`normalize_reject_row()` 会原样保留未知
     # 键，所以必须显式分两份 —— `fresh`（历史用，带 event）与 `clean`（落盘用，去掉 event）。
-    # 这样 `rejects.json` 的 4.7 形态一个字段都不多、一个字段都不少。
+    # 这样 `rejects.json` 的行形态一个字段都不多、一个字段都不少。
     clean = [
         {key: value for key, value in item.items() if key != "event"} for item in fresh
     ]
@@ -1231,24 +1231,24 @@ def write_stage_rejects(
         json.dumps(kept + clean, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     # **另一条通道**留痕（追加，不是重写）。`rejects.json` 的「按阶段替换」语义
-    # 一个字都没改（R35 的 `rejects_now` 依赖它）；这里只负责回答「为什么少了」。
+    # 一个字都没改（`rejects_now` 依赖它）；这里只负责回答「为什么少了」。
     _append_rejects_history(target, stage_name, fresh, len(existing) - len(kept))
 
 
 # --------------------------------------------------------------------------
-# 3.6 `--only` 重放：分态处置
+#  `--only` 重放：分态处置
 # --------------------------------------------------------------------------
 
 
 def prepare_replay(payload: dict, uids: Sequence[str]) -> dict:
-    """按 3.6 / 4.4 把 `--only` 集合（含同组扩展）重置到各自的**起始阶段**。
+    """把 `--only` 集合（含同组扩展）重置到各自的**起始阶段**。
 
-    规则（MUST，逐条照 3.6）：
+    规则（MUST，逐条照）：
 
     * `uid` 必须在当前 `entries.json` 里、且状态属重放集合（`REPLAY_STATUSES`）；
       不存在 / 重复 / 状态不合法 ⇒ `SchemaError` 并**列出合法集合**，不静默跳过、
       不自动改状态；
-    * 命中条目自动扩展到**同 `group_id` 的全部条目**（4.3），整组一起重置；
+    * 命中条目自动扩展到**同 `group_id` 的全部条目**，整组一起重置；
     * 起始 `translate`（`rejected` / `capacity_rejected` / `translate_failed` / `todo` /
       `idle_pending`）
       ⇒ 清空 `translation` 与 `why`、置 `todo`（同组里已有译文的条目只回 `accepted`，
@@ -1256,7 +1256,7 @@ def prepare_replay(payload: dict, uids: Sequence[str]) -> dict:
     * 起始 `write`（`syntax_bad`）⇒ **保留译文**、置 `accepted`、清 `why`
       （不重调 API、不二次计费）；
     * `ref_mismatch` **不在重放集合内**（根因是源已变，重放不重读原文），
-      走常规 `scan` 由 8.6 搬运对齐。
+      走常规 `scan` 由 `carry()` 搬运对齐。
 
     就地改写 `payload`，返回 `{"uids", "groups", "start", "expanded", "translate_set"}`；
     `start` 取 `"translate"` / `"write"`（整组里只要有一条要重翻，整组从 `translate` 起）。
@@ -1287,7 +1287,7 @@ def prepare_replay(payload: dict, uids: Sequence[str]) -> dict:
         detail = " / ".join(f"{uid}={status}" for uid, status in sorted(illegal.items()))
         raise SchemaError(
             f"--only 的条目状态不在重放集合内（{detail}）；合法集合: {legal or '（空）'}"
-            "；ref_mismatch 须走常规 scan（3.6）"
+            "；ref_mismatch 须走常规 scan"
         )
 
     groups = {str(by_uid[uid]["group_id"]) for uid in wanted}
@@ -1299,7 +1299,7 @@ def prepare_replay(payload: dict, uids: Sequence[str]) -> dict:
         status = str(entry.get("status"))
         if status in REPLAY_FROM_TRANSLATE:
             entry["translation"] = None
-            # P1-1：译文清空 ⇒ 续句并入的凭据一并撤，否则重翻出来的正常译文会带着
+            #: 译文清空 ⇒ 续句并入的凭据一并撤，否则重翻出来的正常译文会带着
             # 「可置空」标记进 write。
             entry.pop("null_slot", None)
             entry["why"] = None
@@ -1352,9 +1352,9 @@ def reset_statuses(payload: dict, statuses: Iterable[str]) -> dict:
 
 
 def drop_rejects(path: str | pathlib.Path, uids: Iterable[str]) -> int:
-    """3.6：移除 `rejects.json` 里属于被重放 uid 的旧记录（其余行原样保留）。
+    """：移除 `rejects.json` 里属于被重放 uid 的旧记录（其余行原样保留）。
 
-    `uid` 读进来已由 `load_rejects()` 归一为 `list[str]`（I-08），这里直接按集合
+    `uid` 读进来已由 `load_rejects()` 归一为 `list[str]`，这里直接按集合
     求交集 —— 组级汇总行只要与重放集合有交集就整行移除（该组已被整组重置，
     留着旧汇总只会误导）。返回移除的行数；文件不存在视为 0。
     """
@@ -1377,12 +1377,12 @@ def drop_rejects(path: str | pathlib.Path, uids: Iterable[str]) -> int:
 
 
 # --------------------------------------------------------------------------
-# 8.6 重扫搬运
+#  重扫搬运
 # --------------------------------------------------------------------------
 
 
 def carry(old_payload: Mapping[str, object], new_payload: dict) -> dict:
-    """按 `(source_file, stable_key, ref)` 搬运译文与人工决定（8.6）。
+    """按 `(source_file, stable_key, ref)` 搬运译文与人工决定。
 
     旧侧稳定键**只从 `old_payload["stable_keys"][uid]` 取**、新侧从
     `new_payload["stable_keys"][uid]` 取，字符串比对；**不重算、不按数组下标对齐**。
@@ -1397,7 +1397,7 @@ def carry(old_payload: Mapping[str, object], new_payload: dict) -> dict:
     * 否则旧 `status ∈ {kept, skipped}` ⇒ 搬状态与原 `why`（人工决定不得丢失）。按旧
       `why` 分账：`override:` ⇒ `carried_override`，其余（`shape` / `protect:` /
       `scope:` / `coupled` …）⇒ `carried_auto` —— 自动判据也是 `kept`，混在一起会把
-      「人工定的」虚报成上千条（I-09）；
+      「人工定的」虚报成上千条；
     * 其余（旧 `todo` 且无译文）⇒ 新条目保持原状。
 
     就地改写 `new_payload`，返回
@@ -1407,7 +1407,7 @@ def carry(old_payload: Mapping[str, object], new_payload: dict) -> dict:
     """
     validate_schema(old_payload)
     # 新表**不在这里**校验：`scan.run` 在 carry 之后才做撞组处置（`_apply_group_collisions`），
-    # 提前校验会把那条兜底路径永远挡在门外（真图 5 本成书撞组 ⇒ 整盘中止）。
+    # 提前校验会把那条兜底路径永远挡在门外（实测 5 本成书撞组 ⇒ 整盘中止）。
     # 新表的 schema 由 `entries.save()` 在撞组处置之后统一把关。
     old_keys = old_payload["stable_keys"]  # type: ignore[index]
     new_keys = new_payload["stable_keys"]  # type: ignore[index]
@@ -1439,7 +1439,7 @@ def carry(old_payload: Mapping[str, object], new_payload: dict) -> dict:
         old_translation = old.get("translation")
         if isinstance(old_translation, list):
             entry["translation"] = list(old_translation)
-            # P1-1：`[null]` 的合法性凭据是 `null_slot` 标记，必须跟着译文一起搬 ——
+            #: `[null]` 的合法性凭据是 `null_slot` 标记，必须跟着译文一起搬 ——
             # 只搬译文不搬标记，新条目会被 `_check_entry` 判成「非 face 组出现 null」，
             # 而 carry 之后就是 `entries.save()`，**整盘 scan 会当场中止**。
             # 反向同样要清：译文里没有 null 就不该留着「可置空」的凭据。

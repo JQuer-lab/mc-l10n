@@ -1,14 +1,14 @@
-"""唯一「该不该翻」判据（规格 + 4.4 的 `WHY_CODES`）。
+"""唯一「该不该翻」判据（+  的 `WHY_CODES`）。
 
-职责边界（3.4）：
+职责边界：
 
 * `classify()` 是**唯一**的「该不该翻」判据实现；`detect` / `packs` / `validate`
   都不得另写一套。
-* `WHY_CODES` 是 4.4 的**封闭枚举**；写 `Entry.why` 前必须过 `validate_why()`，
+* `WHY_CODES` 是原因码的**封闭枚举**；写 `Entry.why` 前必须过 `validate_why()`，
   枚举外的原因码一律抛错（0.6 变更控制）。
-* `load_overrides()` 只读 `overrides.tsv`，**永不改写**该文件（4.7 / 8.6）；
+* `load_overrides()` 只读 `overrides.tsv`，**永不改写**该文件；
   文件不存在或显式空文件均视为空，不阻断首次 `scan`。
-* 判定优先级（4.4）：人工 override → 保护集 → `scope_exempt` →
+* 判定优先级：人工 override → 保护集 → `scope_exempt` →
   `scope:vanilla`（原版闸门）→ `exempt` → 边框 → 选择器耦合 → **编码载荷**
   （`is_blob`）→ **纯 `translate` 组件**→ 固定槽 →
   `idle_shape()` 的 (a) 档（键位确认的内部 ID / `LastOutput` / 形状；2026-11-11
@@ -16,14 +16,14 @@
   `dispatchable`。
 * `is_face_entry()` 的组类型判据在 `entries` 模块（唯一实现），本模块只使用它。
 
-`overrides.tsv` 对齐方式（4.7 / 8.6）：第一列为 `stable_key` 的**序列化文本**，
+`overrides.tsv` 对齐方式：第一列为 `stable_key` 的**序列化文本**，
 即 `entries.stable_key_str(entries.stable_key(entry))`
 （`json.dumps(..., ensure_ascii=False, sort_keys=True, separators=(',',':'))` 单行串），
 与 `entries.json` 顶层 `stable_keys` 映射里的值是同一个串；第三列 `ref` 必须与当前
 条目一致才算命中。`scan` 侧应把已算好的串经 `ctx["stable_key"]` 传入，避免重算。
 两处键与 `entries` 模块同源，不得另造一套格式。
 
-I-03 起第一列还可以写 `text:<原文>`（`OVERRIDE_TEXT_PREFIX`）：按原文命中**所有载体**，
+ 起第一列还可以写 `text:<原文>`（`OVERRIDE_TEXT_PREFIX`）：按原文命中**所有载体**，
 省掉「先跑 scan 抄 stable_key」这一步。第三列对这类行是**原文的自校验位**，必须逐字
 相等；原文含制表符或换行时不能用这种写法（TSV 会断行），仍走 `stable_key`。
 """
@@ -43,7 +43,7 @@ import registry
 #: `looks_text` 的 CJK 判据区间（U+40–U+9FFF，逐字照）。
 _CJK_A7 = re.compile(r"[\u4e00-\u9fff]")
 
-#: `overrides.tsv` 第一列的「按原文」前缀（I-03）。`text:<原文>` 命中所有载体。
+#: `overrides.tsv` 第一列的「按原文」前缀。`text:<原文>` 命中所有载体。
 OVERRIDE_TEXT_PREFIX = "text:"
 
 #: `auto_skip` 的标识符形状。
@@ -53,7 +53,7 @@ _IDENT = r"^(?:[a-z][a-z0-9_]*|[A-Z]?[a-z][A-Za-z0-9_]*[A-Z][A-Za-z0-9_]*)$"
 #: 末词必须**含小写字母**。真姓氏有大小写（`Blacklite` / `Scrivener` / `Tolkien`），
 #: 而对话选项标签是全大写（`A. JOIN` / `B. DECLINE` / `A. CAN'T`）。不加此约束时
 #: `[A-Z]\.\s*` 吃掉 `A. `、`[A-Za-z][\w'\-]*` 吃掉 `JOIN` ⇒ 107 条 option 里 80 条
-#: 被误判 `kept / shape`、一条都没翻（真图实测：`_NAME_ABBR` 命中 80 条，0 条真人名）。
+#: 被误判 `kept / shape`、一条都没翻（实测：`_NAME_ABBR` 命中 80 条，0 条真人名）。
 _NAME_ABBR = r"^(?=.*[a-z])(?:[A-Z]\.\s*)+[A-Za-z][\w\'\-]*$"
 _URL = r"[a-z]+://"
 
@@ -79,22 +79,22 @@ _ID_WORDS = frozenset(
 _IDENT_LIKE = re.compile(r"[a-z0-9_.\-/:]+")
 #: 末段：含 2 个以上连续 ASCII 字母才算文本。
 _LETTERS2 = re.compile(r"[A-Za-z]{2,}")
-#: I-04②：点分隔缩写（`R.I.P` / `U.S.A` / `R.I.P.`）。每个字母单独成段 ⇒ `_LETTERS2`
+#: 点分隔缩写（`R.I.P` / `U.S.A` / `R.I.P.`）。每个字母单独成段 ⇒ `_LETTERS2`
 #: 的「2 个连续字母」永远不命中，会掉进 `skip:nontext`。它不是任何形式的标识符
-#:（标识符不会逐字母加点、再逐字母大写），故**任何键位**都判文本。
-#: 计划给的正则 `^[A-Z]\.(?:[A-Z]\.)+$` 只覆盖带尾点的 `R.I.P.`，真图两例都无尾点，
+#: （标识符不会逐字母加点、再逐字母大写），故**任何键位**都判文本。
+#: 计划给的正则 `^[A-Z]\.(?:[A-Z]\.)+$` 只覆盖带尾点的 `R.I.P.`，实测两例都无尾点，
 #: 这里放宽成 `\.?` 结尾。
 _DOTTED_ABBR = re.compile(r"[A-Z](?:\.[A-Z])+\.?")
 
 #: 单 token 相对路径（`file/Gorify_FREE_1.21.11.zip`、`data/fkgm/...mcfunction`）。
-#: 玩家**不读文件名**：真图 `click_event.command` 里 `/datapack disable "file/xxx.zip"`
+#: 玩家**不读文件名**：实测 `click_event.command` 里 `/datapack disable "file/xxx.zip"`
 #: 的引号参数，scan 侧因 `click_event` 是保护字段没建条目，audit 侧却会递归进 `command`
 #: 把参数当英文句子 ⇒ 三图各报一条 A 桶漏扫，每次都要写 `audit_allow.txt` 绕。
 _PATH_TOKEN = re.compile(r"[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+")
 #: 带**字母开头**扩展名的末段。`Chapter 1/Prologue.2`（数字扩展名）不算文件、
 #: `and/or` / `km/h`（无扩展名）也不算 —— 它们照旧走原判据。
 _FILE_TAIL = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,9}$")
-#: 无扩展名路径的**首段白名单**。真图 `uninstall.mcfunction:line[20]` 的作者把命令写坏了
+#: 无扩展名路径的**首段白名单**。实测 `uninstall.mcfunction:line[20]` 的作者把命令写坏了
 #: （`/datapack disable "file/Gorify` 漏掉 `_FREE_1.21.11.zip"`），审计只能看到
 #: `file/Gorify` 这种「目录名 + 子名」的残片。无脑放宽成「含斜杠即非文本」会把
 #: `Yes/No` / `On/Off` 这类玩家要读的 UI 文案一起判掉，故只认已知目录名。
@@ -118,13 +118,13 @@ def _is_path_token(s: str) -> bool:
 
 #: 扩充：非拉丁字母表（希腊 / 西里尔）。中文由 `_CJK_A7` 先行拦截，
 #: 这里只收「有字母表、需要翻译」的文字；不要写成「任意非 ASCII」—— 那会把
-#: 全角标点、制表符、私用区符号一起判成文本。依据是真图 31 条纯俄文串被漏翻。
+#: 全角标点、制表符、私用区符号一起判成文本。依据是实测 31 条纯俄文串被漏翻。
 _LETTERS_OTHER = re.compile(r"[\u0370-\u03FF\u0400-\u04FF]{2,}")
 
 #: 纯 JSON `\uXXXX` 转义串（可连续多个）：`\uE010` / `\uE010\uE011`。
 #: 文件里就是这 6 个字符，不是码位本身 —— `_LETTERS2` 会命中相邻的 `uE`，把
-#: 字体图标 / 格式码误判成文本。真图 12 条 `{"text":"\uE0xx","font":"…:icons"}`
-#: 就是这样进的翻译队列：模型原样抄回 ⇒ V5 空转 ⇒ `idle_pending` 卡 R35 门；
+#: 字体图标 / 格式码误判成文本。实测 12 条 `{"text":"\uE0xx","font":"…:icons"}`
+#: 就是这样进的翻译队列：模型原样抄回 ⇒ V5 空转 ⇒ `idle_pending` 卡验收门；
 #: 真「翻」了则图标被中文替换、图标直接消失，且 V1–V5 没有一条会拒收。
 #: 只有第一个十六进制位是字母（码位 ≥ `\uA000`）时才会拼出 `uE` 这种双字母，
 #: 而 ≥A000 全是私用区 / 特殊区 / 非拉丁文 ⇒ 整串判非文本不会误伤英文句子。
@@ -140,7 +140,7 @@ _MARK_NAME = re.compile(r"^[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]{1,2}$")
 _DECORATION = re.compile(r"^[\s\-=_~+|/*\\<>:.#·•●◆■□▣※]+$")
 _DECORATION_MARK = set("-=_~+|/*\\<>")
 
-#: 固定槽：运行时查询 / 翻译键 / 作者已写好的中文（4.3 #4）。
+#: 固定槽：运行时查询 / 翻译键 / 作者已写好的中文。
 _QUERY = re.compile(r'\{\s*"(?:score|selector|nbt|keybind)"\s*:')
 _CJK_ANY = re.compile(r"[\u2e80-\u9fff\uf900-\ufaff]")
 
@@ -148,8 +148,8 @@ _CJK_ANY = re.compile(r"[\u2e80-\u9fff\uf900-\ufaff]")
 #: 只认「斜杠 + 字母」，`//////////` 这种分隔线不匹配。
 _COMMAND_PAGE = re.compile(r"^//?[A-Za-z]")
 
-#: 4.4 的 `why` 封闭枚举；`exempt:<键名>` 由 `registry.EXEMPT_KEYS` 派生。
-#: D18 只增补 `skip:empty` / `skip:nontext` / `protect:border` 三个码，
+#: 的 `why` 封闭枚举；`exempt:<键名>` 由 `registry.EXEMPT_KEYS` 派生。
+#: 只增补 `skip:empty` / `skip:nontext` / `protect:border` 三个码，
 #: **不设** `protect:fixed`（固定槽复用 `exempt:<键名>` / `protect:ident`，会重复）。
 WHY_CODES: frozenset = frozenset(
     {
@@ -170,11 +170,11 @@ WHY_CODES: frozenset = frozenset(
         "target:exists",
         # `Objectives[i].DisplayName` 既没被 `scoreboard objectives setdisplay`
         # 引用、全图也没有 `objectives list` ⇒ 玩家在游戏里根本看不到这个名字，翻了也没人
-        # 看得见（真图 15 条里 14 条属此类）。判据在 `scan` 里做（要看全图并集），
+        # 看得见（实测 15 条里 14 条属此类）。判据在 `scan` 里做（要看全图并集），
         # `classify()` 的全局链不含它 —— 单条文本判不出可见性。
         "scoreboard:unreferenced",
         # `validate` 把「同原文多种译法」收敛到基准译文后留下的痕迹。
-        # 状态仍是 `accepted`（不是失败态），只为可追溯（R38：不虚报覆盖）。
+        # 状态仍是 `accepted`（不是失败态），只为可追溯（不虚报覆盖）。
         "consistency:normalized",
         # `validate` 用同原文的既译条目补回的「原样抄回」条目留下的痕迹
         # （零 API 回填）。状态仍是 `accepted`，同样只为可追溯。
@@ -197,7 +197,7 @@ WHY_CODES: frozenset = frozenset(
         "debug:head-id",
         "debug:camera-entity",
         "debug:objective-ident",
-        # `LastOutput` 键位（R8 明列不得翻）。与 `scope:level-dat` / `scope:vanilla`
+        # `LastOutput` 键位（明列不得翻）。与 `scope:level-dat` / `scope:vanilla`
         # 同属「键位豁免」，故沿用 `scope:` 前缀，状态为 `skipped`。
         "scope:lastoutput",
         # 空转写回的 `why`（译文与原文逐字相同、源文件零字节变更）。
@@ -207,7 +207,7 @@ WHY_CODES: frozenset = frozenset(
         "V2",
         "V3",
         "V4",
-        # 译文与原文逐字相同（空转）。`idle_shape` 判 (b) 拒收 / (c) 待人工。
+        # 译文与原文逐字相同（空转）。`idle_shape` 判 (b) 拒收(c) 待人工。
         "V5",
         # H1_LINE 是**旧产物兼容码**（之前 `syntax_bad` 只有这一个原因码）。
         # 起按「原行基线差分」分三档（见 `apply._rebuild_lines`）：
@@ -236,8 +236,8 @@ WHY_CODES: frozenset = frozenset(
 #: 人工「保持英文」的两种归因：显式 `overrides.tsv` 行、术语表 identity 行。
 KEEP_WHY_CODES: frozenset = frozenset({"override:KEEP", "glossary:keep"})
 
-#: 4.4：失败态 / 跳过态 / 保护态**不得**留空 `why`（`unsupported` 不在此列：
-#: 4.4 的原因码表未给该状态发码，其理由由 `unsupported` 清单本身承载）。
+#: 失败态 / 跳过态 / 保护态**不得**留空 `why`（`unsupported` 不在此列：
+#: 的原因码表未给该状态发码，其理由由 `unsupported` 清单本身承载）。
 WHY_REQUIRED_STATUSES: frozenset = frozenset(
     {
         "kept",
@@ -266,14 +266,14 @@ def validate_why(code: str | None) -> str | None:
     if code is None:
         return None
     if code not in WHY_CODES:
-        raise ClassifyError(f"原因码 {code!r} 不在 WHY_CODES 封闭枚举内（4.4）")
+        raise ClassifyError(f"原因码 {code!r} 不在 WHY_CODES 封闭枚举内")
     return code
 
 
 def set_status(entry: dict, status: str, why: str | None) -> None:
     """把判定结果写回 `Entry`；先校验状态与原因码。"""
     if status not in entries.STATUSES:
-        raise ClassifyError(f"状态 {status!r} 不在 4.4 枚举内")
+        raise ClassifyError(f"状态 {status!r} 不在状态枚举内")
     validate_why(why)
     entry["status"] = status
     entry["why"] = why
@@ -295,7 +295,7 @@ def _spaced_letters(text: str) -> bool:
 def looks_text(text: str, display: bool = False) -> bool:
     """`looks_text` 精确规则（逐字照伪代码，不得自行放宽）。
 
-    显式放宽了「拉丁」这一条：A.7 原文写「逐字照伪代码」，但真图有 31 条纯俄文串
+    显式放宽了「拉丁」这一条：需求原文写「逐字照伪代码」，但实测有 31 条纯俄文串
     （`Учёный Медведь` / `Научный Труд` / `Ультра супер крутой меч 220`）被判
     `skip:nontext` 永远进不了翻译队列。故末段从「只认 `[A-Za-z]{2,}`」扩成
     「ASCII 字母**或**希腊 / 西里尔字母」，其余判据（CJK 拦截、`spaced_letters`、
@@ -312,7 +312,7 @@ def looks_text(text: str, display: bool = False) -> bool:
     * 单 token 相对路径判**非文本**（`_is_path_token()`）：`_IDENT_LIKE` 只认小写，
       带大写的文件名会漏进翻译队列与审计 A 桶。两档命中：① 末段带字母扩展名
       （`file/Gorify_FREE_1.21.11.zip`）；② 无扩展名但首段是已知目录名
-      （`file/Gorify`，真图作者写坏的残片）。`Yes/No` / `On/Off` 不是文本的反例 ——
+      （`file/Gorify`，实测作者写坏的残片）。`Yes/No` / `On/Off` 不是文本的反例 ——
       它们是 UI 文案，两档都不命中；数字扩展名（`Chapter 1/Prologue.2`）同理。
 
     反过来收紧的地方一条没有：`minecraft:villager` / `12345` / `true` 在原键位仍不是文本。
@@ -333,11 +333,11 @@ def looks_text(text: str, display: bool = False) -> bool:
     #（`_IDENT_LIKE` 只认小写，带大写的文件名会漏到「英文句子」那一档）。
     if _is_path_token(s):
         return False
-    # I-04③：尾部标点（`anymore...` / `wait...`）不该把整串变成标识符形状；只剥尾部，
+    # 尾部标点（`anymore...` / `wait...`）不该把整串变成标识符形状；只剥尾部，
     # 中间的 `-` / `:` / `.` 照旧算标识符特征。
     probe = s.rstrip(".-_:")
     if _IDENT_LIKE.fullmatch(probe):
-        # I-04① 只放宽「短词」这一条：显示位上的 `to` / `of` / `in` 是正文。标识符的
+        # 只放宽「短词」这一条：显示位上的 `to` / `of` / `in` 是正文。标识符的
         # 其它特征（数字 / 点 / 下划线 / 连字符 / 斜杠 / 冒号）**照旧**拦 —— 放宽它们
         # 会让告示牌上的 `my_ident` / `minecraft:villager` 一起进翻译队列，白花 token。
         if probe in _ID_WORDS or (len(probe) < 3 and not display) or re.search(r"[0-9_.\-/:]", probe):
@@ -345,12 +345,12 @@ def looks_text(text: str, display: bool = False) -> bool:
     return _LETTERS2.search(s) is not None or _LETTERS_OTHER.search(s) is not None
 
 
-#: I-04①：玩家**逐字阅读**的显示位载体。`command` / `nbt_text` / `json` / `text` 不算 ——
+#: 玩家**逐字阅读**的显示位载体。`command` / `nbt_text` / `json` / `text` 不算 ——
 #: 命令与通用 NBT 文本里 `name=` / 参数值与正文混排，放宽 `len<3` 会把标识符一起放进来。
 DISPLAY_CARRIERS: frozenset = frozenset({"sign", "book", "name", "text_display"})
 
 
-#: base64 载荷的形状（单 token，≥32 字符）。真图命中的是盔甲架
+#: base64 载荷的形状（单 token，≥32 字符）。实测命中的是盔甲架
 #: `properties[{name:"textures", value:"eyJ0ZXh0dXJlcyI6…"}]` 里的皮肤值。
 #: `looks_text` 对它必然为真（一串连续字母），不拦就会以「英文句子」身份进翻译队列，
 #: 模型原样抄回、V5 判空转，白花 token 又污染报告。
@@ -360,7 +360,7 @@ _B64_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{32,}")
 def is_blob(text: str) -> bool:
     """这段文本是不是**编码载荷**（base64 串），而不是给人看的文本。
 
-    判据刻意做窄，四条（第 4 条是 I-08 新增的长串档）：
+    判据刻意做窄，四条（第 4 条是后来新增的长串档）：
 
     1. 单 token（无空白）且 ≥32 字符 —— 短 base64（`dGVzdA==`）可能真是文本；
     2. 能按标准 / URL-safe 字母表解出非空字节；
@@ -368,13 +368,13 @@ def is_blob(text: str) -> bool:
     4. 32–63 字符这一档，还要求解出的内容**可打印**且像结构化数据 ——
        以 `{` / `[` 开头，或含 `://`。
 
-    第 3 条：64 字符的 base64 解出 ≥48 字节，英文里没有这么长的单词；而真图那三条
+    第 3 条：64 字符的 base64 解出 ≥48 字节，英文里没有这么长的单词；而实测那三条
     684 字符的纹理值解出的是**二进制**，过不了「可打印」这一关，只能靠长度这一档拦。
     代价是「≥64 字符的纯十六进制串」会被一并判成载荷 —— 那种串本来也不该翻译。
 
     第 2/4 条是关键：只判「能解 base64」会把大量普通长单词误杀（英文单词本身常是合法
     base64，解出来全是乱码字节；乱码过不了「可打印」这一关，但 `Data` 这类短串能过）。
-    真图的皮肤值解出 `{"textures":{"SKIN":{"url":"http://textures.minecraft.net/…"}}}`，
+    实测的皮肤值解出 `{"textures":{"SKIN":{"url":"http://textures.minecraft.net/…"}}}`，
     窄档三条全中。
 
     `audit.judge()` 与本模块 `dispatchable()` 共用本函数（判据只有一份），
@@ -470,7 +470,7 @@ _COUPLED_KEYS: tuple = ("CustomName", "minecraft:custom_name")
 #: 与物品组件名几乎总是**组件 compound 形态**，字面在子层 ——
 #: `Entities[3].CustomName.text` / `Entities[1].Item.components.minecraft:custom_name.text`。
 #: 后者的小写 + 命名空间前缀形态里**根本没有** `CustomName` 这个子串，子串判据一律漏判
-#: （与 的 `line_width` 同型：判据写在祖先层，取值点在后代层）。
+#: （与 `line_width` 的判据同型：判据写在祖先层，取值点在后代层）。
 #: 按段匹配后，`CustomName` / `minecraft:custom_name` 作为**任一路径段**出现即认，
 #: 而 `Items[0].item_name` 这类不在名单里的键仍然不会被保护。
 _PATH_SEGMENT = re.compile(r"[.\[\]]+")
@@ -482,10 +482,10 @@ def _is_coupled(entry: Mapping[str, object], context: Mapping[str, object]) -> b
     判据是**集合成员**而不是形态：`detect` 扫全图时把每行选择器里被引用的名字交上来
     （`cmdkit.selector_coupled_names()`），这里只做 `original ∈ 集合` 的判定。
     路径里须有 `_COUPLED_KEYS` 中的**任一段** —— 否则全图任何一条文本只要与某个实体名
-    同字就会被一起冻结，那是过度保护（真图 `A. JOIN` 这类对话标签就会撞名）。
+    同字就会被一起冻结，那是过度保护（实测 `A. JOIN` 这类对话标签就会撞名）。
 
     段的判定而不是子串判定：组件形态的字面在 `CustomName.text` /
-    `minecraft:custom_name.text`，叶名是 `text`；只判叶名会漏掉真图最常见的那批。
+    `minecraft:custom_name.text`，叶名是 `text`；只判叶名会漏掉实测最常见的那批。
     """
     names = context.get("coupled_names")
     if not names:
@@ -498,7 +498,7 @@ def _is_coupled(entry: Mapping[str, object], context: Mapping[str, object]) -> b
 
 #: **内部 ID 键位**的路径后缀。只有落在这几处的字符串才可能被判「内部标识符」。
 #:
-#: 为什么必须先钉键位、再判形态：真图里 `ISKERSIDE_EXPELLED`（uid `02ccfcdb671eef9e`，
+#: 为什么必须先钉键位、再判形态：实测里 `ISKERSIDE_EXPELLED`（uid `02ccfcdb671eef9e`，
 #: `block_entities[16].Command`）是**玩家可见的标题**，形态上完全符合「全大写下划线」。
 #: 只按形态判会把这类真标题永久保护成英文 —— 那是比漏翻更糟的「静默漏翻」。
 #: 钉在内部 ID 键位上以后，`Command` / `talk.*` / `text.*` / `custom_name` 这些位置
@@ -508,7 +508,7 @@ _INTERNAL_ID_SUFFIXES: tuple = (
     "Recipes",  # 村民交易配方键
 )
 #: A①：锁的**组件名**键位（`block_entities[i].lock.components.minecraft:custom_name`）。
-#: 真图 800 条引号 ID 全在这里（issue 13 的实测），它是数据标识符而非玩家可见文案。
+#: 实测 800 条引号 ID 全在这里（实测），它是数据标识符而非玩家可见文案。
 _LOCK_COMPONENT_SLOT = "lock.components.minecraft:custom_name"
 #: `Name` 单独处理：只有这三个父结构里的 `Name` 是内部 ID（队伍 / 目标 / 分数持有者）。
 _INTERNAL_NAME_PARENTS: tuple = ("Teams[", "Objectives[", "PlayerScores[")
@@ -523,10 +523,10 @@ _LOWER_ID = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$")
 _LOWER_CAMEL = re.compile(r"^[a-z][a-z0-9]*(?:[A-Z][a-z0-9]*)+$")
 _UPPER_CAMEL = re.compile(r"^[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)+$")
 #: **带引号**的内部 ID（`"okimnotgonnamakethesamejoke..."`）。引号是数据标识符的
-#: 强证据 —— 玩家可见文案的原文不会自带一对引号；真图 800 条全部落在
+#: 强证据 —— 玩家可见文案的原文不会自带一对引号；实测 800 条全部落在
 #: `lock.components.minecraft:custom_name` 上（见 A①）。
 _QUOTED_ID = re.compile(r'^"[A-Za-z0-9_]{8,}"$')
-#: 锁组件键位上的**宽松引号串**。真图除 800 条严格形态外还有 8 条引号串内含
+#: 锁组件键位上的**宽松引号串**。实测除 800 条严格形态外还有 8 条引号串内含
 #: 撇号（`…"you're dumb…"…`），`_QUOTED_ID` 吃不下 —— 但它们仍在
 #: `lock.components.minecraft:custom_name` 上，那是**锁的组件名**，整串引起来本身就是
 #: 数据形态，故在「键位命中」的前提下放宽内部字符集。只在此键位生效，别处不认。
@@ -538,7 +538,7 @@ _INTERNAL_ID_MIN_LEN = 6
 def _is_internal_id_slot(path: str) -> bool:
     """该路径是否落在「内部 ID 键位」上（判据只此一份）。
 
-    A① 把 `lock.components.minecraft:custom_name` 加进键位表：真图 800 条引号 ID
+    A① 把 `lock.components.minecraft:custom_name` 加进键位表：实测 800 条引号 ID
     与 `LockedCantOpenJustForDecoYesYes` 都在这个键上（`block_entities[i].lock.components…`），
     它是**锁的组件名**，不是玩家可见文案。
     """
@@ -563,7 +563,7 @@ def internal_id_shape(text: str, path: str) -> bool:
     * **键位**：路径落在 `_is_internal_id_slot()`（计分判据 / 队伍与目标名 / 分数持有者 /
       新增的 `lock.components.minecraft:custom_name`）；
     * **形态**：全大写下划线（`KILL_ALL_MONSTERS`）、snake_case（`kill_all_monsters`），
-      或 T02 新增的 lowerCamel（`genericTimer`）/ UpperCamel（`LockedCantOpen…`）/
+      或后来新增的 lowerCamel（`genericTimer`）/ UpperCamel（`LockedCantOpen…`）/
       带引号 ID（`"…"`）；前两种至少一个下划线、长度 ≥ 6、不含空格。
 
     不满足键位的一律 `False` —— 这是「不保护 `ISKERSIDE_EXPELLED`」的唯一保障。
@@ -594,9 +594,9 @@ _BOOK_PLACEHOLDER = frozenset({"book title", "book author"})
 
 
 def keep_shape(text: str) -> bool:
-    """`keep_shape`（G3）：西文人名缩写与网址本来就该是英文。
+    """`keep_shape`：西文人名缩写与网址本来就该是英文。
 
-    补一条**裸域名**（`YouTube.com` / `example.net`）：A.6 原文只写「网址」，
+    补一条**裸域名**（`YouTube.com` / `example.net`）：需求原文只写「网址」，
     既有正则是 `[a-z]+://`（只看带协议的），于是告示牌上写个裸域名会被当成要翻的
     英文句子。判据刻意做窄 —— 无空格 + 末段是 2+ 字母的 TLD —— 不碰 `26.3` 这类
     数字、也不碰 `J. R. R. Tolkien`（那档由 `_NAME_ABBR` 负责）。
@@ -714,7 +714,7 @@ def visible_english(text: str, min_words: int = 2) -> bool:
     * **不含 CJK** —— 含汉字就不再是「残留英文」；
     * **≥ `min_words` 个 ASCII 单词**（`[A-Za-z]{2,}`）—— 单个词一律放过：专名
       （`Iskerside`）、缩写（`CXXIV`）、单个英文词是既有判据里最难自动裁决的一档，
-      交给人工；这类噪音在真图里占绝大多数。
+      交给人工；这类噪音在实测里占绝大多数。
 
     残留审计（`audit.py`）与 `overrides.tsv` 的 SKIP 风险提示共用本函数（同一口径
     只写一份，否则两处迟早对不上）。
@@ -724,7 +724,7 @@ def visible_english(text: str, min_words: int = 2) -> bool:
         return False
     if _ESCAPE_ONLY.fullmatch(s):
         # `\uE010\uE011` 会被数成 2 个「英文词」，在残留审计里误报 A 桶
-        #（真图 P 图 38 行白名单大半是这么来的）。
+        #（实测 P 图 38 行白名单大半是这么来的）。
         return False
     if _CJK_ANY.search(s):
         return False
@@ -746,7 +746,7 @@ def protect(text: str, path: str = "") -> bool:
 
 
 def is_decoration(text: str) -> bool:
-    """装饰边框槽（4.3 #4）：形如 `----====----` / `====` / `| | |` 的纯符号行。"""
+    """装饰边框槽：形如 `----====----` / `====` / `| | |` 的纯符号行。"""
     s = text or ""
     if not s.strip():
         return False
@@ -756,7 +756,7 @@ def is_decoration(text: str) -> bool:
 
 
 def is_fixed_slot(text: str) -> bool:
-    """固定槽（4.3 #4）：翻译键、运行时查询、作者已写好的中文。"""
+    """固定槽：翻译键、运行时查询、作者已写好的中文。"""
     s = (text or "").strip()
     if not s:
         return False
@@ -800,16 +800,16 @@ def _loc_type_of(entry: Mapping[str, object]) -> str:
         return str(loc.get("type") or "")
     return ""
 
-#: `LastOutput` 键位（R8 明列不得翻）：真图 129 条驼峰全在
-#: `LastOutput.extra[].with[].with[].text`。判据是**键位**而不是形态 —— R8 说的是
+#: `LastOutput` 键位（明列不得翻）：实测 129 条驼峰全在
+#: `LastOutput.extra[].with[].with[].text`。判据是**键位**而不是形态 ——  说的是
 #: 「这个键不该翻」，与文本长什么样无关。
 _LASTOUTPUT_KEY = "LastOutput"
 
-#: (a)④ R43「2–5 字母全大写缩写/品牌保留」**已于 2026-11-11 经用户裁决废除** ——
+#: (a)④ 「2–5 字母全大写缩写/品牌保留」**已于 2026-11-11 经用户裁决废除** ——
 #: 用户选择「全部该翻」：`EMU`×9 / `TNT`×1 / `EPA`×2 一并落 (b)（全大写规则）或 (c)。
 #: 判据本体（原 `_BRAND_ABBR = ^[A-Z]{2,5}$`）随之删除；若后续出现误翻，
 #: 走 `overrides.tsv` 人工固定（既有机制，不需判据兜底）。
-#: (b)① 方括号 UI 文案（`[CLICK HERE]` / `[RESET TO START]`）：真图 383 条。
+#: (b)① 方括号 UI 文案（`[CLICK HERE]` / `[RESET TO START]`）：实测 383 条。
 _BRACKET_UI = re.compile(r"^\s*\[[^\]\n]{1,60}\]\s*$")
 #: (b)② 全大写短语（`METALLIC CROWBAR` / `MANIPULATOR` / `NA NA NA`）。
 _UPPER_PHRASE = re.compile(r"^[A-Z][A-Z0-9 _'&.\-]{2,}$")
@@ -830,7 +830,7 @@ def idle_shape(
     * **(a) `kept`** —— 合法保留（本来就该是英文）。四类：
       ① 内部 ID（**键位 + 形态双重确认**，形态集含 `_LOWER_CAMEL` / `_UPPER_CAMEL` /
       `_QUOTED_ID` / `_QUOTED_LOOSE`，键位表见 `_is_internal_id_slot()`）；
-      ② `LastOutput` 键位（`loc.type == "nbt_path"`，R8）；③ 纯符号 / 无词 /
+      ② `LastOutput` 键位（`loc.type == "nbt_path"`）；③ 纯符号 / 无词 /
       `keep_shape`（人名缩写签名、URL）/ 固定槽（`translate:` / 运行时查询 / 已有中文）；
       ④ **机器代号 / 玩家 ID 形状**（`is_codename_shape()`：含数字 / 下划线边缘 /
       串内连续大写，如 `DW47`、`BT - 30`、`LAPTELe`、`_Trica_`；普通驼峰不算，见该函数）。
@@ -840,30 +840,30 @@ def idle_shape(
       **含无键位的驼峰 / 引号串**（2026-11-11 用户裁决：形态豁免限键位 ——
       驼峰 / 引号只有落在机制键位上才保留，无键位同形状串落 (c)）。
 
-    **顺序铁律：先 (a) 再 (b)**。R41（不得仅告警）与 R43（保留类）会打架 ——
+    **顺序铁律：先 (a) 再 (b)**。（不得仅告警）与 （保留类）会打架 ——
     键位命中的串（如 800 条引号 ID）既是「全大写/形态相近」又是保留类，必须先判 (a)；
     反过来先判 (b) 就会把内部 ID 判成「该翻未翻」，进而让 V5 把一批**合法保留**的条目拒收。
     （(a)④ 缩写品牌档废除后，`EMU` 这类 2–5 字母串按裁决落 (b)——它是文案不是 ID。
     同一条铁律也管 (a)④ 的机器代号：`BT - 30` 先命中 `is_codename_shape()` 才没被
     `_UPPER_PHRASE` 吃掉。）
 
-    `loc_type`：R8 键位豁免**必须** `loc.type == "nbt_path"`（施工单与验收口径都是
+    `loc_type`：键位豁免**必须** `loc.type == "nbt_path"`（与验收口径都是
     「键位 + 载体」双确认）。三个生产调用点（`classify()` / `validate._v5()` /
     `report._idle_tiers()`）都传真实 `entry.loc.type`；只有独立探针的纯形状模式才
     允许不传 —— 不传时该条规则**不命中**（宁漏勿滥：把非 NBT 载体整键跳过才是事故）。
-    这是施工单签名 `idle_shape(text, path)` 的向后兼容扩展。
+    这是签名 `idle_shape(text, path)` 的向后兼容扩展。
     """
     value = (text or "").strip()
     raw = text or ""
     if not value:
-        # 空原文（空槽）没有「翻没翻」可言：沿用 A.7 的既有归因 —— 空串 `skip:empty`，
+        # 空原文（空槽）没有「翻没翻」可言：沿用既有归因 —— 空串 `skip:empty`，
         # 纯空白 `skip:nontext`（与 `_failure_why()` 同一口径）。
         return IDLE_KEPT, ("skip:empty" if raw == "" else "skip:nontext")
 
     # ---- (a) 合法保留 ----------------------------------------------------
-    # ② 键位规则排在形态判据之前：`LastOutput` 下的驼峰（真图 129 条）既符合「内部 ID 形态」
-    # 又符合「R8 键位豁免」，两条都落 (a)，但归因必须精确到键位 —— 报告与计数按 `why` 分列，
-    # 记成 `shape:id` 就看不出「这批是 R8 说不得翻的」。
+    # ② 键位规则排在形态判据之前：`LastOutput` 下的驼峰（实测 129 条）既符合「内部 ID 形态」
+    # 又符合「 键位豁免」，两条都落 (a)，但归因必须精确到键位 —— 报告与计数按 `why` 分列，
+    # 记成 `shape:id` 就看不出「这批是按键位说不得翻的」。
     if _LASTOUTPUT_KEY in (path or "") and loc_type == "nbt_path":
         return IDLE_KEPT, "scope:lastoutput"
     if _ESCAPE_ONLY.fullmatch(value):
@@ -885,7 +885,7 @@ def idle_shape(
         return IDLE_KEPT, "shape"
     # 2026-11-11 用户裁决（形态豁免限键位）：**不再**给 quoted / lowerCamel / upperCamel
     # 提供无键位的「形态独立豁免」。原来这里有一个裸形态块，把无键位同形状串也保下来 ——
-    # 现在收紧为「键位 + 形态双重确认」（即 `internal_id_shape()` 一道）：真图 800 条引号
+    # 现在收紧为「键位 + 形态双重确认」（即 `internal_id_shape()` 一道）：实测 800 条引号
     # 全在 `lock.components.minecraft:custom_name`、177 条驼峰全在 `LastOutput`+`nbt_path`，
     # 收紧应零变档；无键位的同形状串落 (c) 待人工 —— 不限定键位就不保护。
     if is_decoration(raw):
@@ -897,7 +897,7 @@ def idle_shape(
     if (
         _ASCII_WORD.search(value) is None
         and _LETTERS_OTHER.search(value) is None
-        # I-04②：点分隔缩写逐字母成段，`_ASCII_WORD`（2 连续字母）永远不命中。不补这条
+        # 点分隔缩写逐字母成段，`_ASCII_WORD`（2 连续字母）永远不命中。不补这条
         # 就会被判「没有词可翻」⇒ (a) 档 kept，`looks_text` 那边改得再对也到不了。
         and _DOTTED_ABBR.fullmatch(value) is None
     ):
@@ -920,7 +920,7 @@ def idle_shape(
 
 
 #: 只有拿到原版对照的两种扩展名才进闸门。`.properties` 是 1.13 前的旧格式，
-#: 与现行 `en_us.json` / `en_us.lang` 不同源，**不套闸门**（规格 8.5 边界 ③）。
+#: 与现行 `en_us.json` / `en_us.lang` 不同源，**不套闸门**（边界 ③）。
 VANILLA_GATE_EXTENSIONS = frozenset({"json", "lang"})
 
 
@@ -929,7 +929,7 @@ def vanilla_skip(entry: Mapping[str, object], vanilla: object | None = None) -> 
 
     比较本体**只在 `snapshot.Snapshot.is_vanilla_key`**（同键同值唯有一份实现），
     本函数只负责两件事：判「这条是不是该进闸门的语言键」（边界 ③），以及在没有
-    词库时一律**不跳过** —— 包类没有游戏版本串时档位判不出，A.8 明令不得猜档。
+    词库时一律**不跳过** —— 包类没有游戏版本串时档位判不出，明令不得猜档。
 
     `vanilla` 只要提供 `is_vanilla_key(key, en) -> bool` 即可（`scan` 传 `Snapshot`；
     自测可传替身），本模块不依赖 `snapshot` 模块本身。
@@ -953,7 +953,7 @@ def vanilla_skip(entry: Mapping[str, object], vanilla: object | None = None) -> 
 def dispatchable(entry: Mapping[str, object]) -> bool:
     """`dispatchable`：一条文本成为 `todo` 当且仅当五条全部成立。
 
-    第 3 条（不是编码载荷）是 I-03a 补的：`looks_text` 对 base64 串必然为真，
+    第 3 条（不是编码载荷）：`looks_text` 对 base64 串必然为真，
     不加这一条它们会以「英文句子」身份进队列。
     """
     text = str(entry.get("original") or "")
@@ -991,7 +991,7 @@ def overrides_key(
     """`overrides.tsv` 第一列的文本形式：`stable_key_str(stable_key(entry))`。
 
     `line_key` / `cmd_*` / `loc = null` 条目必须给出 `pattern_key` / `hit_no`
-    （4.5 行身份只由 `detect` 现算）；`scan` 侧更推荐直接把算好的串经
+    （行身份只由 `detect` 现算）；`scan` 侧更推荐直接把算好的串经
     `ctx["stable_key"]` 传进来，避免重复计算。
     """
     return entries.stable_key_str(
@@ -999,7 +999,7 @@ def overrides_key(
     )
 
 
-#: `overrides.tsv` 的四个转义（P2-2）：多行 / 含 Tab 的原文只能在**一行**里写完。
+#: `overrides.tsv` 的四个转义：多行 / 含 Tab 的原文只能在**一行**里写完。
 #:
 #: 只认这四个，别的反斜杠原样保留 —— 原文里的 `C:\Users` 这类路径不会被吃掉。
 _OVERRIDE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\"}
@@ -1033,11 +1033,11 @@ def load_overrides(path: str | pathlib.Path | None) -> Dict[str, dict]:
 
     第一列有两种形态（`kind` 记在 record 里）：
 
-    * `stable_key` 的序列化串（4.7 原形态，`kind="key"`）—— 精确到**一条**条目；
+    * `stable_key` 的序列化串（原形态，`kind="key"`）—— 精确到**一条**条目；
     * `text:<原文>`（`kind="text"`）—— 按原文命中**所有载体**，不必先跑 scan 抄键。
       用于「品牌 / 密码 / 人名」这类同一串在多处出现、且本来就该整串保留的文本。
 
-    **行的语法**（P2-2）：
+    **行的语法**：
 
     * 空行与**以 `#` 开头的行**（允许前置空白）是注释，跳过；报错时的行号仍按物理行算。
     * `text:` 后的原文与第三列 `ref` 里可以写 `\\n` / `\\r` / `\\t` / `\\\\` 四个转义，
@@ -1046,7 +1046,7 @@ def load_overrides(path: str | pathlib.Path | None) -> Dict[str, dict]:
     * 第一列若是 `stable_key` 串**不解码**：它是 `stable_key_str()` 的 JSON，换行本来就
       已转义成 `\\n` 两字符，再解一次会把整行键打断。
 
-    **文件不存在或显式空文件均返回空 dict，不报错**（4.7 / 5.5 #6）。
+    **文件不存在或显式空文件均返回空 dict，不报错**。
     标记非 `KEEP` / `SKIP`、列数不是 3、`text:` 后为空 ⇒ `ClassifyError` 并带行号。
     本函数只读，永不改写该文件。
     """
@@ -1055,7 +1055,7 @@ def load_overrides(path: str | pathlib.Path | None) -> Dict[str, dict]:
     target = pathlib.Path(path)
     if not target.exists():
         return {}
-    # D40：表格是人工用记事本 / Excel 维护的，头一行带 BOM 很常见。按 `utf-8` 读会把
+    #: 表格是人工用记事本 / Excel 维护的，头一行带 BOM 很常见。按 `utf-8` 读会把
     # `\ufeff` 留在第一列，`text:` 前缀匹配失败 ⇒ 整行退化成 `kind="key"`（永远命中
     # 不到任何条目），闸门第 6 道再按 stable_key 反查不到 ⇒ 静默 blocked。
     text = target.read_text(encoding="utf-8-sig")
@@ -1065,7 +1065,7 @@ def load_overrides(path: str | pathlib.Path | None) -> Dict[str, dict]:
     for lineno, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
             continue
-        # P2-2：注释行。文件头想写一行「这行是干嘛的 / 谁改过」不必再另建文件。
+        #: 注释行。文件头想写一行「这行是干嘛的 / 谁改过」不必再另建文件。
         if line.lstrip().startswith("#"):
             continue
         columns = line.split("\t")
@@ -1111,9 +1111,9 @@ def _lookup_override(
     pattern_key: str | None = None,
     hit_no: int | None = None,
 ) -> dict | None:
-    """按 `stable_key` 文本查人工决定，未命中再按 `text:<原文>` 查（4.7 + I-03）。
+    """按 `stable_key` 文本查人工决定，未命中再按 `text:<原文>` 查（+）。
 
-    `ref` 与条目不一致 ⇒ 未命中（5.5 #6 由 `check` 报坏行）。两种形态的 `ref` 口径：
+    `ref` 与条目不一致 ⇒ 未命中（由 `check` 报坏行）。两种形态的 `ref` 口径：
     键行比条目的 `ref`，`text:` 行比**原文** —— 后者是人类手写的串，`ref` 列就是它的
     自校验位，写错字不能静默命中。
 
@@ -1148,7 +1148,7 @@ def override_of(
 ) -> dict | None:
     """`overrides.tsv` 命中查询的**公开唯一入口**（内部就是 `_lookup_override`）。
 
-    存在的理由：`validate` 也要按 `overrides.tsv` 改判（P1-6：人工写一行不必重扫整图），
+    存在的理由：`validate` 也要按 `overrides.tsv` 改判（人工写一行不必重扫整图），
     两条入口必须共用同一份判据 —— 复制一遍查询逻辑迟早分叉（键行优先、`text:` 行的
     `ref` 自校验、表为空时不触发 `stable_key()` 缺参，这些细节抄漏一条就是两个结论）。
     """
@@ -1166,7 +1166,7 @@ def classify(
     """判定单条 `Entry`，返回 `(status, why)`。
 
     正常路径 `status ∈ {todo, kept, skipped}`；两条短路分支例外：
-    已有 `translation` ⇒ `("translated", None)`（的搬运前形态），
+    已有 `translation` ⇒ `("translated", None)`（搬运前形态），
     已是终态（`kept` / `skipped` / `unsupported`）⇒ 原样返回，不重复归因。
 
     **失败分支一律写 `why`，不得返回 `None`**：空串 ⇒ `skip:empty`；
@@ -1180,7 +1180,7 @@ def classify(
     * `pattern_key` / `hit_no`：`line_key` / `cmd_*` 入口stable_key 的行身份上下文
     * `exempt`：命中的 `exempt` 键名（如 `"playsound"` / `"translate"`）
     * `scope_exempt`：该条是否属 `scope_exempt`（`level.dat` 范围外字段）
-    * `vanilla`：官方词库（`snapshot.Snapshot`）；给定时对资源包语言键执行 D30 原版闸门
+    * `vanilla`：官方词库（`snapshot.Snapshot`）；给定时对资源包语言键执行原版闸门
     * `path`：`auto_skip` 用的路径串（缺省取 `entry.field_path`）
     """
     context = dict(ctx or {})
@@ -1217,7 +1217,7 @@ def classify(
     elif context.get("exempt"):
         exempt_key = str(context["exempt"])
         if exempt_key not in registry.EXEMPT_KEYS:
-            raise ClassifyError(f"{exempt_key!r} 未在 registry.EXEMPT_KEYS 登记（A.6）")
+            raise ClassifyError(f"{exempt_key!r} 未在 registry.EXEMPT_KEYS 登记")
         status, why = "skipped", registry.EXEMPT_KEYS[exempt_key]["why"]
     elif is_decoration(text):
         # 装饰边框槽在 keep_shape / auto_skip 之前判定
@@ -1229,7 +1229,7 @@ def classify(
         status, why = "kept", "coupled"
     elif is_blob(text):
         # base64 载荷（皮肤 `properties.value`）。走 `skip:nontext` —— 它确实
-        # 不是待翻文本，不新造原因码（4.4 封闭枚举）。
+        # 不是待翻文本，不新造原因码（封闭枚举）。
         status, why = "skipped", "skip:nontext"
     elif cmdkit.is_translate_only_component(text):
         # **纯** `translate` 组件（`{"italic":false,"translate":"tool.x"}`）。
@@ -1239,12 +1239,12 @@ def classify(
         status, why = "skipped", fixed_slot_why(text)
     elif (idle := idle_shape(text, str(path), _loc_type_of(entry)))[0] == IDLE_KEPT:
         # 合法保留。`idle_shape()` 是空转三档的**唯一入口**，这里只消费它的
-        # (a) 档 —— (b)/(c) 档照常往下走 `auto_skip` / `dispatchable`（它们本来就该翻）。
+        # (a) 档 —— (b)(c) 档照常往下走 `auto_skip` / `dispatchable`（它们本来就该翻）。
         #
-        # **结构保证（R7/R8）**：(a) 档在 classify 阶段就变 `kept`，永远到不了 V5 ⇒
+        # **结构保证**：(a) 档在 classify 阶段就变 `kept`，永远到不了 V5 ⇒
         # 800 条引号 ID + 129 条驼峰不可能被「空转判据」误杀。
         # `scope:lastoutput` 例外：它是键位豁免，按既有 `scope:*` 口径落 `skipped`。
-        # `skip:*` / `exempt:*` / `scope:*` 三个前缀同理 —— 沿用 4.4 对「跳过」的分档，
+        # `skip:*` / `exempt:*` / `scope:*` 三个前缀同理 —— 沿用既有的「跳过」分档，
         # 只有 `shape` / `shape:id` / `protect:border` 才是 `kept`（合法保留）。
         skipped_why = idle[1].startswith(("skip:", "exempt:", "scope:"))
         status, why = ("skipped" if skipped_why else "kept"), idle[1]
@@ -1270,7 +1270,7 @@ def _failure_why(text: str) -> str:
 def classify_face_empty_slot(
     entry: Mapping[str, object], ctx: Mapping[str, object] | None = None
 ) -> Tuple[str, str | None]:
-    """`face` 组空槽条目（4.3 #1 特例）。
+    """`face` 组空槽条目（特例）。
 
     空槽**直接建 `todo`、不调用 `dispatchable`**，但建条目前仍须独立执行
     保护集 / 边框 / 固定槽 / `auto_skip` / `overrides` 五项判定，命中即改置

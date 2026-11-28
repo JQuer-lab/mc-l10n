@@ -1,13 +1,13 @@
 """`scan` 阶段：只读盘点，产出 `entries.json` / `manifest.json` / `stats.json` / 候选表
 / 存档指纹 `fingerprint.json`。
 
-规格落点：6.1（扫描流程与扫描期落盘）、4.1 / 4.6 / 4.9（产物与产物根）、2.1（版本
-判定链）、5.4 ②（census）、A.8（词库档位）、8.6（重扫搬运与 `.mcl10n.tmp` 检测）、
-P0-1（存档在扫描后被改写的硬检测）。
+落点：（扫描流程与扫描期落盘）（产物与产物根）（版本
+判定链）、 ②（census）（词库档位）（重扫搬运与 `.mcl10n.tmp` 检测）、
+（存档在扫描后被改写的硬检测）。
 
 职责边界：
 
-* 本阶段**一个字节都不改 `root` 下的文件**（2.2）：`pack.mcmeta` / `level.dat` /
+* 本阶段**一个字节都不改 `root` 下的文件**：`pack.mcmeta` / `level.dat` /
   `.mca` / `.mcfunction` 全部只读。
 * 扫描**最后一步**落 `fingerprint.json`：只登记「本次真正读过的源文件」的
   `(size, mtime_ns)`，不读内容 ⇒ 不是第二次扫描，也不改变「只读」这条性质。
@@ -16,12 +16,12 @@ P0-1（存档在扫描后被改写的硬检测）。
 * `detect` 负责「找文本 + 定身份」，`classify` 负责「该不该翻」，本模块只做**编排 +
   产物落盘**，不另写任何一条判定。
 * 重扫搬运用 `entries.carry()`：旧侧稳定键只取自旧 `stable_keys`，不重算。
-* 空输入（5.5）：`todo == 0` 时仍写全部产物，不提前退出、不报错。
+* 空输入：`todo == 0` 时仍写全部产物，不提前退出、不报错。
 
 `pack` 三类（datapack / resourcepack / shaderpack）**没有游戏版本串**：`pack.mcmeta`
 给的是包格式号，经 `snapshot.parse_pack_format()` 只产 `mc_band`，**不得据以反推
 游戏版本串或跳档取词库**。因此这三类的 `snapshot_tier` 恒为 `null`，除非调用方
-用 `--mcver` 显式给出档位；档位为空时 D30 的原版闸门（`scope:vanilla`）不生效，
+用 `--mcver` 显式给出档位；档位为空时原版闸门（`scope:vanilla`）不生效，
 消息里如实上报，不猜档。
 """
 
@@ -49,26 +49,26 @@ import snapshot
 import sources
 import stats as stats_mod
 
-#: 产物根默认值（3.5 / 4.9）。
+#: 产物根默认值。
 DEFAULT_WORK = "./.mc-l10n"
 
-#: 4.6 `manifest.json` 的固定取值。
+#: `manifest.json` 的固定取值。
 #:
-#: T06（G3）：`1 → 2`。schema 2 相对 1 的三处结构变化，全部由本模块的
+#: `1 → 2`。schema 2 相对 1 的三处结构变化，全部由本模块的
 #: `record_stage()` 维护，各阶段**不再自己硬写 `stage`**：
 #:
 #: * `completed_stages`：**单调追加**的阶段名链（只在本阶段 ok 且确有产出时 push，
-#:   同一阶段重复跑不重复 push ⇒ 幂等）；
+#: 同一阶段重复跑不重复 push ⇒ 幂等）；
 #: * `attempts`：每阶段跑一次 +1，纯观测，**不参与任何判定**；
 #: * `stage`：**派生量** = `completed_stages[-1]`，不再是各阶段自报的值。
 #:
 #: 旧产物（schema 1）没有 `completed_stages`，「阶段链」与「本阶段是否真的跑完」
-#: 无从判定，因此各阶段一律**拒跑并提示重扫**（R4），见 `schema_error()`。
+#: 无从判定，因此各阶段一律**拒跑并提示重扫**，见 `schema_error()`。
 MANIFEST_SCHEMA = 2
 STAGE_SCANNED = "scanned"
 GATE_UNSET = "unset"
 
-#: 六个阶段的**合法取值**。判定从不按顺序推（允许跳级：真图里 `write` 之后可以
+#: 六个阶段的**合法取值**。判定从不按顺序推（允许跳级：实测里 `write` 之后可以
 #: 直接重跑 `verify`），它只在 `write_manifest()` 里当**名字白名单**用 —— 阶段名写岔
 #: （`verifed` / `Verified`）会让报告抬头印出一个谁都不认识的阶段，必须当场炸。
 STAGE_ORDER: Tuple[str, ...] = (
@@ -80,10 +80,10 @@ STAGE_ORDER: Tuple[str, ...] = (
     "verified",
 )
 
-#: 8.6 #5：残留临时文件后缀（与 `sources.TMP_SUFFIX` 同一来源）。
+#: 残留临时文件后缀（与 `sources.TMP_SUFFIX` 同一来源）。
 TMP_SUFFIX = sources.TMP_SUFFIX
 
-#: 4.6 `version_source` 的可选值（判定链的出处标记）。
+#: `version_source` 的可选值（判定链的出处标记）。
 SRC_LEVEL_DAT = "level.dat:Data.Version.Name"
 SRC_MCVER = "--mcver"
 SRC_MIN_FORMAT = "pack.mcmeta:min_format"
@@ -94,7 +94,7 @@ SRC_SUPPORTED = "pack.mcmeta:supported_formats"
 #: 不参与 `detect` 的文件种类：语言键与 JSON 载体属 packs 批次（本批不实现）。
 _NON_TEXT_KINDS = ("json", "lang", "mcmeta", "other")
 
-#: `why` → 4.6 `manifest.protect` 的规则名（只列保护类，筛除类不计）。
+#: `why` →  `manifest.protect` 的规则名（只列保护类，筛除类不计）。
 _WHY_TO_RULE = {
     "protect:border": "border",
     "protect:ident": "ident",
@@ -102,13 +102,13 @@ _WHY_TO_RULE = {
     "scope:level-dat": "scope_exempt:level.dat",
 }
 
-#: 有重建器的载体（5.1 `rebuilder` 非空）—— `registry` 是唯一来源。
+#: 有重建器的载体（`rebuilder` 非空）—— `registry` 是唯一来源。
 _REBUILDABLE_CARRIERS: frozenset = frozenset(
     name for name, carrier in registry.CARRIERS.items() if carrier["rebuilder"]
 )
 
-#: 载体表之外的 `loc.type`，各自有独立重建器（8.1）：语言文件 → `packs.py`，
-#: 数据包 JSON 字符串 → `apply.plan_json`。`CARRIERS` 是 A.1 的六类存放形态，
+#: 载体表之外的 `loc.type`，各自有独立重建器：语言文件 → `packs.py`，
+#: 数据包 JSON 字符串 → `apply.plan_json`。`CARRIERS` 是六类存放形态，
 #: 不含这两档，故在此单列 —— 但重建器仍各只有一份实现，不属第二份判据。
 _PACK_LOC_TYPES: frozenset = frozenset({"lang_key", "json_string"})
 
@@ -118,7 +118,7 @@ class ScanError(Exception):
 
 
 # --------------------------------------------------------------------------
-# 产物目录（3.5 / 4.9）
+# 产物目录
 # --------------------------------------------------------------------------
 
 
@@ -130,7 +130,7 @@ def out_dir_for(root: str, work: str = DEFAULT_WORK) -> pathlib.Path:
 
 
 # --------------------------------------------------------------------------
-# 版本判定（2.1 三级链）
+# 版本判定（三级链）
 # --------------------------------------------------------------------------
 
 
@@ -171,7 +171,7 @@ def _as_pair(value: object) -> Tuple[int, int] | None:
 
 
 def _lower_bound(value: object) -> Tuple[int, int] | None:
-    """`supported_formats` 的**下界**（2.1：不得取上界）。"""
+    """`supported_formats` 的**下界**（不得取上界）。"""
     if isinstance(value, (list, tuple)):
         items = list(value)
         return _as_pair(items[0]) if items else None
@@ -184,7 +184,7 @@ def _lower_bound(value: object) -> Tuple[int, int] | None:
 
 
 def _pack_format_of(document: object) -> Tuple[Tuple[int, int], str] | None:
-    """按 2.1 的优先级从 `pack.mcmeta` 取 `((major, minor), version_source)`。"""
+    """按 `pack_format` 的优先级从 `pack.mcmeta` 取 `((major, minor), version_source)`。"""
     if not isinstance(document, Mapping):
         return None
     pack = document.get("pack")
@@ -259,7 +259,7 @@ def _pack_mcmeta(source_list: Sequence[sources.Source]) -> sources.Source | None
 def _resolve_version(
     kind: str, root: str, source_list: Sequence[sources.Source], mcver: str | None
 ) -> dict:
-    """2.1 判定链；判不出且未给 `--mcver` ⇒ `ScanError`（不得静默套默认值）。"""
+    """判定链；判不出且未给 `--mcver` ⇒ `ScanError`（不得静默套默认值）。"""
     normalized_mcver: str | None = None
     if mcver is not None:
         try:
@@ -268,7 +268,7 @@ def _resolve_version(
             raise ScanError(f"--mcver 无法解析: {exc}") from exc
 
     if normalized_mcver is not None:
-        # `--mcver` 为人工强制覆盖，优先于文件内证据（3.6 辅助开关的本意）
+        # `--mcver` 为人工强制覆盖，优先于文件内证据（辅助开关的本意）
         return {
             "mc_version": normalized_mcver,
             "mc_band": snapshot.band_for(normalized_mcver),
@@ -318,7 +318,7 @@ def _tier_for(mc_version: str | None) -> str | None:
     if not mc_version:
         return None
     try:
-        probe = snapshot.load()  # 只为定位 data/snap（A.8 的唯一数据来源）
+        probe = snapshot.load()  # 只为定位 data/snap（唯一数据来源）
     except (snapshot.SnapshotError, OSError):
         return None
     if probe.path is None:
@@ -437,11 +437,11 @@ def _scan_sources(
             detect.is_lang_source(source) or detect.is_data_json_source(source)
         ):
             continue  # mcmeta / 非语言非数据包 json / other 不产出条目（语言文件与
-            # 数据包 JSON 除外，M5 的两个新载体：`lang_key` / `json_string`）
+            # 数据包 JSON 除外，另两个载体：`lang_key` / `json_string`）
         try:
             result = detect.detect_file(source, mc_band)
         except (sources.SourcesError, nbt.NbtError, OSError, detect.DetectError) as exc:
-            # 兜底：`detect` 内部已按 6.1 记账，走到这里说明有意料外的读取失败
+            # 兜底：`detect` 内部已按文件记账，走到这里说明有意料外的读取失败
             scan_failures.append(
                 {
                     "source_file": source.rel,
@@ -489,7 +489,7 @@ def _target_lang_maps(source_list: Iterable[sources.Source]) -> Dict[str, Dict[s
 
     * 目标文件不存在 ⇒ 该源没有映射（空），不建键；
     * 目标文件解析失败（坏 JSON / 坏编码）⇒ 当空 —— **不阻断 scan**，写回阶段会自己报；
-    * 值的「非空且不等于源值」由 `_classify_all()` 判（R23：等于源值的是上一轮留下的
+    * 值的「非空且不等于源值」由 `_classify_all()` 判（等于源值的是上一轮留下的
       英文副本，必须重写，不能跳）。
 
     返回的键按 `rel` 归一成 `/` 分隔，与 `entry["source_file"]` 同口径比对。
@@ -509,7 +509,7 @@ def _target_lang_maps(source_list: Iterable[sources.Source]) -> Dict[str, Dict[s
         try:
             maps[rel] = packs.parse(target_rel, target.read_bytes())
         except (packs.LangError, sources.SourcesError, OSError):
-            # 坏文件当空：I-05 是「省一次翻译」，不是校验器。真坏档由 check / write 报。
+            # 坏文件当空：只为「省一次翻译」，不是校验器。真坏档由 check / write 报。
             maps[rel] = {}
     return maps
 
@@ -522,9 +522,9 @@ def _classify_all(
     target_maps: Mapping[str, Mapping[str, str]] | None = None,
     objective_unreferenced: Sequence[str] = (),
 ) -> None:
-    """对 `status == "todo"` 的条目调 `classify`；终态条目一律不改写（6.1）。
+    """对 `status == "todo"` 的条目调 `classify`；终态条目一律不改写。
 
-    `vanilla` 是官方词库（`snapshot.Snapshot`）；给定则对资源包语言键执行 D30 原版闸门。
+    `vanilla` 是官方词库（`snapshot.Snapshot`）；给定则对资源包语言键执行原版闸门。
     `coupled_names`是全图被选择器按名引用的实体名集合，交给 `classify` 判
     `kept / coupled`。`target_maps`是 `_target_lang_maps()` 的结果：目标语言里
     已有**不同**的非空译文 ⇒ 直接 `skipped / target:exists`，不调 `classify`、不送翻。
@@ -542,7 +542,7 @@ def _classify_all(
         if isinstance(loc, Mapping) and str(loc.get("type") or "") == "lang_key":
             source_rel = str(entry.get("source_file") or "").replace("\\", "/")
             existing = maps.get(source_rel, {}).get(str(loc.get("key") or ""))
-            # R23：等于源值的只是上一轮留下的英文副本（`plan_lang` 已开口子），
+            #: 等于源值的只是上一轮留下的英文副本（`plan_lang` 已开口子），
             # 必须重写；只有**不同的**非空值才算「目标语言已有译文」。
             if existing is not None and existing.strip() and existing != str(
                 entry.get("original") or ""
@@ -604,7 +604,7 @@ def _describe_identity_conflict(payload: Mapping[str, object]) -> str:
     """按 `group_id` 找重复 `slot`，输出最多 3 处 `source_file / chunk / field_path`。
 
     `entries.save()` 的 schema 校验只会说「同组同 slot 撞车」，不说是哪一组；
-    真图排查要靠这三个字段回原始 NBT 定位。**只列前 3 组**，避免一张图撞 20 组时
+    实测排查要靠这三个字段回原始 NBT 定位。**只列前 3 组**，避免一张图撞 20 组时
     把错误消息刷成一屏。
     """
     by_group: Dict[str, List[Mapping[str, object]]] = {}
@@ -635,10 +635,10 @@ def todo_split(items: Sequence[Mapping[str, object]]) -> Tuple[int, int]:
       空书名、空行 lore，`classify` 会把它们保持 `todo`/`face:empty-slot`，
       而 API 对这种条目也翻不出任何东西。
 
-    只看 `todo` 会把它算进「还剩多少要花钱」，真图里这类条目成百上千，
+    只看 `todo` 会把它算进「还剩多少要花钱」，实测里这类条目成百上千，
     于是「还剩 1,200 条待翻」看着吓人、实际只有 300 条要发请求。
     两个口径都由 `scan` / `check` 一起写进 `stats.json`，`manifest.counts`
-    仍是原来的三键（4.6 的形态不扩）。
+    仍是原来的三键（形态不扩）。
     """
     total = 0
     empty = 0
@@ -651,15 +651,15 @@ def todo_split(items: Sequence[Mapping[str, object]]) -> Tuple[int, int]:
     return total - empty, empty
 
 
-#: R46：命令侧载体类型 —— 只有这两类条目的 `original_component` 是一条运行时
+#: 命令侧载体类型 —— 只有这两类条目的 `original_component` 是一条运行时
 #: 会执行的命令（`cmd_component` 是组件字段定位、不整行执行，不收）。
 RUNTIME_OVERRIDE_LOC_TYPES: frozenset = frozenset({"cmd_snbt", "line_key"})
 
-#: R46：「运行时会重写告示牌 / 成书」的键对判据。施工单把前两类写作
+#: 「运行时会重写告示牌 / 成书」的键对判据。把前两类写作
 #: `front_text.messages` / `written_book_content.pages`，但真实命令里两个键之间
 #: 隔着别的 NBT 键（`{front_text:{color:…,messages:[…]}}`、
 #: `{"minecraft:written_book_content":{pages:[…]}}`），逐字子串永远匹配不上 ——
-#: 故按「一对键都出现在命令文本里」判定；`click_event` 单键即可（真图命中的
+#: 故按「一对键都出现在命令文本里」判定；`click_event` 单键即可（实测命中的
 #: 形态就是 `click_event:{action:"run_command",…}`）。
 RUNTIME_OVERRIDE_KEY_PAIRS: Sequence[Sequence[str]] = (
     ("front_text", "messages"),
@@ -669,7 +669,7 @@ RUNTIME_OVERRIDE_KEY_PAIRS: Sequence[Sequence[str]] = (
 
 
 def _is_runtime_override_command(entry: Mapping[str, object]) -> bool:
-    """R46：该条目是不是「运行时会用英文重写牌面/成书」的命令侧条目。"""
+    """：该条目是不是「运行时会用英文重写牌面/成书」的命令侧条目。"""
     loc = entry.get("loc")
     if not (isinstance(loc, Mapping) and str(loc.get("type") or "") in RUNTIME_OVERRIDE_LOC_TYPES):
         return False
@@ -681,23 +681,23 @@ def _is_runtime_override_command(entry: Mapping[str, object]) -> bool:
 
 
 def runtime_override_map(payload: Mapping[str, object]) -> Dict[str, dict]:
-    """R46：建「命令侧文本 → 静态牌」的内存映射（**只读纯函数**，不落盘）。
+    """：建「命令侧文本 → 静态牌」的内存映射（**只读纯函数**，不落盘）。
 
     命令侧条目（`loc.type ∈ {cmd_snbt, line_key}`）的 `original_component` 在玩家
-    触发时会用**英文**整面重写静态告示牌 / 成书（R46）—— 静态牌翻得再好也会被盖
+    触发时会用**英文**整面重写静态告示牌 / 成书—— 静态牌翻得再好也会被盖
     回去。本映射把「命令侧字面量文本」对到「静态 `front_text` 面里同文的位置」，
-    供 `report` 单列「运行时会被英文覆盖」段（**只报不改**，R16）。
+    供 `report` 单列「运行时会被英文覆盖」段（**只报不改**）。
 
     * 静态侧：`entries.is_face_entry()` 且 `field_path` 落在 `front_text` 的面
-      （施工单 R46 只认正面；`back_text` 不混进本段）。
+      （只认正面；`back_text` 不混进本段）。
     * 命令侧：`_is_runtime_override_command()`（判据见常量注释）。
     * 交叉匹配口径（**定死：逐字节精确相等**）：命令侧 `original`（抽出的文本片段，
       如 `TIME`）与静态牌面行 `original` 逐字节比对，仅以 `strip()` 排除空串。
-      **不做**去空白 / 大小写归一 —— 真图实测归一（去空白 + 小写）与精确匹配命中
+      **不做**去空白 / 大小写归一 —— 实测归一（去空白 + 小写）与精确匹配命中
       完全一致（都是 14 值、零差异），取更严格的精确口径，避免把大小写不同的
-      「另一个词」误挂到同一块牌上。若未来出现大小写漂移的真图，再议归一。
+      「另一个词」误挂到同一块牌上。若未来出现大小写漂移的实测，再议归一。
     * 返回 `{文本: {"static": [...], "commands": [...]}}`，只含非空文本。
-    * **状态过滤不在这里做**：失败态集合的定义在 `report`（4.4），scan 不抄第二份
+    * **状态过滤不在这里做**：失败态集合的定义在 `report`，scan 不抄第二份
       —— report 侧拿 `FAILED_STATUSES ∪ {todo, idle_pending}` 再筛。
     """
     static: Dict[str, List[dict]] = {}
@@ -735,7 +735,7 @@ def runtime_override_map(payload: Mapping[str, object]) -> Dict[str, dict]:
 
 
 def _counts_of(payload: Mapping[str, object]) -> Dict[str, int]:
-    """按状态统计（4.6 `counts` 与 CLI 摘要共用）。
+    """按状态统计（`counts` 与 CLI 摘要共用）。
 
     除按状态分桶外，另给 `todo` 拆两个派生口径（`todo_with_text` /
     `todo_empty`，见 `todo_split`）。它们**不是**状态名，只是同一批 `todo`
@@ -768,7 +768,7 @@ def _book_translate_summary(
 ) -> dict:
     """`manifest.book_translate` —— `translate` 页在**语言文件这一侧**的对账摘要。
 
-    `translate` 页的书页一个字节都不改（需求 §三「不做覆盖」），中文写进资源包
+    `translate` 页的书页一个字节都不改（「不做覆盖」），中文写进资源包
     `zh_cn.*` 的同名键，所以「这些页到底翻到没有」只能在语言文件这一侧核对：
 
     * `pages`：全图靠 `translate` 键显示的书页数；
@@ -801,7 +801,7 @@ def _book_translate_summary(
 
 
 def _protect_rules(payload: Mapping[str, object]) -> List[str]:
-    """4.6 `manifest.protect`：本次实际生效的保护规则名（字典序、去重）。"""
+    """`manifest.protect`：本次实际生效的保护规则名（字典序、去重）。"""
     used = set()
     for entry in payload["entries"]:  # type: ignore[index]
         code = entry.get("why")
@@ -819,7 +819,7 @@ _COMMAND_WORD_FULL = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
 
 def _registry_coverage(payload: Mapping[str, object]) -> dict:
-    """4.6 `registry_coverage`：被 `registry` 认领（载体有重建器）的条目数 + 缺口清单。
+    """`registry_coverage`：被 `registry` 认领（载体有重建器）的条目数 + 缺口清单。
 
     `missing` 只统计 **`loc is None`** 的条目（真·无载体 = 真·表外命令）。
     此前对**所有**未认领条目取首词，把 `text_display` 的正文（`0..9`、`↷`、牌面
@@ -849,7 +849,7 @@ def _registry_coverage(payload: Mapping[str, object]) -> dict:
 
 
 def _find_tmp_files(root: str) -> List[str]:
-    """8.6 #5：列出 `root` 下残留的 `*.mcl10n.tmp`（只上报，不删除）。"""
+    """列出 `root` 下残留的 `*.mcl10n.tmp`（只上报，不删除）。"""
     base = pathlib.Path(root)
     if not base.is_dir():
         return []
@@ -866,7 +866,7 @@ def _find_tmp_files(root: str) -> List[str]:
 
 
 # --------------------------------------------------------------------------
-# 4.6 `manifest.json` 的读写与阶段链（G3）
+#  `manifest.json` 的读写与阶段链
 # --------------------------------------------------------------------------
 
 
@@ -883,7 +883,7 @@ def read_manifest(out_dir: str | pathlib.Path) -> dict:
 
 
 def schema_error(manifest: Mapping[str, object]) -> str | None:
-    """旧产物（`manifest.schema != 2`）的**拒跑提示**（R4）；当前产物返回 `None`。
+    """旧产物（`manifest.schema != 2`）的**拒跑提示**；当前产物返回 `None`。
 
     为什么必须拒跑而不是「按缺键兜底」：schema 2 的 `stage` 是 `completed_stages[-1]`
     的派生量，「本阶段跑完没有」这件事在 schema 1 里根本无法表达（旧产物只有一个
@@ -953,8 +953,8 @@ def record_stage(manifest: dict, stage: str, *, produced: bool = True) -> dict:
 def write_manifest(path: str | pathlib.Path, manifest: Mapping[str, object]) -> None:
     """写 `manifest.json` 的**唯一出口**：先把 `stage == completed_stages[-1]` 钉住。
 
-    这条断言是 T06 的核心不变量：任何阶段忘了走 `record_stage()` 而是硬写 `stage`
-    （G3 之前 `check` / `apply` / `translate` / `validate` / `report` 各写各的），
+    这条断言是阶段记账的核心不变量：任何阶段忘了走 `record_stage()` 而是硬写 `stage`
+    （之前 `check` / `apply` / `translate` / `validate` / `report` 各写各的），
     会在这里当场炸掉，而不是在几周后被人从报告抬头里读出一句假话。
     """
     completed = manifest.get("completed_stages")
@@ -976,7 +976,7 @@ def write_manifest(path: str | pathlib.Path, manifest: Mapping[str, object]) -> 
 
 
 #: 重扫搬运的五个计数键 —— `_carry_previous()` 的三处返回（无旧产物 / 旧产物坏 /
-#: 正常搬运）必须同一形态，抽成常量免得三处抄错（I-09）。
+#: 正常搬运）必须同一形态，抽成常量免得三处抄错。
 _CARRIED_KEYS: Tuple[str, ...] = (
     "carried_translation",
     "carried_manual",
@@ -992,7 +992,7 @@ def _empty_carried() -> Dict[str, int]:
 
 
 def _carry_previous(out_dir: pathlib.Path, payload: dict, messages: List[str]) -> dict:
-    """8.6 重扫搬运：旧 `entries.json` 存在则按 D19 搬运译文与人工决定。"""
+    """重扫搬运：旧 `entries.json` 存在则按 `stable_key` 搬运译文与人工决定。"""
     path = out_dir / "entries.json"
     if not path.is_file():
         return _empty_carried()
@@ -1069,14 +1069,14 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
     if kind != "world" and version["mc_version"] is None:
         messages.append(
             f"{kind} 无游戏版本串：mc_band 由包格式号判定，snapshot_tier=null、"
-            "D30 原版闸门不生效（A.8 不得反推版本串；需要它请用 --mcver 指定档位）"
+            " 原版闸门不生效（不得反推版本串；需要它请用 --mcver 指定档位）"
         )
     elif tier is None:
         messages.append("词库档位判不出：check 将 blocked，可用 --mcver 或补 data/snap")
     elif version["mc_version"] and tier != version["mc_version"]:
-        messages.append(f"词库档位取不到精确档，退到 {tier}（A.8，report 须标注）")
+        messages.append(f"词库档位取不到精确档，退到 {tier}（report 须标注）")
     if tier is not None and vanilla is None:
-        messages.append(f"词库档位 {tier} 取不到快照：D30 原版闸门不生效（检查 data/snap）")
+        messages.append(f"词库档位 {tier} 取不到快照：原版闸门不生效（检查 data/snap）")
 
     (
         payload,
@@ -1110,13 +1110,13 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
     collisions = _apply_group_collisions(payload, scan_failures)
 
     for name in _find_tmp_files(root):
-        messages.append(f"发现残留临时文件 {name}：不作为输入、本次不清理（8.6 #5）")
+        messages.append(f"发现残留临时文件 {name}：不作为输入、本次不清理")
     for item in version_exempt:
         messages.append(
             f"chunk 压缩类型不支持，原样保留：{item['source_file']} #{item['chunk_index']}"
         )
 
-    # D-01 去重前移：**落盘之前**打 primary / alias 标记。只写 `dedup_role` /
+    # 去重前移：**落盘之前**打 primary / alias 标记。只写 `dedup_role` /
     # `dedup_of` / `dedup_key` 三个字段，不删条目、不改 `status` / `translation`，
     # 也不进任何缓存键 —— 它只说明「这一组的译文可以从别处抄」，不说明「送模型的
     # 提示词长什么样」。`prompt_version` / `model` 取自配置，与 `translate` 同源；
@@ -1129,18 +1129,18 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
     try:
         entries.save(out_dir / "entries.json", payload)
     except entries.SchemaError as exc:
-        # `SchemaError` 不许裸穿到 `main()`：R16 要求失败即停且落到结构化状态，
+        # `SchemaError` 不许裸穿到 `main()`：要求失败即停且落到结构化状态，
         # 裸 traceback 既进不了 `manifest` 也进不了 `scan_failures`。
         raise ScanError(
             f"条目表自检不过（{exc}）；{_describe_identity_conflict(payload)}"
         ) from exc
-    # 候选表先过滤再落盘（I-12）：普通名词 / 品牌 / 所有格修饰的名词逐行剔除，
+    # 候选表先过滤再落盘：普通名词 / 品牌 / 所有格修饰的名词逐行剔除，
     # 剔掉的写 `glossary.candidates.filtered.tsv` 留痕（不静默丢弃，也不动闸门）。
     candidate_rows = glossary.candidates(payload["entries"])
     kept_candidates, dropped_candidates = glossary.filter_candidates(
         candidate_rows, glossary.corpus_of(payload["entries"])
     )
-    # P1-4：只出现 1–2 句的大写词不进主表（门槛 3 句是 I-09 的降噪值，不降），但也不
+    #: 只出现 1–2 句的大写词不进主表（门槛 3 句是既定的降噪值，不降），但也不
     # 让它彻底消失 —— 以 `rare:<n>` 落到 filtered 表，人工仍能看到「这个人名只出现一次」。
     dropped_candidates += glossary.low_frequency_candidates(
         payload["entries"], {row["term"] for row in kept_candidates}
@@ -1185,7 +1185,7 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
         "scan_failures": scan_failures,
         "gate": GATE_UNSET,
         "snapshot_tier": tier,
-        # 8.2 / 5.4 的「本次未改写清单」：4.6 的 scanned 形态没有这个键，
+        # 「本次未改写清单」：常规扫描产物没有这个键，
         # 但 report.md 必须能列出它，故在此落一份（见报告 ⑦ 的偏差说明）
         "version_exempt": version_exempt,
         # `translate` 页的审计摘要。这类页书里只有键名、中文落在资源包
@@ -1214,10 +1214,10 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
     counter.set("scan", "protected_skipped", counts["skipped"])
     counter.set("scan", "version_exempt", len(version_exempt))
     counter.set("scan", "scan_failed", len(scan_failures))
-    # 搬运记账：4.7 的 20 个口径键没有这几项，走 `extra`（阶段内附加计数）。
+    # 搬运记账：的 20 个口径键没有这几项，走 `extra`（阶段内附加计数）。
     # 只替换 `scan` 段 —— 以前这里是 `to_dict()` 整体覆盖，一轮重扫就把上一轮的
-    # `validate` / `write` / `verify` 全抹掉了（I-07）。
-    # D-01 的三项去重计数同样进 `extra`：`stats.COUNT_KEYS` 是冻结的封闭集合，
+    # `validate` / `write` / `verify` 全抹掉了。
+    # 三项去重计数同样进 `extra`：`stats.COUNT_KEYS` 是冻结的封闭集合，
     # 新增计数**只许**走 extra，否则 `test_stats` 与本轮口径全得改。
     extra_counts = dict(carried)
     extra_counts["dedup_primary_groups"] = dedup_summary["primary_groups"]
@@ -1242,9 +1242,9 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
     _write_fingerprint(out_dir, root, messages)
 
     if collisions:
-        messages.append(f"组键撞车 {collisions} 组：该组条目已置 unsupported（D20）")
+        messages.append(f"组键撞车 {collisions} 组：该组条目已置 unsupported")
     if counts["entries"] == 0:
-        messages.append("空输入：本次无可译文本，产物照常写出（5.5）")
+        messages.append("空输入：本次无可译文本，产物照常写出")
     else:
         # 派工体量估算（**只读、不落盘**）：扫完就知道「大概几批、要不要走 api」，
         # 不必等 translate 导完才发现。口径与 `translate` 的 `agentplan` 同一份代码；

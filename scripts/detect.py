@@ -1,25 +1,25 @@
-"""NBT / 命令串的文本探测（规格 6.1 / 4.2 / 4.3 / 4.5 / 8.2）。
+"""NBT / 命令串的文本探测。
 
-职责边界（3.4）：
+职责边界：
 
-* `detect` 是**宽**的：凡疑似玩家可见文本一律建 `Entry`（6.1）；`locate` 是**窄**的：
+* `detect` 是**宽**的：凡疑似玩家可见文本一律建 `Entry`；`locate` 是**窄**的：
   查 `registry`，无重建器 ⇒ `loc = null` + `status = unsupported`（必须是正式条目）。
   例外：`Command` / `command` 的值**不具备命令形态**（作者把 SNBT / JSON 片段粘了进去）
   ⇒ `skipped / skip:nontext`（有 loc、不进 census）—— 那是「不是命令」，不是「未知命令」。
 * 本模块只产出「条目 + 稳定键 + 面对象 + census + 失败清单」，**不写文件、不碰
   `classify` 的人工/保护判定**（`scan` 下一批调用 `classify.classify()` 定 `todo/kept/skipped`）。
-  例外：`face` 空槽的 `why = face:empty-slot`（4.3 #1）与 `level.dat` 的
-  `scope:level-dat`（6.1）由本模块直接给出，因为它们是**结构性**归属而非内容判定。
+  例外：`face` 空槽的 `why = face:empty-slot`与 `level.dat` 的
+  `scope:level-dat`由本模块直接给出，因为它们是**结构性**归属而非内容判定。
 * 身份三段 `uid` / `group_id` / `stable_keys`在本模块**建条目时立即写全**，
-  不得延后（6.1 扫描期落盘）。
+  不得延后（扫描期落盘）。
 
-扫描顺序（6.1，id 稳定性的唯一来源）：
+扫描顺序（id 稳定性的唯一来源）：
 
 1. 同一文件内 NBT 树**深度优先**，同层键名**字典序**，数组按**下标升序**；
    `.mcfunction` 按文件内行序、行内按字面量出现顺序。
 2. 局部计数器 `(source_file, pattern_key) -> hit_count`，`hit_no` 从 1 起；
    `line_key` 取 `cmdkit.skeleton_hash(行骨架)`，未识别命令取 `cmd:<首词小写>`，
-   其余载体**不用计数器**。计数器是局部上下文，算完 id 即丢弃（4.2 稳定性边界）。
+   其余载体**不用计数器**。计数器是局部上下文，算完 id 即丢弃（稳定性边界）。
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ NAME_KEYS: Tuple[str, ...] = (
 BOOK_STRING_KEYS: Tuple[str, ...] = ("raw",)
 TEXT_KEYS: Tuple[str, ...] = ("text",)
 #: 1.13 之前的告示牌行键（`Text1`–`Text4`），语义等于 `front_text.messages[]` 的四槽。
-#: **不能**并进 `TEXT_KEYS`：那个常量同时被 `text_display` 分支消费（L1026），混进去会
+#: **不能**并进 `TEXT_KEYS`：那个常量同时被 `text_display` 分支消费，混进去会
 #: 把「文本展示实体只认 `text`」这条语义边界糊掉，也会让 `_handle` 的两条分支争同一键。
 LEGACY_SIGN_TEXT_KEYS: Tuple[str, ...] = ("Text1", "Text2", "Text3", "Text4")
 #: 语境化名字键：`Name` 只在下列父路径下才是「玩家可见的名字」。
@@ -68,21 +68,21 @@ _CONTEXT_NAME_PARENTS = (
 #: 旧 NBT 里 `Text1:""` 与 `Name:"3"` 极常见，不设下限会让它们占满队列。
 _LEGACY_MIN_CHARS = 2
 _NUMERIC_ONLY = re.compile(r"[-+]?\d+(?:\.\d+)?")
-#: I-04：整值被一层引号包住时，只认这两种引号。
+#: 整值被一层引号包住时，只认这两种引号。
 _WRAP_CHARS: Tuple[str, ...] = ('"', "'")
 COMMAND_KEYS: Tuple[str, ...] = ("Command", "command")
 BOOK_LIST_KEYS: Tuple[str, ...] = ("pages",)
 LIST_KEYS: Tuple[str, ...] = ("lore", "separator")
 
-#: / 需求 §2.4：成书的作者字段。**必须**限定在成书内容复合之下才建条目 ——
+#: 成书的作者字段。**必须**限定在成书内容复合之下才建条目 ——
 #: `author` 是极常见的键名（书、模组数据、记分板存档都可能用），无条件建条目会
-#: 把无关字符串送进翻译。真图基线里 `author` 0 条（此前没有任何分支认它）。
+#: 把无关字符串送进翻译。实测基线里 `author` 0 条（此前没有任何分支认它）。
 BOOK_AUTHOR_KEY = "author"
 
-#: 4.3 D11 #1：每面**固定** 4 个槽。
+#: 每面**固定** 4 个槽。
 FACE_SLOTS = 4
 
-#: 6.1 `level.dat` 唯一放行的字段（`scope_exempt` 的 `allow`）。
+#: `level.dat` 唯一放行的字段（`scope_exempt` 的 `allow`）。
 LEVEL_NAME = "LevelName"
 
 #: 语境判据常量。
@@ -103,10 +103,10 @@ CONNECT_NEXT = "↳下"
 NEAR_PREV = "↳邻"
 BESIDE_PREV = "↳旁"
 
-#: 8.2：不可解压、只原样保留的压缩类型。
+#: 不可解压、只原样保留的压缩类型。
 UNSUPPORTED_COMPRESSION = (region.COMPRESSION_LZ4, region.COMPRESSION_CUSTOM)
 
-#: `manifest.scan_failures[].reason` 的原因码前缀（9.1 解析失败 / 9.1 压缩契约）。
+#: `manifest.scan_failures[].reason` 的原因码前缀（解析失败 / 压缩契约）。
 SCAN_PARSE = "SCAN_PARSE"
 
 _WORD_SPLIT = re.compile(r"[\s,.;:!?…—]+")
@@ -115,14 +115,14 @@ _PLACEHOLDER_UID = "0000000000000000"
 
 #: `field_path` 中的数组下标。`walk()` 的 path 是**累积**的：进 TAG_LIST 子元素时拼
 #: `path[index]`，进 TAG_COMPOUND 时 path 不变 —— 所以最后一个 `[n]` 就是「最近一次
-#: 进入数组的下标」，与 `_walk_json()` 的 `slot` 语义一致（4.7 / 6.1）。
+#: 进入数组的下标」，与 `_walk_json()` 的 `slot` 语义一致。
 _ARRAY_INDEX = re.compile(r"\[(\d+)\]")
 
 #: `scoreboard.dat` 里「一条记录 compound」的父路径。
 #: 只看路径，不依赖 source rel —— `data/minecraft/scoreboard.dat` 走的是 `dat` 形态，
 #: `walk()` 的 path 从 `data.Teams[i]` 起算，两条族都落在这里。
 #: 本图的 `data` 下没有 `DisplaySlots`，所以这些 `DisplayName` 一个都不会显示给玩家，
-#: 值也与同项的 `Name` 相同 —— I-07 护栏会把它们判 `kept / shape:id`，属预期。
+#: 值也与同项的 `Name` 相同 ——  护栏会把它们判 `kept / shape:id`，属预期。
 _AUX_PARENT = re.compile(r"(?:^|\.)data\.(?:Teams|Objectives)\[\d+\]$")
 
 #: 纯形态判据 —— snake_case 小写标识符（`killmonster` / `milk_bucket`）。
@@ -146,21 +146,21 @@ _OBJ_LISTED = re.compile(r"(?:^|\s)scoreboard\s+objectives\s+list(?:\s|$)")
 
 
 
-#: 语言文件的 `loc.carrier`：A.1 的六个载体都不含语言文件，`packs.py` 自己就是重建器，
+#: 语言文件的 `loc.carrier`：的六个载体都不含语言文件，`packs.py` 自己就是重建器，
 #: 所以这里用 `"lang"`（`registry.APPLIES_TO` 里也有这一档），不得往 `CARRIERS` 里塞
 #: 第七个载体 —— 那会让 `DERIVED_KEYS` 从 14 变多（定死）。
 LANG_CARRIER = "lang"
 
-#: 数据包 JSON 的 `loc.carrier`：理由同上。8.1 把 `json_string` 的写回器登记为
+#: 数据包 JSON 的 `loc.carrier`：理由同上。把 `json_string` 的写回器登记为
 #: 「命令结构重建，与存档共用 `cmdkit` 语法层」，而 JSON 里没有命令串 —— 它写的是
 #: **纯字符串值**（`apply.BLOCK_LOCS`），所以重建器是 `apply.plan_json`。
 JSON_CARRIER = "json"
 
-#: JSON 文本键 → A.5 显示宽度档（未列出的按 `"none"`：JSON 里没有渲染槽宽）。
+#: JSON 文本键 →  显示宽度档（未列出的按 `"none"`：JSON 里没有渲染槽宽）。
 JSON_WIDTHS: Dict[str, str] = {"title": "title", "subtitle": "subtitle"}
 
 #: JSON 路径的键名分隔符与下标分隔符；含这些字符的键名无法用 `a.b[0].c` 表达，
-#: 一律跳过（数据包的可译键从不含它们，见 的键集合）。
+#: 一律跳过（数据包的可译键从不含它们，见 `registry` 的键集合）。
 _JSON_PATH_RESERVED = (".", "[", "]")
 
 
@@ -176,7 +176,7 @@ class DetectError(Exception):
 def _first_word(text: str) -> str:
     """命令首词（小写、去前导斜杠）；无词返回空串。census 的桶键。
 
-    K1：与 `cmdkit._detect()` / `check.known_prefixes()` 共用
+    与 `cmdkit._detect()` / `check.known_prefixes()` 共用
     `registry.command_word()` 一份实现，避免首词归一化漂移。
     """
     return registry.command_word(text)
@@ -185,19 +185,19 @@ def _first_word(text: str) -> str:
 def _nearest_slot(field_path: str | None, fallback: int = 0) -> int:
     """NBT 载体 `slot` = path 里**最近的数组下标**（与 `_walk_json` 同口径）。
 
-    4.7 的 `stable_key()` 把 `nbt_path` / `json_string` 路径里的 `[n]` 全剥掉，
+     的 `stable_key()` 把 `nbt_path` / `json_string` 路径里的 `[n]` 全剥掉，
     因此剥完之后的兄弟条目只能靠 `slot` 区分。JSON 链路（`_walk_json`）早就把
     `index` 往下传了；NBT 链路各发射点却把 `slot` 恒置 0 —— 同一 `.mca` 里的
     `Items[0].xxx` / `Items[1].xxx`、`Entities[0].CustomName` / `Entities[2]...`
     会算出一模一样的 `(source_file, stripped, 0)`，`make_uid()` 撞车，
-    `validate_schema()` 抛 `SchemaError: uid 重复`，整轮 `scan` 零产物（P0）。
-    同一 `.mca` 内**不同 chunk** 的同结构条目（`slot` 仍相同）由 D31 的
+    `validate_schema()` 抛 `SchemaError: uid 重复`，整轮 `scan` 零产物。
+    同一 `.mca` 内**不同 chunk** 的同结构条目（`slot` 仍相同）由
     `stable_key` 中的 `chunk` 坐标分开，本函数只负责 chunk 内部的兄弟消歧。
 
     只解析**最后一个** `[n]`：复合标签递归时 path 不变，最后一个下标正是最近一次
     进入数组的下标；没有下标（如 `level.dat` 的标量字段）退回 `fallback`（0），
     行为与修复前完全一致。`face` 的 slot 是行号 0–3，走 `_build_face()` 直接 emit，
-    **不经过本函数**（4.3）；`line_key` / `cmd_*` / `loc = null` 三档同理。
+    **不经过本函数**；`line_key` / `cmd_*` / `loc = null` 三档同理。
     """
     if not field_path:
         return fallback
@@ -241,7 +241,7 @@ def _entity_id_of(tag: nbt.Tag) -> str | None:
 
 
 def _loc_type_for(family: str) -> str:
-    """4.5：`give` / `setblock` 走 SNBT 重建，其余命令族走组件重建。"""
+    """：`give` / `setblock` 走 SNBT 重建，其余命令族走组件重建。"""
     return "cmd_snbt" if family in ("give", "setblock") else "cmd_component"
 
 
@@ -251,14 +251,14 @@ def _loc_type_for(family: str) -> str:
 #: plan 原文写的旧路径 `bossbars.dat`。字节码证据（`26.3-Fabric 0.19.5.jar`）：
 #:
 #: * `net/minecraft/server/bossevents/CustomBossEvents.class` 里的文件名常量是
-#:   `custom_boss_events`；全 jar 搜不到 `bossbars.dat`；
+#: `custom_boss_events`；全 jar 搜不到 `bossbars.dat`；
 #: * `net/minecraft/server/bossevents/CustomBossEvent$Packed.class` 的 Codec 字段名
-#:   （静态初始化，顺序即原文）为
-#:   `Name / Visible / Value / Max / Color / Overlay / DarkenScreen / PlayBossMusic /
-#:    CreateWorldFog / Players`。**`Name` 是顶层字段名**（不是 `Name.translate`），
-#:   但它是 `Component`，落 NBT 时会展开成组件形态。
+#: （静态初始化，顺序即原文）为
+#: `Name / Visible / Value / Max / Color / Overlay / DarkenScreen / PlayBossMusic /
+#: CreateWorldFog / Players`。**`Name` 是顶层字段名**（不是 `Name.translate`），
+#: 但它是 `Component`，落 NBT 时会展开成组件形态。
 #:
-#: 真图实测（`data/minecraft/custom_boss_events.dat`）只有两个字符串字段：
+#: 实测（`data/minecraft/custom_boss_events.dat`）只有两个字符串字段：
 #: `.data.minecraft:iskerside.Overlay = 'notched_10'` 与
 #: `.data.minecraft:iskerside.Name.translate = 'text.iskerside.robot_bossbar'`。
 #: 即本图的 `Name` 已经是 `{translate: …}` 组件，`translate` 由 `cmdkit` 的
@@ -356,7 +356,7 @@ def _json_component_text(raw: str) -> str:
     """pre-1.21.5 的 `messages` 元素可能是 JSON 文本组件，取其中的 `text`。
 
     TODO(spec-gap)：1.21.5 前后的写法差异（JSON 字符串 ↔ 裸 SNBT 文本组件）由
-    `mc_band` 分档处理（注），但规格未给出**逐档精确变换**；此处只做「能解析
+    `mc_band` 分档处理（注），但未给出**逐档精确变换**；此处只做「能解析
     出 `{"text": …}` 就取该 `text`，否则原样」的最小实现，不猜其它键。
     """
     stripped = (raw or "").strip()
@@ -389,7 +389,7 @@ _COMPONENT_FALLBACK_KEYS = ("text", "extra", "with")
 
 #: 物品身份指纹取这几个字段（`id` 决定是什么物品，其余决定「哪一款」）。
 #:
-#: 真图实况：518 条 `carrier=name` 里，同一原文分散在多个组的有 11 个，其中
+#: 实测实况：518 条 `carrier=name` 里，同一原文分散在多个组的有 11 个，其中
 #: `'@'` 373 组、`'"1"'` 64 组 —— 全是 `skip:nontext` 的乱码，本来就不会派发，
 #: 指纹对它们零影响（这是预期的：本项的价值在下一张有大量同款物品的图）。
 #:
@@ -408,8 +408,8 @@ _ITEM_FINGERPRINT_KEYS: tuple = (
 #: 物品堆栈的**必要条件**（`count` / `Count` 之一）。
 #:
 #: 这条判据不能省：实体（`Entities[i]`）与方块实体（`block_entities[i]`）**也有 `id`**
-#:（实体类型 / 方块实体类型），只按 `id` 判会把全图 400 条实体 `CustomName` 一起并组。
-#: 真图实测：真物品堆栈是 `{count, Slot, id[, components]}`，实体是 `{id, CustomName, …}`，
+#: （实体类型 / 方块实体类型），只按 `id` 判会把全图 400 条实体 `CustomName` 一起并组。
+#: 实测：真物品堆栈是 `{count, Slot, id[, components]}`，实体是 `{id, CustomName, …}`，
 #: 用 `count` 有无区分既准又零成本。
 _ITEM_STACK_COUNT_KEYS: tuple = ("count", "Count")
 
@@ -421,7 +421,7 @@ _ITEM_WITH = re.compile(r"\bitem\s+(?:replace|modify)\b[^\n]*?\bwith\s+(\S+)")
 #:
 #: 指纹的语义是「这是哪一款物品」，不是「这个物品里装了什么」。同一款书装不同的页
 #: 仍是同一款书（翻译时译名、术语要一致），所以页内容不能参与指纹 —— 否则
-#: 「同款两本书」的指纹必然不同，P1-E 在最常见的书本场景上完全失效。
+#: 「同款两本书」的指纹必然不同，在最常见的书本场景上完全失效。
 #:
 #: 同一道理适用于其他「装载内容」：`pages` / `contents`（成书与书的页）、
 #: `Lore` / `lore`（物品描述，是要翻的文本）、`display`（旧版名字/描述的容器）。
@@ -477,7 +477,7 @@ def item_fingerprint(parent: Mapping[str, nbt.Tag] | None) -> str | None:
     指纹 = `sha1(canon(该 compound 里 `_ITEM_FINGERPRINT_KEYS` 的值))[:12]`，
     其中 `components` / `custom_data` 走 `_item_signature()` —— **剔除可翻译内容**
     （书页、lore、display 名字）。不计入内容字段是必须的：同款书装不同的页仍是同一款，
-    计进去会让每本书各自成组，P1-E 在书本场景上完全失效（实测两本同款书指纹不同）。
+    计进去会让每本书各自成组，在书本场景上完全失效（实测两本同款书指纹不同）。
 
     只做**结构**聚类，不读任何可翻译文本，因此「同款物品在 100 个箱子里」会落进
     同一组（模型一次看到全部上下文，译名一致），而「同 id 但附魔 / 组件不同的两款」
@@ -506,7 +506,7 @@ def _item_id_of(parent: Mapping[str, nbt.Tag] | None) -> str | None:
 
     判据与 `item_fingerprint()` 同源（有字符串 `id` + 有 `count` / `Count`），只是这里
     要的是**可读的名字**而不是哈希：它要进 `hints.context` 给模型看，模型才能判断
-    「这个名字属于哪件物品」（真图几百条 `minecraft:*` 物品的 `custom_name` / `lore`
+    「这个名字属于哪件物品」（实测几百条 `minecraft:*` 物品的 `custom_name` / `lore`
     彼此同名，没有语境时会译出互相冲突的写法）。
     """
     if not parent:
@@ -596,8 +596,8 @@ def is_component_json(raw: str) -> bool:
     """该字符串像不像一个**文本组件 JSON**（用于低置信兜底）。
 
     命中即建 `conf="low"` 条目 —— **不派发、不写回**，单列给人看（护栏在
-    `translate` / `apply` / `report` 三处，B1 已完成；用户在 B1 后明确裁决
-    「未知键兜底 → 进 todo 但标低置信、默认不写回」，所以这里**不开放**派发）。
+    `translate` / `apply` / `report` 三处；口径是「未知键兜底 → 进 todo 但标低置信、
+    默认不写回」，所以这里**不开放**派发）。
 
     判据（扩口径）：
 
@@ -660,7 +660,7 @@ def _strip_wrapping_quote(value: str) -> Tuple[str, str] | None:
 
     `display.Name` 在旧图里存成 `'"a good potion"'`（字符串内容自带首尾双引号）：
     整串既不是组件 JSON、也不是干净的纯文本，不剥的话引号会被一起送去翻译，
-    写回后变成 `"一瓶好药水"` 之外的奇怪形态。I-04 只剥一层。
+    写回后变成 `"一瓶好药水"` 之外的奇怪形态。只剥一层。
 
     四个条件缺一不可：首尾同为 `"` / `'`；剥后非空；内层没有同种**未转义**引号；
     原串至少 3 字符（`'"'` 单字符本身是合法内容，不许剥）。
@@ -759,7 +759,7 @@ class _Context:
         self.coupled_names: set = set()
         #: 全图命令里被 `scoreboard objectives setdisplay` 引用的 objective
         #: 内部名。只有被引用的 objective，其 `DisplayName` 才会显示给玩家；没被引用的
-        #: 那批翻了也没人看见（真图 15 条里 14 条属此类），scan 据此判 `skipped`。
+        #: 那批翻了也没人看见（实测 15 条里 14 条属此类），scan 据此判 `skipped`。
         self.objective_refs: set = set()
         #: 全图出现过 `scoreboard objectives list` ⇒ 所有显示名都会被打印。
         self.objectives_listed: bool = False
@@ -774,12 +774,12 @@ class _Context:
         #: 交给 `scan` 汇总成 `manifest.book_translate`，供报告审计「有多少 translate 页
         #: 的键在语言文件里查不到」。**不产出条目** —— 它没有可见字面，没东西可写回书页。
         self.book_translate: List[dict] = []
-        #: I-03（B 批）：`(条目, 该条目对应的 cmdkit 字面量)`。只收带 `array_start` 的
+        #: （B 批）：`(条目, 该条目对应的 cmdkit 字面量)`。只收带 `array_start` 的
         #: （即命令里的组件数组元素），`finalize()` 靠它把「同一数组的连续片段」归组、
         #: 把整串写进 `hints.context`。
         self.array_pairs: List[Tuple[dict, Mapping[str, object]]] = []
 
-    # -- 计数器（6.1 #3） ---------------------------------------------------
+    # -- 计数器 ---------------------------------------------------
     def bump(self, pattern_key: str) -> int:
         """按 `pattern_key` 分桶计数，返回从 1 起的 `hit_no`。"""
         count = self.hits.get(pattern_key, 0) + 1
@@ -802,8 +802,8 @@ class _Context:
         * NBT 里的 `Command` / `command` 字段 —— `_build_command()`。
 
         首版只接了前者，于是「选择器耦合保护」在 `.mca` 的 `block_entities[x].Command`
-        上完全失效（真图 21 条 `cmd_*` 条目**全部**来自 `.mca`，`.mcfunction` 里一条
-        `CustomName` 选择器都没有）—— 与 P1-C 同型的「一半路径没接上」缺陷：
+        上完全失效（实测 21 条 `cmd_*` 条目**全部**来自 `.mca`，`.mcfunction` 里一条
+        `CustomName` 选择器都没有）—— 与其它载体「一半路径没接上」的缺陷同型：
         门禁全绿但功能只覆盖了少数场景。
 
         采集必须与「这行有没有产出字面」无关：`_build_command()` 的
@@ -851,15 +851,15 @@ class _Context:
         context: str = "",
         extra: Mapping[str, object] | None = None,
     ) -> dict:
-        """`hints` 四件套（+ 的 `width_px` 的 `item_fingerprint` / I-04 的 `wrap`）。
+        """`hints` 四件套（含按载体附加的 `width_px` / `item_fingerprint` / `wrap`）。
 
         可选字段都只在**真有值**时才写进去 —— 不写 `null`，这样既有条目的 `hints`
         字节不变，`cache_key` / `stable_key` 不被扰动。
 
         `context`：本条文本所在容器的语境。物品 `id` 由 `walk()` 沿子树下传
         （`item=minecraft:stone_pickaxe`），最终写进 `hints.context`。它进 `cache_key`
-        （4.2 既定口径）⇒ 只让这批物品的组缓存失效；`stable_key` 不含 `hints`，`uid` 不漂。
-        `extra`：调用方自带的附加标记（目前只有 I-04 的 `wrap` / `wrap_char`）。
+        （既定口径）⇒ 只让这批物品的组缓存失效；`stable_key` 不含 `hints`，`uid` 不漂。
+        `extra`：调用方自带的附加标记（目前只有告示牌写回的 `wrap` / `wrap_char`）。
         它们既不在 `cache_key` 也不在 `stable_key` 里 —— 只影响写回形态。
         """
         hints: dict = {"segments": 1, "width": width, "terms": [], "context": context}
@@ -894,11 +894,11 @@ class _Context:
         fingerprint: str | None = None,
         hints_extra: Mapping[str, object] | None = None,
     ) -> dict:
-        """建一条 4.2 `Entry`：先算稳定键→ `uid` → `group_id` → 校验 → 登记。
+        """建一条 `Entry`：先算稳定键→ `uid` → `group_id` → 校验 → 登记。
 
         `conf`（-2）：缺省 `"high"`；只有「内容启发式兜底」那条分支传 `"low"`。
         `width_px`：**逐实例**的像素行宽（`text_display` 的 `line_width`）。
-        `hints.width` 只能取 A.5 档位名，装不下 105 / 140 / 200 这类实例值，所以单列一个
+        `hints.width` 只能取宽度档位名，装不下 105 / 140 / 200 这类实例值，所以单列一个
         可选字段；`layout.limit_of()` / `translate._hints_of()` / `validate._v3()` 都读它。
         """
         # 同指纹共组后，组内 `slot` 可能撞车（要求组内 slot 唯一）。
@@ -907,9 +907,9 @@ class _Context:
         #
         # **只在「本组确实是按指纹共组的 single 组」时才挪**：
         # `book` / `face` / 显式 `group_id`（书页、命令行）有自己的凑组规则，它们的
-        # `slot` 是 D20 / 4.5 口径的成员序号，绝不能被指纹改动 —— 否则同一箱子里两本
+        # `slot` 是组内成员序号，绝不能被指纹改动 —— 否则同一箱子里两本
         # 内容不同的书会因「同 id + 同 count」共用一个指纹，页 slot 被从 0/0 挪成 0/1，
-        # `uid` 全部漂移（真图 46 本书会集体换 uid，`translation` 缓存全部落空）。
+        # `uid` 全部漂移（实测 46 本书会集体换 uid，`translation` 缓存全部落空）。
         shares_by_fingerprint = (
             isinstance(fingerprint, str)
             and bool(fingerprint)
@@ -995,7 +995,7 @@ class _Context:
         item_fingerprint_of_parent: str | None = None,
         line_width_of_entity: int | None = None,
     ) -> None:
-        """深度优先遍历；同层键名字典序（6.1 #2）。
+        """深度优先遍历；同层键名字典序。
 
         `entity_kind`是**祖先实体类型**：`Entities[i]` 元素的 `id` 会带进整棵
         子树（`Passengers` 的递归未接这条链 —— 那是另一件事，本轮不动），这样
@@ -1126,7 +1126,7 @@ class _Context:
                         )
             elif entity_kind == TEXT_DISPLAY_KIND and name in TEXT_KEYS and value:
                 # 文本展示实体单独一档载体；`obfuscated` 是乱码装饰 ⇒ 不翻。
-                # 渲染预算按**实例**的 `line_width`（26.3 真图实测 200/200/140/
+                # 渲染预算按**实例**的 `line_width`（26.3 实测 200/200/140/
                 # 200/105/200），读不到字段时回落 `layout.LIMITS["text_display"]` 的 200。
                 # 原来发 `width="none"` ⇒ V3 完全不查，客户端按 200px 折行的溢出无人知晓。
                 self._emit_simple(
@@ -1144,7 +1144,7 @@ class _Context:
                 # 物品名带结构指纹 ⇒ 同款物品共用一组（译名一致）。
                 # 全局名字键（`CustomName` / `custom_name` …）行为不变；语境化 `Name`
                 # （旧容器 / 旗帜）额外过一道下限，空槽与纯数字不建条目。
-                # I-04：整值被一层引号包住时只发内层，`hints.wrap` 记原形态供写回补。
+                #: 整值被一层引号包住时只发内层，`hints.wrap` 记原形态供写回补。
                 name_text, wrap_char = _unwrap_name_value(value)
                 self._emit_simple(
                     name_text,
@@ -1161,8 +1161,8 @@ class _Context:
                     ),
                 )
             elif name == BOOK_AUTHOR_KEY and value and book.is_book_content_path(path):
-                # / 需求 §2.4：成书 `author` 是纯字符串（两个版本都是），此前走不到
-                # 任何分支 —— 真图 0 条。载体取 `name`（「一个人名」的语义位，与实体 /
+                # 成书 `author` 是纯字符串（两个版本都是），此前走不到
+                # 任何分支 —— 实测 0 条。载体取 `name`（「一个人名」的语义位，与实体 /
                 # 物品名同档）；宽度取 `none` —— 作者名不进任何渲染箱体，套 `name` 的
                 # 120px 只会给出假超宽。写回走普通 `nbt.set_str`（不需要重建 pages）。
                 self._emit_simple(
@@ -1181,9 +1181,9 @@ class _Context:
                 # 物品的显示文本有两种落地形态 ——
                 #   ① 直给字符串：`components:{"minecraft:custom_name":"Blade"}`；
                 #   ② **组件 compound**：`components:{"minecraft:custom_name":{text:"Blade"}}`
-                #      （26.3 真图形态，字面在 `…custom_name.text`，走的就是本分支）。
+                #      （26.3 实测形态，字面在 `…custom_name.text`，走的就是本分支）。
                 # 首版只给 ① 传了 `fingerprint`，② 丢指纹 ⇒ 同款物品的组件形态名字面
-                # 各自成组，P1-E 的聚类在最常见的那条路径上静默失效（与 P1-C 同型：
+                # 各自成组，指纹聚类在最常见的那条路径上静默失效（与上一条同型：
                 # 指纹在祖先层、字面在后代层，取值点没接上）。故本分支必须同样带上。
                 self._emit_simple(
                     value,
@@ -1277,14 +1277,14 @@ class _Context:
         chunk: Sequence[int] | None,
         block_pos: Sequence[int] | None,
     ) -> None:
-        """`level.dat` 边界（R5 / 6.1）：**只有 `LevelName` 进条目**，其余一概不建。
+        """`level.dat` 边界：**只有 `LevelName` 进条目**，其余一概不建。
 
-        早先的实现是「`LevelName` 之外一律 skipped 但仍建条目」，本意是留痕。真图回归
-        （P3）证明这笔留痕只有坏处：`Data.WorldGenSettings` / `Data.Player.attributes[*]`
+        早先的实现是「`LevelName` 之外一律 skipped 但仍建条目」，本意是留痕。实测回归
+        证明这笔留痕只有坏处：`Data.WorldGenSettings` / `Data.Player.attributes[*]`
         / `*.dimension` 这些纯游戏语义字段在 `entries.json` 里刷出 32 条 skipped，
         `scan` 计数看着变多、报告里看不出任何有用信息；更要紧的是它们**进了条目表**，
         哪天 `classify` 的链变了（新增一条「不像 ID ⇒ 待翻」的判据）就会送翻、写回，
-        直接违反 R5「除此之外 `level.dat` 的语义数据不得改」。
+        直接违反 「除此之外 `level.dat` 的语义数据不得改」。
 
         不建条目不等于漏扫：`audit` 是独立再读源文件对账的，它不查条目表，真有可见英文
         照样进 A 桶。所以这里只需管住「该翻的那一个字段」。
@@ -1362,7 +1362,7 @@ class _Context:
             )
 
     def _collect_book_translate(self, container: str, tag: nbt.Tag) -> None:
-        """/ 需求 §一.1：登记本书里**靠 `translate` 键显示**的页。
+        """登记本书里**靠 `translate` 键显示**的页。
 
         这些页书里只有键名、没有可见字面 ⇒ `_emit_book()` 不会给它们建条目
         （`original` 空 ⇒ 被空页过滤掉），中文必须写进资源包 `zh_cn.*` 的同名键。
@@ -1457,7 +1457,7 @@ class _Context:
     def _book_group_kwargs(
         self, path: str, block_pos: Sequence[int] | None, chunk: Sequence[int] | None
     ) -> dict:
-        """4.3 `book` 稳定前缀：`block_pos` 优先，否则退到去掉下标的前缀路径。
+        """`book` 稳定前缀：`block_pos` 优先，否则退到去掉下标的前缀路径。
 
         `block_pos` 分支必须**同时**带回 `field_path` —— 同一个箱子 / 村民里可以
         放多本书（`Items[0]` / `Items[1]` / `Recipes[0]`），只有 `block_pos` 时两本书
@@ -1466,7 +1466,7 @@ class _Context:
         负责把路径传下去。
 
         退化分支要把 `chunk` 一起带上：实体成书在 `Entities[0]`，同一个 `.mca` 里
-        **不同 chunk 的同名路径是两本不同的书**，不带上就是页 0 撞组（真图 5 本成书
+        **不同 chunk 的同名路径是两本不同的书**，不带上就是页 0 撞组（实测 5 本成书
         落在 5 个 chunk 上，撞组后整盘中止）。`chunk is None` 时传 `None`，
         `entries._book_prefix()` 会保持旧组键。
         """
@@ -1482,14 +1482,14 @@ class _Context:
         chunk: Sequence[int] | None,
         block_pos: Sequence[int] | None,
     ) -> None:
-        """4.3 D11 #1：每面**固定 4 条**，空槽也建条目（`why = face:empty-slot`）。
+        """每面**固定 4 条**，空槽也建条目（`why = face:empty-slot`）。
 
-        唯一例外：四槽全空的面不建条目（见下方 瘦身，`skipped_empty_faces`）。
-        K2：26.3 一行是 `Component`（`TAG_Compound` 文本组件），不再假定为
+        唯一例外：四槽全空的面不建条目（见下方空面瘦身，`skipped_empty_faces`）。
+        26.3 一行是 `Component`（`TAG_Compound` 文本组件），不再假定为
         `TAG_String`。可见文本由 `nbt.component_text_tag()` 解析（`text` / 空键
-        `""` 子字段）；`translate` 等无可见字面量的组件按**空槽**处理 / 8.5
-        的翻译键不得 patch。`field_path` 仍指向 `…messages[N]`，身份三段
-        （`uid` / `group_id` / `stable_key`）、D31 分档、D20 四槽分组一律不变。
+        `""` 子字段）；`translate` 等无可见字面量的组件按**空槽**处理，翻译键
+        不得 patch；`field_path` 仍指向 `…messages[N]`，身份三段
+        （`uid` / `group_id` / `stable_key`）、稳定键分档、四槽分组一律不变。
         """
         messages = _compound_child(tag, "messages")
         raw_texts: List[str] = []
@@ -1523,10 +1523,10 @@ class _Context:
         }
         self.faces.append(face)
 
-        # 四槽全空的面不建条目（真图 85% 的条目是这种空槽）。**面必须照旧 append**：
+        # 四槽全空的面不建条目（实测 85% 的条目是这种空槽）。**面必须照旧 append**：
         # `_assign_contexts` 用全部面建空间索引，删掉会让邻近有字牌子的 context 变化，
         # 而 context 进 `group_cache_key` ⇒ 已付费的组缓存整体失效。
-        # 只删整组、绝不逐槽删：混合组里空槽是 D11 长译文分布与 messages[n] 位置身份。
+        # 只删整组、绝不逐槽删：混合组里空槽承载长译文分布与 `messages[n]` 的位置身份。
         if not any(text.strip() for text in texts):
             self.skipped_empty_faces += 1
             self.face_links.append((face, []))
@@ -1558,13 +1558,13 @@ class _Context:
         chunk: Sequence[int] | None,
         block_pos: Sequence[int] | None,
     ) -> None:
-        """`Command` / `command` 的值是另一条命令，必须下钻（6.1 / 8.4）。"""
+        """`Command` / `command` 的值是另一条命令，必须下钻。"""
         if not value.strip():
             return
         if not cmdkit.is_command_shaped(value):
-            # 「不是命令」的 `Command`：作者把 SNBT / JSON 片段粘进了这个键（真图
+            # 「不是命令」的 `Command`：作者把 SNBT / JSON 片段粘进了这个键（实测
             # chunk [23,29]：`{Items:[{Slot:13b,…}`）。它不可能被执行，也不可能是
-            # 玩家可见文本。R40：仍是正式条目（有 loc、有 field_path），只是**不该翻**
+            # 玩家可见文本。：仍是正式条目（有 loc、有 field_path），只是**不该翻**
             # ⇒ `skipped / skip:nontext`，不判 `unsupported`（那个桶是「未知命令」，
             # 专门留给补登记表）。**不进 census**：census 数的是命令首词。
             # `loc.type` 取 `nbt_path` 而非 `cmd_component`：后者按「行身份」取稳定键，
@@ -1640,7 +1640,7 @@ class _Context:
                     hit_no=hit_no,
                     original_component=value,
                 )
-                # I-03：组件数组元素（`custom_name=[…]` / `CustomName:[…]`）记下来，
+                #: 组件数组元素（`custom_name=[…]` / `CustomName:[…]`）记下来，
                 # `finalize()` 按数组归组后把整串写进 `hints.context`。
                 if isinstance(literal.get("array_start"), int):
                     self.array_pairs.append((entry, literal))
@@ -1649,7 +1649,7 @@ class _Context:
 
     # -- 命令文本行（`.mcfunction`） ---------------------------------------
     def scan_lines(self, text: str, width_map: Mapping[str, str] | None = None) -> None:
-        """逐行 `cmdkit.scan_line`；空行 / 注释行不建条目（6.1）。"""
+        """逐行 `cmdkit.scan_line`；空行 / 注释行不建条目。"""
         overrides = dict(width_map or {})
         for lineno, line in enumerate(text.splitlines(), start=1):
             stripped = line.strip()
@@ -1691,7 +1691,7 @@ class _Context:
             for literal in literals:
                 key = str(literal["key"] or "")
                 width = overrides.get(key, str(literal["width"]))
-                # 8.4：`.mcfunction` 一律 line_key（按行身份重建整行）
+                #: `.mcfunction` 一律 line_key（按行身份重建整行）
                 entry = self.emit(
                     original=str(literal["text"]),
                     loc={"type": "line_key", "carrier": "command"},
@@ -1706,16 +1706,16 @@ class _Context:
                 if isinstance(literal.get("array_start"), int):
                     self.array_pairs.append((entry, literal))
 
-    # -- A.9 语境 -----------------------------------------------------------
+    # --  语境 -----------------------------------------------------------
     def finalize(self) -> None:
         """收完所有面后统一算 `hints.context`，最后过 `entries` 的 schema 自检。"""
         self._assign_contexts()
         self._assign_line_contexts()
         entries.validate_schema(self.payload)
 
-    # -- I-02 / I-03：命令行语境（B 批） -------------------------------------
+    # --  /：命令行语境（B 批） -------------------------------------
     def _assign_line_contexts(self) -> None:
-        """给命令族条目补两类语境：同一数组的连续片段（I-03）、打字机逐字帧（I-02）。
+        """给命令族条目补两类语境：同一数组的连续片段、打字机逐字帧。
 
         两者都只写 `hints.context`：它进 `cache_key`（换语境自动失效旧译文）、
         不进 `stable_key`（`uid` 不漂），也不改任何闸门判据。
@@ -1724,11 +1724,11 @@ class _Context:
         self._assign_typewriter_contexts()
 
     def _assign_array_contexts(self) -> None:
-        """I-03：同一数组里的多条片段，把「按顺序拼接」的整串告诉每一条。
+        """：同一数组里的多条片段，把「按顺序拼接」的整串告诉每一条。
 
         形态：`custom_name=[{"text":"Purifying"},{"text":" Cherry"},{"text":" Blossom"},
         {"text":" Sword"}]` —— 四条各自成条目、请求里互不可见，模型就会把整个名字压进
-        前几条、末条留空（真图 `item/open_box.mcfunction:4`）。拼好的整串一给，模型才
+        前几条、末条留空（实测 `item/open_box.mcfunction:4`）。拼好的整串一给，模型才
         知道该按槽位分布落字。串超过 200 字不写（成书页 / 长 lore 拼起来没意义且撑请求）。
         """
         groups: Dict[Tuple[object, object], List[Tuple[dict, Mapping[str, object]]]] = {}
@@ -1750,11 +1750,11 @@ class _Context:
                 _append_context(entry, note)
 
     def _assign_typewriter_contexts(self) -> None:
-        """I-02：认出「打字机逐字帧」链，告诉每一帧它只是整句的一个前缀。
+        """：认出「打字机逐字帧」链，告诉每一帧它只是整句的一个前缀。
 
         签名：同一文件、`line[N]` 条目、后一条原文是前一条的严格前缀、长度差 ≤3、
         至少 3 个不同原文。命中后整链成员（含同原文的重复帧）都写同一句语境。
-        真图 `map/tick.mcfunction` 的 `Th` → `Thanks for Playing` 共 15 帧就是这类：
+        实测 `map/tick.mcfunction` 的 `Th` → `Thanks for Playing` 共 15 帧就是这类：
         以前每帧各成一个 group、彼此不可见，模型只能把碎片当完整句译。
         """
         rows: List[dict] = []
@@ -1807,8 +1807,8 @@ class _Context:
 
     def _assign_contexts(self) -> None:
         usable = [face for face in self.faces if face["block_pos"] is not None]
-        # **D41-P1 性能**：三档判据原本每个面都要扫全部面 / 全部实体（O(面数²)）。
-        # 一个区块文件里出现几千个带字面时（真图 Timeless 的 r.0.-1.mca 有 3950 面、
+        # **性能**：三档判据原本每个面都要扫全部面 / 全部实体（O(面数²)）。
+        # 一个区块文件里出现几千个带字面时（实测 Timeless 的 r.0.-1.mca 有 3950 面、
         # 3698 个方块实体）单文件就要 100 秒以上，整图 scan 跑不完。
         # 这里先把面 / 实体装进空间索引，逐面查询时只看同一排 / 3×3 桶 / 27 个实体格，
         # 判据本身（半径、跨度、去重、排序、并列时取先出现者）一个字都没改。
@@ -1859,7 +1859,7 @@ def _append_context(entry: dict, note: str) -> None:
 def _same_block(item: Mapping[str, object], face: Mapping[str, object]) -> bool:
     """同一块方块的另一面不算「隔壁」（「旁边写了什么」的最小解释）。
 
-    TODO(spec-gap)：A.9 未显式排除同 `block_pos` 的对面，但不排除会产出
+    TODO(spec-gap)：未显式排除同 `block_pos` 的对面，但不排除会产出
     `↳邻「」`（同一块牌背面全空）这种退化语境，故按「邻 = 另一块方块」处置。
     """
     if item["block_pos"] is None or face["block_pos"] is None:
@@ -2024,7 +2024,7 @@ def _chain_on_axis(
     # 是从 `low` 起切的子列表 ⇒ 拿去索引 `chain` 必须先减 `low`。此前直接用
     # `chain[index ± 1]`：`low > 0` 时读到的是错位的一块（「前一块」变成别人的块），
     # `low == 0` 且 `index == high` 时 `chain[index + 1]` 直接越界。
-    # 真图 Timeless（26.1.2）`dimensions/minecraft/overworld/entities/r.1.-2.mca` 就是
+    # 实测 Timeless（26.1.2）`dimensions/minecraft/overworld/entities/r.1.-2.mca` 就是
     # 「取 context 的牌在链中间、且 `low > 0`」⇒ `IndexError: list index out of range`，
     # 整个 `scan` 中止。上一张图的告示牌链恰好 `low == 0` 才没炸。
     offset = index_of_face - low
@@ -2122,7 +2122,7 @@ def _entity_context(
 ) -> str | None:
     """③ 邻域实体类型档。"""
     # `types` 是 `_assign_contexts` 已经算好的 `face["near"]`：同一批实体、
-    # 同一套判据，没必要再扫一遍（真图上这就是每面 3698 次重复遍历）。
+    # 同一套判据，没必要再扫一遍（实测上这就是每面 3698 次重复遍历）。
     resolved = list(types) if types is not None else _near_types(face, entities, index)
     if not resolved:
         return None
@@ -2152,13 +2152,13 @@ def _page_texts(tag: nbt.Tag) -> List[str]:
     职责按层分开：`book` 负责「一页算什么文本、是不是 translate 页」，`detect` 只负责
     「把每页的可见文本变成一条 entry 或空」。
 
-    * `page_kind(item) == "translate"` ⇒ **空串**，不建条目（修正 1）。真图规则书的
+    * `page_kind(item) == "translate"` ⇒ **空串**，不建条目。实测规则书的
       分隔页是 `{text:"----\\n", extra:[{translate:"book.…madeby"}]}`：页首有可见字面
       （分隔线），但整页靠键显示。若在这里返回分隔线，就会建出一条「分隔线」条目，
-      模型返回非空译文时**会写书页** —— 违反需求 §一.1「translate 页书页零字节改动」。
-    * 其它页取 `book.visible_text()`：页首槽 **+ `extra` 按渲染顺序拼接**（修正 2）。
-      真图 5/8 的 `text` 页带 `extra`（新闻书第 0 页：标题在页首、整段英文在
-      `extra[0].text`），只抽页首的话那段英文永远抽不到、翻不了（需求 §2.3）。
+      模型返回非空译文时**会写书页** —— 违反「translate 页书页零字节改动」。
+    * 其它页取 `book.visible_text()`：页首槽 **+ `extra` 按渲染顺序拼接**。
+      实测 5/8 的 `text` 页带 `extra`（新闻书第 0 页：标题在页首、整段英文在
+      `extra[0].text`），只抽页首的话那段英文永远抽不到、翻不了。
 
     一页仍然只是「一条 entry 或空」，`extra[]` 里的小字**不**拆成独立条目：它和页首
     文本在同一个渲染块里，拆开会各翻一半、拼回去还重复。写回侧由
@@ -2173,14 +2173,14 @@ def _page_texts(tag: nbt.Tag) -> List[str]:
 
 
 def _maybe_gunzip(raw: bytes) -> bytes:
-    """8.2：`.dat` / `level.dat` / `.nbt` 可能是 gzip；不是就按裸 NBT 处理。"""
+    """：`.dat` / `level.dat` / `.nbt` 可能是 gzip；不是就按裸 NBT 处理。"""
     if raw[:2] == b"\x1f\x8b":
         return gzip.decompress(raw)
     return raw
 
 
 def _scan_mca(src: sources.Source, ctx: _Context) -> None:
-    """6.1 四步流程：header → 解压 → 预筛 → 解析递归。"""
+    """四步流程：header → 解压 → 预筛 → 解析递归。"""
     try:
         plane = region.read(src.abs_path)
     except (OSError, region.RegionError) as exc:
@@ -2196,7 +2196,7 @@ def _scan_mca(src: sources.Source, ctx: _Context) -> None:
     for index in sorted(plane.chunks):
         chunk = plane.chunks[index]
         if chunk.compression in UNSUPPORTED_COMPRESSION:
-            # 8.2：类型 4 / 127 不解析、不用 zlib 误解压，只登记
+            #: 类型 4 / 127 不解析、不用 zlib 误解压，只登记
             ctx.skipped_compression.append(
                 {"source_file": ctx.source_file, "chunk_index": index}
             )
@@ -2257,16 +2257,16 @@ def lang_name_of(src: sources.Source) -> str:
 
 
 def is_lang_source(src: sources.Source) -> bool:
-    """该输入是否为语言文件（8.5 G1，含 zip 顶层前缀归一化）。"""
+    """该输入是否为语言文件（含 zip 顶层前缀归一化）。"""
     return packs.is_lang_path(lang_name_of(src))
 
 
 def is_data_json_source(src: sources.Source) -> bool:
-    """该输入是否为**数据包 JSON**（8.1 `json_string` 载体的唯一入口）。
+    """该输入是否为**数据包 JSON**（`json_string` 载体的唯一入口）。
 
-    只认 `data/` 下的 `.json`：8.1 的载体表把 `json_string` 归在**数据包**这一行，
+    只认 `data/` 下的 `.json`：的载体表把 `json_string` 归在**数据包**这一行，
     资源包 / 光影包那一行只有 `lang_key`。`assets/**/*.json`（如 `sounds.json`）里
-    的 `subtitle` 是**翻译键**而不是字面量（8.5「`translate:"X"` 是翻译键而非字面量，
+    的 `subtitle` 是**翻译键**而不是字面量（「`translate:"X"` 是翻译键而非字面量，
     不得 patch」同理），按 `json_string` 收会把它当可译文本毁掉 —— 所以不纳入。
     `pack.mcmeta` 的 `file_kind` 是 `mcmeta`，天然落空。
     """
@@ -2281,13 +2281,13 @@ def _json_path(parent: str, name: str) -> str:
 
 
 def _scan_json(src: sources.Source, ctx: "_Context") -> None:
-    """数据包 JSON：按 A.4 的内联键 / 数组键逐值产出 `json_string` 条目（8.1）。
+    """数据包 JSON：按 `registry` 的内联键 / 数组键逐值产出 `json_string` 条目。
 
     * `INLINE_TEXT_KEYS` 上的字符串值 ⇒ 一条 `Entry`，`field_path` 是该值的 JSON 路径；
     * `ARRAY_TEXT_KEYS` 上的字符串列表 ⇒ 每个非空元素一条，`slot` 是数组下标；
-    * 其余容器递归下钻（`extra` 里嵌组件对象的情形靠这一步收，9.2 #6 同理）。
+    * 其余容器递归下钻（`extra` 里嵌组件对象的情形靠这一步收）。
     * `name` **不处理**（JSON 的 `name` 常为模型部件名）；`translate` 的键值
-      也不收（8.5：它是翻译键而非字面量）。
+      也不收（它是翻译键而非字面量）。
 
     键名含 `.` / `[` / `]` 时无法用 JSON 路径无歧义表达，整条跳过 —— 数据包的
     可译键（全集）不含这些字符，跳过不会造成静默漏译。
@@ -2301,12 +2301,12 @@ def _scan_json(src: sources.Source, ctx: "_Context") -> None:
 
 
 def _walk_json(node: object, path: str, ctx: "_Context", slot: int = 0) -> None:
-    """递归遍历解析后的 JSON（同层键名字典序，与 6.1 #2 的 NBT 口径一致）。
+    """递归遍历解析后的 JSON（同层键名字典序，与 NBT 口径一致）。
 
-    `slot` 是**最近的数组下标**：`stable_key` 会剥掉 `[n]`（4.7 要求不含可变下标），
+    `slot` 是**最近的数组下标**：`stable_key` 会剥掉 `[n]`（要求不含可变下标），
     于是 `lore[0].text` 与 `lore[1].text` 剥完都成了 `lore.text` —— 必须靠 `slot`
-    把它们分开，否则两条的 `uid` 会撞（schema 会直接判错）。NBT 链路（P0 修复）
-    现在走 `_nearest_slot()` 同口径取 slot；跨 chunk 的同结构条目再由 D31 的
+    把它们分开，否则两条的 `uid` 会撞（schema 会直接判错）。NBT 链路（修复）
+    现在走 `_nearest_slot()` 同口径取 slot；跨 chunk 的同结构条目再由
     `stable_key` 中的 `chunk` 坐标分开（非 `.mca` 载体 `chunk = null`）。
     """
     if isinstance(node, Mapping):
@@ -2324,7 +2324,7 @@ def _walk_json(node: object, path: str, ctx: "_Context", slot: int = 0) -> None:
 def _emit_json_value(
     name: str, value: object, path: str, ctx: "_Context", slot: int = 0
 ) -> None:
-    """按 A.4 的两张键表决定「这里要不要建条目」。"""
+    """按 `registry` 的两张键表决定「这里要不要建条目」。"""
     if isinstance(value, str):
         if name in registry.INLINE_TEXT_KEYS and value.strip():
             ctx.emit(
@@ -2371,12 +2371,12 @@ _LANG_LINE_KEY = re.compile(r"^(?P<stem>.+?[._]line_)(?P<no>\d+)$")
 def _line_family(mapping: Mapping[str, object]) -> Dict[str, str]:
     """把 `…line_N` 键族的同组原文拼成一句 `hints.context`（按行号升序，` / ` 分隔）。
 
-    I-02 的 lang 侧：`sign.house.revelation_10.line_1..4` 按「一键一条」下发时，模型
-    只看到半句 ⇒ 真图 7 条返回空串。整族原文拼进 `context` 后模型能先理解整面再断行。
+     的 lang 侧：`sign.house.revelation_10.line_1..4` 按「一键一条」下发时，模型
+    只看到半句 ⇒ 实测 7 条返回空串。整族原文拼进 `context` 后模型能先理解整面再断行。
     只收**同族至少两行**的键 —— 单行键族拼出来就是把原文再抄一遍，纯浪费 token。
 
     返回 `{键: context}`，只含参与键族的键；其它键不进字典，`hints.context` 保持空串。
-    `context` 进 `cache_key`（4.2 既定口径）⇒ 只让这批键的旧缓存失效。
+    `context` 进 `cache_key`（既定口径）⇒ 只让这批键的旧缓存失效。
     """
     families: Dict[str, Dict[int, str]] = {}
     for key, text in mapping.items():
@@ -2399,7 +2399,7 @@ def _line_family(mapping: Mapping[str, object]) -> Dict[str, str]:
 
 
 def _scan_lang(src: sources.Source, ctx: "_Context") -> None:
-    """语言文件：逐键产出 `lang_key` 条目（8.5 / 9.3）。
+    """语言文件：逐键产出 `lang_key` 条目。
 
     一条 `Entry` 对应一个**键**，`loc.key` 是键名，`original` 是该键的值。
     `field_path = lang:<key>` 同时是 `entries.stable_key()` 里 `lang_key` 档的身份
@@ -2407,7 +2407,7 @@ def _scan_lang(src: sources.Source, ctx: "_Context") -> None:
     """
     name = lang_name_of(src)
     if not packs.is_source_lang(name):
-        # 8.5：条目**只从源语言**（`en_us` 及别名）生产。`zh_cn.*` 是写回目标 ——
+        #: 条目**只从源语言**（`en_us` 及别名）生产。`zh_cn.*` 是写回目标 ——
         # 给它建条目等于把中文再送进翻译一遍，`verify` 还会把它算成「该翻未翻」。
         return
     raw = src.read_bytes()
@@ -2415,7 +2415,7 @@ def _scan_lang(src: sources.Source, ctx: "_Context") -> None:
     if info is None:
         return
     language, extension = info
-    # 8.5 G4：条目的 `loc.lang` 存**归一化后**的语言码（`en_US` / `en_us_legacy` → `en_us`），
+    #  G4：条目的 `loc.lang` 存**归一化后**的语言码（`en_US` / `en_us_legacy` → `en_us`），
     # 免得下游为了比一个代码再实现一份别名表。
     language = packs.normalize_code(language)
     try:
@@ -2427,7 +2427,7 @@ def _scan_lang(src: sources.Source, ctx: "_Context") -> None:
     families = _line_family(mapping)
     for key, text in mapping.items():
         if key in packs.FORCED:
-            # 8.5 G2：`FORCED` 三键由 `packs.plan_lang` **无条件写死**（简体中文 / 中国 /
+            #  G2：`FORCED` 三键由 `packs.plan_lang` **无条件写死**（简体中文 / 中国 /
             # zh_cn），不参与翻译。给它们建条目只会让 `verify` 把「译文 ≠ 写死值」
             # 判成该翻未翻，也会白花 API 调用 —— 所以不建条目，不是静默漏译。
             continue

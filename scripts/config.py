@@ -1,25 +1,25 @@
-"""默认配置加载、schema 校验与两层取值合并（规格 4.8 / 7.1 / 7.2）。
+"""默认配置加载、schema 校验与两层取值合并。
 
 职责边界：
 
 * 配置**两层**，都在 skill 根、都相对 `__file__` 定位（禁止绝对路径）：
   - `config.default.json`：16 个非敏感键，随 skill 分发、全局共用，
-    不进产物目录、不随单图目录复制（4.8）；
+    不进产物目录、不随单图目录复制；
   - `config.local.json`（**可选**）：允许 `api_key` / `base_url` / `proxy` 三键，
     外加两个调优键：`concurrency`（本机并发度）、`agent_plan`（派工批数 / 每批体量 /
     吞吐与预算，子键见 `agentplan.DEFAULTS`；可只写要改的那几个），
     由用户自己填密钥与工作区专属端点，**不得随 skill 分发**。
 * **这三键仍不得出现在 `config.default.json` 里** ⇒ `ConfigError`
-  （防把密钥配进随 skill 分发的默认文件，4.8 / 7.1）。
+  （防把密钥配进随 skill 分发的默认文件）。
 * 取值优先级：**环境变量 > `config.local.json` > `config.default.json` + 代码内常量**；
-  整字段覆盖、**不逐字段混合**（7.2 #1）。
+  整字段覆盖、**不逐字段混合**。
 * schema 校验：两个文件**分开校验**；必填键齐全、类型正确、**未知键直接报错**
-  （防拼写错误被默认值掩盖，7.2 #2）。
+  （防拼写错误被默认值掩盖）。
 * 两层都没有密钥 ⇒ `ConfigError`，消息以「缺少 DASHSCOPE_API_KEY」开头并附落点提示，
-  **不回显值、不回退任何其它后端**（7.2 #3）。
+  **不回显值、不回退任何其它后端**。
 * 取值校验：`base_url` 非空须以 `http://` / `https://` 开头、末尾 `/` 一律剥掉；
   `api_key` 非空不得含空白字符；`proxy` 不校验形态。三者**都不做域名白名单**
-  —— 工作区专属域名形态由用户决定（7.1）。
+  —— 工作区专属域名形态由用户决定。
 * 返回结构的密钥字段名固定为 `api_key`，`repr` / `str` 一律脱敏（自测断言）。
 """
 
@@ -34,14 +34,14 @@ from typing import Dict, Iterator, List, Mapping, Tuple
 
 import agentplan
 
-#: 官方公开端点常量，写死在代码里、不进配置文件（7.1 / 7.7，`STANDARD`）。
+#: 官方公开端点常量，写死在代码里、不进配置文件（`STANDARD`）。
 DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
 ENV_API_KEY = "DASHSCOPE_API_KEY"
 ENV_BASE_URL = "MC_L10N_BASE_URL"
 ENV_PROXY = "MC_L10N_PROXY"
 
-#: 敏感 / 环境相关三键的环境变量名；它们**不得**出现在默认配置文件里（7.1）。
+#: 敏感 / 环境相关三键的环境变量名；它们**不得**出现在默认配置文件里。
 ENV_ONLY_KEYS: Tuple[str, ...] = (ENV_API_KEY, ENV_BASE_URL, ENV_PROXY)
 
 #: `MC_L10N_PROXY` 缺省时跟随的系统代理环境变量（按优先级）。
@@ -76,10 +76,10 @@ CONCURRENCY_FIELD = "concurrency"
 #: 子键与缺省值只有一份权威表 —— `agentplan.DEFAULTS`，这里不重复抄数字。
 AGENT_PLAN_FIELD = "agent_plan"
 
-#: 第二层配置文件名与它的**敏感 / 环境相关**三键（4.8）。
+#: 第二层配置文件名与它的**敏感 / 环境相关**三键。
 #:
 #: 这三键**不得**出现在 `config.default.json` 里 —— 那个判断（`validate()` 与自测）
-#: 就靠这个元组，所以 P2-3 的 `concurrency` **没有**并进来：它本身是默认配置的合法键。
+#: 就靠这个元组，所以 `config.local.json` 的 `concurrency` **没有**并进来：它本身是默认配置的合法键。
 LOCAL_NAME = "config.local.json"
 LOCAL_KEYS: Tuple[str, ...] = (API_KEY_FIELD, BASE_URL_FIELD, PROXY_FIELD)
 
@@ -117,7 +117,7 @@ def _check_backend(value: object) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return "必须是字符串"
     if value != "openai-compatible":
-        return "只支持 openai-compatible（7.4，不预留其它后端）"
+        return "只支持 openai-compatible（不预留其它后端）"
     return None
 
 
@@ -174,7 +174,7 @@ def _check_positive_number(value: object) -> str | None:
 def _check_any_int(value: object) -> str | None:
     """任意整数（`bool` 与字符串不算）：`concurrency` 用。
 
-    为什么**不**用 `_check_positive_int`：D47 的约定是「`<= 0` 一律按 1 处理」——
+    为什么**不**用 `_check_positive_int`：的约定是「`<= 0` 一律按 1 处理」——
     那是**夹取**不是报错。写成「必须正整数」会让 `concurrency: 0`（手滑/占位）变成
     一整轮 translate 启动失败，代价远大于把它当 1。
     """
@@ -186,7 +186,7 @@ def _check_agent_plan(value: object) -> str | None:
 
     允许**只写一部分**（本机只想改批数就只写 `max_batches`），缺的由
     `agentplan.settings()` 补 —— 这与「两层配置各写一半」的用法一致。
-    批数类子键必须是整数（`4.5 批` 没有意义）；不允许未知子键（拼错了会被缺省值
+    批数类子键必须是整数（` 批` 没有意义）；不允许未知子键（拼错了会被缺省值
     静默盖掉，用户以为改了其实没改）。
     """
     if not isinstance(value, Mapping):
@@ -289,7 +289,7 @@ REQUIRED_KEYS: Tuple[str, ...] = tuple(key for key in SCHEMA if key not in OPTIO
 
 
 class Config(dict):
-    """配置字典；`repr` / `str` 对 `api_key` 脱敏（7.1 / 7.2）。"""
+    """配置字典；`repr` / `str` 对 `api_key` 脱敏。"""
 
     def __repr__(self) -> str:
         masked = {
@@ -321,10 +321,10 @@ def validate(data: Mapping[str, object]) -> None:
     for key in data:
         if key in ENV_ONLY_KEYS:
             raise ConfigError(
-                f"配置文件中不得出现 {key}：该键只从环境变量或 {LOCAL_NAME} 读取（7.1/7.2 #2）"
+                f"配置文件中不得出现 {key}：该键只从环境变量或 {LOCAL_NAME} 读取"
             )
         if key not in SCHEMA:
-            raise ConfigError(f"未知配置键 {key!r}（7.2 #2 未知键直接报错）")
+            raise ConfigError(f"未知配置键 {key!r}（未知键直接报错）")
     for key in REQUIRED_KEYS:
         if key not in data:
             raise ConfigError(f"缺少必填配置键 {key!r}")
@@ -387,7 +387,7 @@ def validate_local(data: object) -> None:
 
     三键的 `null` 等同「未填」——该字段继续往下一层取值；空串对 `proxy` 是「直连」、
     对其余两键是「未填」。`concurrency` 可接受 `int` 或纯数字字符串（`1..64`），
-    `null` 同样等同「未填」。**不与默认文件的 schema 混在一起校验**（7.2 #2）。
+    `null` 同样等同「未填」。**不与默认文件的 schema 混在一起校验**。
     报错**不回显值**（`concurrency` 不是敏感值，但保持与三键一致的文案口径）。
     """
     if not isinstance(data, dict):
@@ -396,7 +396,7 @@ def validate_local(data: object) -> None:
         if key not in LOCAL_ALLOWED_KEYS:
             raise ConfigError(
                 f"{LOCAL_NAME} 出现未知配置键 {key!r}"
-                f"（只允许 {' / '.join(LOCAL_ALLOWED_KEYS)}，7.2 #2）"
+                f"（只允许 {' / '.join(LOCAL_ALLOWED_KEYS)}）"
             )
         checker = LOCAL_SCHEMA.get(key)
         if checker is None:
@@ -415,13 +415,13 @@ def _local_str(local: Mapping[str, object], key: str) -> str | None:
 
 
 def _resolve_api_key(local: Mapping[str, object], require_key: bool) -> str:
-    """环境变量 > local > 空：整字段覆盖；非空值不得含空白字符（7.1）。"""
+    """环境变量 > local > 空：整字段覆盖；非空值不得含空白字符。"""
     for raw in (os.environ.get(ENV_API_KEY), _local_str(local, API_KEY_FIELD)):
         if raw is None or not raw.strip():
             continue
         value = raw.strip()
         if any(char.isspace() for char in value):
-            # 不回显值（7.2 #3）
+            # 不回显值
             raise ConfigError(f"{API_KEY_FIELD} 不得含空白字符（值不回显）")
         return value
     if require_key:
@@ -434,7 +434,7 @@ def _resolve_api_key(local: Mapping[str, object], require_key: bool) -> str:
 
 
 def _resolve_base_url(local: Mapping[str, object]) -> str:
-    """环境变量 > local > 代码内常量；非空值须带 scheme，末尾 `/` 一律剥掉（7.1）。"""
+    """环境变量 > local > 代码内常量；非空值须带 scheme，末尾 `/` 一律剥掉。"""
     for raw in (os.environ.get(ENV_BASE_URL), _local_str(local, BASE_URL_FIELD)):
         if raw is None or not raw.strip():
             continue
@@ -475,12 +475,12 @@ def _resolve_proxy(local: Mapping[str, object]) -> Tuple[str | None, str]:
 def _resolve_concurrency(base: Mapping[str, object], local: Mapping[str, object]) -> int:
     """并发度：`config.local.json` > `config.default.json` > `DEFAULT_CONCURRENCY`。
 
-    `base` 是**已叠加缺省值**的默认配置。默认文件那一份沿用 D47 的夹取语义
+    `base` 是**已叠加缺省值**的默认配置。默认文件那一份沿用既有的夹取语义
     （`<= 0` 一律按 1 处理）；local 那一份已在 `validate_local()` 里卡死在 `1..64`，
     不再夹取（写错就报，见 `_check_local_concurrency`）。
 
     注意不能写 `base.get(...) or 默认值`：`0` 是假值，会被错当成「没配」而变成 12，
-    而 D47 要的是 `0 ⇒ 1`。
+    而并发度要的是 `0 ⇒ 1`。
     """
     if CONCURRENCY_FIELD in local and local[CONCURRENCY_FIELD] is not None:
         raw = local[CONCURRENCY_FIELD]
@@ -520,7 +520,7 @@ def load(path: str | pathlib.Path | None = None, require_key: bool = True) -> Co
     `require_key=False` 供**不调模型**的阶段使用（`scan` / `check` / `validate` /
     `write` / `verify`）：此时两层都没给密钥**不报错**，`api_key` 字段置空串，
     调用方不得在该分支读取密钥。默认 `True` 保持 `translate` 的原有行为
-    （7.2 #3：缺密钥即终止，不回显、不回退）。
+    （缺密钥即终止，不回显、不回退）。
     """
     config_path = pathlib.Path(path) if path is not None else _default_config_path()
     if not config_path.is_file():

@@ -1,11 +1,11 @@
-"""结构化计数（规格 4.7 / 3.3 / 3.6）。
+"""结构化计数。
 
-* 计数口径键为 4.7 的固定 14 项，**外加** P1-1 拆出的两个待翻子口径
-  （`todo_with_text` / `todo_empty`）与 B6 各一项，共 20 项
-  （详见 `COUNT_KEYS` 的注释）；键白名单外的 key 直接报错（防拼写错误）。
+* 计数口径键为固定 22 项，含 `scan` 拆出的两个待翻子口径（`todo_with_text` /
+  `todo_empty`）与验收段的三个恒写观测值（`audit_residual` / `rejects_now` /
+  `stale_rejects`）；详见 `COUNT_KEYS` 的注释。键白名单外的 key 直接报错（防拼写错误）。
 * `to_dict()` 按阶段名分组，结构稳定：六个阶段恒定存在，键按白名单顺序输出，
   只列非零项；同一状态连续调用两次结果完全相同。
-* `--only` 重放只记本次增量、不重复累加全量（3.6）：`bump()` 同时累加总量与
+* `--only` 重放只记本次增量、不重复累加全量：`bump()` 同时累加总量与
   待取的增量；`increments()` 取增量、`reset_increments()` 清增量，
   `reset()` 清空全部。增量语义由调用方控制，模块不自作判断。
 * `merge()` 是 `stats.json` 的**唯一写入口**：只替换自己那一段、其余段原样保留，
@@ -19,17 +19,17 @@ import json
 import pathlib
 from typing import Dict, List, Mapping
 
-#: 4.7 规定的计数口径键（顺序即输出顺序）。
+#: 规定的计数口径键（顺序即输出顺序）。
 #:
 #: 增补 `todo_with_text` / `todo_empty`：紧随 `todo` 之后，
 #: 语义是同一批 `todo` 条目的两个子集 —— 「有原文可翻」与「空槽（翻不出来）」。
-#: 只用一个 `todo` 数会让「还剩多少要真花钱」虚高（真图里空槽可达上千条）。
-#: 这两个键**不进** `manifest.counts`（4.6 的三键形态不动），只进 `stats.json`。
+#: 只用一个 `todo` 数会让「还剩多少要真花钱」虚高（实测里空槽可达上千条）。
+#: 这两个键**不进** `manifest.counts`（三键形态不动），只进 `stats.json`。
 #:
 #: 增补 `accepted_noop`：紧随 `written` 之后。写回层的两个轴必须分账 ——
 #: `written` = 真实字节变更条数（唯一干净的覆盖率轴），`accepted_noop` = 译文与原文
-#: 逐字相同、源文件零字节变更的条数。以前两者共用 `written`，真图 6,673 条空转被算成
-#: 「已翻」（issue 13）。
+#: 逐字相同、源文件零字节变更的条数。以前两者共用 `written`，实测 6,673 条空转被算成
+#: 「已翻」。
 COUNT_KEYS = (
     "entries",
     # 四槽全空的告示牌面不建条目，删掉多少面记在这里（不是删条目，别和
@@ -55,12 +55,16 @@ COUNT_KEYS = (
     "scan_failed",
     # 残留可见文本审计（独立于 entries 的第二条读档路径）判为「应翻」的条数。
     "audit_residual",
+    # 验收门：`rejects.json` 里**此刻仍然成立**的拒收行数（非 0 即不达标）。
+    "rejects_now",
+    # 已过期（条目已改判 / 已落盘）的拒收行数 —— 只作诊断，不参与判定。
+    "stale_rejects",
 )
 
 #: 六阶段名（0.3：实现状态一律登记为阶段名）。
 PHASES = ("scan", "check", "translate", "validate", "write", "verify")
 
-#: 计数键的**产出方**（M6 对账表：每个键至少有一个阶段写它，不得有死键）。
+#: 计数键的**产出方**（对账表：每个键至少有一个阶段写它，不得有死键）。
 #: 同一键可被多个阶段写（如 `entries` 四个阶段都记），互不覆盖 —— 它们是各自阶段分组
 #: 里的独立数字。本表是「谁负责写」的登记，不作为运行时校验（运行时校验只会让一次
 #: 无关的改动炸掉整条流水线）。
@@ -88,6 +92,15 @@ COUNT_PRODUCERS: Dict[str, tuple] = {
     "scan_failed": ("scan", "check"),
     # 残留审计是 `verify` 的只读观测值
     "audit_residual": ("verify",),
+    # 两条拒收轴同样只在验收段观测：`rejects_now` 是门，`stale_rejects` 是诊断
+    "rejects_now": ("verify",),
+    "stale_rejects": ("verify",),
+}
+
+#: `stats.json` 里**恒写**的键（0 也是有意义的结论，不能因为「没值」就整键消失）：
+#: 阶段 → 键。读的人要能分清「这轮没跑」与「跑了、结论是 0」。
+ALWAYS_WRITTEN: Dict[str, tuple] = {
+    "verify": ("audit_residual", "rejects_now", "stale_rejects"),
 }
 
 
@@ -132,24 +145,27 @@ class Stats:
         return self._total[phase].get(key, 0)
 
     @staticmethod
-    def _dump(source: Dict[str, Dict[str, int]]) -> Dict[str, Dict[str, int]]:
-        """按白名单顺序输出，只列非零项 —— **`verify.audit_residual` 例外，恒写**。
+    def _dump(source: Dict[str, Dict[str, int]], *, always: bool = False) -> Dict[str, Dict[str, int]]:
+        """按白名单顺序输出，只列非零项 —— `ALWAYS_WRITTEN` 里的键例外，恒写。
 
-        残留审计是「第二条读档路径」的独立观测值，0 也是有意义的结论
-        （= 读档路径与 `entries.json` 完全一致）。以前 0 被 `if ... .get(key)` 吃掉，
-        `stats.json` 里整键消失，读的人分不清「这轮没跑审计」和「审了、结论是 0」。
+        这三个键都是「第二条读档路径」的独立观测值，0 也是有意义的结论
+        （= 读档结果与 `entries.json` 完全一致、没有成立的拒收行）。以前 0 被
+        `if ... .get(key)` 吃掉，`stats.json` 里整键消失，读的人分不清「这轮没跑」
+        和「跑了、结论是 0」。`increments()` 不走恒写分支 —— 增量视图塞零值只会让
+        调用方以为「这次跑出来了 0」。
         """
         dumped: Dict[str, Dict[str, int]] = {}
         for phase in PHASES:
             group = {key: source[phase][key] for key in COUNT_KEYS if source[phase].get(key)}
-            if phase == "verify":
-                group.setdefault("audit_residual", 0)
+            if always:
+                for key in ALWAYS_WRITTEN.get(phase, ()):
+                    group.setdefault(key, 0)
             dumped[phase] = group
         return dumped
 
     def to_dict(self) -> Dict[str, Dict[str, int]]:
-        """按阶段名分组的全量计数（结构稳定，只列非零项）。"""
-        return self._dump(self._total)
+        """按阶段名分组的全量计数（结构稳定，只列非零项，恒写键除外）。"""
+        return self._dump(self._total, always=True)
 
     def increments(self) -> Dict[str, Dict[str, int]]:
         """自上次 `reset_increments()` 起的增量（`--only` 重放只记增量）。"""
@@ -168,7 +184,7 @@ class Stats:
         return f"Stats({self.to_dict()!r})"
 
 
-#: / I-08 阶段快照文件名（`stats.<phase>.jsonl`，一行一次阶段收尾）。
+#: 阶段快照文件名（`stats.<phase>.jsonl`，一行一次阶段收尾）。
 #: 与 `stats.json` 并列放在产物目录里；**只追加、不覆盖**，用来比对「这一轮 vs 上一轮」
 #: 各阶段计数的变化（`stats.json` 会被下一轮覆盖，历史留不下来）。
 SNAPSHOT_TEMPLATE = "stats.{phase}.jsonl"
@@ -219,7 +235,8 @@ def merge(
       与 `counts` 分开是为了明示「它们不经 `Stats` 的白名单校验」；
     * 段内**恒写** `ran_at`（UTC ISO 秒级）：零计数的段也是 `{"ran_at": ...}` 而不是
       `{}`，读的人才能分清「这轮没跑」与「跑了、零失败」；
-    * `verify.audit_residual` 与 `Stats._dump()` 同口径恒写（0 是有意义的结论）。
+    * `verify.audit_residual` 等 `ALWAYS_WRITTEN` 里的键与 `Stats._dump()` 同口径恒写
+      （0 是有意义的结论）。
 
     返回整份六阶段 payload，调用方直接交给 `snapshot()`。
     """
@@ -233,8 +250,8 @@ def merge(
     for key, value in (extra or {}).items():
         if value:
             group[str(key)] = int(value)
-    if phase == "verify":
-        group.setdefault("audit_residual", 0)
+    for key in ALWAYS_WRITTEN.get(phase, ()):
+        group.setdefault(key, 0)
     group[RAN_AT_KEY] = datetime.datetime.now(datetime.timezone.utc).isoformat(
         timespec="seconds"
     )

@@ -1,13 +1,13 @@
-"""显示宽度预算与整面断行（规格，证据等级 `STANDARD`）。
+"""显示宽度预算与整面断行（证据等级 `STANDARD`）。
 
-* `LIMITS` 逐行落地 A.5 的七行数值，**数值一个不改**（D.5 #2）。
-* `width()` 默认可见 ASCII 6 px，`_NARROW` 例外表逐项照 A.5，全角字符
+* `LIMITS` 逐行落地宽度预算表的七行数值，**数值一个不改**。
+* `width()` 默认可见 ASCII 6 px，`_NARROW` 例外表逐项照，全角字符
   （汉字 / 全角标点 / 假名）9 px。
 * `check()` 只做单串判定，宽度必须在**占位符还原后**的字符串上计算；
-  本函数只接收最终字符串，不做还原（6.4 V3 口径）。
-* `fit()` **仅**供 `face` 组整面排版调用（4.3）：把整面译文按 `limit`
+  本函数只接收最终字符串，不做还原（口径）。
+* `fit()` **仅**供 `face` 组整面排版调用：把整面译文按 `limit`
   切成 `<= slots` 行，`§` 颜色码与 `__MC_KEEP_n__` 占位符不得被切断。
-  工具不对单条 `Entry` 的译文自动折行（V3 不变）。
+  工具不对单条 `Entry` 的译文自动折行（不变）。
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ LIMITS: Dict[str, Tuple[int, int, str]] = {
     "text_display": (200, 0, "soft"),
 }
 
-#: A.5 的窄字符例外表（其余 ASCII 按 6 px）。
+#: 的窄字符例外表（其余 ASCII 按 6 px）。
 _NARROW: Dict[str, int] = {
     " ": 4,
     "!": 2,
@@ -74,7 +74,7 @@ _NARROW: Dict[str, int] = {
 DEFAULT_WIDTH = 6
 FULLWIDTH_WIDTH = 9
 
-#: 断行禁则（–）。
+#: 断行禁则：这些标点不得落在行首或行尾。
 _PUNCT_CUT = "，。、；：？！…—,.;:?!）)》」』"
 _NO_HEAD = "，。、；：？！）》」』】…—·,.;:?!)]}%"
 _NO_TAIL = "（《「『【([{“‘"
@@ -96,7 +96,7 @@ def _char_width(ch: str) -> int:
 
 
 def width(text: str) -> int:
-    """字符串的渲染像素宽度（`§` 记 0，全角记 9，其余按）。"""
+    """字符串的渲染像素宽度（`§` 记 0，全角记 9，其余按 6）。"""
     total = 0
     for ch in text:
         total += _char_width(ch)
@@ -130,7 +130,7 @@ def check(
 
     `ok` 同时要求宽度不超限、渲染行数不超 `lines` 预算（`sign_line` 的 `lines`
     必须为 1）。`lines == 0` 表示**不设行数上限**（`text_display`）。
-    `enforce` 只描述超限后果，由调用方（V3）决定拒收或告警。
+    `enforce` 只描述超限后果，由调用方决定拒收或告警。
     """
     limit, lines, enforce = limit_of(kind, limit_override)
     if lines <= 0:
@@ -150,7 +150,7 @@ def checks_single_line(kind: str) -> bool:
     """该档位是否做「单行像素宽度」检查（单一来源）。
 
     `book` 只判页数 ≤ `lines`、不按单行像素宽度拒收（与 `validate._v3()` 的 `book`
-    分支同口径）；`none` 与表外档位无宽度约束 ⇒ 均返回 `False`；其余 A.5 档位
+    分支同口径）；`none` 与表外档位无宽度约束 ⇒ 均返回 `False`；其余宽度档位
     （`sign` / `hanging` / `sign_line` / `name` / `title` / `subtitle`）返回 `True`。
 
     `translate._width_issue()` 据此决定是否做宽度自检：返回 `False` ⇒ 不检查、不进
@@ -160,7 +160,7 @@ def checks_single_line(kind: str) -> bool:
 
 
 def checks_wrapped_lines(kind: str) -> bool:
-    """该档位是否做「按折行宽度模拟行数」检查（第二步 单一来源）。
+    """该档位是否做「按折行宽度模拟行数」检查（`validate` 折行判据的唯一来源）。
 
     目前仅 `book` 返回 `True`：26.3 客户端 `Font.split(页, 112)` 折行后每页最多渲染
     `min(14, 行数)` 行、第 15 行起静默不画，故须按折行后的行数判定（`LIMITS[kind].lines`

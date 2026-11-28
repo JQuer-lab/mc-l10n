@@ -1,14 +1,14 @@
-"""NBT 二进制读写（规格 8.2，证据等级 `STANDARD` + `MEASURED`）。
+"""NBT 二进制读写（证据等级 `STANDARD` + `MEASURED`）。
 
-设计要点（与规格逐条对应）：
+设计要点（与逐条对应）：
 
 * 写回流程为「整树 `parse` → 按 `field_path` 导航到目标 Tag → 整串替换 `val` →
-  整树 `dump` → 重新压缩落盘」，**不记录任何字节或字符位置**（8.2）。
+  整树 `dump` → 重新压缩落盘」，**不记录任何字节或字符位置**。
 * Node 表示保留 NBT 类型号 1–12（含 byte/short/int/long/float/double 区分、
   `TAG_List` 的元素类型、`TAG_Byte_Array` / `TAG_Int_Array` / `TAG_Long_Array`），
   否则 `dump` 无法保证与原始字节一致。
 * Compound 以「保序的 `(name, Tag)` 列表」保存，`dump` 按原顺序写回，
-  因此 `dump(parse(raw)) == raw` 成立（`MEASURED`，9.4 用例 1）。
+  因此 `dump(parse(raw)) == raw` 成立（`MEASURED`，用例 1）。
 * 字符串编解码为 **Java modified UTF-8**（`STANDARD`：Oracle `java.io.DataInput.readUTF`）：
   读侧先走标准 `utf-8`，仅 `UnicodeDecodeError` 时走兜底（`C0 80` → `U+0000`、
   `surrogatepass` 解码、合并成对代理）；写侧无 `U+0000` 且无 BMP 外字符时用标准
@@ -52,7 +52,7 @@ TAG_NAMES = {
     TAG_LONG_ARRAY: "TAG_Long_Array",
 }
 
-#: `TAG_String` 的 2 字节长度头决定的硬上限（8.2 MUST）。
+#: `TAG_String` 的 2 字节长度头决定的硬上限（MUST）。
 MAX_STRING_BYTES = 0xFFFF
 
 
@@ -124,7 +124,7 @@ class Node:
 
 
 def _encode_modified(text: str) -> bytes:
-    """逐字符编码为 Java modified UTF-8（8.2 写侧兜底路径）。"""
+    """逐字符编码为 Java modified UTF-8（写侧兜底路径）。"""
     out = bytearray()
     for ch in text:
         code = ord(ch)
@@ -152,7 +152,7 @@ def _encode_modified(text: str) -> bytes:
 
 
 def _decode_modified(raw: bytes) -> str:
-    """标准 `utf-8` 解码失败时的兜底路径（8.2 读侧兜底）。"""
+    """标准 `utf-8` 解码失败时的兜底路径（读侧兜底）。"""
     if b"\xc0\x80" in raw:
         raw = raw.replace(b"\xc0\x80", b"\x00")
     decoded = raw.decode("utf-8", "surrogatepass")
@@ -176,7 +176,7 @@ def _decode_modified(raw: bytes) -> str:
 
 
 def _encode_string(text: str) -> bytes:
-    """写出带 2 字节长度头的字符串（8.2 写侧两条路径）。"""
+    """写出带 2 字节长度头的字符串（写侧两条路径）。"""
     raw: bytes | None = None
     if "\x00" not in text and all(ord(ch) < 0x10000 for ch in text):
         try:
@@ -425,7 +425,7 @@ def compound_get(tag: Tag, name: str) -> Tag | None:
 
 
 def get_path(node: Node | Tag, path: str) -> Tag:
-    """按 `field_path` 导航到目标 Tag（4.2 的 `block_entities[5]...` 形态）。"""
+    """按 `field_path` 导航到目标 Tag（`block_entities[5]...` 形态）。"""
     tag = _as_tag(node)
     walked: List[str] = []
     for token in parse_path(path):
@@ -449,32 +449,32 @@ def get_path(node: Node | Tag, path: str) -> Tag:
 
 
 # --------------------------------------------------------------------------
-# K2：26.3 告示牌 text-component 一行的读写解析（唯一实现）
+# 26.3 告示牌 text-component 一行的读写解析（唯一实现）
 # --------------------------------------------------------------------------
 
 #: 26.3 文本组件里承载「玩家可见文本」的子键，按优先级。
 #:
 #: 字节码证据（26.3-Fabric 0.19.5.jar，`javap -c -p`）：
-#:   * `net.minecraft.world.level.block.entity.SignText.CODEC` =
-#:     `ComponentSerialization.CODEC.listOf(4, 4).fieldOf("messages")`，另有
-#:     `filtered_messages` / `color` / `has_glowing_text`；即一行是 `Component`，
-#:     **不再是** `TAG_String`。
-#:   * `ComponentSerialization.bootstrap` 注册
-#:     `text → PlainTextContents.MAP_CODEC`（`Codec.STRING.fieldOf("text")`）、
-#:     `translate → TranslatableContents.MAP_CODEC`、`extra → Style` 等。
+#: * `net.minecraft.world.level.block.entity.SignText.CODEC` =
+#: `ComponentSerialization.CODEC.listOf(4, 4).fieldOf("messages")`，另有
+#: `filtered_messages` / `color` / `has_glowing_text`；即一行是 `Component`，
+#: **不再是** `TAG_String`。
+#: * `ComponentSerialization.bootstrap` 注册
+#: `text → PlainTextContents.MAP_CODEC`（`Codec.STRING.fieldOf("text")`）、
+#: `translate → TranslatableContents.MAP_CODEC`、`extra → Style` 等。
 #:
-#: 真图 NBT dump（本模块 `parse` / `compound_get` + `region.read()`，90 个 `.mca`、
+#: 实测 NBT dump（本模块 `parse` / `compound_get` + `region.read()`，90 个 `.mca`、
 #: 552 个面、2208 个 `messages` 元素）实测到 4 种复合形态，除 `text` 外还见
 #: **空键 `""` 压缩形态**（`{"": "1:1"}`），故两键都在此登记：
-#:   * `('',)`                   408 个（405 空 + 3 个 `'1:1'` / `'↓'` / `'--------->'`）
-#:   * `('text', 'obfuscated')`  131 个（`text` 是可见文本，须保住 `obfuscated` 兄弟字段）
-#:   * `('translate',)`          212 个（客户端翻译键 / 8.5 不得 patch）
-#:   * `('click_event','translate')` 1 个（同上，且须保住 `click_event`）
+#: * `('',)`                   408 个（405 空 + 3 个 `'1:1'` / `'↓'` / `'--------->'`）
+#: * `('text', 'obfuscated')`  131 个（`text` 是可见文本，须保住 `obfuscated` 兄弟字段）
+#: * `('translate',)`          212 个（客户端翻译键 / 不得 patch）
+#: * `('click_event','translate')` 1 个（同上，且须保住 `click_event`）
 COMPONENT_TEXT_KEYS: tuple = ("text", "")
 
 #: `Filterable<Component>` 的序列化包装键（按优先级）。26.3 的成书页就是这么落的：
 #: `pages` 元素是 `{raw: <component>, [filtered: <component>]}`，真文本在 `raw` 里
-#: （真图 `entities/r.-1.0.mca` 的 `Offers.Recipes[0].sell…written_book_content` 实证）。
+#: （实测 `entities/r.-1.0.mca` 的 `Offers.Recipes[0].sell…written_book_content` 实证）。
 FILTERABLE_KEYS: tuple = ("raw", "filtered")
 
 
@@ -493,12 +493,12 @@ def _unwrap_filterable(tag: Tag) -> Tag:
 
 
 def component_text_tag(tag: Tag) -> Tag | None:
-    """解析一行 26.3 文本组件，返回承载可见文本的 `TAG_String`（K2）。
+    """解析一行 26.3 文本组件，返回承载可见文本的 `TAG_String`。
 
     * `TAG_String` → 原样返回（旧版 / 简单组件，行为与修复前完全一致）；
     * `TAG_Compound` → **先解 `Filterable` 包装**（`raw` / `filtered`，只一层），
       再按 `COMPONENT_TEXT_KEYS` 顺序找第一个 `TAG_String` 子键；
-    * `translate` 键值是客户端翻译键（8.5 不得 patch），`click_event` /
+    * `translate` 键值是客户端翻译键（不得 patch），`click_event` /
       `obfuscated` / `extra` / `color` 等兄弟字段不渲染；这类组件没有可见字面量
       ⇒ 返回 `None`，调用方按**空槽**处理（`original` / 当前值都是 `""`）。
     * 其它 TAG 类型 ⇒ `None`（绝不静默写入）。
@@ -524,7 +524,7 @@ def component_text_tag(tag: Tag) -> Tag | None:
 
 
 def component_text_at(node: Node | Tag, path: str) -> str:
-    """按 `field_path` 取该槽的可见文本；无可见文本返回空串（8.5）。
+    """按 `field_path` 取该槽的可见文本；无可见文本返回空串。
 
     `apply._nbt_value_of()` 与 `detect._build_face()` 都走这一个解析器，
     保证「读侧抽出的 `original`」与「写侧比对 `ref` 的当前值」永远一致。
@@ -534,9 +534,9 @@ def component_text_at(node: Node | Tag, path: str) -> str:
 
 
 def set_str(node: Node | Tag, path: str, value: str) -> None:
-    """只改目标可见文本 `TAG_String` 的 `value`，兄弟字段不动（8.2）。
+    """只改目标可见文本 `TAG_String` 的 `value`，兄弟字段不动。
 
-    / K2：路径末端若为 26.3 文本组件 `TAG_Compound`，先由
+    路径末端若为 26.3 文本组件 `TAG_Compound`，先由
     `component_text_tag()` 解析出承载可见文本的 `TAG_String` 再写；`TAG_String`
     路径的行为与修复前完全一致。`color` / `extra` / `obfuscated` / `click_event` /
     `translate` 等兄弟字段一律不动（`dump()` 后逐字节保留）。
@@ -556,7 +556,7 @@ def format_path(tokens: Sequence[str | int]) -> str:
 
     `parse_path(format_path(tokens)) == list(tokens)` 恒成立（`nbt` 自测用例守住）：
     字符串 token 之间用 `.`、整数 token 用 `[n]` 且**紧跟**前一个 token（首 token
-    是整数时直接以 `[n]` 开头）。键名里含 `.` / `[` 时无法用本格式表达 —— 真图的
+    是整数时直接以 `[n]` 开头）。键名里含 `.` / `[` 时无法用本格式表达 —— 实测的
     书页路径（`components.minecraft:written_book_content.pages[0]`）不含这两个字符。
     """
     out: List[str] = []
@@ -631,7 +631,7 @@ def set_int(node: Node | Tag, path: str, value: int) -> None:
 
     `TAG_Byte` / `TAG_Short` 也装得下小整数，但把类型号悄悄改掉会让同一字段在
     两份存档里类型不同；本函数**只**接受 `TAG_Int`，别的一律 `NbtError`。
-    用途：讲台 `Page` 指针在插入溢出页后按偏移量修正（§5 caveat）。
+    用途：讲台 `Page` 指针在插入溢出页后按偏移量修正（caveat）。
     """
     if isinstance(value, bool) or not isinstance(value, int):
         raise NbtError(f"set_int 需要 int，收到 {type(value).__name__}")
@@ -674,7 +674,7 @@ def _clone_tag(tag: Tag) -> Tag:
 def iter_strings(node: Node | Tag, prefix: str = "") -> Iterator[Tuple[str, str]]:
     """深度优先遍历所有 `TAG_String`，产出 `(path, value)`。
 
-    扫描顺序口径（6.1）：同一层键名按字典序、数组下标升序。
+    扫描顺序口径：同一层键名按字典序、数组下标升序。
     """
     yield from _walk_strings(_as_tag(node), prefix)
 

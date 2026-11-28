@@ -1,38 +1,38 @@
-"""命令文本提取与**整行重建**纯函数（规格 4.5 / 8.4 / 8.5）。
+"""命令文本提取与**整行重建**纯函数。
 
-职责边界（3.4）：
+职责边界：
 
 * 本模块只做「行 → 骨架 / 字面量列表」与「行 + 新文本 → 新行」的**纯函数**变换，
-  **不读文件、不写文件、不改入参**（8.8 落盘协议属 `apply`）。
-* `skeleton()` 是 4.5 行骨架的**唯一定义式**：把每个字符串字面量的**内容**换成哨兵
+  **不读文件、不写文件、不改入参**（落盘协议属 `apply`）。
+* `skeleton()` 是命令**行骨架的唯一定义式**：把每个字符串字面量的**内容**换成哨兵
   `\\x00`、保留引号字符本身；裸文本（`say …` 的整段）整段换成哨兵。骨架只由结构
-  决定，与字面量取值无关（4.5 性质 1）。
+  决定，与字面量取值无关（性质 1）。
 * `scan_line()` 是「一行里有哪些字面量、各属哪个键」的唯一实现；`detect` 用它建
-  `Entry`，`apply` 用 `rebuild_line()` 一次性重建整行（8.4：**不得逐条重建**）。
-* `rebuild_line()` 满足 5.5 #4 的往返恒等式：
+  `Entry`，`apply` 用 `rebuild_line()` 一次性重建整行（**不得逐条重建**）。
+* `rebuild_line()` 满足往返恒等式：
   `rebuild_line(line, [l["text"] for l in scan_line(line)["literals"]]) == line`。
 
 解析口径（写死在本模块，不得另立一套）：
 
 1. `family` 由 `registry.COMMAND_PATTERNS`（七条，原样对照）**前缀**匹配，另加
    `say` / `give` / `setblock` 三条自有前缀；前导 `/` 与空白只影响前缀判定、不改行内
-   偏移（K1）。前缀未命中时查 `registry.COMMAND_FAMILIES`（与 `check` 第 2 道
+   偏移。前缀未命中时查 `registry.COMMAND_FAMILIES`（与 `check` 第 2 道
    census 同源）：已登记的族一律「已认出」，`structural` 族 0 字面量、
    `component` 族走通用扫描器；**完全未登记**才 ⇒ `family="other"`、
    `recognized=False`、`literals=[]`。
 2. 字面量由**手写单遍扫描器**收集（不用正则切引号）：状态机跟踪 `"` / `'` 与转义，
    每结束一个字符串回看它的键名（`"key":` / `key:` / `key=` 三种形态），键名落在
    `registry.INLINE_TEXT_KEYS ∪ registry.ARRAY_TEXT_KEYS` 才收；数组元素继承容器键。
-   `translate` 键的值与 `LastOutput` **一律不收**（8.5）。
+   `translate` 键的值与 `LastOutput` **一律不收**。
 3. **位置参数（七条正则的存在理由）**：`team` / `bossbar` / `scoreboard` / `title`
-   四族的显示名是**没有键名**的位置参数，须按 A.3 切出的 `rest` 单独收：
+   四族的显示名是**没有键名**的位置参数，须按命令族前缀切出的 `rest` 单独收：
    `rest` 为空 ⇒ 0 条（`team add red` 不带显示名是合法写法）；`rest` 以 `{` / `[` /
    `"` / `'` 开头 ⇒ 走组件键名路径；否则整段裸文本作为一个字面量收（`quote=None`）。
 4. `say` 之后整段为一个裸字面量（不解析引号、不收选择器）。
-5. `hoverEvent` / `hover_event` 的 `value` 与主 `text` 同收（9.2 #4）。
-6. `setblock … messages:[…]`、`title … subtitle …` 等的宽度按 A.5 归键。
-7. 深度优先、按源码出现顺序编号 `slot`；同一字面量只收一次（9.2 #6）。
-8. 骨架对「位置参数的裸文本」同样掩码 —— 否则改显示名会改行身份（4.5 性质 1）。
+5. `hoverEvent` / `hover_event` 的 `value` 与主 `text` 同收。
+6. `setblock … messages:[…]`、`title … subtitle …` 等的宽度按字面量所在键归键。
+7. 深度优先、按源码出现顺序编号 `slot`；同一字面量只收一次。
+8. 骨架对「位置参数的裸文本」同样掩码 —— 否则改显示名会改行身份（性质 1）。
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import registry
 
-#: 4.5 骨架哨兵：字面量内容一律替换成它（`\x00` 不会出现在合法命令文本里）。
+#: 骨架哨兵：字面量内容一律替换成它（`\x00` 不会出现在合法命令文本里）。
 SENTINEL = "\x00"
 
 #: 之外的三条自有前缀（`say` 纯文本、`give` / `setblock` 的组件/SNBT 参数）。
@@ -63,10 +63,10 @@ COLLECT_KEYS: frozenset = frozenset(registry.INLINE_TEXT_KEYS) | frozenset(
     registry.ARRAY_TEXT_KEYS
 )
 
-#: 8.5：这些键的值是翻译键 / 命令输出快照，**不得 patch**。
+#: 这些键的值是翻译键 / 命令输出快照，**不得 patch**。
 NEVER_COLLECT_KEYS: frozenset = frozenset({"translate", "LastOutput"})
 
-#: `hoverEvent` / `hover_event` 下的 `value` 属悬停文本（9.2 #4）。
+#: `hoverEvent` / `hover_event` 下的 `value` 属悬停文本。
 HOVER_CONTAINERS: frozenset = frozenset({"hoverEvent", "hover_event"})
 
 #: 宽度档：键 → 档位（`text` 等没列的键取 family 的默认档）。
@@ -81,22 +81,22 @@ WIDTH_BY_KEY: Dict[str, str] = {
     "actionbar": "none",
 }
 
-#: R19：命令写牌 / 写书族。施工单原文是「`setblock/fill` 里 …」，其中 `fill`
+#: 命令写牌 / 写书族。原文是「`setblock/fill` 里 …」，其中 `fill`
 #: 已归 structural（`registry.COMMAND_FAMILIES`，0 字面量），实际到不了宽度判定；
-#: 列在这里只为与施工单措辞对齐，不是第二套行为。
-#: 真图形态：`setblock … crimson_wall_sign{front_text:{…,messages:["",{text:"METALLIC",
+#: 列在这里只为与措辞对齐，不是第二套行为。
+#: 实测形态：`setblock … crimson_wall_sign{front_text:{…,messages:["",{text:"METALLIC",
 #: bold:1b,…}]}}` —— `text` 字面量的**直接容器**是无键内层 compound（`container=None`），
 #: 自身键 `text` 又不在 `WIDTH_BY_KEY`，于是落到族默认档 `none` ⇒ V3 完全不查宽度，
-#: 运行时被英文整面覆盖无人知晓。按 A.5 给 `sign`（88px / 4 行 / hard）与 `book`
+#: 运行时被英文整面覆盖无人知晓。按显示载体给 `sign`（88px / 4 行 / hard）与 `book`
 #: 档（`layout.LIMITS` 既有数值，接 `checks_wrapped_lines()` 的折行判据；
-#: book 档是 112px/14 行 —— D35 有意定案不改 114，见 layout.py 自测）。
+#: book 档是 112px/14 行 ——  有意定案不改 114，见 layout.py 自测）。
 CMD_SIGN_BOOK_FAMILIES: frozenset = frozenset({"setblock", "fill"})
 
-#: R19：容器键 → 宽度档（只对 `CMD_SIGN_BOOK_FAMILIES` 生效）。
+#: 容器键 → 宽度档（只对 `CMD_SIGN_BOOK_FAMILIES` 生效）。
 #: `messages` 数组（告示牌 front_text/back_text 的消息，含 `{text:…}` 复合元素）按
 #: 整面档 `sign`；`pages` 数组（成书页，含 `{raw:…}` 复合元素）按 `book`。
 #: 直接引号元素（`messages:['Hello']` / `pages:['"…"']`）键本身在 `WIDTH_BY_KEY`
-#: （`sign_line` / `book`），优先走原有路径，行为不变 —— 施工单「none → sign」
+#: （`sign_line` / `book`），优先走原有路径，行为不变 —— 「none → sign」
 #: 只针对原先落到 `none` 的复合元素。
 CONTAINER_WIDTH_TIERS: Dict[str, str] = {"messages": "sign", "pages": "book"}
 
@@ -107,8 +107,8 @@ _NAMESPACE = re.compile(r"^minecraft:")
 POSITIONAL_FAMILIES: frozenset = frozenset({"team", "bossbar", "scoreboard", "title"})
 
 #: 主参数**本身就是组件**的族（`tellraw <目标> <组件>`）。这些族的裸引号串
-#: （`tellraw @a "纯文本"`）是组件本体，不是「碰巧带引号的裸词」—— I-13 的补收
-#: 只看 `[`/`{`，漏掉了这种合法写法（真图审计 A 桶实证）。
+#: （`tellraw @a "纯文本"`）是组件本体，不是「碰巧带引号的裸词」——  的补收
+#: 只看 `[`/`{`，漏掉了这种合法写法（实测审计 A 桶实证）。
 COMPONENT_ARG_FAMILIES: frozenset = frozenset({"tellraw"})
 
 #: 组件形态的开头字符：`{` / `[`。**引号不算**——引号只是「文本的边界」，
@@ -116,7 +116,7 @@ COMPONENT_ARG_FAMILIES: frozenset = frozenset({"tellraw"})
 #: 把 `"`/`'` 算进来会让 `_positional_span()` 早退、退回键名扫描器，整条静默丢失。
 _COMPONENT_HEADS = "{["
 
-#: 单引号 / 双引号包住的「组件字符串」：`item_name='"Magic Wand"'`（9.2 #5）。
+#: 单引号 / 双引号包住的「组件字符串」：`item_name='"Magic Wand"'`。
 _INNER_QUOTED = re.compile(r"^([\"'])(.*)\1$", re.DOTALL)
 
 
@@ -140,20 +140,20 @@ class Literal:
     container: str | None = None
     collected: bool = True
     width_override: str | None = None
-    #: R19：最近一个**带键**的祖先容器键。`messages:[{text:"X"}]` 里 `text` 的
+    #: 最近一个**带键**的祖先容器键。`messages:[{text:"X"}]` 里 `text` 的
     #: 直接容器是无键内层 compound（`container=None`），`outer` 回溯到 `messages`；
     #: `_width_of()` 靠它判「这条字面量运行时会写进牌面 / 书页」。只读不回写，
-    #: 不参与 `as_public()` 输出与骨架 / 重建（8.4 的行为零变化）。
+    #: 不参与 `as_public()` 输出与骨架 / 重建（行为零变化）。
     outer: str | None = None
-    #: 引号是否闭合（8.4 Q：`False` ⇒ 该字面量一路吞到行尾仍未收引号）。
+    #: 引号是否闭合（Q：`False` ⇒ 该字面量一路吞到行尾仍未收引号）。
     closed: bool = True
-    #: I-03（B 批）：管着这个字面量的**最近一个带键数组帧**在行内的字符下标。
+    #: （B 批）：管着这个字面量的**最近一个带键数组帧**在行内的字符下标。
     #:
     #: `custom_name=[{"text":"Purifying"},{"text":" Cherry"},…]` 的四个碎片属于
     #: 同一个数组（同一个名字），但它们在 `entries` 里是四条互不可见的 `todo`，
     #: 模型会把这个名字压进前几条、末条留空。`detect` 靠这个下标把同数组成员归到
     #: 一起、把整串写进 `hints.context`。**只读、只进 `as_public()` 给 detect 用**：
-    #: 不进 `entries.hints` schema、不参与骨架 / 重建（8.4 行为零变化）。
+    #: 不进 `entries.hints` schema、不参与骨架 / 重建（行为零变化）。
     array_start: int | None = None
 
     def as_public(self, width: str) -> dict:
@@ -250,7 +250,7 @@ def _scan_literals(
     `scan_line()` 只用 `collected` 的。
 
     `key_spans` 非 `None` 时，顺手把**键名区间的 `(start, end)`** 追加进去
-    （8.4 的 M 判据要知道「键」也是引号单元）。这是同一次扫描的第二项输出，
+    （M 判据要知道「键」也是引号单元）。这是同一次扫描的第二项输出，
     不构成第二套引号识别。
 
     `component_root`为真表示这段是**组件本体**（`[/{` 已出现）：组件数组的
@@ -441,7 +441,7 @@ def _make_token(
         raw_key = stack[-1].get("key")
         container_key = raw_key if isinstance(raw_key, str) else None
 
-    # R19：向栈底回溯最近一个带键的祖先帧。内层 `{text:…}` compound 无键，
+    #: 向栈底回溯最近一个带键的祖先帧。内层 `{text:…}` compound 无键，
     # 但它外层的 `messages:[…]` / `pages:[…]` 帧有 —— 这就是「这条字面量属于哪个
     # 数组」的唯一可靠判据（只读，不改 `container` 的既有语义）。
     outer_key: str | None = None
@@ -477,7 +477,7 @@ def _make_token(
     # 1.20.4 之前的物品 NBT 显示名是 `tag.display.Name`（值是字符串化组件
     # `"\"Sword Book\""`）。`Name` 不能进 `COLLECT_KEYS` —— `Data.Version.Name`、
     # `Objectives.*.Name` 这些内部标识满地都是 —— 只认「父键正好是 `display`」这一种
-    # 语境。真图实证：`give … display:{Name:"\"a bad potion\""}` 与
+    # 语境。实测实证：`give … display:{Name:"\"a bad potion\""}` 与
     # `summon villager … Offers.Recipes[].sell.tag.display.Name` 共 21 条书名 / 药水名
     # 因此从未建条目，`audit` 侧（它按载体白名单读）判成 A 漏扫。
     if not collected and bare_key == "Name" and container_key:
@@ -513,7 +513,7 @@ def _make_token(
             collected = True
             effective_key = array_key
 
-    # I-03：同数组成员归组用。取「最近的数组帧」的行内下标 —— 是不是文本数组由
+    #: 同数组成员归组用。取「最近的数组帧」的行内下标 —— 是不是文本数组由
     # `detect` 按「成员都是已收字面量」隐式保证（`Tags:[…]` 这类根本不进 literals）。
     array_frame = _nearest_array_frame(stack)
     array_start = array_frame.get("at") if array_frame is not None else None
@@ -549,7 +549,7 @@ def is_command_shaped(text: str) -> bool:
     """这个值是否具备命令的**形态**（首词是命令字面量）。
 
     只判形态、**不判认不认识** —— 「认不认识」归 `_detect()` + `registry.COMMAND_FAMILIES`
-    （那才是 `census` 与 `unsupported` 的口径）。真图反例（Die Jagd，chunk [23,29] 的
+    （那才是 `census` 与 `unsupported` 的口径）。实测反例（Die Jagd，chunk [23,29] 的
     命令方块）：`{Items:[{Slot:13b,id:"minecraft:ghast_tear",count:1}` —— 作者把 SNBT
     片段粘进了 `Command`。它不可能被执行，也不可能是玩家可见文本：首词不是命令
     ⇒ 不该进 `census`（census 数的是命令首词），也不该判 `unsupported`（那是「未知命令」
@@ -579,23 +579,23 @@ _COMPILED_PATTERNS = tuple(
     (re.compile(pattern, re.IGNORECASE), family) for pattern, family, _note in registry.COMMAND_PATTERNS
 ) + tuple((re.compile(pattern, re.IGNORECASE), family) for pattern, family in EXTRA_PATTERNS)
 
-#: `say` 的行首前缀（之外，9.2 #2）。
+#: `say` 的行首前缀（前缀之外的整段都是可见文本）。
 _SAY_PATTERN = re.compile(r"^\s*say\s+", re.IGNORECASE)
 
 
 def _detect(line: str) -> tuple:
     """返回 `(family, mode, region_start)`；`mode` 只对 `title` 族有意义。
 
-    A.3 的正则以 `\\s+` 结尾，而 `team add red`（不带显示名）行尾没有空格；故匹配
+     的正则以 `\\s+` 结尾，而 `team add red`（不带显示名）行尾没有空格；故匹配
     时在右侧补一个空格再匹配，`region` 夹回原行长度 —— 这样「合法但省略显示名」
     的写法也判为已识别、字面量为 0 条（不得因缺尾随空格掉进 `other`）。
 
-    K1：
+    以下几种写法同样算已识别：
 
     * 命令方块 / `.mcfunction` 里常见的**前导斜杠**（`/tellraw …`、`/setblock …`）
       只影响前缀判定：把它从 `probe` 去掉，`region` 仍按**原文下标**返回（加上
       `lead + slash`），保证 `rebuild_line()` 逐字节保真、不吞掉斜杠。
-    * / A.4 前缀未命中时改查 `registry.COMMAND_FAMILIES`（与 `check` 第 2 道
+    * 前缀未命中时改查 `registry.COMMAND_FAMILIES`（与 `check` 第 2 道
       census 同源）：已登记的族一律判「已认出」，未登记的才落 `other`。
       `"pattern"` 类的合法子命令（`scoreboard players reset …`）判「已认出、无字面量」；
       `"component"` / `"structural"` 类把 `region` 落在首词之后交给 `_collect`。
@@ -630,7 +630,7 @@ def _detect(line: str) -> tuple:
     if known_class is None:
         return "other", None, 0
     if known_class == "pattern":
-        # 已登记但 A.3 前缀未命中的合法子命令形态：已认出、无字面量。
+        # 已登记但族前缀未命中的合法子命令形态：已认出、无字面量。
         # region 取到行尾 ⇒ `_collect` 见空 raw ⇒ 0 条，绝不掉回 other。
         return first, None, len(text)
     # component / structural：region 落在首词之后（+1 吞掉分隔空白）
@@ -675,7 +675,7 @@ def _positional_span(text: str, family: str, mode: str | None, region: int) -> t
 
 
 def _positional_key(family: str, mode: str | None) -> tuple:
-    """位置参数的 `key` 与 `width`（各族参数名 宽度档）。"""
+    """位置参数的 `key` 与 `width`（各族参数名 → 宽度档）。"""
     if family == "title":
         if mode == "subtitle":
             return "subtitle", "subtitle"
@@ -689,9 +689,9 @@ def _positional_key(family: str, mode: str | None) -> tuple:
 
 
 def _filter_component_tokens(family: str, tokens: List[Literal]) -> List[Literal]:
-    """K1：文本组件族丢掉空串字面量，避免把 `messages:['','','','']`
+    """文本组件族丢掉空串字面量，避免把 `messages:['','','','']`
     之类的纯结构空槽误建成 `todo` 条目。`scan_line()` 与 `rebuild_line()` 都经
-    `_collect()` 走本函数，过滤口径一致，整行重建仍逐字节保真（8.4）。
+    `_collect()` 走本函数，过滤口径一致，整行重建仍逐字节保真。
     """
     if registry.family_class(family) != "component":
         return tokens
@@ -712,7 +712,7 @@ def _collect_storage_bare(family: str, text: str, region: int, tokens: List[Lite
       本来就进 `COLLECT_KEYS`，早已被 `data` 族的通用扫描器收走（已核实）；
     * 真正漏的是**裸字符串**：`data modify storage <id> <path> set value "纯文本"` ——
       它的键名是 SNBT 关键字 `value`，而 `value` 只在 `hoverEvent` / `hover_event`
-      容器下才 collected（9.2 #4 的悬停文本口径），所以这条值一直被丢掉。
+      容器下才 collected（悬停文本口径），所以这条值一直被丢掉。
 
     判据刻意**只看键名 `value` + 引号存在**：不按「值像不像文本」去猜，长度/字符判定交给
     `classify.looks_text()`（单一来源）—— 本函数只负责「让它有机会被判定」。
@@ -739,12 +739,12 @@ def _collect_storage_bare(family: str, text: str, region: int, tokens: List[Lite
 
 
 def _collect(text: str, family: str, mode: str | None, region: int) -> List[Literal]:
-    """组件入口：按键名过滤的组件路径 + A.3 位置参数路径（唯一实现）。
+    """组件入口：按键名过滤的组件路径 +  位置参数路径（唯一实现）。
 
     `scan_line()` 与 `rebuild_line()` 必须共用本函数，否则「扫到的」与「重建的」
-    字面量集合会分叉（8.4 整行重建的前提）。
+    字面量集合会分叉（整行重建的前提）。
 
-    K1：`structural` 族（纯结构命令、无玩家可见文本）直接 0 字面量；
+    `structural` 族（纯结构命令、无玩家可见文本）直接 0 字面量；
     `component` 族复用既有通用扫描器并过滤空串，不新造逐族重建器。
     `data … storage …` 的裸字符串值额外补收（见 `_collect_storage_bare()`）——
     必须在**过滤 `collected` 之前**跑，否则那条 `value` 早被丢掉了。
@@ -806,11 +806,11 @@ def _default_width(family: str, mode: str | None) -> str:
 def _width_of(literal: Literal, family: str, mode: str | None) -> str:
     """位置参数显式给档优先；否则键优先（`messages` → `sign_line`）；再否则族默认档。
 
-    R19 增补一层：`setblock`（`fill` 归 structural，见 `CMD_SIGN_BOOK_FAMILIES`）
+     增补一层：`setblock`（`fill` 归 structural，见 `CMD_SIGN_BOOK_FAMILIES`）
     里 `messages:[{text:"…"}]` / `pages:[{raw:"…"}]` 的**复合元素**——自身键
     （`text` / `raw`）不在 `WIDTH_BY_KEY`，原先落到族默认 `none` ⇒ V3 完全不查宽度。
     这类字面量的归属用 `container` / `outer`（最近带键祖先）判：落在 `messages`
-    ⇒ `sign`，落在 `pages` ⇒ `book`（施工单：`none → sign` / `book`）。
+    ⇒ `sign`，落在 `pages` ⇒ `book`（`none → sign` / `book`）。
     """
     if literal.width_override:
         return literal.width_override
@@ -852,11 +852,11 @@ _CUSTOM_NAME_KEY = re.compile(
 #: `_unquote()` 最多剥几层引号。
 #:
 #: 为什么是 2 而不是 1：SNBT 里 `CustomName` 的值是**字符串化的 JSON 组件**，写法是
-#: 单引号包双引号 —— `nbt={CustomName:'"Guard Benzilla"'}``。只剥一层会留下
+#: 单引号包双引号 —— `nbt={CustomName:'"Guard Benzilla"'}`。只剥一层会留下
 #: `"Guard Benzilla"`，而条目 `original` 是从 NBT 读出的裸文本 `Guard Benzilla`，
 #: `classify._is_coupled()` 的集合成员判定就永远不成立 ⇒ 保护静默失效。
 #:
-#: 为什么必须设上限：无限剥会把真带引号的原文剥空（真图有 96 条 `'" "'` 单空格形态，
+#: 为什么必须设上限：无限剥会把真带引号的原文剥空（实测有 96 条 `'" "'` 单空格形态，
 #: 剥一层应得 `" "`，剥两层得 ` `，再剥就没了）。
 _UNQUOTE_MAX_DEPTH = 2
 
@@ -994,15 +994,15 @@ def selector_coupled_names(line: str) -> List[str]:
 
 
 def skeleton(line: str) -> str:
-    """4.5 行骨架：每个字符串字面量的**内容**换成 `\\x00`，引号字符保留。
+    """行骨架：每个字符串字面量的**内容**换成 `\\x00`，引号字符保留。
 
     `say` 之后整段裸文本整段换成哨兵（无引号）；已含哨兵的串再次调用结果不变
-    （幂等）。骨架只由结构决定，与字面量取值无关（4.5 性质 1）。
+    （幂等）。骨架只由结构决定，与字面量取值无关（性质 1）。
     """
     text = line or ""
     family, mode, region = _detect(text)
     if family == "say":
-        # `say` 之后整段是一个裸字面量（9.2 #2），整段换成哨兵
+        # `say` 之后整段是一个裸字面量，整段换成哨兵
         return text[:region] + SENTINEL
     # 其余族（含未识别的 other）都按结构替换字符串值，键名保持原样
     spans = [
@@ -1012,7 +1012,7 @@ def skeleton(line: str) -> str:
     ]
     bare = _positional_span(text, family, mode, region)
     if bare is not None and bare[2] is None:
-        # 位置参数的裸文本同样进骨架：否则改显示名会改行身份（4.5 性质 1）。
+        # 位置参数的裸文本同样进骨架：否则改显示名会改行身份（性质 1）。
         # 引号写法**不用补**：`_scan_literals` 已按内容区间掩码，再追加会出两个哨兵。
         spans.append((bare[0], bare[1]))
     spans.sort()
@@ -1028,7 +1028,7 @@ def skeleton(line: str) -> str:
 
 
 def skeleton_hash(line_or_skeleton: str) -> str:
-    """4.5 行身份：`sha1(骨架)[:8]`。
+    """行身份：`sha1(骨架)[:8]`。
 
     入参可以是原始行，也可以已经是骨架（`skeleton()` 幂等，重复施加无副作用），
     因此 `skeleton_hash(line) == skeleton_hash(skeleton(line))`。
@@ -1043,7 +1043,7 @@ def scan_line(line: str) -> dict:
     返回 `{"family", "skeleton", "literals", "recognized"}`；`literals` 的元素为
     `{"slot", "key", "text", "quote", "width"}`，`slot` 按字面量在行内出现顺序从 0 起。
     只有**完全未登记**的族返回空列表 + `recognized=False`；`execute … run tellraw …`
-    这类嵌套命令自 K1 / D33 起判为已认出，并把内嵌组件里的可见文本一并按通用扫描器收出。
+    这类嵌套命令一律判为已认出，并把内嵌组件里的可见文本一并按通用扫描器收出。
     """
     text = line or ""
     family, mode, region = _detect(text)
@@ -1086,20 +1086,23 @@ def scan_line(line: str) -> dict:
 
 
 def rebuild_line(line: str, new_texts: Sequence[str]) -> str:
-    """按 `scan_line(line)["literals"]` 的顺序整行重建（8.4：**一次重构整行**）。
+    """按 `scan_line(line)["literals"]` 的顺序整行重建（**一次重构整行**）。
 
     * `len(new_texts)` 必须等于字面量个数，否则抛 `CmdkitError`；
     * 保持原引号风格与其它字节不变；
     * 新文本与原文本**逐字符相同**时，原样回写原始片段 —— 这样
       `rebuild_line(line, [l["text"] for l in scan_line(line)["literals"]]) == line`
-      对含未知转义（`\\u00e9`）的行也成立（5.5 #4 往返恒等式）。
+      对含未知转义（`\\u00e9`）的行也成立（往返恒等式）。
+    * 裸字面量（SNBT 裸键值 `text:Test`、位置参数显示名 `team add red red`）的新值
+      不能作裸词时（含中文 / 空格 / 引号）补双引号并转义 —— 否则 `text:测试` 在游戏里
+      解析失败。原文不变时仍走上面的逐字节回写，往返恒等式不受影响。
     """
     text = line or ""
     scan = scan_line(text)
     expected = len(scan["literals"])
     if len(new_texts) != expected:
         raise CmdkitError(
-            f"new_texts 个数 {len(new_texts)} 与行内字面量个数 {expected} 不符（8.4 整行重建）"
+            f"new_texts 个数 {len(new_texts)} 与行内字面量个数 {expected} 不符（整行重建）"
         )
 
     family, _mode, region = _detect(text)
@@ -1130,6 +1133,12 @@ def rebuild_line(line: str, new_texts: Sequence[str]) -> str:
             content = escape_text(body, token.quote)
             if token.quote:
                 pieces.append(token.quote + content + token.quote)
+            elif token.wrap:
+                pieces.append(content)
+            elif _needs_quote(new_value):
+                # 裸值（SNBT `text:Test` / 位置参数显示名）：译文含中文、空格或引号时
+                # 按裸词写回会解析失败，补双引号并转义。
+                pieces.append('"' + escape_text(new_value, '"') + '"')
             else:
                 pieces.append(content)
         cursor = token.end
@@ -1138,10 +1147,10 @@ def rebuild_line(line: str, new_texts: Sequence[str]) -> str:
 
 
 # --------------------------------------------------------------------------
-# 行级语法体检（8.4 的 Q / C / B / K / M + 组件 JSON 可解析性）
+# 行级语法体检（Q / C / B / K / M + 组件 JSON 可解析性）
 # --------------------------------------------------------------------------
 
-#: 8.4 C：CJK 判定（基本区 + 扩展 A + 兼容区）。
+#: C：CJK 判定（基本区 + 扩展 A + 兼容区）。
 _CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 
 #: 掩码字符：字符串**值**单元 / 字符串**键**单元各用一个字符代表，串内字符不再干扰结构判定。
@@ -1149,7 +1158,16 @@ _MASK_VALUE = "\x00"
 _MASK_KEY = "\x01"
 _QUOTED_UNITS = (_MASK_VALUE, _MASK_KEY)
 
-#: 组件位**按 JSON 或 SNBT 判**的命令族：A.3 五族的位置参数。
+#: 裸字面量里**不需要引号**的字符集：SNBT 裸词与位置参数按这个集合判「能不能裸写」。
+#: 中文、空格、引号、反斜杠等一律落在集合外 ⇒ 写回时必须补引号。
+_BARE_SAFE = re.compile(r"^[0-9A-Za-z_.+\-]+$")
+
+
+def _needs_quote(value: str) -> bool:
+    """裸字面量的新值是否必须加引号才能保持「字符串」语义（空值同样要加）。"""
+    return not value or _BARE_SAFE.match(value) is None
+
+#: 组件位**按 JSON 或 SNBT 判**的命令族：五族的位置参数。
 _JSON_FAMILIES: frozenset = frozenset(family for _p, family, _e in registry.COMMAND_PATTERNS)
 
 
@@ -1158,7 +1176,7 @@ def _unit_view(
 ) -> Tuple[str, List[int]]:
     """把每个引号单元压成**一个**掩码字符，返回 `(视图, 视图下标 → 原文下标)`。
 
-    压成单字符（而非等长掩码）是为了保住「两个单元直接相邻」这个事实 —— 8.4 的
+    压成单字符（而非等长掩码）是为了保住「两个单元直接相邻」这个事实 ——  的
     M 判据正是靠它区分 `"a""b"`（缺逗号）与 `"a","b"`（合法）。
     """
     units: List[Tuple[int, int, str]] = [
@@ -1228,7 +1246,7 @@ def _top_level_spans(text: str, spans: Sequence[tuple]) -> List[Tuple[int, int]]
 
 
 def _missing_comma(view: str, origin: Sequence[int]) -> List[str]:
-    """8.4 M：`}`/`]` 或某个引号单元后，紧接（仅隔空白）下一个引号单元 / 开括号。
+    """缺逗号：`}`/`]` 或某个引号单元后，紧接（仅隔空白）下一个引号单元 / 开括号。
 
     **括号深度感知**：闭括号后紧跟 `{`/`[` 并不总是「缺逗号」—— 命令里这三种
     形态都是合法的，它们分属**命令参数级**而非某个容器内部：
@@ -1247,7 +1265,7 @@ def _missing_comma(view: str, origin: Sequence[int]) -> List[str]:
     已知假阴性（有意不补特例）：顶层双对象缺逗号
     `tellraw @a {"text":"a"} {"text":"b"}` 不再报 `M` —— 掩码视图上「顶层闭括号」与
     「参数级闭括号」不可区分（`tellraw @a[…]` 与 `tellraw @a …` 同形），两害相权取
-    漏判：真图 32 条 `syntax_bad` 全是误判，而顶层双对象缺逗号在真图里 0 例。
+    漏判：实测 32 条 `syntax_bad` 全是误判，而顶层双对象缺逗号在实测里 0 例。
     """
     length = len(view)
     stack: List[str] = []
@@ -1314,13 +1332,13 @@ def _last_sig(pieces: Sequence[str]) -> str:
 def _snbt_as_json(text: str) -> str:
     """把 SNBT 片段归一化成 JSON 文本（**只为可解析性判定**，不用于提取 / 重建）。
 
-    D23 只做三件事，且必须**在括号配对扫描里边走边改**：
+     只做三件事，且必须**在括号配对扫描里边走边改**：
 
     1. 键位上的裸键补双引号（键名须形如 `[A-Za-z_][A-Za-z0-9_]*` 且后面紧跟 `:`）；
     2. 字符串的单引号转双引号（内部 `"` 转义成 `\\"`，内部 `\\'` 还原成 `'`）；
     3. 值位上的无引号字符串补双引号（`{color:red}` / `["a",b]`）——
        数字与 `true` / `false` / `null` **不动**。这是 SNBT 的合法写法
-       （`color:red` 在 SNBT 里就是字符串 `red`），不补就会把好的判成坏的（P2）。
+       （`color:red` 在 SNBT 里就是字符串 `red`），不补就会把好的判成坏的。
 
     **故意不做**的事：不补尾逗号、不补缺逗号、不改数字 / 布尔字面量 ——
     尾逗号与缺逗号归 `cmd_issue` 的 M 项管，这里顺手修掉就等于把 M 项废掉。
@@ -1348,7 +1366,7 @@ def _snbt_as_json(text: str) -> str:
                         raise ValueError("字符串以转义符结尾")
                     nxt = text[index + 1]
                     if quote == "'" and nxt == "'":
-                        body.append("'")  # 单引号里的 `\'` 就是 `'`（P2）
+                        body.append("'")  # 单引号里的 `\'` 就是 `'`
                     else:
                         body.append("\\" + nxt)  # 其余转义序列原样保留（`\\` 不被吃）
                     index += 2
@@ -1471,7 +1489,7 @@ def is_component_literal(text: str) -> bool:
     `WrittenBookContent.pages` 的元素是 `Filterable<Component>`（26.3 `javap -p`），
     客户端渲染的是**解析后的文本**，不是页字符串的 JSON 源码。成书页若在源码里写成
     组件字面量（如 `["---\\n",{"translate":"book.iskerside.rules.madeby"}]`），按源码
-    量像素/行数只会得到**假溢出**（真图 `5025fb5f109f6624` 就是这种页）。
+    量像素/行数只会得到**假溢出**（实测 `5025fb5f109f6624` 就是这种页）。
 
     判定：`stripped` 以 `[` / `{` 开头，**且**能按 JSON **或** SNBT 解析成功，
     **且**解析结果是 `dict` / `list`。以 `[` 开头但两种都解析不通的普通文本
@@ -1519,7 +1537,7 @@ def _collect_component_text(node: object) -> Tuple[List[str], bool]:
 def component_text_span(text: str) -> Optional[Tuple[str, Tuple[int, int]]]:
     """整条组件字面量里**唯一**那个 `text` 节点的 `(内层文本, 引号串的字符区间)`。
 
-    I-03（真图 10 条 `["",{"text":"Fishing Net","italic":false}]` 原样返回被 V4/V5 拒收）：
+    （实测 10 条 `["",{"text":"Fishing Net","italic":false}]` 原样返回被 V4/V5 拒收）：
     这种条目整条都是组件，模型看到的是 JSON 源码，很难「只改 text 值」而不重排结构。
     请求侧只下发内层文本、回包侧按**原字节位置**回填（不重新序列化），骨架因此逐字节
     不变 —— 兄弟字段（`italic` / `color` / `click_event`）不可能被模型改坏。
@@ -1566,7 +1584,7 @@ def component_inner_text(text: str) -> Optional[str]:
 
     定位不到**唯一** `text` 时不直接认输：`{"extra":[{"text":"Best Block"}],"text":""}`
     这类「外层空 `text` + 内层有字」是原版就有的写法，按源码量会把引号 / 键名 / `false`
-    全算成像素（真图 14 条物品名 352px 假超宽）。此时退回「所有非空 `text` 拼接」——
+    全算成像素（实测 14 条物品名 352px 假超宽）。此时退回「所有非空 `text` 拼接」——
     只服务度量，**不**用于写回（回填仍只走 `component_text_span()`，定位不到就放弃）。
     """
     span = component_text_span(text)
@@ -1587,7 +1605,7 @@ def is_translate_only_component(text: str) -> bool:
     """这段文本是不是**纯 `translate` 组件**（有 `translate` 键、没有任何 `text`）。
 
     例：`{"italic":false,"translate":"tool.iskerside.ruler"}`。可见文本由语言文件决定，
-    改这个组件毫无意义 —— 送翻只会被模型原样抄回、再判 V5 空转（真图 96 条）。
+    改这个组件毫无意义 —— 送翻只会被模型原样抄回、再判 V5 空转（实测 96 条）。
 
     与 `component_text_span()` 的关系：那边要求「恰好一个 `text`」才可定位下发；本函数
     是它的反面档 —— **有 `translate` 且一个 `text` 都没有**。两者都 `False` 的
@@ -1621,7 +1639,7 @@ def splice_component_text(text: str, inner: str) -> Optional[str]:
 def _component_json_issue(
     text: str, spans: Sequence[tuple], region: int
 ) -> List[str]:
-    """8.4 末句：A.3 五族的组件位**必须 JSON 或 SNBT 任一种可解析**。
+    """末句：五族的组件位**必须 JSON 或 SNBT 任一种可解析**。
 
     两种都不过才报；同一行只报第一处（避免长行刷屏）。
     """
@@ -1648,7 +1666,7 @@ def _masked_equal(text: str, spans: Sequence[tuple]) -> str:
 
 
 def cmd_issue(line: str) -> List[str]:
-    """8.4 行级体检：返回问题串列表，空列表 = 通过（只查「结构上必然执行不了」）。
+    """行级体检：返回问题串列表，空列表 = 通过（只查「结构上必然执行不了」）。
 
     五项 + 组件 JSON 可解析性：
 
@@ -1657,9 +1675,9 @@ def cmd_issue(line: str) -> List[str]:
     * **C** 引号外出现中文 —— 引号单元压成掩码后查 CJK，串内的中文是译文本身、不算问题；
     * **B** / **K** 大括号 / 方括号不配对 —— 掩码后按类分别求净深度，**跳过串内**；
     * **M** 缺逗号 —— `}` / `]` 后紧跟值，或两个字面量之间没有分隔符；
-    * **组件可解析性**（JSON **或** SNBT 任一种可解析即通过）—— 只对 A.3 五族
+    * **组件可解析性**（JSON **或** SNBT 任一种可解析即通过）—— 只对显示载体五族
       （`tellraw` / `title` / `scoreboard` / `bossbar` / `team`）的组件位判。
-      8.4 的判据是「结构上**必然执行不了**才报」：`{text:'…'}`、`{text:"hi"}`
+       `cmd_issue()` 的判据是「结构上**必然执行不了**才报」：`{text:'…'}`、`{text:"hi"}`
       这类裸键 / 单引号是游戏里跑得通的 SNBT，报它就是误报。
       `give` / `setblock` 的位置参数根本不在判定范围内（它们本身就是 SNBT），
       `say` 是裸文本、未识别族无从判断，一律**不判**。

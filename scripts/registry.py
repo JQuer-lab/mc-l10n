@@ -1,18 +1,18 @@
-"""能力登记表与 `check_routes()` 双向断言（规格 5.1 / 5.2 / 5.3，附录–）。
+"""能力登记表与 `check_routes()` 双向断言。
 
-本模块是**键名唯一来源**：A.1 路由、A.2 预筛词、A.3 命令正则、A.4 键集合、
+本模块是**键名唯一来源**：路由、预筛词、命令正则、键集合、
 `exempt` / `scope_exempt` 都只在这里登记一份，其它模块（`prefilter` /
 `detect` / `classify`）一律从这里派生，不得另抄一份清单。
 
-* 记录 schema 严格按 5.1 九个字段：`key` / `applies_to` / `shape` / `mc_band` /
+* 记录 schema 严格按九个字段：`key` / `applies_to` / `shape` / `mc_band` /
   `extractor` / `rebuilder` / `truth_case` / `prefilter` / `source`。
-* A.1 的 **14 条路由逐条落地**（不按载体行或键名去重）；`front_text` /
+* **14 条路由逐条落地**（不按载体行或键名去重）；`front_text` /
   `back_text` **只登记类型号 10**，类型号 9 的旧路由不得出现。
 * `extractor` / `rebuilder` 只是**函数名登记**：落地在后续批次的 `cmdkit.py` /
-  `apply.py`；名字缺失（`None`）的条目按 5.1 落 `unsupported`。
-  `truth_case` 同理只登记数据（5.1 第 7 字段要求的「一条」用例），
+  `apply.py`；名字缺失（`None`）的条目落 `unsupported`。
+  `truth_case` 同理只登记数据（schema 要求的「一条」用例），
   其**执行**属 `cmdkit` 落地后的真值用例，本批不执行。
-* `registry_hash()` 取 `sha256(canon(serialize()))`（64 位全哈希，4.6）；
+* `registry_hash()` 取 `sha256(canon(serialize()))`（64 位全哈希）；
   `serialize()` 按 `key` 排序，保证跨进程稳定。
 """
 
@@ -23,7 +23,7 @@ from typing import Dict, List, Mapping, Sequence
 
 import entries
 
-#: 5.1 的记录字段（顺序即 `serialize()` 的输出顺序）。
+#: 记录字段（顺序即 `serialize()` 的输出顺序）。
 RECORD_FIELDS: tuple = (
     "key",
     "applies_to",
@@ -36,13 +36,13 @@ RECORD_FIELDS: tuple = (
     "source",
 )
 
-#: 5.1 `applies_to` 允许的文件种类。
+#: `applies_to` 允许的文件种类。
 APPLIES_TO = ("world_chunk", "aux_dat", "structure", "mcfunction", "json", "lang")
 
-#: 5.1 `shape` 允许的值形态。
+#: `shape` 允许的值形态。
 SHAPES = ("str", "list[str]", "compound", "component", "positional")
 
-#: 5.1 `mc_band` 允许取值。
+#: `mc_band` 允许取值。
 MC_BANDS = ("pre-1.21.5", "post-1.21.5", "any")
 
 #: 六类载体：键名、NBT 类型号、值形态、适用文件、规范依据。
@@ -61,7 +61,7 @@ CARRIERS: Dict[str, dict] = {
         "applies_to": ("world_chunk",),
         "extractor": "extract_carrier_str",
         "rebuilder": "rebuild_carrier_str",
-        "source": "Minecraft Wiki: 物品数据组件 custom_name / item_name 与实体 CustomName 为字符串（A.1）",
+        "source": "Minecraft Wiki: 物品数据组件 custom_name / item_name 与实体 CustomName 为字符串",
     },
     "book": {
         "keys": ("raw",),
@@ -70,7 +70,7 @@ CARRIERS: Dict[str, dict] = {
         "applies_to": ("world_chunk",),
         "extractor": "extract_carrier_str",
         "rebuilder": "rebuild_carrier_str",
-        "source": "Minecraft Wiki: 成书页文本 raw 为字符串（A.1 / 4.3 book 组）",
+        "source": "Minecraft Wiki: 成书页文本 raw 为字符串（book 组）",
     },
     "text": {
         "keys": ("text",),
@@ -79,7 +79,7 @@ CARRIERS: Dict[str, dict] = {
         "applies_to": ("world_chunk",),
         "extractor": "extract_carrier_str",
         "rebuilder": "rebuild_carrier_str",
-        "source": "Minecraft Wiki: 文本组件 text 字段为字符串（A.1）",
+        "source": "Minecraft Wiki: 文本组件 text 字段为字符串",
     },
     "command": {
         "keys": ("Command", "command"),
@@ -88,7 +88,7 @@ CARRIERS: Dict[str, dict] = {
         "applies_to": ("world_chunk", "mcfunction"),
         "extractor": "extract_carrier_command",
         "rebuilder": "rebuild_carrier_command",
-        "source": "Minecraft Wiki: 命令方块 NBT 键 Command 及其小写别名 command 为字符串（A.1 / A.2 MUST）",
+        "source": "Minecraft Wiki: 命令方块 NBT 键 Command 及其小写别名 command 为字符串（两种大小写形态都必须收录）",
     },
     "sign": {
         "keys": ("front_text", "back_text"),
@@ -110,12 +110,12 @@ CARRIERS: Dict[str, dict] = {
     },
 }
 
-#: A.1 的 14 个键名（唯一派生结果，不得手工抄写）。
+#: 14 个载体键名（唯一派生结果，不得手工抄写）。
 DERIVED_KEYS: tuple = tuple(
     key for carrier in CARRIERS.values() for key in carrier["keys"]
 )
 
-#: A.2 的 10 个补录词（`pages` / `lore` 与派生重复，去重后合计 22）。
+#: 10 个补录词（`pages` / `lore` 与派生重复，去重后合计 22）。
 SUPPLEMENT_WORDS: tuple = (
     "messages",
     "pages",
@@ -151,7 +151,7 @@ EXTRA_SOURCE_WORDS: tuple = (
     "dialogue",
 )
 
-#: A.2 的预筛词：14 个派生 + 补录去重 + P1-A 扩展（顺序固定：派生在前、补录按 A.2 原文、
+#: 预筛词：14 个派生 + 补录去重 + 扩展（顺序固定：派生在前、补录按本表顺序、
 #: 扩展词按 `EXTRA_SOURCE_WORDS` 顺序）。
 PREFILTER_WORDS: tuple = tuple(
     dict.fromkeys(
@@ -165,46 +165,46 @@ PREFILTER_WORDS_TOTAL = PREFILTER_WORDS_BASE + len(EXTRA_SOURCE_WORDS)
 
 #: `recall_only` 初始清单：作为顶层独立键命中预筛但无独立可收路径，仅用于召回。
 RECALL_ONLY: Dict[str, str] = {
-    "with": "A.4：with 是 translate 组件的插值参数列表，顶层独立出现时无独立可收路径，"
+    "with": "with 是 translate 组件的插值参数列表，顶层独立出现时无独立可收路径，"
     "只在命令串 / SNBT 内联语境下有效；保留纯为召回，删除前须用 prefilter=False 全量对照。",
-    "extra": "A.4：组件 extra 链内的字面量由 text 载体收走（9.2 #6），"
+    "extra": "组件 extra 链内的字面量由 text 载体收走，"
     "顶层 extra 键本身无独立可收路径，仅召回。",
-    "fallback": "A.4：fallback 只在 translate 组件降级时渲染，NBT 树内无独立可收路径，仅召回。",
-    "title": "A.3：title / subtitle / actionbar 作为命令参数出现时由位置型正则收；"
+    "fallback": "fallback 只在 translate 组件降级时渲染，NBT 树内无独立可收路径，仅召回。",
+    "title": "title / subtitle / actionbar 作为命令参数出现时由位置型正则收；"
     "作为顶层独立 NBT 键无独立可收路径，仅召回。",
-    "subtitle": "A.3：同 title，参数位由位置型正则收，顶层裸键仅召回。",
-    "actionbar": "A.3：同 title，actionbar 参数位由 title 正则收，顶层裸键仅召回。",
-    "description": "A.4：advancement 的 description 由 json_string 载体按 JSON 路径收；"
+    "subtitle": "同 title，参数位由位置型正则收，顶层裸键仅召回。",
+    "actionbar": "同 title，actionbar 参数位由 title 正则收，顶层裸键仅召回。",
+    "description": "advancement 的 description 由 json_string 载体按 JSON 路径收；"
     "顶层裸键出现时仅召回。",
-    "messages": "A.2 MUST：messages 作为顶层独立键无独立可收路径；但 front_text / "
+    "messages": "messages 作为顶层独立键无独立可收路径；但 front_text / "
     "back_text（类型号 10）下的 messages（类型号 9）由 sign 载体展开为 4 槽并建成 face 组条目，"
-    "**有确定可收路径，不得据 recall_only 跳过**（4.3 / A.1）。",
-    # -- P1-A：扩展来源词（纯召回，不为它们登记 路由） ---------------------
+    "**有确定可收路径，不得据 recall_only 跳过**。",
+    # -- 扩展来源词（纯召回，不为它们登记命令族路由） ---------------------
     # 这 6 个词描述的是**载体 / 来源名**（`bossbar` 是命令族与 `custom_boss_events.dat`、
     # `team`/`scoreboard` 是命令族与 `scoreboard.dat`、`text_display` 是实体类型、
     # `dialogue` 是 1.21.5+ 的 JSON 结构），不是 NBT 键名，因此没有「按该键名取值」的
-    # 独立可收路径 —— 收路径分别由 `detect` 的 I-01 辅助键 / I-03 实体类型 /
+    # 独立可收路径 —— 收路径分别由 `detect` 的辅助键 / 实体类型 /
     # `_scan_json` 承担。它们在预筛表里的唯一作用是**召回**：让含这些子串的区块
     # 不被 `prefilter` 整块跳过，从而把机会交给内容启发式与路径模式。
     #
     # 注意 prefilter **只作用于 `.mca`**（`detect._scan_mca` 是唯一调用点）：
     # 本图的 bossbar/scoreboard 都来自 `data/*.dat`，本来就不走这层 —— 加词是为
     # 以后换成把这些串写进区块 NBT 的图兜底，本图预期 +0。
-    "bossbar": "P1-A：来源词（命令族 / custom_boss_events.dat 的 Name），纯召回；"
+    "bossbar": "来源词（命令族 / custom_boss_events.dat 的 Name），纯召回；"
     "实际收路径在 detect 的 `_aux_simple_key`，不靠键名匹配。",
-    "team": "P1-A：来源词（命令族 / scoreboard.dat 的 Teams），纯召回；"
-    "实际收路径是 detect 的 I-01 辅助键（`_aux_scoreboard_key`）。",
-    "scoreboard": "P1-A：来源词（命令族 / scoreboard.dat），纯召回；"
-    "实际收路径是 A.3 位置型正则 + I-01 辅助键。",
-    "storage": "P1-A：来源词（`data … storage` 命令），纯召回；"
-    "实际收路径是 P0-C 在 `data` 族解析后补的裸字符串判定。",
-    "text_display": "P1-A：来源词（实体类型 `minecraft:text_display`），纯召回；"
-    "实际收路径是 detect 的 I-03（`TEXT_DISPLAY_KIND` 沿子树传递）。",
-    "dialogue": "P1-A：来源词（1.21.5+ dialogue 的 JSON 结构键），纯召回；"
-    "实际收路径是 `_scan_json` 的路径模式 + I-05 内容启发式兜底。",
+    "team": "来源词（命令族 / scoreboard.dat 的 Teams），纯召回；"
+    "实际收路径是 detect 的辅助键（`_aux_scoreboard_key`）。",
+    "scoreboard": "来源词（命令族 / scoreboard.dat），纯召回；"
+    "实际收路径是位置型正则 + 辅助键。",
+    "storage": "来源词（`data … storage` 命令），纯召回；"
+    "实际收路径是 `data` 族解析后补的裸字符串判定。",
+    "text_display": "来源词（实体类型 `minecraft:text_display`），纯召回；"
+    "实际收路径是沿子树传递的实体类型判定（`TEXT_DISPLAY_KIND`）。",
+    "dialogue": "来源词（1.21.5+ dialogue 的 JSON 结构键），纯召回；"
+    "实际收路径是 `_scan_json` 的路径模式 + 内容启发式兜底。",
 }
 
-#: A.3 的 7 条位置型命令正则（紧凑写法、无字面空格、大小写不敏感）。
+#: 7 条位置型命令正则（紧凑写法、无字面空格、大小写不敏感）。
 COMMAND_PATTERNS: Sequence[tuple] = (
     (r"\btellraw\s+\S+\s+", "tellraw", "tellraw <目标> <组件>"),
     (r"\btitle\s+\S+\s+(?:title|subtitle|actionbar)\s+", "title", "title <目标> title|subtitle|actionbar <组件>"),
@@ -216,33 +216,33 @@ COMMAND_PATTERNS: Sequence[tuple] = (
 )
 
 # --------------------------------------------------------------------------
-# K1：命令族单一登记表
+# 命令族单一登记表
 # --------------------------------------------------------------------------
 
 #: 命令族登记表 —— `check.known_prefixes()`（census 第 2 道）与 `cmdkit._detect()`
-#: （unsupported 第 1 道）的**唯一来源**，两道闸门不得各维护一份清单（5.5 #2）。
+#: （unsupported 第 1 道）的**唯一来源**，两道闸门不得各维护一份清单。
 #: 键 = 命令首词（小写、去前导 '/'），值 = 该族的处理类别：
 #:
-#: * ``"pattern"`` —— A.3 七条位置型正则 + A.4 三条自有前缀（8 族）。已有专门的
-#:   字面量提取与 `cmdkit.rebuild_line()` 整行重建；A.3 前缀未命中的合法子命令形态
-#:   （`scoreboard players reset …`、`bossbar set … value 7` 等）由 `_detect` 兜底为
-#:   「已认出、无字面量」，不掉回 `other`、不产生 `unsupported`。
+#: * ``"pattern"`` —— 七条位置型正则 + 三条自有前缀（8 族）。已有专门的
+#: 字面量提取与 `cmdkit.rebuild_line()` 整行重建；上述前缀未命中的合法子命令形态
+#: （`scoreboard players reset …`、`bossbar set … value 7` 等）由 `_detect` 兜底为
+#: 「已认出、无字面量」，不掉回 `other`、不产生 `unsupported`。
 #: * ``"component"`` —— 命令体确实可携带键名文本组件（`custom_name` / `text` /
-#:   `messages` / `pages` …）。复用 `cmdkit` 既有通用扫描器 `_scan_literals()` 与
-#:   `rebuild_line()`，**不新造逐族重建器**（K1「不要为它们硬造写回器」）。
+#: `messages` / `pages` …）。复用 `cmdkit` 既有通用扫描器 `_scan_literals()` 与
+#: `rebuild_line()`，**不新造逐族重建器**（不要为它们硬造写回器）。
 #: * ``"structural"`` —— 纯结构命令、无玩家可见文本。`scan_line()` 判
-#:   「已认出、无字面量」，不建条目、不产生 `unsupported`，也**不登记 exempt**
-#:   （5.5 #1 的判据本身不放宽，更不许把 35 族一把梭 exempt 掉）。
+#: 「已认出、无字面量」，不建条目、不产生 `unsupported`，也**不登记 exempt**
+#: （判据本身不放宽，更不许把 35 族一把梭 exempt 掉）。
 #:
-#: 分类依据（只读实测，见交付报告 ④）：真图 `Against Iskerside [26.3]` 的
+#: 分类依据（只读实测）：实测地图 `Against Iskerside [26.3]` 的
 #: 37 个 census 首词桶与 3836 条 `unsupported` 逐族扫描。30 个表外前缀里
 #: 只有 `execute` / `data` / `summon` 三族出现非空可收字面量（分别 14 / 3 / 10 行），
-#: 其余 27 族非空可收字面量均为 0。`say` 不在真图 census 内，但属 A.4 自有前缀，
+#: 其余 27 族非空可收字面量均为 0。`say` 不在实测 census 内，但属自有前缀，
 #: 一并登记以保持表内前缀与 `EXTRA_PATTERNS` 同源。
 COMMAND_FAMILY_CLASSES: tuple = ("pattern", "component", "structural")
 
 COMMAND_FAMILIES: Dict[str, str] = {
-    # -- A.3 七条正则 + A.4 三条自有前缀（8 族） ------------------------------
+    # -- 七条正则 + 三条自有前缀（8 族） ------------------------------
     "tellraw": "pattern",
     "title": "pattern",
     "scoreboard": "pattern",
@@ -251,11 +251,11 @@ COMMAND_FAMILIES: Dict[str, str] = {
     "say": "pattern",
     "give": "pattern",
     "setblock": "pattern",
-    # -- 真图实测可携带文本组件（5 族） ---------------------------------------
+    # -- 实测可携带文本组件（5 族） ---------------------------------------
     "execute": "component",
     "data": "component",
     "summon": "component",
-    # I-01（P0）：`clear <targets> <item_predicate>` 的谓词里可带 `lore` / `item_name` /
+    # 谓词：`clear <targets> <item_predicate>` 的谓词里可带 `lore` / `item_name` /
     # `custom_name` 组件。归 structural 时一条都收不到，而物品端（`Items[*].components`
     # / `summon` 的 `equipment`）照样翻 ⇒ `clear … glass_bottle[lore=[英文]]` 匹配不上
     # 中文 lore 的瓶子，条件链断、关卡卡死。判据同 `item`：走通用扫描器按键名抽取。
@@ -265,11 +265,11 @@ COMMAND_FAMILIES: Dict[str, str] = {
     # 后走既有通用扫描器递归抽取，写回仍由同一条 `rebuild_line()` 整行重建。
     # `loot` 不登记 ⇒ 落 `other`（标准写法不携带玩家可见文本，不构成漏扫）。
     "item": "component",
-    # -- 纯结构命令、无玩家可见文本（84 族 一次补齐） ---------------------
+    # -- 纯结构命令、无玩家可见文本（84 族统一一次补齐） ---------------------
     #
-    # 这张表此前是「真图撞上一个补一个」，于是每遇到没见过的原版命令（`setworldspawn`
-    # 就是最新一例）都会整行进 `unsupported`、把第 1 道闸门卡死。I-01 改成**一次性
-    # 全量**登记，依据两档证据（R55，不许凭记忆补）：
+    # 这张表此前是「实测撞上一个补一个」，于是每遇到没见过的原版命令（`setworldspawn`
+    # 就是最新一例）都会整行进 `unsupported`、把第 1 道闸门卡死。改成**一次性
+    # 全量**登记，依据两档证据（不许凭记忆补）：
     #
     #   1. Minecraft Wiki `Commands` 页的 Java 版命令总表（94 条，含别名
     #      `tp` / `xp` / `tell` / `w` / `tm`，不含调试命令）；
@@ -283,14 +283,14 @@ COMMAND_FAMILIES: Dict[str, str] = {
     # 归类口径（只按「这条命令自己带不带玩家可见文本」判，不按印象）：
     #   * `pattern` 8 族：显示名/正文是**位置参数**（七条正则 + `say` 自有前缀）；
     #   * `component` 5 族：参数里嵌**文本组件 JSON / SNBT**（`execute` / `data` /
-    #     `summon` / `item`，见上方 P0-A 注释；`clear` 见 I-01 注释）；
+    #     `summon` / `item`，见上方 `item` 注释；`clear` 同）；
     #   * `structural` 84 族：纯 ID / 坐标 / 数值 / 枚举，无自由文本。
     #     `return run <子命令>` 的已知限制照旧（`return` 归 structural 即 0 字面量）。
     #
     # **故意不入表**：`msg` / `w` / `me` / `tm` / `teammsg` —— 它们的正文是玩家可见聊天
     # 文本，但形态是「纯文本参数」而非组件 JSON，按 structural 入表等于把「表外卡死」
     # 换成「已认领但静默不翻」，更糟。它们要等一个 `message` 类才能正确抽取/写回，
-    # 属单独立项（规划 §9）；`tell` 是同一笔历史欠账，暂时仍按 structural 登记。
+    # 属单独立项；`tell` 是同一笔历史欠账，暂时仍按 structural 登记。
     # 另：`setworldspawn` 这类**将来**才用到的命令，可先用配置
     # `extra_structural_commands` 放行（`family_class()`），不必改源码。
     "advancement": "structural",   "attribute": "structural",
@@ -392,7 +392,7 @@ def apply_config(cfg: Mapping[str, object] | None) -> frozenset:
     return set_extra_structural(value if isinstance(value, (list, tuple)) else None)
 
 #: 从登记表派生的只读集合（**只含表内族**；判定一律走 `family_class()`，它会并上
-#: 配置追加的 `structural` 词 —— I-02。直接拿这两个集合做 `in` 判断会漏掉追加项）。
+#: 配置追加的 `structural` 词。直接拿这两个集合做 `in` 判断会漏掉追加项）。
 COMPONENT_FAMILIES: frozenset = frozenset(
     name for name, cls in COMMAND_FAMILIES.items() if cls == "component"
 )
@@ -401,7 +401,7 @@ STRUCTURAL_FAMILIES: frozenset = frozenset(
 )
 
 #: `.mcfunction` 宏行（行首 `$`）。宏参数 `$(var)` 可以在任意位置出现（引号内、NBT 里、
-#: 甚至整个首词就是 `$(thecommand)`），静态解析不可靠；真图实测 140 条宏行里 25 条带
+#: 甚至整个首词就是 `$(thecommand)`），静态解析不可靠；实测 140 条宏行里 25 条带
 #: 引号字面量，逐条看完全是物品 ID / `tag=` / NBT 键值，没有一句自然语言
 #: （`[A-Za-z]{2,}\s+[A-Za-z]{2,}` 零命中）⇒ 整体归 structural、不抽任何文本，零损失。
 #:
@@ -451,13 +451,13 @@ CMD_CARRIER_KEYS: tuple = ("Command", "command", "LastOutput", "CommandBlockOutp
 
 #: 辅助文件键。
 #:
-#: P0-B（**方向与 plan v1.1.1 原文相反，按字节码校正**）：plan 说「1.13+ 实际键是
+#: 辅助文件键的键名以字节码为准（**与早先的说法相反**）：早先说「1.13+ 实际键是
 #: `Prefix`/`Suffix`，`MemberNamePrefix`/`Suffix` 是旧键名」——**这是错的**。
 #: 从 `26.3-Fabric 0.19.5.jar` 的 `net/minecraft/world/scores/PlayerTeam$Packed.class`
 #: Codec 静态初始化直接读出字段名为：
 #: `Name / DisplayName / TeamColor / AllowFriendlyFire / SeeFriendlyInvisibles /
-#:  MemberNamePrefix / MemberNameSuffix / NameTagVisibility / DeathMessageVisibility /
-#:  CollisionRule / Players` —— **没有 `Prefix` / `Suffix`**。
+#: MemberNamePrefix / MemberNameSuffix / NameTagVisibility / DeathMessageVisibility /
+#: CollisionRule / Players` —— **没有 `Prefix` / `Suffix`**。
 #: 所以 `MemberNamePrefix` / `MemberNameSuffix` 才是 26.3 的现役键名。
 #:
 #: 仍然把 `Prefix` / `Suffix` 一并登记：旧版本存档或第三方工具会写出这两个键，
@@ -513,17 +513,17 @@ DISPLAY_KEYS: tuple = ("see_through", "line_width", "background", "text_opacity"
 
 #: 注记（不得据「不处理」为由整块跳过）。
 NOTES: Dict[str, str] = {
-    "LastOutput": "A.4：LastOutput 不处理（命令方块输出快照不是稳定的玩家可见文本来源）",
-    "selector": "A.4：@e[name=…] 是选择器，不得作为显示名处理",
-    "Command": "A.2 MUST：Command 与 command 两种大小写形态必须同时收录（预筛为裸子串匹配）",
+    "LastOutput": "LastOutput 不处理（命令方块输出快照不是稳定的玩家可见文本来源）",
+    "selector": "@e[name=…] 是选择器，不得作为显示名处理",
+    "Command": "Command 与 command 两种大小写形态必须同时收录（预筛为裸子串匹配）",
 }
 
 #: `exempt` 键：结构已识别、但本质不该翻；`classify` 见该键直接置 kept / skipped。
 _EXEMPT_REASONS: Dict[str, str] = {
-    "playsound": "A.6：playsound 的参数位是音效标识符，翻译后无对应资源，属本来不该翻",
-    "translate": "A.6 / 8.5：translate:\"X\" 的键值是翻译键，patch 会让客户端取不到译文",
-    "hidden_nbt_name": "A.6：隐藏 NBT 名（不渲染的字段名）不属玩家可见文本",
-    "runtime_query": "A.6 / 4.3 #4：运行时查询（{\"score\":…} / {\"selector\":…} 等）由客户端"
+    "playsound": "playsound 的参数位是音效标识符，翻译后无对应资源，属本来不该翻",
+    "translate": "translate:\"X\" 的键值是翻译键，patch 会让客户端取不到译文",
+    "hidden_nbt_name": "隐藏 NBT 名（不渲染的字段名）不属玩家可见文本",
+    "runtime_query": "运行时查询（{\"score\":…} / {\"selector\":…} 等）由客户端"
     "求值后渲染，槽里存的是查询表达式而非可读文本，patching 会破坏查询",
 }
 
@@ -532,10 +532,10 @@ EXEMPT_KEYS: Dict[str, dict] = {
     for key, reason in _EXEMPT_REASONS.items()
 }
 
-#: `scope_exempt` 键：结构有效但按 2.3 #8 属范围外；优先于 dispatchable。
+#: `scope_exempt` 键：结构有效但属范围外；优先于 dispatchable。
 SCOPE_EXEMPT_KEYS: Dict[str, dict] = {
     "level.dat": {
-        "reason": "A.6 / 2.3 #8：level.dat 除 Data.LevelName 外的全部字段（玩家名 / 世界设置 / "
+        "reason": "level.dat 除 Data.LevelName 外的全部字段（玩家名 / 世界设置 / "
         "Data.Version.* / Data.GameRules.* / Data.Player.* 等）属范围外；仍建正式 Entry，"
         "classify 置 status=skipped、计入 protected_skipped",
         "why": "scope:level-dat",
@@ -557,7 +557,7 @@ def _build_routes() -> List[dict]:
                     "extractor": carrier["extractor"],
                     "rebuilder": carrier["rebuilder"],
                     "truth_case": _truth_case(carrier_name, key),
-                    # 5.1：「默认从 key 派生」——键名即预筛词
+                    # 「默认从 key 派生」——键名即预筛词
                     "prefilter": key in PREFILTER_WORDS,
                     "source": carrier["source"],
                 }
@@ -566,7 +566,7 @@ def _build_routes() -> List[dict]:
 
 
 def _truth_case(carrier_name: str, key: str) -> dict:
-    """5.1 第 7 字段：一条「原命令 → 译文 → 重建整行」用例（仅登记，执行属 cmdkit 批次）。"""
+    """一条「原命令 → 译文 → 重建整行」用例（仅登记，执行属 cmdkit 批次）。"""
     if carrier_name == "sign":
         side = key
         return {
@@ -593,10 +593,10 @@ def _truth_case(carrier_name: str, key: str) -> dict:
     }
 
 
-#: A.1 的 14 条路由（键名 → 记录）。
+#: 14 条路由（键名 → 记录）。
 ROUTES: List[dict] = _build_routes()
 
-#: 键名 → NBT 类型号（的类型号是查表值，不属 5.1 的记录字段）。
+#: 键名 → NBT 类型号（类型号是查表值，不属记录字段）。
 ROUTE_TYPES: Dict[str, int] = {
     key: carrier["nbt_type"] for carrier in CARRIERS.values() for key in carrier["keys"]
 }
@@ -617,7 +617,7 @@ def _build_records() -> List[dict]:
                 "rebuilder": f"rebuild_cmd_{family}",
                 "truth_case": {"original": example, "translated": "", "rebuilt": ""},
                 "prefilter": False,
-                "source": f"A.3 位置型命令正则（覆盖 {family} 命令族）",
+                "source": f"位置型命令正则（覆盖 {family} 命令族）",
             }
         )
     return sorted(records, key=lambda record: str(record["key"]))
@@ -635,65 +635,65 @@ def serialize() -> List[dict]:
 
 
 def registry_hash() -> str:
-    """4.6 `registry_hash = sha256(canon(registry 序列化后的记录集))`（64 位全哈希）。"""
+    """`registry_hash = sha256(canon(registry 序列化后的记录集))`（64 位全哈希）。"""
     import hashlib
 
     return hashlib.sha256(entries.canon(serialize())).hexdigest()
 
 
 def prefilter_words() -> tuple:
-    """A.2 的 22 个预筛词（`prefilter.py` 的唯一词表来源）。"""
+    """22 个预筛词（`prefilter.py` 的唯一词表来源）。"""
     return PREFILTER_WORDS
 
 
 # --------------------------------------------------------------------------
-# 5.3 双向断言
+# 双向断言
 # --------------------------------------------------------------------------
 
 
 def check_routes() -> None:
-    """5.3 双向断言的具体实现；任一不满足即抛 `AssertionError`。"""
+    """双向断言的具体实现；任一不满足即抛 `AssertionError`。"""
     route_keys = {route["key"] for route in ROUTES}
 
-    # 5.3 #1：每条 prefilter=True 的路由键都在预筛词表里（防整块静默跳过）
+    # 第 1 条：每条 prefilter=True 的路由键都在预筛词表里（防整块静默跳过）
     for route in ROUTES:
         if route["prefilter"]:
             if route["key"] not in PREFILTER_WORDS:
                 raise AssertionError(
-                    f"路由 {route['key']!r} 标记 prefilter=True 但不在 A.2 预筛词表内"
-                    "（prefilter=False 的键不参与本断言，5.3 #1）"
+                    f"路由 {route['key']!r} 标记 prefilter=True 但不在预筛词表内"
+                    "（prefilter=False 的键不参与本断言）"
                 )
 
-    # 5.3 #2：每个预筛词都有归属：已登记路由键 / 载体键 / recall_only
+    # 第 2 条：每个预筛词都有归属：已登记路由键 / 载体键 / recall_only
     owners = route_keys | set(DERIVED_KEYS)
     for word in PREFILTER_WORDS:
         if word in owners:
             continue
         if word in RECALL_ONLY:
             if not RECALL_ONLY[word].strip():
-                raise AssertionError(f"recall_only 词 {word!r} 缺少安全理由（5.3 #2）")
+                raise AssertionError(f"recall_only 词 {word!r} 缺少安全理由")
             continue
         raise AssertionError(
-            f"预筛词 {word!r} 既无已登记路由键、也不在 recall_only 清单内（5.3 #2）"
+            f"预筛词 {word!r} 既无已登记路由键、也不在 recall_only 清单内"
         )
 
-    # 大小写一致性：A.1 / A.4 三处必须同时收录 Command 与 command
+    # 大小写一致性：三处必须同时收录 Command 与 command
     for place, container in (
-        ("A.1 路由", route_keys),
-        ("A.2 预筛词", set(PREFILTER_WORDS)),
-        ("A.4 CMD_CARRIER_KEYS", set(CMD_CARRIER_KEYS)),
+        ("路由", route_keys),
+        ("预筛词", set(PREFILTER_WORDS)),
+        ("CMD_CARRIER_KEYS", set(CMD_CARRIER_KEYS)),
     ):
         for form in ("Command", "command"):
             if form not in container:
-                raise AssertionError(f"{place} 缺少 {form!r}（A.2 大小写一致性 MUST）")
+                raise AssertionError(f"{place} 缺少 {form!r}（大小写一致性）")
 
     if len(ROUTES) != 14:
-        raise AssertionError(f"A.1 必须逐条落地 14 条路由，实际 {len(ROUTES)}")
-    # 22 个 A.2 原词 + `EXTRA_SOURCE_WORDS` 扩展词；规模由常量派生，不写死数字。
+        raise AssertionError(f"必须逐条落地 14 条路由，实际 {len(ROUTES)}")
+    # 22 个原词 + `EXTRA_SOURCE_WORDS` 扩展词；规模由常量派生，不写死数字。
     if len(PREFILTER_WORDS) != PREFILTER_WORDS_TOTAL:
         raise AssertionError(
             f"预筛词应为 {PREFILTER_WORDS_BASE} + {len(EXTRA_SOURCE_WORDS)} 个扩展 = "
             f"{PREFILTER_WORDS_TOTAL}，实际 {len(PREFILTER_WORDS)}"
         )
     if len(COMMAND_PATTERNS) != 7:
-        raise AssertionError(f"A.3 必须登记 7 条正则，实际 {len(COMMAND_PATTERNS)}")
+        raise AssertionError(f"必须登记 7 条正则，实际 {len(COMMAND_PATTERNS)}")

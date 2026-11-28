@@ -1,4 +1,4 @@
-"""官方词库读取与版本归一化（规格 2.1 / 2.5，只读）。
+"""官方词库读取与版本归一化（只读）。
 
 两条**互不相通**的数轴，各自单一实现：
 
@@ -9,7 +9,7 @@
   `PACK_FMT_1_21_5_RESOURCE = 55` / `PACK_FMT_1_21_5_DATA = 71`（`STANDARD`）。
   包格式号**绝不**进 `parse_version()`。
 
-词库读取口径（2.5）：「`index.json` → 按版本取 `<ver>.json.gz` →
+词库读取口径：「`index.json` → 按版本取 `<ver>.json.gz` →
 `gzip.decompress` → `json.loads` → 校验 `_meta.version` → 建索引」。
 不转换格式、不重新生成；`_meta.version` 缺失或不符 ⇒ `SnapshotError`，
 **不得静默降级为空词库**。
@@ -30,7 +30,7 @@ PACK_FMT_1_21_5_DATA = 71
 BAND_PRE = "pre-1.21.5"
 BAND_POST = "post-1.21.5"
 
-#: `mc_band` 的文本分界版本（2.1：1.21.5 是文本组件写法分界，不随 26.0 改变）。
+#: `mc_band` 的文本分界版本（1.21.5 是文本组件写法分界，不随 26.0 改变）。
 BAND_BOUNDARY = (1, 21, 5)
 
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
@@ -147,7 +147,7 @@ class Snapshot:
         return self._by_key.get(key)
 
     def is_vanilla(self, key: str, en: str, zh: str) -> bool:
-        """**同键同值**才算原版（8.5）：作者改过值的原版键不跳过。"""
+        """**同键同值**才算原版：作者改过值的原版键不跳过。"""
         record = self._by_key.get(key)
         if record is None:
             return False
@@ -159,7 +159,7 @@ class Snapshot:
     def is_vanilla_key(self, key: str, en: str) -> bool:
         """原版闸门判据：该**英文值**与原版逐字节相同，且原版 `zh` 可用。
 
-        比较本体**只走 `is_vanilla`**（同键同值只有一个实现），本方法只补 D30 的
+        比较本体**只走 `is_vanilla`**（同键同值只有一个实现），本方法只补原版闸门的
         两条边界 —— 走到这里说明「`en` 与原版一致」，还需排除原版 `zh` **为空**或
         **等于英文**的键：跳过它们，玩家看到的就是英文，直接违背交付目标。
         """
@@ -242,7 +242,7 @@ def load(version: str | None = None, data_dir: str | pathlib.Path | None = None)
 def pick_tier(
     version_tuple: str | Tuple[int, int, int], available: Mapping[str, object] | Iterable[str]
 ) -> str:
-    """按 A.8 取档：精确档优先，否则取**不高于**目标版本的最近档，否则 `TierError`。"""
+    """按版本号取档：精确档优先，否则取**不高于**目标版本的最近档，否则 `TierError`。"""
     target = _normalize(version_tuple)
     names = list(available.keys()) if isinstance(available, Mapping) else list(available)
     candidates: list[Tuple[Tuple[int, int, int], str]] = []

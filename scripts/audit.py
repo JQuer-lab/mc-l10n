@@ -1,13 +1,13 @@
-"""残留可见文本审计（R34 / R41）。
+"""残留可见文本审计。
 
 **独立于 `entries` 的第二条读档路径。** 它不复用 `detect` 的条目流水线、也不看
 `cmdkit` 的 `collected` 判据 —— 只看「这段文字在不在文本载体上、形状像不像要翻的
-英文」，然后把结论拿回 `entries.json` 核对。这样才兜得住**整段没建条目**（I-13 那类
+英文」，然后把结论拿回 `entries.json` 核对。这样才兜得住**整段没建条目**（那类
 漏扫）与**有条目但始终没写回**（漏写）：直接复用提取层，等于让漏扫点一起漏。
 
 四个桶（顺序即报告顺序）：
 
-* **A 漏扫** —— 源里有可见英文，`entries.json` 里根本没有对应条目（R34 / R41 真缺陷）；
+* **A 漏扫** —— 源里有可见英文，`entries.json` 里根本没有对应条目（真缺陷）；
 * **B 漏写** —— 有译文（`accepted` / `translated`）但源里没写进去；
 * **C 白名单** —— `lists/audit_allow.txt` 人工放行（`路径|原文` 每行一条），只列不计；
 * **D 已裁决** —— 有条目且 `status ∈ {kept, skipped, version_exempt, unsupported}`：
@@ -18,7 +18,7 @@
   「该翻未翻」各挡一次；B 只留真漏写，否则一条拒收就让 B 恒 > 0、达标判定失效。
 
 `audit_residual = A + B` 单独成一个计数键，**不并进 `should_translate`**：B 里绝大多数
-条目本来就已在 `still_english` / `missing` 里统计过，相加会重复计数。R41 要的是
+条目本来就已在 `still_english` / `missing` 里统计过，相加会重复计数。要的是
 「不得只告警」—— 这一项非 0 直接让全量段不达标，效果相同而数字不虚高。
 
 判据链全部复用既有函数（不另立第二套口径）：
@@ -26,7 +26,7 @@
     looks_text → auto_skip → keep_shape → protect → is_decoration → is_fixed_slot
     → classify.visible_english（≥2 个 ASCII 单词且不含 CJK）
 
-最后一条是 B6 唯一的**新增**门限，刻意又窄又硬：单个英文词（`Iskerside` / `CXXIV`）
+最后一条是唯一的**新增**门限，刻意又窄又硬：单个英文词（`Iskerside` / `CXXIV`）
 放给人工 —— 那是最难自动裁决的一档，宽判据只会把它淹成噪音。
 """
 
@@ -47,7 +47,7 @@ import region
 import registry
 import sources
 
-#: 文本载体的**末段键名**白名单（§7.1 的那张表；键名已剥命名空间与数组下标）。
+#: 文本载体的**末段键名**白名单（键名已剥命名空间与数组下标）。
 TEXT_KEYS = frozenset(
     {
         "Command",
@@ -90,8 +90,8 @@ DECIDED_STATUSES = frozenset({"kept", "skipped", "version_exempt", "unsupported"
 #: 通过、源里却没有），这类才是提取/写回链的缺陷。而校验没过是**故意的**——它已经
 #: 进 `rejects.json`、由 `rejects_now` 与「该翻未翻」两道门各挡一次；再算进残留
 #: 就是同一件事记三遍，且会让 `audit_residual == 0` 在存在任何拒收时恒不成立，
-#: 达标判定退化成「永远不达标」。真图实证：228 条 B 里 177+ 条是 `rejected`
-#: 的书页（V4 跨条目两种译法），把真漏写全淹了。
+#: 达标判定退化成「永远不达标」。实测实证：228 条 B 里 177+ 条是 `rejected`
+#: 的书页（跨条目两种译法），把真漏写全淹了。
 UNSETTLED_STATUSES = frozenset(
     {
         "todo",
@@ -105,7 +105,7 @@ UNSETTLED_STATUSES = frozenset(
 )
 
 #: 源里已经是译文、`write` 走完但没有字节变更 ⇒ 等价于 `written`，不进任何桶。
-#: （I-09 的另一面：`written_noop` 不得进重放集合 —— 它已经是终态。）
+#: （另一面：`written_noop` 不得进重放集合 —— 它已经是终态。）
 NOOP_STATUS = "written_noop"
 
 #: 名字里带下标的末段（`messages[0]` → `messages`）。
@@ -114,14 +114,14 @@ _INDEX_TAIL = re.compile(r"(?:\[\d+\])+$")
 #: 选择器 `@e[tag="x y"]` 里的引号串不是玩家可见文本，先整段抹掉再取引号串。
 _SELECTOR = re.compile(r"@[A-Za-z_]+\[[^\]]*\]")
 
-#: 机器标识类的键：值必须与命令/实体逐一对应，翻了这个命令就断（真图实证：
+#: 机器标识类的键：值必须与命令/实体逐一对应，翻了这个命令就断（实测实证：
 #: `summon … {Tags:["Grégoire"]}` 会被当成「漏扫」）。只收**确定不能翻**的几个，
 #: 不做「像不像标识符」的猜测 —— 猜错会遮住真漏翻。
 TECH_KEYS = frozenset(
     {
         "Tags", "tag", "Team", "team", "id", "uuid", "UUID", "Objective", "criteria", "trigger",
         "color", "font", "insertion", "rotation",
-        # I-09：小写 `objective`（`{"score":{"objective":"playerGameType_result"}}`）与
+        #: 小写 `objective`（`{"score":{"objective":"playerGameType_result"}}`）与
         # `action`（`run_command` / `show_text` 这类枚举值）同样是机器标识 —— 只有大写
         # `Objective` 在册时，前者的名字会被当成「一个英文单词」计入残留。
         "objective", "action",
@@ -313,9 +313,9 @@ def command_texts(line: str, _depth: int = 0) -> List[str]:
     **引入每个容器的键**（SNBT 的键不带引号，必须按裸词 + 冒号识别）：
 
     * `{` 下「引号串 + 冒号」是键名 ⇒ 跳过，记成下一个值的键；
-    * 键 ∈ `translate` / `LastOutput`（8.5）或 `TECH_KEYS`（机器标识）⇒ 值跳过；
+    * 键 ∈ `translate` / `LastOutput`或 `TECH_KEYS`（机器标识）⇒ 值跳过；
     * 键 ∈ `registry.CMD_CARRIER_KEYS`（`Command` / `command` / `CommandBlockOutput`）
-      ⇒ 值是**一条命令**，递归取它自己的可见文本（I-09：整串当文本会把
+      ⇒ 值是**一条命令**，递归取它自己的可见文本（整串当文本会把
       `trigger story_next add 1` / `tellraw @s {…}` 误报成英文残留）；
     * 其余引号串是候选文本；组件 JSON 取内层 `text`。
     """
@@ -352,7 +352,7 @@ def command_texts(line: str, _depth: int = 0) -> List[str]:
                 # 在 `[…]` 里是引入这个数组的键（`keys[-1]`）。
                 holder = pending if (stack and stack[-1] == "{") else (keys[-1] if keys else None)
                 if holder == "LastOutput":
-                    pass  # 8.5：命令输出快照，工具从不 patch —— 翻它等于伪造输出
+                    pass  # 命令输出快照，工具从不 patch —— 翻它等于伪造输出
                 elif holder in registry.CMD_CARRIER_KEYS and _depth < 2:
                     # 深度上限 2：`Command` 里套 `click_event.command` 已经是极端写法，
                     # 再深只会是自引用式垃圾，不追。
@@ -392,7 +392,7 @@ def _append_text(out: List[str], content: str) -> None:
             out.extend(text for text in inner if text.strip())
             return
         # N-01：`[Next]` / `[ Rounds ]` / `[CLICK HERE]` 不是合法 JSON，但确实是玩家
-        # 能看见的方括号 UI 文案（R42 要求必须译）。原先一律按「NBT 碎片」丢弃，于是
+        # 能看见的方括号 UI 文案（要求必须译）。原先一律按「NBT 碎片」丢弃，于是
         # 审计这一层天生看不见这类文本（漏扫 + 空转双盲）。真正的 NBT / JSON 碎片里
         # 一定有 `{` / `:` / `"` 之一（键名冒号、带引号的值、嵌套对象），按这条分开；
         # 分不出来的（`[1,2,3]` 这类无引号结构）维持丢弃，`{` 开头也维持原判。
@@ -408,7 +408,7 @@ def _append_text(out: List[str], content: str) -> None:
 
 
 def _gunzip_if_needed(raw: bytes) -> bytes:
-    """8.2：`.dat` / `level.dat` / `.nbt` 可能是 gzip（只认魔数，不猜）。"""
+    """：`.dat` / `level.dat` / `.nbt` 可能是 gzip（只认魔数，不猜）。"""
     return gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
 
 
@@ -416,8 +416,8 @@ def _rows_of_string(path: str, value: str) -> Iterator[Tuple[str, str]]:
     """一个 NBT/JSON 字符串值产出的候选文本（`Command` 拆成命令里的引号串）。"""
     if not value.strip():
         return
-    # 8.5：`LastOutput` 是命令输出快照，工具从不 patch（翻它等于伪造输出）——
-    # 真图里它占 D 桶全部 40 条，留在名单里只会把真缺陷埋掉。
+    #: `LastOutput` 是命令输出快照，工具从不 patch（翻它等于伪造输出）——
+    # 实测里它占 D 桶全部 40 条，留在名单里只会把真缺陷埋掉。
     if "LastOutput" in str(path):
         return
     if last_key(path) in ("Command", "command"):
@@ -478,7 +478,7 @@ def _command_file_rows(source: sources.Source) -> Iterator[Tuple[str, str]]:
 def _json_rows(source: sources.Source) -> Iterator[Tuple[str, str]]:
     """数据包 JSON：解析后只取文本载体键（键名白名单见 `TEXT_KEYS`）。
 
-    只认 `data/` 下的 JSON（与 8.1 的 `json_string` 载体同界）：资源包 `assets/**.json`
+    只认 `data/` 下的 JSON（与 `apply` 的 `json_string` 载体同界）：资源包 `assets/**.json`
     里的 `subtitle` 等是**翻译键**不是字面量，按可译文本收会把它们毁掉。
     """
     name = str(source.entry or source.rel)
@@ -581,7 +581,7 @@ class Index:
         `detect` 对一面只在 `…messages[N]` 建**一个**条目，取的是组件的 `text` 字段
         （`nbt.component_text_tag`），**不看 `extra` 数组**；而审计按 `nbt.iter_strings`
         逐字符串节点读，`extra[i].text` 是独立命中。于是同一处文字：scan 侧一个条目都
-        没有、audit 侧判 A 漏扫。真图实证 2 条（`XX COOL GUY XX` / `LA Part Helper LA`,
+        没有、audit 侧判 A 漏扫。实测实证 2 条（`XX COOL GUY XX` / `LA Part Helper LA`,
         都是打码玩家名，本来就不该翻）。
 
         只对**面槽（carrier=sign）**做这个回退，且只回退到严格前缀：跨载体（物品
@@ -638,7 +638,7 @@ def _override_kept_single_word(
     index: "Index",
     allowed: set,
 ) -> dict | None:
-    """I-11：`skip:one-word` 但对账到**人工保留**的条目 ⇒ 返回该条目。
+    """：`skip:one-word` 但对账到**人工保留**的条目 ⇒ 返回该条目。
 
     `judge()` 对单英文词返回 `skip:one-word`（专名 / 缩写交人工），于是 41 条人工 KEEP
     的单词串既不在 A/B、也不进 D —— 报告印「残留 0」，读的人以为是「画面里一个英文词
@@ -669,7 +669,7 @@ def load_allow(out_dir: pathlib.Path | str | None) -> set:
         return set()
     allowed: set = set()
     try:
-        # D40：人工维护的清单多半带 BOM；按 `utf-8` 读会让每行路径都带 `\ufeff`，
+        #: 人工维护的清单多半带 BOM；按 `utf-8` 读会让每行路径都带 `\ufeff`，
         # `_allowed()` 精确比对永远失配 —— 白名单写了等于没写。
         lines = path.read_text(encoding="utf-8-sig").splitlines()
     except OSError:
@@ -688,7 +688,7 @@ def load_allow(out_dir: pathlib.Path | str | None) -> set:
 def _allowed(allowed: set, hit: Mapping[str, object]) -> bool:
     """白名单命中：路径必须对上，原文要求**完全相同**或**是命中串的前缀**。
 
-    前缀那一档是 I-06：报告内联与 `lists/residual-audit.txt` 都按 120 字符截断，
+    前缀那一档是：报告内联与 `lists/residual-audit.txt` 都按 120 字符截断，
     684 字符的 base64 从报告里抄永远拼不全，白名单于是「写了也不生效」。允许抄前
     40 字即可放行；下限 32 是防「写个 `[` 就放行一片」。
     """
@@ -816,7 +816,7 @@ def row_line(row: Mapping[str, object], full: bool = False) -> str:
     """`lists/residual-audit.txt` 与报告内联共用的一行（逐字节相同）。
 
     `full=True` 不打码：外置清单的用途就是「照着抄进白名单」，截断 120 字会让长串
-    永远抄不全（I-06）。报告内联仍按 120 字截，体积不变。
+    永远抄不全。报告内联仍按 120 字截，体积不变。
     """
     status = str(row.get("status") or "")
     tail = f" [{status}]" if status else ""
