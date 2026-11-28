@@ -625,11 +625,16 @@ _CODENAME_TAIL = "：:，,。.！!？?、"
 def is_codename_shape(text: str) -> bool:
     """单串是否「机器代号 / 玩家 ID」形状 —— 与 `is_decoration` 同级，纯形状判据。
 
-    只认三类强形状（宁可漏，不许把普通英文词放进来，也不许碰纯全大写文案）：
+    只认四类强形状（宁可漏，不许把普通英文词放进来，也不许碰纯全大写文案）：
 
     ① 含阿拉伯数字（`DW47`、`BT - 30`、`OS37`、`LAMBO507__`）；
     ② 首或尾有下划线（`_Trica_`）；
-    ③ **串内连续大写 ≥2 个字母**且有其它小写字母（`LAPTELe` 的 `LAPT`）。
+    ③ **串内连续大写 ≥2 个字母**且有其它小写字母（`LAPTELe` 的 `LAPT`）；
+    ④ **缩写串**：≥2 个全大写词，其中**至少 2 个词不含元音**（`DVR PMC`、`XX COOL GUY XX`）。
+
+    **④ 为什么不是「≥2 个全大写词」**：`METALLIC CROWBAR`、`CLICK HERE`、`NO WAY`
+    也是全大写多词，但都是文案；它们的每个词都有元音，按「无元音词计数」正好被排除。
+    单词全大写（`MUI` / `TRK` / `RBC`）一律不命中 —— 单个全大写词是文案，不是代号。
 
     **③ 刻意不认「首字母大写的驼峰」**（`JustCtlin`、`LockedCantOpenJustForDecoYesYes`）：
     2026-11-11 用户裁决「形态豁免限键位 —— 驼峰 / 引号只有落在机制键位上才保留」，
@@ -653,7 +658,29 @@ def is_codename_shape(text: str) -> bool:
         return True
     if value.startswith("_") or value.endswith("_"):
         return True
+    if _abbrev_word_count(value) >= 2:
+        return True
     return re.search(r"[a-z]", value) is not None and re.search(r"[A-Z]{2,}", value) is not None
+
+
+def _abbrev_word_count(value: str) -> int:
+    """数「不含元音的全大写词」有几个 —— 缩写串（玩家 ID / 化名）的形状信号。
+
+    `DVR PMC`（2 个）与 `XX COOL GUY XX`（`XX` 两个）命中；`METALLIC CROWBAR`、
+    `CLICK HERE`、`NO WAY` 每个词都有元音 ⇒ 0，仍按文案判。要求全部词都是纯大写
+    字母/数字，任何一个小写词或带括号的串（`[CLICK HERE]`）直接算 0。**单字母词不计**
+    （`MR T` 只有 `MR` 一个，仍是称谓、该意译），所以要求词长 ≥2。
+    """
+    tokens = value.split()
+    if len(tokens) < 2:
+        return 0
+    if any(not re.fullmatch(r"[A-Z0-9]+", token) for token in tokens):
+        return 0
+    return sum(
+        1
+        for token in tokens
+        if len(token) >= 2 and re.fullmatch(r"[A-Z]+", token) and not re.search(r"[AEIOU]", token)
+    )
 
 
 def identity_keep(text: str, frozen: Mapping[str, str]) -> str | None:
