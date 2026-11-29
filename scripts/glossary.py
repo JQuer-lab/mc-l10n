@@ -734,6 +734,74 @@ def mentions(text: str, term: str) -> bool:
     return bool(mention_spans(text, candidate))
 
 
+def _span_inside(span: Tuple[int, int], covers: Sequence[Tuple[int, int]]) -> bool:
+    """`span` 是否被某个**更长**的区间完整包住（等长不算覆盖）。"""
+    start, end = span
+    return any(
+        c_start <= start and end <= c_end and (c_end - c_start) > (end - start)
+        for c_start, c_end in covers
+    )
+
+
+def _covered_by_longer(
+    term: str,
+    spans: Sequence[Tuple[int, int]],
+    hits: Sequence[Tuple[str, str, List[Tuple[int, int]]]],
+) -> bool:
+    """该词的**每一次**出现是否都落在更长的登记词区间里（长词优先的唯一判据）。
+
+    `hits` 见 `_required_hits()`。`spans` 为空 ⇒ 返回 `False`（没有出现就等于没命中，
+    由调用方按「未命中」处理，不走这条覆盖逻辑）。
+    """
+    if not spans:
+        return False
+    longer = [
+        span
+        for other, _chinese, other_spans in hits
+        if other != term and len(other) > len(term)
+        for span in other_spans
+    ]
+    return bool(longer) and all(_span_inside(span, longer) for span in spans)
+
+
+def _required_hits(
+    source: str, frozen: Mapping[str, str]
+) -> List[Tuple[str, str, List[Tuple[int, int]]]]:
+    """原文里**可能需要定译**的登记词：`[(英文词, 中文定译, 出现区间), ...]`。
+
+    只收「登记了中文定译 + 通过 `_is_checkable_term()` + 原文里真出现」的条目，
+    顺序与 `frozen` 一致（`term_violations()` 的报错顺序靠它保持稳定）。
+    是否**真要求**还要再过 `_covered_by_longer()`（长词优先）。
+    """
+    hits: List[Tuple[str, str, List[Tuple[int, int]]]] = []
+    for english, chinese in frozen.items():
+        term = str(english).strip()
+        if not chinese or not _is_checkable_term(term):
+            continue
+        spans = mention_spans(source, term)
+        if spans:
+            hits.append((term, str(chinese), spans))
+    return hits
+
+
+def term_required(source: str, term: str, frozen: Mapping[str, str]) -> bool:
+    """该专名在这段原文里是否**需要定译**（已套用长词优先）。
+
+    与 `term_violations()` 同一份判据，供跨条目一致性（`validate._cross_term_failures`）
+    对齐：那边若按「命中即算一种译法」，会把只出现在长词内部的短词也算进来，
+    重新制造 B4 刚消掉的矛盾（`Eggman Empire` 译作「蛋头帝国」被判「缺蛋头博士」）。
+    """
+    candidate = str(term).strip()
+    if not candidate or not frozen:
+        return False
+    hits = _required_hits(source or "", frozen)
+    for name, _chinese, spans in hits:
+        if name != candidate:
+            continue
+        return not _covered_by_longer(name, spans, hits)
+    return False
+
+
 def term_violations(
     original: str, translation: str, frozen: Mapping[str, str]
 ) -> List[str]:
@@ -743,24 +811,49 @@ def term_violations(
     （`Controller` 不得被 `Control` 命中）；中文定译用**子串精确包含**（`\\b` 对
     中文不成立）。`default ≤3 字符不查`，单字母 / 纯数字 / 占位符片段不查；
     未登记词不受约束，不得据译名猜测拒收。
+
+    **长词优先**（I-4）：登记表里同时有 `Eggman` 与 `Eggman Empire` 时，原文的
+    `Eggman Empire` 会同时命中两条 —— 若两条都要求定译，译文永远只能满足一个，
+    必然自相矛盾。判据是「短词的**每一次**出现都被某个更长登记词的区间包住 ⇒ 本轮
+    不单独要求它」；短词只要在别处独立出现一次，照旧要求（不整词放过）。
     """
     if not frozen:
         return []
-    source = original or ""
     target = translation or ""
+    hits = _required_hits(original or "", frozen)
     problems: List[str] = []
-    for english, chinese in frozen.items():
-        term = str(english).strip()
-        if not chinese:
+    for term, chinese, spans in hits:
+        if chinese in target:
             continue
-        if not mentions(source, term):
-            continue
-        if str(chinese) in target:
+        if _covered_by_longer(term, spans, hits):
+            # 全部出现都在更长登记词内部：该长词的定译已经覆盖了这段原文
             continue
         problems.append(
-            f"V4 术语：原文含专名 {term!r}，译文须含定译 {str(chinese)!r}"
+            f"V4 术语：原文含专名 {term!r}，译文须含定译 {chinese!r}"
         )
     return problems
+
+
+def overlapping_terms(frozen: Mapping[str, str]) -> List[Tuple[str, str]]:
+    """登记表里「短词是长词的一部分」的组合：`[(短词, 长词), ...]`，长词在前排序。
+
+    纯**登记形态**判据（不看任何文本）：短词以整体词形态出现在长词里，且长词
+    自己登记了定译（identity 行 / 空定译不算 —— 那种长词不构成「长词优先」的替代）。
+    只用于 `check` 第 5 道的信息项与人工排查，不参与任何拒收判定。
+    """
+    terms = [
+        (str(english).strip(), str(chinese or ""))
+        for english, chinese in frozen.items()
+        if str(english).strip()
+    ]
+    pairs: List[Tuple[str, str]] = []
+    for short, _short_chinese in terms:
+        for long, long_chinese in terms:
+            if len(long) <= len(short) or not long_chinese:
+                continue
+            if term_pattern(short).search(long):
+                pairs.append((short, long))
+    return sorted(set(pairs), key=lambda pair: (pair[1], pair[0]))
 
 
 def _unescape_literal(text: str) -> str:

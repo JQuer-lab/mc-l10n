@@ -4,8 +4,10 @@
 
 1. **校验层**（不变）：
    * `check_group_response()`：组数 / 每组条数 / 每组 `uid` 集合三重校验；
-   * `mark_group_failure()`：整组 `translate_failed` + `why = translate:shape`，
-     `translation` 一个字都不写，产出按组汇总的 `rejects.json` 行。
+   * `mark_group_failure()`：整组失败时把**非空槽**置 `translate_failed` +
+     `why = translate:shape`，`translation` 一个字都不写，产出按组汇总的
+     `rejects.json` 行（`uid` 只含非空槽）。空槽没有待翻文本，失败落点一律跳过
+     （`_blank_slot()`），保持原状态 `todo` / `face:empty-slot`。
 2. **编排层**：前置检查 → 待翻集合 → 切批 → 组级缓存 → 请求 / 重试 →
    响应解析（两分支）→ 占位符还原校验 → 宽度自检与重出 → 回填 → 落盘。
 
@@ -359,6 +361,29 @@ def restore_ok(masked: str, fragments: Sequence[str], out: str) -> bool:
     if "__MC_KEEP_" in result:
         return False
     if len(KEEP_PATTERN.findall(text)) != len(fragments):
+        return False
+    cursor = -1
+    for fragment in fragments:
+        if not fragment:
+            return False
+        position = result.find(fragment, cursor + 1)
+        if position < 0:
+            return False
+        cursor = position
+    return True
+
+
+def _restore_ok_literal(text: str, fragments: Sequence[str]) -> bool:
+    """整条组件形态的提交值专用：片段按**字面量**给出，只校验按序出现。
+
+    补译通道交回的是整条组件 JSON，内层文本里的 `§a` / `%s` 是已经写好的字面量，
+    不是 `__MC_KEEP_n__` 占位符 —— 用 `restore_ok()` 会误报「片段 1 个 / 返回 0 个
+    token」（实测：原文 `{"text":"§aFishing Net"}`、提交 `{"text":"§a渔网"}`）。
+    粒度与 `restore_ok()` 的 (a)(b) 一致：残留 token 判否、片段必须按序出现；
+    只免掉 (c) 那条「token 数与片段数相等」——它只对投影路径有意义。
+    """
+    result = str(text or "")
+    if "__MC_KEEP_" in result:
         return False
     cursor = -1
     for fragment in fragments:
@@ -2728,27 +2753,36 @@ def salvage_group_response(
 
 def mark_group_failure(
     entries_of_group: Sequence[Mapping[str, object]], rule: str = RULE_RESP_SHAPE
-) -> dict:
-    """整组失败落点：全部 `translate_failed` / `why=translate:shape`，返回 reject 行。
+) -> Optional[dict]:
+    """整组失败落点：非空槽 `translate_failed` / `why=translate:shape`，返回 reject 行。
 
     `translation` **保持原样不碰**（「不得采用少一段补空串的实现」）：本函数只改
     `status` 与 `why`，绝不写半截译文；正常情形下这些条目的 `translation` 仍是 `None`。
-    `rejects.json` 按组写**一条**汇总，`uid` 为 `list[str]`。
+
+    **空槽不判失败**（`_blank_slot()`）：它们没有待翻文本，整组失败与它们无关；
+    改判成 `translate_failed` 会让失败计数虚高、且下一轮进不了候选而永久卡住。
+    空槽保持原状态（正常是 `todo` / `face:empty-slot`）。
+
+    `rejects.json` 按组写**一条**汇总，`uid` 为 `list[str]` 且只含非空槽条目；
+    全组皆空（正常不会出现）⇒ 不写行，返回 `None`。
     """
+    fillable = _fillable_entries(entries_of_group)
+    if not fillable:
+        return None
     group_id = ""
-    for entry in entries_of_group:
+    for entry in fillable:
         group_id = str(entry.get("group_id") or group_id)
         mutable = entry if isinstance(entry, dict) else None
         if mutable is not None:
             mutable["status"] = STATUS_FAILED
             mutable["why"] = WHY_SHAPE
     return {
-        "uid": _uids_of(entries_of_group),
+        "uid": _uids_of(fillable),
         "group_id": group_id,
         "original": "",
         "translation": None,
         "rule": rule,
-        "reason": f"组内 {len(entries_of_group)} 条的响应未通过三重校验，整组不写",
+        "reason": f"组内 {len(fillable)} 条的响应未通过三重校验，整组不写",
         "stage": "translate",
         "scope": entries.REJECT_SCOPE_GROUP,
     }
@@ -2759,11 +2793,49 @@ def mark_group_failure(
 # --------------------------------------------------------------------------
 
 
-def _reject_row(group_entries: Sequence[Mapping[str, object]], rule: str, reason: str) -> dict:
-    """按组写一条汇总记录（`uid` 为 `list[str]` + `scope = group`）。"""
+def _blank_slot(entry: Mapping[str, object]) -> bool:
+    """空槽条目判据：`original` 为空（含仅空白）。
+
+    空槽**不可能「翻译失败」** —— 它本来就没有待翻文本。它们之所以留在组里，
+    是为了让 `payload["slots"]` 保持固定槽位数（长译文要按槽位分布，见 R19 的
+    告示牌四行位）。整组失败时若一并置 `translate_failed`：
+
+    * `counts["translate_failed"]` 虚高（实测 Sonicraft：31 条空槽被 API 补翻
+      落成 `translate_failed`，同类空槽另有 331 条卡在 `todo`）；
+    * 下一轮它们又进不了候选（`_select_groups` 只挑有原文的），永久卡在失败态；
+    * `--retry-failed` 只会把它们拖回 `todo` 再失败一次，纯空转。
+
+    判据只看**结构**（原文是否为空），不看 `status` / `why`：已 `written` /
+    `kept` / `skipped` 的空槽在整组失败时同样不该被改判，一律原样不动。
+    """
+    return not str(entry.get("original") or "").strip()
+
+
+def _fillable_entries(
+    group_entries: Sequence[Mapping[str, object]],
+) -> List[Mapping[str, object]]:
+    """组内**可能失败**的条目：剔除空槽（`_blank_slot()`）。
+
+    失败落点（`status` / `why` / `failed_uids` / `rejects.json` 的 `uid`）一律
+    只针对这批条目；空槽保持原状态。
+    """
+    return [entry for entry in group_entries if not _blank_slot(entry)]
+
+
+def _reject_row(
+    group_entries: Sequence[Mapping[str, object]], rule: str, reason: str
+) -> Optional[dict]:
+    """按组写一条汇总记录（`uid` 为 `list[str]` + `scope = group`）。
+
+    `uid` 只列**非空槽**条目：空槽没有失败可言，列进去会让 rejects 的 uid 集合
+    与 `failed_uids` 对不上。全组皆空（正常不会出现）⇒ 不写行，返回 `None`。
+    """
+    fillable = _fillable_entries(group_entries)
+    if not fillable:
+        return None
     group_id = str(group_entries[0].get("group_id")) if group_entries else ""
     return {
-        "uid": [str(entry.get("uid")) for entry in group_entries],
+        "uid": [str(entry.get("uid")) for entry in fillable],
         "group_id": group_id,
         "original": "",
         "translation": None,
@@ -2775,8 +2847,12 @@ def _reject_row(group_entries: Sequence[Mapping[str, object]], rule: str, reason
 
 
 def _fail_entries(entries_of_group: Sequence[Mapping[str, object]], why: str) -> None:
-    """失败落点：只改 `status` / `why`，**绝不碰 `translation`**（末句）。"""
-    for entry in entries_of_group:
+    """失败落点：只改 `status` / `why`，**绝不碰 `translation`**（末句）。
+
+    空槽（`_blank_slot()`）跳过：它们没有待翻文本，置 `translate_failed` 只会制造
+    「失败数虚高 + 永久卡住」。空槽保持原状态（正常是 `todo` / `face:empty-slot`）。
+    """
+    for entry in _fillable_entries(entries_of_group):
         if isinstance(entry, dict):
             entry["status"] = STATUS_FAILED
             entry["why"] = why
@@ -3313,7 +3389,8 @@ def _restore_group(
     """按 `uid` 取译文 → 还原占位符 → 形状自检；返回 `(texts, why, 问题描述)`。
 
     `why` 为空串表示通过；否则是形状自检的 `translate:placeholder`（整批不写）
-    或 `translate:shape`（`len(translation) == len(parts) == 1` 不成立，只废该组）。
+    或 `translate:shape`（`len(translation) == len(parts) == 1` 不成立、或原文是整条
+    组件而提交值取不到唯一 `text`；只废该组）。
     `texts` 里的 `None` 是 `face` 组刻意清空，**原样保留**，绝不折成 `""`。
     """
     texts = {str(item["uid"]): item["translation"][0] for item in items}
@@ -3328,14 +3405,35 @@ def _restore_group(
             continue
         # 请求侧只发了组件内层文本 ⇒ 还原也必须按内层文本判、再回填骨架
         _masked, fragments = _request_text_of(entry)
+        span = cmdkit.component_text_span(str(entry.get("original") or ""))
+        whole = False
+        if span is not None:
+            # 补译通道（`lists/agent-translations.jsonl`）有把**整条组件**当译文交回来的
+            # 写法。直接当内层文本用会静默产出 `{"text":"{\"text\": \"渔网\"…}"}` ——
+            # 一个把 JSON 源码塞进 text 值的存档，`restore_ok()` 还判通过（实测复现）。
+            # 所以先剥壳：能定位唯一 `text` ⇒ 只取内层；是组件但定位不到 ⇒ 废该组，不猜。
+            inner = cmdkit.component_text_span(str(raw))
+            if inner is not None:
+                raw = inner[0]
+                whole = True
+            elif cmdkit.is_component_literal(str(raw)):
+                return None, WHY_SHAPE, (
+                    f"uid={uid} 提交的是整条组件，但取不到唯一 text 节点（不猜哪个字段是译文）"
+                )
         out = restore(raw, fragments)
-        if not restore_ok(raw, fragments, out):
+        # 整条组件形态下片段是字面量（模型看不到占位符），用字面量口径校验；
+        # 提交值里若仍带 `__MC_KEEP_n__`（照抄了投影），两套判据都能过，取后者。
+        if whole and "__MC_KEEP_" not in str(raw):
+            passed = _restore_ok_literal(out, fragments)
+        else:
+            passed = restore_ok(raw, fragments, out)
+        if not passed:
             return None, WHY_PLACEHOLDER, (
                 f"uid={uid} 占位符还原失败（片段 {len(fragments)} 个 / "
-                f"模型返回 {len(KEEP_PATTERN.findall(raw))} 个 token）"
+                f"模型返回 {len(KEEP_PATTERN.findall(str(raw)))} 个 token）"
             )
         original = str(entry.get("original") or "")
-        if cmdkit.component_text_span(original) is not None:
+        if span is not None:
             spliced = cmdkit.splice_component_text(original, out)
             if spliced is None:
                 # 请求时能定位、还原时定位不到 ⇒ 只可能是原文被改过；不猜位置，按 shape 废该组
@@ -3842,9 +3940,10 @@ def _fetch_batch(
                 entry for entry in group["entries"]  # type: ignore[union-attr]
                 if str(entry.get("uid")) not in kept
             ]
+            # 空槽不算「落 translate:shape」：它们没有待翻文本，失败落点会跳过（`_blank_slot()`）。
             messages.append(
                 f"组 {group_id} 三重校验不过（{exc}）：救回 {len(subset_entries)} 条，"
-                f"其余 {len(lost)} 条落 translate:shape（uid={dropped}）"
+                f"其余 {len(_fillable_entries(lost))} 条落 translate:shape（uid={dropped}）"
             )
             if lost:
                 fail(
@@ -4012,7 +4111,9 @@ def _land_batch(
     for item in outcome["failures"]:  # type: ignore[union-attr]
         group_entries = list(item["entries"])
         _fail_entries(group_entries, str(item["why"]))
-        failed_uids.update(str(member.get("uid")) for member in group_entries)
+        # 空槽不进失败集合：`counts["translate_failed"]` 直接取这个集合的长度，
+        # 把没有待翻文本的槽算进去会让「失败 N 条」与 rejects 的 uid 集合对不上。
+        failed_uids.update(str(member.get("uid")) for member in _fillable_entries(group_entries))
         if item["row"] is not None:
             reject_rows.append(item["row"])
 
@@ -4976,11 +5077,21 @@ def run(
     if circuit:
         # 低置信条目本就不派发（不在候选集合内），不计入「未处理组」——
         # 否则熔断了也会把它们算成「被熔断耽误的组」，误导人工判断。
+        #
+        # 还要排除「已经派发过、但有成员失败」的组：B3 之后整组失败时**空槽**
+        # 保持 `todo`（它们没有待翻文本），若不排除，被熔断/截断过的组会因为
+        # 剩下的空槽又冒回 `todo` 而被算成「没发出去的组」，把未处理组数报大。
+        failed_groups = {
+            str(member.get("group_id"))
+            for member in payload["entries"]  # type: ignore[index]
+            if member.get("status") == STATUS_FAILED
+        }
         untouched = {
             str(member.get("group_id"))
             for member in payload["entries"]  # type: ignore[index]
             if member.get("status") == STATUS_TODO
             and entries.conf_of(member) != "low"
+            and str(member.get("group_id")) not in failed_groups
         }
         circuit_line = (
             f"熔断于第 {circuit_at} 批（连续 {CIRCUIT_LIMIT} 批零译文），"

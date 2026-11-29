@@ -567,13 +567,14 @@ class Index:
         """找到与该命中最可能对应的条目（先按行身份，再按原文兜底）。"""
         source_file = str(hit.get("source_file") or "")
         text = str(hit.get("text") or "")
-        for entry in self.by_path.get((source_file, str(hit.get("field_path") or "")), ()):
+        path = str(hit.get("field_path") or "")
+        for entry in self.by_path.get((source_file, path), ()):
             if _entry_has(entry, text):
                 return entry
-        candidates = self.by_text.get((source_file, text))
-        if candidates:
-            return candidates[0]
-        return self._find_face_slot(source_file, str(hit.get("field_path") or ""))
+        for entry in self.by_text.get((source_file, text)) or ():
+            if _covers(entry, path):
+                return entry
+        return self._find_face_slot(source_file, path)
 
     def _find_face_slot(self, source_file: str, path: str) -> dict | None:
         """告示牌 **面槽** 的路径前缀回退（`…messages[0].extra[1].text` → `…messages[0]`）。
@@ -598,6 +599,27 @@ class Index:
                 if isinstance(loc, Mapping) and str(loc.get("carrier") or "") == "sign":
                     return entry
         return None
+
+
+def _covers(entry: Mapping[str, object], path: str) -> bool:
+    """条目路径是否是命中路径的**祖先或本身**（`…messages[0]` 覆盖 `…messages[0].text`）。
+
+    `by_text` 兜底只按「同文件 + 同原文」配对，本来会把**任何**同名的另一处文本认成
+    已覆盖：书页悬停 `…hover_event.value.text` 被同文件某个同名告示牌条目顶掉，
+    A 桶因此少报（实测同图 A 从 172 条被压到 0）。加上这条结构约束后，只有「命中
+    文本本来就长在这个条目底下」才算覆盖 —— 跨载体同名不再互相掩护。
+
+    相等也算覆盖：`by_path` 那一支已经用 `_entry_has()` 判过内容，这里只是兜底，
+    路径完全相同且原文相同（`component_texts()` 拆出来的内层文本）必须继续认。
+    """
+    entry_path = str(entry.get("field_path") or "")
+    if not entry_path:
+        return False
+    if entry_path == path:
+        return True
+    if not path.startswith(entry_path):
+        return False
+    return path[len(entry_path)] in ".["
 
 
 def _entry_has(entry: Mapping[str, object], text: str) -> bool:

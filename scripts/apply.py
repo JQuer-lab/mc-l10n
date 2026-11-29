@@ -318,11 +318,14 @@ def _nbt_value_of(node: nbt.Node, entry: Mapping[str, object]) -> str:
 
     书页先按内容锚**重新对齐页下标** —— 写回会往列表中间插溢出页，`field_path`
     记的是扫描时的下标，二次写时它已不是那一页（详见 `_book_page_index()`）。
+    书页悬停同理（`_book_hover_path()`），只是锚落在页内某条相对路径上而不是整页文本。
     """
     if _is_book_page(entry):
         pages_tag = _book_pages_of(node, entry)
         index = _book_page_index(pages_tag, entry)
         return book.visible_text(pages_tag.value.items[index])  # type: ignore[union-attr]
+    if _is_book_hover(entry):
+        return _unwrap_quoted(entry, _string_at(node, _book_hover_path(node, entry)))
     raw = _string_at(node, str(entry.get("field_path") or ""))
     if entries.loc_type(entry) in LINE_LOCS:
         return _line_literal(entry, raw)
@@ -402,6 +405,93 @@ def _book_page_index(pages_tag: nbt.Tag, entry: Mapping[str, object]) -> int:
     raise ApplyError(
         f"书页在源里定位不到（记录下标 {recorded}，原文 "
         f"{str(entry.get('original') or '')[:24]!r}）"
+    )
+
+
+#: 书页悬停条目的 `field_path`：`…pages[N].<页内相对路径>`。
+#:
+#: `container` 用贪婪 `.*` 取**最后一个** `pages[`：书路径里
+#: `components.minecraft:written_book_content.pages` 只出现一次，但贪婪能防住
+#: 「组件里恰好有别的 `pages` 段」这种畸形路径把前缀切短。
+_BOOK_HOVER_PATH = re.compile(
+    r"^(?P<container>.*pages)\[(?P<index>\d+)\]\.(?P<relative>.+)$"
+)
+
+
+def _is_book_hover(entry: Mapping[str, object]) -> bool:
+    """该条是否「书页里的一条悬停提示」（`loc.carrier == "book_hover"`）。
+
+    与 `_is_book_page()` 是**两个载体**：悬停条目的 `field_path` 指到页内某个
+    `hover_event.value.text` 叶子，写回只改那一个字符串，不进整本重建
+    （`_apply_books()` 只认 `book`）。判据只看载体名 + 路径形态，不看值。
+    """
+    loc = entry.get("loc")
+    if not isinstance(loc, Mapping) or loc.get("carrier") != "book_hover":
+        return False
+    return _BOOK_HOVER_PATH.match(str(entry.get("field_path") or "")) is not None
+
+
+def _hover_value_on(page: nbt.Tag, relative: str) -> str | None:
+    """该页在这条相对路径上的当前悬停文本；路径不存在 / 不是字符串 ⇒ `None`。"""
+    try:
+        return nbt.component_text_at(page, relative)
+    except nbt.NbtError:
+        return None
+
+
+def _book_hover_path(node: nbt.Node, entry: Mapping[str, object]) -> str:
+    """把悬停条目的 `field_path` 解析成**当前**页下标下的绝对路径。
+
+    写回会往 `pages` 中间插溢出页 ⇒ 扫描时记下的下标在二次读时已不是那一页。
+    三级定位，**任一级对不上就往下走，全不中直接拒**（绝不「就按记录下标写」）：
+
+    1. 记录下标处该相对路径存在、且值仍是 `original` —— 正常写回阶段必命中
+       （悬停写在整本重建**之前**，那时列表还没动过）；
+    2. 遍历全部页，取「该路径存在且值等于 `original`」的第一页 —— 整本重建后
+       原页被挤到别处时靠这一级；
+    3. 遍历全部页，取「值等于已写译文」的第一页 —— `verify` 二次读的场景。
+
+    不拿整页可见文本当锚（那是 `book` 页的口径）：悬停可以挂在 `extra[i].text`
+    为空串的组件上，整页可见文本与它无关（N-1 记录的正是这种形态），按页文本锚
+    会认错页。两级都比较**剥掉包裹引号后**的值，与读侧同一口径。
+    """
+    field_path = str(entry.get("field_path") or "")
+    match = _BOOK_HOVER_PATH.match(field_path)
+    if match is None:
+        raise ApplyError(f"悬停条目的 field_path 形态不对：{field_path!r}")
+    container = match.group("container")
+    recorded = int(match.group("index"))
+    relative = match.group("relative")
+    try:
+        pages_tag = nbt.get_path(node, container)
+    except nbt.NbtError as exc:
+        raise ApplyError(f"悬停条目的书页容器 {container} 在源里不存在：{exc}") from exc
+    if pages_tag.type_id != nbt.TAG_LIST:
+        raise ApplyError(f"书页容器 {container} 不是 TAG_List，无法定位悬停")
+    items = pages_tag.value.items  # type: ignore[union-attr]
+
+    def value_at(index: int) -> str | None:
+        raw = _hover_value_on(items[index], relative)
+        return None if raw is None else _unwrap_quoted(entry, raw)
+
+    original = str(entry.get("original") or "")
+    translation = _translation_list(entry)
+    written = (
+        translation[0]
+        if translation and len(translation) == 1 and isinstance(translation[0], str)
+        else ""
+    )
+    if 0 <= recorded < len(items) and value_at(recorded) == original:
+        return f"{container}[{recorded}].{relative}"
+    for index in range(len(items)):
+        if value_at(index) == original:
+            return f"{container}[{index}].{relative}"
+    if written:
+        for index in range(len(items)):
+            if value_at(index) == written:
+                return f"{container}[{index}].{relative}"
+    raise ApplyError(
+        f"悬停提示在源里定位不到（记录下标 {recorded}，原文 {original[:24]!r}）"
     )
 
 
@@ -501,10 +591,23 @@ def _write_node(
 
     普通字段逐条 `nbt.set_str`；书页整本重建（`_apply_books`）。书页**不能**走逐条
     路径：插入溢出页会让同一本书里排在后面的页下标全部 +1，逐条写就会写到别人的页上。
+
+    书页悬停（`_is_book_hover()`）走普通 `set_str`，但**必须排在整本重建之前**：
+    那时 `pages` 还没插过页、下标记的仍是扫描时的位置；重建会把原页 Tag 连同
+    已写入的叶子一起搬到新下标，所以挪动不影响「悬停跟着它那一页走」。
     """
     plain = [item for item in targets if not _is_book_page(item["entry"])]
     books = [item for item in targets if _is_book_page(item["entry"])]
-    writes = _field_writes(plain, rebuilt_lines)
+    hovers = [item for item in plain if _is_book_hover(item["entry"])]
+    writes = _field_writes(
+        [item for item in plain if not _is_book_hover(item["entry"])], rebuilt_lines
+    )
+    for item in hovers:
+        entry = item["entry"]
+        resolved = _book_hover_path(node, entry)
+        if resolved in writes:
+            raise ApplyError(f"两条悬停条目解析到同一位置：{resolved}")
+        writes[resolved] = _wrap_back(entry, str(item["target"]))
     for path in sorted(writes):
         nbt.set_str(node, path, writes[path])
     applied: List[dict] = list(plain)

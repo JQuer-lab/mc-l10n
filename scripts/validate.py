@@ -770,6 +770,11 @@ def _cross_term_failures(
     两者口径万一分叉（比如以后放宽术语子项的形状匹配）时仍能出声，且明细里带得出
     「放行了几条」。
 
+    **成员筛选必须带长词优先**（I-4）：`members` 除 `glossary.mentions()` 还要过
+    `glossary.term_required()`。只看「原文含该词」会把「只出现在更长登记词内部」的
+    条目也算成一种译法（`Eggman Empire` 译作「蛋头帝国」被判缺「蛋头博士」），
+    与 `term_violations()` 的长词优先口径对冲 —— 那正是 I-4 自相矛盾的来源。
+
     **：原样抄回英文的条目不算「第二种定译」。** 实测 `渔网`（译对）与
     同名的 `["",{"text":"Fishing Net","italic":false}]`（模型原样返回、一个字没翻）
     撞在一起，两边一起被拒 —— 而后者根本不是一次翻译选择，它只是没翻。所以先把
@@ -788,6 +793,10 @@ def _cross_term_failures(
             entry
             for entry in candidates
             if glossary.mentions(str(entry.get("original") or ""), term)
+            # 长词优先（I-4）：原文里该短词只出现在更长登记词内部时，这一条不该按
+            # 短词定译判「第二种译法」—— 否则 `Eggman Empire → 蛋头帝国` 会在这里
+            # 被判缺「蛋头博士」，把 `term_violations()` 刚消掉的矛盾重新造出来。
+            and glossary.term_required(str(entry.get("original") or ""), term, frozen)
         ]
         # 只把**真的动过手**的条目算作一种译法（原样抄回 == 没翻）。
         # `_head()` 返回 `None`（译文缺失 / 形状不对）同样不是一次翻译选择 ——
@@ -1431,21 +1440,61 @@ def _retry_rejected(payload: dict, out_dir: pathlib.Path, entries_path: pathlib.
     }
 
 
-#: 已经是「定局」的状态：`overrides.tsv` 不许给它们翻案。
+#: 已经是「定局」的状态：`overrides.tsv` 一般不许给它们翻案。
 #:
-#: `written` / `written_noop` 已经落盘，改判成 `kept` 会让报告说「保留」而磁盘上已是中文；
-#: `kept` / `skipped` / `unsupported` 是本轮或上一轮已定的结论，重复应用没有意义
+#: `written` / `written_noop` 已经落盘，改判成 `kept` 通常会让报告说「保留」而磁盘上已是
+#: 中文；`kept` / `skipped` / `unsupported` 是本轮或上一轮已定的结论，重复应用没有意义
 #: （但也不会出错 —— 这条常量只是省下无谓的改写与提示噪声）。
 #:
 #: **`accepted` 不在其中**：`accepted` 是「译文已回填、尚未落盘」，人工 KEEP
 #: 必须还能拦住它；把它当终态会让 `text:` 行在「已 accepted」的载体上永远不起作用，
 #: 而 `check` 第 6 道又要求该行生效 ⇒ 闸门永远不可满足。只有**已落盘**（written）才不许翻案。
 #:
+#: **落盘不等于必然是中文**：自造词 / 双关条目（`SHMUG` → `SHMUG!`、`The {Viewing}` →
+#: `{Viewing}`）落盘后仍是英文，人工裁决「这个就该留英文」时没有出口 —— 见
+#: `_keep_applicable_on_written()` 这条窄例外。
+#:
 #: `check._SETTLED_STATUSES` 是这条判据的只读镜像（check 不 import validate），改一处必须
 #: 同步另一处。
 _OVERRIDE_TERMINAL = frozenset(
     {"written", "written_noop", "kept", "skipped", "unsupported"}
 )
+
+#: 已落盘、但**仍可能**被 KEEP 改判的两态（`_OVERRIDE_TERMINAL` 的真子集）。
+#:
+#: 前提是「现行译文不含中文」：那时磁盘上本来就是英文，「保留英文」与磁盘完全一致，
+#: 改判 `kept` 不产生任何矛盾。译文含中文时一律不改判 —— 报告说「按设计保留」而文件里
+#: 是中文，正是这条常量原本要防的事故。
+_REOPENABLE_WRITTEN = frozenset({"written", "written_noop"})
+
+
+def _translation_text(entry: Mapping[str, object]) -> str:
+    """条目现行译文的可判文本：多槽拼接，`None` / 非字符串单元按空处理。
+
+    只看文本内容、不看槽位结构 —— 判据是「磁盘上有没有中文」，与槽位无关。
+    """
+    slots = entry.get("translation")
+    if isinstance(slots, str):
+        return slots
+    if isinstance(slots, (list, tuple)):
+        return "".join(str(slot) for slot in slots if isinstance(slot, str))
+    return ""
+
+
+def _keep_applicable_on_written(
+    entry: Mapping[str, object], record: Mapping[str, object]
+) -> bool:
+    """这条人工决定能否改判**已落盘**的条目（`check` 第 6 道有同口径只读镜像）。
+
+    三条同时成立才算：标记是 `KEEP`、状态属于 `_REOPENABLE_WRITTEN`、现行译文不含中文。
+    `SKIP` 一律不算 —— 「不翻」对已落盘的条目没有意义（译文早就在那儿了，改判成
+    `skipped` 只会让报告与磁盘对不上）。
+    """
+    if str(record.get("flag") or "") != "KEEP":
+        return False
+    if str(entry.get("status") or "") not in _REOPENABLE_WRITTEN:
+        return False
+    return not cmdkit.has_cjk(_translation_text(entry))
 
 
 def _apply_overrides(
@@ -1468,6 +1517,10 @@ def _apply_overrides(
     不是「删译文」—— 与 scan 侧同义。命中查询排在终态判断**之前**：先认人、
     再决定动不动手，否则「已写过盘的条目」这轮压根不记命中，末尾会把整张表报成
     「N 行没匹配到任何条目」的假告警。
+
+    **唯一的窄例外**：已落盘条目的 `KEEP` —— 条件是现行译文不含中文
+    （`_keep_applicable_on_written()`）。这类条目落盘后仍是英文（自造词 / 双关），
+    「保留英文」与磁盘一致，改判不产生矛盾；译文含中文的照旧不动。
     """
     overrides = classify.load_overrides(out_dir / "overrides.tsv")
     if not overrides:
@@ -1475,6 +1528,8 @@ def _apply_overrides(
     keys = payload.get("stable_keys") or {}
     applied, hit, terminal_hit = 0, set(), set()
     rejudged: List[str] = []
+    reopened = 0
+    refused_cjk: List[str] = []
     for entry in payload["entries"]:
         uid = str(entry.get("uid"))
         key_str = str(keys.get(uid) or "") or None
@@ -1482,10 +1537,16 @@ def _apply_overrides(
         if record is None:
             continue
         hit.add(id(record))
-        if str(entry.get("status") or "") in _OVERRIDE_TERMINAL:
-            # 已定局：这行人工决定此前就生效过（`written` 的更是早已落盘），本轮不改判。
-            terminal_hit.add(id(record))
-            continue
+        status = str(entry.get("status") or "")
+        if status in _OVERRIDE_TERMINAL:
+            if not _keep_applicable_on_written(entry, record):
+                # 已定局：这行人工决定此前就生效过（`written` 的更是早已落盘），本轮不改判。
+                terminal_hit.add(id(record))
+                if record.get("flag") == "KEEP" and status in _REOPENABLE_WRITTEN:
+                    # 走到这里只可能是译文含中文 —— 保留它会与磁盘矛盾，必须点名。
+                    refused_cjk.append(uid)
+                continue
+            reopened += 1
         entry["status"] = "kept" if record["flag"] == "KEEP" else "skipped"
         entry["why"] = f"override:{record['flag']}"
         entry["translation"] = None
@@ -1496,6 +1557,16 @@ def _apply_overrides(
     if applied:
         messages.append(
             f"overrides.tsv 本轮生效 {applied} 条（未重扫）：已按人工决定改判"
+        )
+    if reopened:
+        messages.append(
+            f"其中 {reopened} 条原为已写回条目：译文不含中文，按人工决定改判保留"
+            "（磁盘上仍是英文，报告与文件一致）"
+        )
+    if refused_cjk:
+        messages.append(
+            f"overrides.tsv 有 {len(refused_cjk)} 条 KEEP 命中已写回条目，但现行译文含中文："
+            "保持原状态（改判会让报告说「保留」而磁盘上是中文）"
         )
     if terminal_hit:
         messages.append(
@@ -1524,6 +1595,9 @@ def _apply_glossary_keep(
     **排在 `_apply_overrides` 之后**：显式写了 `text:` 行的仍按 override 归因，
     否则那些行会在下一句里变成「没匹配到任何条目」的假告警。
     `_OVERRIDE_TERMINAL` 里的状态照旧不动 —— 已 `written` 的条目不许翻案。
+    **`_apply_overrides()` 的窄例外（已落盘 + 译文不含中文）不适用于这里**：术语表
+    identity 行是批量判据，命中多少条由词表决定；让它替人改判已落盘的条目，等于把
+    「这个词保留英文」自动扩散到所有旧载体，而人工并没有逐条看过。
     """
     rejudged: List[str] = []
     for entry in payload["entries"]:

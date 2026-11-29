@@ -501,6 +501,10 @@ def _book_audit(
     这一段的用途是**让两条写回路径都能被逐条核对**：
     `text` 页要能看出「翻了几页、拆出几页溢出页」；`translate` 页要能看出「书里引用了
     哪些键、其中哪些在语言文件里查不到」（查不到 ⇒ 切到简体中文仍是英文）。
+
+    悬停提示（`carrier == "book_hover"`）**不计入本段**：它是页内一个 `hover_event`
+    叶子，不拆页、不插页，写回与普通 `nbt_path` 同一条通道，页数口径与它无关
+    （条数在总表里按载体统计）。这里的 `pages` / `done` / `overflow` 只算 `text` 页。
     """
     pages = sum(int(row["pages"]) for row in rows)
     done = sum(int(row["done"]) for row in rows)

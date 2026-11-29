@@ -1237,6 +1237,7 @@ class _Context:
                 self._emit_book(
                     _page_texts(child), path, chunk, block_pos, single=False, fingerprint=fingerprint
                 )
+                self._emit_book_hovers(child, path, chunk, block_pos)
                 return
             if name in LIST_KEYS:
                 # `lore` 的字面在 `Items[i].components.minecraft:lore[k]`，
@@ -1454,6 +1455,53 @@ class _Context:
                 fingerprint=fingerprint,
             )
 
+    def _emit_book_hovers(
+        self,
+        tag: nbt.Tag,
+        path: str,
+        chunk: Sequence[int] | None,
+        block_pos: Sequence[int] | None,
+    ) -> None:
+        """书页里的**悬停提示**逐条建条目（`carrier = "book_hover"`）。
+
+        `hover_event` 的字不在页面上，必须悬停才看到（笑点 / 注释），`_page_texts()`
+        永远抽不到它 —— 实测同图 105 处、其中 40 处是纯英文。不建条目就只能靠
+        `audit` 报 A 漏扫，没有正规补条目口。
+
+        **`translate` 页整页跳过**：那类页书页必须零字节改动，`hover_event` 也一样
+        （改它同样改写书页）。
+
+        每条**独立成组**（`group_type="single"`）：这些提示互不相邻、各自是一句短话，
+        没有「同页一起翻」的必要；`group_id` 由稳定键自建。`loc.page_ref`（该页扫描时的
+        可见文本）**只作定位线索**，便于事后判断「这条提示当时挂在哪一页」，
+        不进 `stable_key`、不进请求体、也不作为写回定位依据（页下标漂移由 `apply` 按值比对解决）。
+
+        `slot` 取该页内 hover 的序号（同一页两处 hover 也不会重号）；不传指纹 ——
+        指纹只用来给 `single` 组做槽位去重，而这里的路径本身已唯一，传了反而让
+        `slot` 随扫描顺序漂移、连带 `uid` 漂移。
+        """
+        if tag is None or tag.type_id != nbt.TAG_LIST:
+            return
+        for index, item in enumerate(tag.value.items):  # type: ignore[union-attr]
+            if book.page_kind(item) == "translate":
+                continue
+            page_text = book.visible_text(item)
+            for slot, (relative, text) in enumerate(book.hover_slots(item)):
+                self.emit(
+                    original=text,
+                    loc={
+                        "type": "nbt_path",
+                        "carrier": "book_hover",
+                        "page_ref": page_text,
+                    },
+                    width="none",
+                    field_path=f"{path}[{index}].{relative}",
+                    slot=slot,
+                    chunk=chunk,
+                    block_pos=block_pos,
+                    group_type="single",
+                )
+
     def _book_group_kwargs(
         self, path: str, block_pos: Sequence[int] | None, chunk: Sequence[int] | None
     ) -> dict:
@@ -1587,8 +1635,29 @@ class _Context:
         # objective 引用同理 —— 引用行往往没有可翻字面（`setdisplay sidebar foo`），
         # 等 `literals` 判完再采就永远采不到。
         self._collect_objective_refs(value)
-        first = self.count_command(value)
         scan = cmdkit.scan_line(value)
+
+        # 叙事句：作者把整句台词写进 `Command`（实测 `I WILl Be LEAVINg NOw!` 等
+        # 10 条）。首词 `I` / `HELLo` 落在命令 token 字符集内 ⇒ 会被当命令下钻、判
+        # `unsupported`，而它既不会被执行也不是可见文本。只在**已登记族之外**
+        # （`scan` 不认识）才判散文 —— 否则 `say hello THERE` 这类正常命令会被误杀；
+        # 也必须在 `count_command()` 之前，否则 census 会多出 `i` / `hello` 等假前缀。
+        if not scan["recognized"] and cmdkit.looks_like_prose(value):
+            self.emit(
+                original=value,
+                loc={"type": "nbt_path", "carrier": "command"},
+                width="none",
+                field_path=path,
+                slot=_nearest_slot(path),
+                chunk=chunk,
+                block_pos=block_pos,
+                group_type="single",
+                status="skipped",
+                why="skip:nontext",
+            )
+            return
+
+        first = self.count_command(value)
 
         if not scan["recognized"]:
             pattern_key = f"cmd:{first}" if first else "cmd:"
@@ -1655,12 +1724,37 @@ class _Context:
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
-            first = self.count_command(line)
-            scan = cmdkit.scan_line(line)
             # 把这一行选择器里被按名引用的实体名登记下来（`scan` 再交给 `classify`）。
             self._collect_coupled(line)
             # objective 引用（`setdisplay` / `objectives list`）同样逐行采集。
             self._collect_objective_refs(line)
+            scan = cmdkit.scan_line(line)
+
+            # 叙事句行：与 NBT 的 `Command` 同口径落 `skipped / skip:nontext`（不是
+            # `unsupported`）。`pattern_key` 用 `prose:` 另开命名空间，别混进 `cmd:`
+            # 的行骨架统计；也不调 `count_command()`，census 不数散文。
+            if not scan["recognized"] and cmdkit.looks_like_prose(line):
+                pattern_key = f"prose:{_first_word(line) or ''}"
+                hit_no = self.bump(pattern_key)
+                group_id = entries.make_group_id(
+                    "line", source_file=self.source_file, skeleton=pattern_key, hit_no=hit_no
+                )
+                self.emit(
+                    original=stripped,
+                    loc={"type": "line_key", "carrier": "command"},
+                    width="none",
+                    field_path=f"line[{lineno}]",
+                    slot=0,
+                    group_id=group_id,
+                    pattern_key=pattern_key,
+                    hit_no=hit_no,
+                    status="skipped",
+                    why="skip:nontext",
+                    original_component=stripped,
+                )
+                continue
+
+            first = self.count_command(line)
 
             if not scan["recognized"]:
                 pattern_key = f"cmd:{first}" if first else "cmd:"

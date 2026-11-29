@@ -347,7 +347,9 @@ def looks_text(text: str, display: bool = False) -> bool:
 
 #: 玩家**逐字阅读**的显示位载体。`command` / `nbt_text` / `json` / `text` 不算 ——
 #: 命令与通用 NBT 文本里 `name=` / 参数值与正文混排，放宽 `len<3` 会把标识符一起放进来。
-DISPLAY_CARRIERS: frozenset = frozenset({"sign", "book", "name", "text_display"})
+#: `book_hover` = 书页悬停提示：玩家必须悬停才看到的那一句，同样是逐字阅读的显示位
+#: （`audit.is_display_path()` 按路径末键 `text` 早已把它算成显示位，两侧必须同口径）。
+DISPLAY_CARRIERS: frozenset = frozenset({"sign", "book", "book_hover", "name", "text_display"})
 
 
 #: base64 载荷的形状（单 token，≥32 字符）。实测命中的是盔甲架

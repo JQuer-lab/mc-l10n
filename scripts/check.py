@@ -421,6 +421,15 @@ def _gate_glossary(out_dir: pathlib.Path, bucket: dict, empty_input: bool) -> st
             "空表是唯一可能的表",
         )
     _note(bucket, f"glossary_hash = {digest[:12]}…")
+    # 重叠登记是**合法且常见**的（`Eggman` / `Eggman Empire`）：V4 按「长词优先」
+    # 处理，短词只在独立出现时才被要求定译。这里只把组合摆出来，不参与判定 ——
+    # 不做这条提示的话，人看到译文里没有「蛋头博士」会以为漏译，实际是长词的定译
+    # 已经覆盖（`term_violations()` 的口径）。
+    for short, long in glossary.overlapping_terms(frozen):
+        _note(
+            bucket,
+            f"术语表重叠登记：{short} ⊂ {long}（长词优先，短词仅在独立出现时才要求）",
+        )
     return digest
 
 
@@ -470,6 +479,38 @@ def _override_satisfied(entry: Mapping[str, object], expected: str) -> bool:
 #: `_override_satisfied()` 判），列进来会把「已生效」和「已定局、改不动」混成一档。
 _SETTLED_STATUSES = frozenset({"written", "written_noop", "unsupported"})
 
+#: 已落盘、但 `validate` 仍会接受 `KEEP` 的两态 —— `validate._REOPENABLE_WRITTEN` 的
+#: 只读镜像。自造词 / 双关条目落盘后仍是英文，「保留英文」与磁盘一致，改判不矛盾。
+_REOPENABLE_STATUSES = frozenset({"written", "written_noop"})
+
+
+def _translation_text(entry: Mapping[str, object]) -> str:
+    """条目现行译文的可判文本（与 `validate._translation_text()` 同口径）。
+
+    多槽拼接、`None` / 非字符串单元按空处理 —— 判据是「磁盘上有没有中文」，
+    与槽位结构无关。
+    """
+    slots = entry.get("translation")
+    if isinstance(slots, str):
+        return slots
+    if isinstance(slots, (list, tuple)):
+        return "".join(str(slot) for slot in slots if isinstance(slot, str))
+    return ""
+
+
+def _keep_reopenable(entry: Mapping[str, object], record: Mapping[str, object]) -> bool:
+    """这条人工决定是否还没生效、但 `validate` 仍会接受（= 算 pending，不算 settled）。
+
+    三条同时成立：标记 `KEEP`、状态属于 `_REOPENABLE_STATUSES`、现行译文不含中文。
+    与 `validate._keep_applicable_on_written()` 逐条对应 —— 判据一处分叉，同一条行就会
+    在「闸门说已定局」与「validate 说能改判」之间反复拉扯。
+    """
+    if str(record.get("flag") or "") != "KEEP":
+        return False
+    if str(entry.get("status") or "") not in _REOPENABLE_STATUSES:
+        return False
+    return not cmdkit.has_cjk(_translation_text(entry))
+
 
 def _gate_overrides(
     out_dir: pathlib.Path,
@@ -502,6 +543,7 @@ def _gate_overrides(
         if original:
             by_text.setdefault(original, []).append(entry)
     risky: List[str] = []
+    reopenable_rows, refused_rows = 0, 0
     for key, record in overrides.items():
         lineno = record.get("line")
         #: `text:<原文>` 行按原文命中所有载体，不进 stable_key 反查（那里必然查不到，
@@ -530,7 +572,12 @@ def _gate_overrides(
                 entry
                 for entry in matched
                 if not _override_satisfied(entry, expected)
-                and str(entry.get("status") or "") not in _SETTLED_STATUSES
+                and (
+                    str(entry.get("status") or "") not in _SETTLED_STATUSES
+                    # `written` 一般算已定局，但「已落盘 + 译文不含中文」的 KEEP
+                    # 仍会被 `validate` 改判 ⇒ 那是 pending，不是 settled（I-6）。
+                    or _keep_reopenable(entry, record)
+                )
             ]
             # 已定局 = 命中项里既不满足、也不等待改判的那部分（written 等）。
             settled = len(matched) - len(applied) - len(pending)
@@ -550,11 +597,23 @@ def _gate_overrides(
             if not applied:
                 # 全命中项都已定局 ⇒ 这行字面完全不起作用。以前这种行被判「未生效」
                 # 永远过不了闸门（validate 又不许改判 written），人工只能删行。
+                # I-6 之后 `written` + 译文不含中文仍可改判，所以「已落盘」不再等于
+                # 「一定拦得住」—— 这里只报事实，不再指向「按 uid 写行」这条死路
+                # （stable_key 行同样要被 validate 应用，换写法并不能绕过终态判断）。
+                if record.get("flag") == "KEEP":
+                    tail = (
+                        "已落盘条目只在现行译文不含中文时才接受 KEEP（这类条目落盘后仍是"
+                        "英文，改判保留与磁盘一致）；译文已是中文时，保留它等于保留中文"
+                    )
+                else:
+                    tail = (
+                        "SKIP 只对还没落盘的条目有意义 —— 已落盘的译文早就在文件里，"
+                        "改判 skipped 只会让报告与磁盘对不上"
+                    )
                 _fail(
                     bucket,
                     f"第 {lineno} 行的 `text:{original}` 命中 {len(matched)} 条，"
-                    f"但全部已定局（{settled} 条已落盘 / 已终态），本行不起作用；"
-                    "要改已写回条目请按 uid 写行（改判会让报告与磁盘矛盾）",
+                    f"但全部已定局（{settled} 条已落盘 / 已终态），本行不起作用；" + tail,
                 )
                 continue
             if settled:
@@ -595,8 +654,33 @@ def _gate_overrides(
                 f"{entry.get('source_file')} · {entry.get('field_path')} · "
                 f"{str(entry.get('original') or '')[:80]}"
             )
+        # stable_key 行本来不校验「决定是否生效」（校验要读全量条目，代价在 text: 行那边
+        # 已经付过）。但 I-6 之后出现了一个**新的死路**：KEEP 行对准已落盘条目时，
+        # 译文含中文的不会被 validate 改判，用户在闸门上完全看不到任何提示。这里只计数、
+        # 不拦闸门 —— 拦了会让老产物里那些历史行突然全红。
+        if (
+            record.get("flag") == "KEEP"
+            and str(entry.get("status") or "") in _REOPENABLE_STATUSES
+            and not _override_satisfied(entry, "kept")
+        ):
+            if _keep_reopenable(entry, record):
+                reopenable_rows += 1
+            else:
+                refused_rows += 1
     digest_note = f"overrides_hash = {digest[:12]}…（{len(overrides)} 行）"
     _note(bucket, digest_note)
+    if reopenable_rows:
+        _note(
+            bucket,
+            f"{reopenable_rows} 行 KEEP 命中已写回、译文不含中文的条目："
+            "validate 入口会改判保留（本道只读，本轮不算已生效）",
+        )
+    if refused_rows:
+        _note(
+            bucket,
+            f"{refused_rows} 行 KEEP 命中已写回、译文含中文的条目：validate 不会改判"
+            "（保留它等于保留中文，报告会与磁盘矛盾）",
+        )
     # 明细**每轮重写**（含空表）：否则上一轮的名单会留在盘上，报告说「0 条」而文件里
     # 还有一堆旧行，读的人分不清哪个是现状。
     _write_risky_overrides(out_dir, risky)

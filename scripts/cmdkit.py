@@ -558,6 +558,10 @@ def is_command_shaped(text: str) -> bool:
     **不猜自然语言**：`bewahren. Unmittelbar …` 这类散文首词仍落在字符集内，照旧判
     「命令形态」→ `unsupported` 交人工。收紧只认「命令字面量里不可能出现的字符」
     （`{ } [ ] " ' , = ! ?` 等）。
+
+    自然语言整句另由 `looks_like_prose()` 判 —— 那个判据要求「顶层无命令语法字符 +
+    至少 3 个纯字母词 + 至少 2 个词内部有大写」，只覆盖大小写混写的叙事句，不与本函数
+    的字符集判断冲突。
     """
     stripped = (text or "").strip()
     if not stripped:
@@ -569,6 +573,55 @@ def is_command_shaped(text: str) -> bool:
     if not probe:
         return False
     return _COMMAND_TOKEN.fullmatch(probe.split()[0]) is not None
+
+
+#: 散文判据里「顶层出现即算命令语法」的字符。数字同理，另外单独判。
+_PROSE_SYNTAX = frozenset("@~^=:{}[]\"'")
+
+#: 纯字母 token（首尾标点已在切词时剥掉）。
+_PROSE_WORD = re.compile(r"[A-Za-z]+")
+
+#: 「词内部还带大写」——大小写混写的标志（`WILl` / `LEAVINg` / `NOw`）。
+_PROSE_INNER_CAP = re.compile(r"[A-Z]")
+
+
+def looks_like_prose(text: str) -> bool:
+    """整段是否像**自然语言叙事句**而非命令（只判大小写混写那一类）。
+
+    场景：作者把整句台词写进命令方块的 `Command`（实测
+    `I WILl Be LEAVINg NOw!` 等 10 条）。这类值首词 `I` / `HELLo` 恰落在
+    `_COMMAND_TOKEN` 字符集内 ⇒ 会被当命令下钻，`scan_line()` 不认识 ⇒ `unsupported`，
+    闸门第 1/2 道直接阻断；而它既不可能被执行，也不是玩家正常游玩能看到的文本。
+
+    判据：
+
+    1. 出现 `@ ~ ^ = : { } [ ] " '` 或任何数字 ⇒ **不是**散文（交原逻辑）。这些字符
+       同时是引号 / 括号的开字符，所以「顶层」判定不需要维护嵌套状态；
+    2. 按空白切词、剥首尾 `,.;:!?`，统计纯字母词数 `words` 与「除首字母外还有大写」的
+       词数 `mixed`；
+    3. `words >= 3 且 mixed >= 2` ⇒ 散文。
+
+    只覆盖大小写混写（喊叫体）这一类，全小写散文（`bewahren. Unmittelbar …`）照旧判
+    「命令形态」交人工 —— 宁可漏放，不误把未知 mod 命令（全小写）静默跳过。
+    **已登记族一律判否**（`say I WILl Be LEAVINg NOw!` 是正常命令，不在这里拦），
+    所以调用点不必自己再判一遍族表。
+    """
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+    if stripped.startswith(("/", "$")):
+        return False  # 显式命令前缀 / 宏行，形态判据已定论
+    if _detect(stripped)[0] != "other":
+        return False  # 已登记族：整行就是命令，字面量归 scan_line
+    # 顶层扫描：引号 / 括号本身就在拦截集里，命中即返回，无需维护嵌套状态
+    # （嵌套内部的字符必然先遇到它的开引号 / 开括号）。
+    for ch in stripped:
+        if ch in _PROSE_SYNTAX or ch.isdigit():
+            return False
+    tokens = [token.strip(",.;:!?") for token in stripped.split()]
+    words = [token for token in tokens if _PROSE_WORD.fullmatch(token)]
+    mixed = [word for word in words if _PROSE_INNER_CAP.search(word[1:])]
+    return len(words) >= 3 and len(mixed) >= 2
 
 
 # --------------------------------------------------------------------------
@@ -1152,6 +1205,16 @@ def rebuild_line(line: str, new_texts: Sequence[str]) -> str:
 
 #: C：CJK 判定（基本区 + 扩展 A + 兼容区）。
 _CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+
+
+def has_cjk(text: str) -> bool:
+    """文本里是否出现中日韩统一表意文字（基本区 + 扩展 A + 兼容区）。
+
+    **判据只有 `_CJK` 这一份**：`validate` 的「已写回条目能否改判 `kept`」与
+    `check` 第 6 道的只读镜像必须同口径 —— 各抄一条正则，迟早一边放宽一边收紧，
+    同一条 KEEP 行就会在闸门与 validate 之间来回打架（I-6 的成因之一）。
+    """
+    return _CJK.search(text or "") is not None
 
 #: 掩码字符：字符串**值**单元 / 字符串**键**单元各用一个字符代表，串内字符不再干扰结构判定。
 _MASK_VALUE = "\x00"

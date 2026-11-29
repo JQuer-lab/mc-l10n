@@ -201,7 +201,8 @@ def _iter_components(tag: nbt.Tag) -> Iterator[nbt.Tag]:
     """按渲染顺序产出该页的**文本组件**：页自身 → 每个 `extra[i]`（递归）。
 
     只走 `extra`，不走 `click_event` / `hover_event` / `custom_data` 等字段 ——
-    那些字段里的字符串不是本页画出来的字（hover 提示是另一层 UI，需求没要求翻）。
+    这里的用途是「这一页**画出来**的字」，hover 提示是另一层 UI（玩家必须悬停才看得到），
+    由 `hover_slots()` 单独收集。
     """
     if tag is None:
         return
@@ -278,6 +279,96 @@ def _collect_slots(tag: nbt.Tag, prefix: str, out: List[Tuple[str, nbt.Tag]]) ->
     if extra is not None and extra.type_id == nbt.TAG_LIST:
         for index, item in enumerate(extra.value.items):  # type: ignore[union-attr]
             _collect_slots(item, _join(prefix, f"extra[{index}]"), out)
+
+
+#: 悬停事件的键名（26.3 是 `hover_event`，1.20.x 及更早是驼峰 `hoverEvent`）。
+_HOVER_KEYS: Tuple[str, ...] = ("hover_event", "hoverEvent")
+
+#: 悬停事件里承载文本的键（新版 `value`，老版 `contents`）。
+_HOVER_VALUE_KEYS: Tuple[str, ...] = ("value", "contents")
+
+
+def hover_slots(page: nbt.Tag) -> List[Tuple[str, str]]:
+    """该页所有**悬停提示文本**，按渲染顺序给出 `(相对路径, 文本)`。
+
+    `hover_event` 里的字是玩家把鼠标停在书页某一段上才看到的提示（笑点 / 注释），
+    它不在 `text_slots()` 里（那是「画出来的字」），但同样是玩家可见英文，必须建条目。
+    实测（26.3 真图 105 处）只有一种形态：
+
+        {show_text, value:{text:"Like this!", color:"…", italic:…}}
+
+    相对路径形如 `raw.extra[10].hover_event.value.text`，由调用方拼上
+    `…pages[3].` 前缀成为可导航的 `field_path`（`nbt.get_path` / `set_str` 都能解）。
+    只走**页自身 → `extra[i]` 递归**这条渲染路径，与 `text_slots()` 同一条链 ——
+    hover 里 `value` 组件的 `extra` 不追（那层文本与 `value.text` 同属一个悬停块，
+    单取 `text` 叶子就能写入，追进去反而会拿到无法定位的路径）。
+
+    三条判据：
+
+    * `action` 缺省或等于 `show_text` 才收（`show_item` / `show_entity` 的 `value`
+      是物品 / 实体描述，不是这段提示的正文）；
+    * `value` / `contents` 是**字符串** ⇒ 整串当文本，路径指到该键本身；
+    * 是**复合** ⇒ 取 `text` 叶子（空键写成 `""` 的形态路径表达不了，跳过）；
+      `translate` 值不收（英文在语言文件里，书页零字节改动）。
+    """
+    out: List[Tuple[str, str]] = []
+    _collect_hover_slots(page, "", out)
+    return out
+
+
+def _collect_hover_slots(
+    tag: nbt.Tag, prefix: str, out: List[Tuple[str, str]]
+) -> None:
+    """`hover_slots()` 的递归体：页自身 → `extra[i]`，只在 `hover_event` 处取值。"""
+    if tag is None:
+        return
+    if tag.type_id == nbt.TAG_STRING:
+        return
+    if tag.type_id != nbt.TAG_COMPOUND:
+        return
+    unwrapped = _unwrap_filterable(tag)
+    if unwrapped is not None:
+        _collect_hover_slots(unwrapped[1], _join(prefix, unwrapped[0]), out)
+        return
+    for name in _HOVER_KEYS:
+        event = nbt.compound_get(tag, name)
+        if event is None or event.type_id != nbt.TAG_COMPOUND:
+            continue
+        hit = _hover_text_of(event)
+        if hit is not None:
+            out.append((_join(_join(prefix, name), hit[0]), hit[1]))
+    extra = nbt.compound_get(tag, _EXTRA)
+    if extra is not None and extra.type_id == nbt.TAG_LIST:
+        for index, item in enumerate(extra.value.items):  # type: ignore[union-attr]
+            _collect_hover_slots(item, _join(prefix, f"extra[{index}]"), out)
+
+
+def _hover_text_of(event: nbt.Tag) -> Tuple[str, str] | None:
+    """一个 `hover_event` 节点 ⇒ `(相对路径, 文本)`；不是 `show_text` 则 `None`。"""
+    action = nbt.compound_get(event, "action")
+    if action is not None and action.type_id == nbt.TAG_STRING:
+        if str(action.value) != "show_text":
+            return None
+    for key in _HOVER_VALUE_KEYS:
+        node = nbt.compound_get(event, key)
+        if node is None:
+            continue
+        if node.type_id == nbt.TAG_STRING:
+            text = str(node.value)
+            return (key, text) if text else None
+        if node.type_id != nbt.TAG_COMPOUND:
+            continue
+        if nbt.compound_get(node, _TRANSLATE) is not None:
+            return None
+        for name in nbt.COMPONENT_TEXT_KEYS:
+            if not name:
+                continue  # 空键写不成路径（`parse_path` 会多切一段）
+            leaf = nbt.compound_get(node, name)
+            if leaf is not None and leaf.type_id == nbt.TAG_STRING:
+                text = str(leaf.value)
+                return (f"{key}.{name}", text) if text else None
+        return None
+    return None
 
 
 def translate_keys(tag: nbt.Tag) -> List[str]:
