@@ -116,16 +116,16 @@ cp -r /path/to/mc-l10n ~/.workbuddy/skills/mc-l10n
 ## 快速开始
 
 ```bash
-cd /path/to/your/world
-python ~/.workbuddy/skills/mc-l10n/scripts/cli.py scan .
+# 建一个工作目录（产物落在它的 .mc-l10n/ 下，不污染存档目录）
+mkdir -p ~/mc-l10n-work && cd ~/mc-l10n-work
+
+CLI=~/.workbuddy/skills/mc-l10n/scripts/cli.py
+python $CLI scan "/path/to/your/world"
 ```
 
 `scan` 是**只读**的：它建条目表、专名候选表与存档指纹，源文件一个字节都不动。看完候选表、把术语表定稿，再依次往下：
 
 ```bash
-CLI=~/.workbuddy/skills/mc-l10n/scripts/cli.py
-
-python $CLI scan    .        # 1. 只读盘点
 python $CLI check            # 2. 覆盖闸门（术语表在此冻结）
 python $CLI translate        # 3. 导出派工清单，等译文回填
 python $CLI validate         # 4. 逐条校验
@@ -133,9 +133,9 @@ python $CLI write            # 5. 事务写回（唯一会改源文件的阶段�
 python $CLI verify           # 6. 验收 + 残留审计，产出 report.md
 ```
 
-想一把跑完也可以用 `run .`，但**手工跑过 `scan` / `check` 之后就不要再套 `run`**——它从 `scan` 重来，会盖掉你确认过的中间产物。
+想一把跑完也可以用 `run "/path/to/your/world"`，但**手工跑过 `scan` / `check` 之后就不要再套 `run`**——它从 `scan` 重来，会盖掉你确认过的中间产物。
 
-产物默认落在 `./.mc-l10n/<存档名>_<hash>/`，与 skill 目录物理隔离。
+产物默认落在 `./.mc-l10n/<存档名>_<hash>/`，与 skill 目录物理隔离；换位置用 `--work <目录>`。
 
 > **先自己备份存档。**本工具按设计**不生成备份、也不生成补丁包**：`write` 直接原地改文件。改坏了没有内置回滚，请自己 `cp -r` 一份再动手。
 
@@ -181,7 +181,7 @@ python $CLI verify           # 6. 验收 + 残留审计，产出 report.md
 | `scan` | 走一遍 `.mca` 区块、`level.dat`、数据包、内嵌资源包，把每处可见文本连同路径、载体、宽度预算建成条目；末尾打同键去重标记 | `entries.json`、`manifest.json`、`glossary.candidates.tsv`、`fingerprint.json` |
 | `check` | 八道检查：第 0 道查存档指纹，其余七道查「认不出的结构 / 表外命令前缀 / 登记表路由 / 按组重建往返 / 术语表冻结 / 人工裁决能否反查 / 扫描失败登记」 | `manifest.gate = pass` |
 | `translate` | 把待译内容折成批次并取译文（agent 派工或 api 请求），同键别名不进批、按位置抄回 | `lists/agent-plan.json`、译文回填 |
-| `validate` | 逐条 V1–V5：分段完整、占位符与数字守恒、显示宽度、术语一致、空转检测 | `rejects.json`、`lists/idle-pending.tsv` |
+| `validate` | 逐条 V1–V5：分段完整、占位符与样式对齐、显示宽度、数字守恒与跨条一致、空转检测 | `rejects.json`、`lists/idle-pending.tsv` |
 | `write` | 事务写回：先算后写、单文件原子替换、命令整行重建并做行级体检 | 源文件变更、真实字节计数 |
 | `verify` | 验收 + 独立读档的残留审计，逐字比对已写回的成书页 | `report.md`、`lists/residual-audit.txt` |
 
@@ -225,14 +225,14 @@ python $CLI verify           # 6. 验收 + 残留审计，产出 report.md
 | `V1` | 分段与槽位完整，单行载体不许凭空多出换行 |
 | `V2` | 占位符、颜色码、格式符、选择器、JSON 片段原样带回且顺序对齐 |
 | `V3` | 显示宽度：告示牌 88px 硬档拒收；`title` / `subtitle` / 物品名 / `text_display` 软档只告警 |
-| `V4` | 数字守恒：严→宽→拒收三级；坐标三元组、`#编号`、`code/password/key` 语境永不降级 |
+| `V4` | 数字守恒：严→宽→拒收三级；坐标三元组、`#编号`、`code/password/key` 语境永不降级。同一人物 / 术语跨条目只允许一种译法，差异只拒真凶 |
 | `V5` | 空转检测：译文与原文逐字相同且不属「合法保留」，判拒收 |
 
 `verify` 末尾还有一道**残留审计**：它不复用条目表，而是独立再读一遍源文件，报出「有可见英文、但条目表里没有」的整段漏扫。这条能抓到「扫描器自己漏了」的情况——只靠条目表自查是抓不到的。
 
 成书另有一套逐字核对：把已写回的页重新拆开、拼回去与译文比对，对不上记 `book_gaps`。溢出页被吞掉时「该翻未翻」照样是 0，只有它能看见丢掉的字。
 
-**验收不虚报**：源文件字节零变更的条目不计为已翻；报告同时给出 `written` 条数与真实字节变更数，两者加总等于写回条目数。容量上确实无解的（超宽告示牌、拆页后超 100 页的成书）单列「需人工裁剪」清单，如实上报，不混进达标结论。
+**验收不虚报**：源文件字节零变更的条目单独计数，不计为已翻；报告把「状态计数的 `written`」与「真实字节变更数」分开列，两者不互相顶替。容量上确实无解的（超宽告示牌、拆页后超 100 页的成书）单列「需人工裁剪」清单，如实上报，不混进达标结论。
 
 ---
 
