@@ -190,7 +190,7 @@ Agent 会按下面的顺序推进，每步给你一行结论；中途判据不�
 
 - **[Minecraft Map Codex Translator](https://github.com/G-TTYg/Minecraft-map-codex-translator)** —— 先扫描成索引工程、按上下文分批翻、保留命令语法、导出后做残留英文审计，这套流程的基本形状来自它
 - **Minecraft 地图翻译可视化工具** —— 一份本地留档的 GUI 实现，早期的扫描范围与 NBT 读取方式参照过它
-- **[InventivetalentDev/minecraft-assets](https://github.com/InventivetalentDev/minecraft-assets)** —— `data/snap/` 下的原版语言快照来源，用于比对官方译名
+- **[InventivetalentDev/minecraft-assets](https://github.com/InventivetalentDev/minecraft-assets)** —— `data/snap/` 下的原版语言快照来源，用于比对官方译名；文件内容版权归 Mojang Studios，本项目仅作译名参照
 - **Mojang Studios** —— 官方语言文件是译名基准
 
 ---
