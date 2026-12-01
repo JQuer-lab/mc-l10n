@@ -122,7 +122,7 @@ def digest_of(files: Mapping[str, Sequence[int]]) -> str:
 
 
 def _now() -> str:
-    """本地时区、秒级 ISO8601（例：`2026-11-10:42:32+08:00`）。"""
+    """本地时区、秒级 ISO8601（例：`2026-11-10T12:42:32+08:00`）。"""
     return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
@@ -310,9 +310,9 @@ def describe(report: Mapping[str, object]) -> List[str]:
 
     ```
     第0道：存档在扫描后被修改 —— 可能是扫描后运行过游戏。
-    变更 3 / 缺失 0（对照 2026-11-10 12:42:32 的快照）：
-      level.dat                    11-10 00:16:22 → 11-10 00:19:58（大小 1184 → 1207）
-      dimensions/minecraft/overworld/region/r.1.-2.mca   11-09 23:50:11 → 11-10 00:20:03
+    变更 3 / 缺失 0（对照 11-10 00:00:00 的快照）：
+      level.dat                    11-10 00:00:00 → 11-10 00:05:00（大小 1184 → 1207）
+      dimensions/minecraft/overworld/region/r.1.-2.mca   11-10 00:00:00 → 11-10 00:05:00
     另有 2 个（共 5 个）
     已译内容仍在 cache.sqlite，重扫后会自动复用；请先关闭游戏再重跑 scan。
     ```

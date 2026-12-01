@@ -23,7 +23,7 @@ import pathlib
 import re
 from typing import Dict, Iterable, Mapping, Tuple
 
-#: 1.21.5 分界的包格式号（`STANDARD`，附录 B）。
+#: 1.21.5 分界的包格式号（`STANDARD`）。
 PACK_FMT_1_21_5_RESOURCE = 55
 PACK_FMT_1_21_5_DATA = 71
 

@@ -1,6 +1,6 @@
 """`.mca` 解压字节预筛（解压后的第 3 步）。
 
-* 词表**从 `registry` 派生**（`registry.PREFILTER_WORDS` 的 22 个词），
+* 词表**从 `registry` 派生**（`registry.PREFILTER_WORDS`，唯一来源），
   本模块不重复维护任何词表。
 * 匹配对象是**未解析的解压字节**：`scan` 在读 8 KiB header、解压 payload 之后、
   `nbt.parse` 之前调用。NBT 键名以明文存放，故裸子串匹配即可。
@@ -23,7 +23,7 @@ _WORDS: Tuple[Tuple[str, bytes], ...] = tuple(
 
 
 def words() -> Tuple[str, ...]:
-    """22 个预筛词（唯一来源：`registry`）。"""
+    """预筛词表（唯一来源：`registry`）。"""
     return registry.prefilter_words()
 
 

@@ -113,42 +113,13 @@ SAVE_INTERVAL = 30.0
 
 #: 提示词版本；只用于组成缓存键（`entries.cache_key` 会把它算进去）。
 #: **不与 `config.prompt_version` 强校验**：改配置后旧缓存自然不命中即自动失效。
-#: `v2` = 占位符顺序硬规则 + `face` 非空槽之间不得互换译文（真机 v1 暴露的两处缺陷）。
-#: `v3` = 规则 5/6 按定案改写（称谓意译、纯专名音译，
-#: 方括号 UI 必须译；**明确不采纳「专名一律保留」**——那会把「人名不译」永久合法化），
-#: 新增规则 13（`[XXX]` 说话人前缀先解析再译）/ 14（组内一词一译），规则 12 改为
-#: 同面联合理解并新增规则 15（`face_text` 只用于理解、不得塞槽）。
-#: 提示词正文**不进** `cache_key` 哈希，漏 bump 会静默复用旧译文；升版后 v2 的组缓存
-#: 在缓存键上自动全 miss（实测 3,318 组失效；本轮不跑 translate ⇒ 零成本，无需迁移）。
-#: `v4` = 请求体形态变了（整条组件字面量只下发内层文本，见 `_request_text_of`）。
-#: 缓存键只含 `parts`（`entries.json` 里仍是整条 JSON，没变）⇒ **不 bump 就会命中旧译文**
-#: 并把上一次原样抄回的英文原封不动复用一遍。这是「改请求形态必须升版本」的硬约束。
-#: `v5` = 规则 12 从「每个非空槽只译自己那段」改成「整面重新断行」——旧译文正是
-#: 那条规则逼出来的半句直译（`are in a year?` / `Back to the`+`Portal`），不 bump 就会
-#: 原样复用。请求体另加 `line_budget`（断行预算，不进缓存键）。
-#: `v6` = B 批（CherryParadise 复盘）：新增规则 16（`hints.context` 只用于理解；
-#: 打字机帧按整句取前缀；同数组片段按槽位分布）与规则 17（方括号 UI 必须译、原样返回
-#: 视为未完成），请求体另加逐条 `hints.ui_label` 与批级顶层 `note`。这三样**都不进**
-#: `cache_key`，不 bump 就会把上一次「原样回显的英文」原封不动复用一遍。
-#: `v7` = （实测回归发现 v6 反而更差）：**删掉** 16/17 —— 它们追加在 17 条规则末尾、
-#: 且是「绝对不要」「即视为未完成」这类否定式禁令，实测让模型大幅收缩输出（同 5 组请求
-#: v6 连续 4 次只回 1 组；同样内容换成 15 条 + 批级 `note` 则 4 次里 3 次回满）。
-#: 同一语义改为 user 消息顶层 `note`（肯定式、只在该批真的有条目需要时拼），另加
-#: `expected`（本批组数 / 条数）作确定性锚点。**这两样都不进 `cache_key`**，
-#: 提示词正文却实实在在变了 ⇒ 必须 bump，否则 v6 那批「少回组」的缓存会被当成有效结果。
-#: `v8` = 插入「译文风格」段（标题大胆意译、谜题优先可解性），位置在第一行与输出格式之间
-#: —— v6 的教训是风格类说明追加到规则末尾会让模型收缩输出。
-#: `v9` = 清掉正文里的**变更坐标**（规则 5 / 6 / 12 / 15 里括注的编号，
-#: 以及规则 6 那句「不采纳某方案」的半句）。这些编号是给人改 skill 时定位用的，模型解析不了；
-#: 规则 6 那半句还把「专名一律保留」这个**已被否掉的选项**重新摆到模型眼前。语义一字未改，
-#: 但正文变了 ⇒ 仍必须 bump（否则 v8 的组缓存与 `orig` 缓存会被当成对新提示词有效）。
-#: `v10` = 声明源语言可变：首句改成「把输入的原文……原文可能是英文，也可能是其他语言」；
-#: 规则 6「保留英文原文」改「保留原文写法」、规则 14「同一英文词」改「同一个词」。规则条数
-#: 仍是 15 条、位置不动（v6 的教训：风格类说明别追加到末尾）。
-#: `v11` = 规则 6 的**同一句里**补「术语表里左列与右列相同的行表示保留原文写法，
-#: 标题 / 书名页 / 告示牌首行同样适用」（不新增规则、不动尾部），并给标题槽在请求体里
-#: 补 `hints.terms`（只放原文命中的那几条）。`terms` 不进 `cache_key` ⇒ 不 bump 就会把
-#: 「书名页专名整串留英文」的旧译文原样复用。
+#:
+#: 缓存键含这个常量、**不含提示词正文本身** ⇒ 正文或请求体形态变了就必须升版，否则上一轮
+#: 的译文会被当成对新提示词有效而复用。请求体形态变了尤其危险：键一模一样、译文却是按
+#: 旧形态要的（整条组件只下发内层文本、多带 `line_budget` / `hints.*` / 批级 `note`）。
+#:
+#: 风格类说明追加到规则末尾会让模型收缩输出，该教训与替代做法见 `_NOTE_CONTEXT` 上方。
+#: 这几条是「改一处连带改另一处」的耦合：升版前先读 `_NOTE_CONTEXT` 与 `build_body()`。
 PROMPT_VERSION = "v11"
 
 SYSTEM_PROMPT = """你是 Minecraft 地图本地化译者。把输入的原文逐条译成简体中文，只输出一个 JSON 对象。原文可能是英文，也可能是其他语言（德语、匈牙利语等），一律按语义译成中文；语言本身不构成保留原文的理由。
@@ -219,6 +190,17 @@ _OPENERS = {"{": "}", "[": "]"}
 #: 不做「像文本」的例外 —— `[1,2,3]` / `["a","b"]` 必须继续整块保护。
 _STRUCTURAL_CHARS = frozenset('{}[]":,')
 
+#: 方括号散文的判据只用**真正**的结构字符：`[` / `]` / `{` / `}` / `"`。
+#: `,` 与 `:` 在散文里是正常标点（`[Click to change: Title]`、`[ Yes, reset ]`），
+#: 把它们算进「结构字符」等于把带冒号的界面文案整块护住 —— 那正是本轮要修的病灶。
+_PROSE_STRUCTURAL_CHARS = frozenset('{}[]"')
+
+#: 散文证据：两个各含 ≥2 个字母的词被空白分隔（`[^\W\d_]` = 字母，允许重音字母）。
+_PROSE_WORD_PAIR = re.compile(r"[^\W\d_]{2,}\s+[^\W\d_]{2,}")
+
+#: 资源 ID 形态（`minecraft:stone`、`mod:path/thing`）—— 出现它就不是散文。
+_RESOURCE_ID = re.compile(r"\b[a-z0-9_.-]+:[a-z0-9_./-]+\b")
+
 
 def _is_ui_label_block(fragment: str) -> bool:
     """这个 `[...]` 块是不是**方括号 UI 标签**（`[Next]` / `[ Rounds ]`）。
@@ -244,6 +226,38 @@ def _is_ui_label_block(fragment: str) -> bool:
     if any(char in _STRUCTURAL_CHARS for char in inner):
         return False
     return len(re.findall(r"[A-Za-z]", inner)) >= 2
+
+
+def _is_prose_block(fragment: str) -> bool:
+    """这个 `[...]` 块是不是**方括号包着的散文/界面文案**（带标点也算）。
+
+    `_is_ui_label_block()` 只认「内部无 `{}[]":,`」的短标签，于是一批真文本被
+    整块保护：实测 11 条（`[Click to change: Fadeout Title]`、`[ Yes, reset everything ]`、
+    `[ No, keep playing ]`、7 条多语「频率分析」行、1 条俄语项目横幅）在请求里只剩
+    `__MC_KEEP_0__`，模型看不到原文，任何译文都因 token 数不符被拒 —— 本图只能人工 `KEEP`。
+
+    四条同时成立才算散文，每条都指向「结构上不可能是 JSON / SNBT」：
+
+    ① `[` 开头 `]` 结尾，且 `json.loads()` 失败（`[1,2,3]` / `[true]` / `["a","b"]`
+       能解析 ⇒ 仍整块保护）；
+    ② 内部不含真正的结构字符 `{}[]"`（**不含** `,` `:` —— 它们在散文里是标点）；
+    ③ 内部至少一处「两个各含 ≥2 个字母的词被空白分隔」（`[a, b]` 这种单字母列表
+       不满足；`[facing=north]` 也不满足）；
+    ④ 内部没有资源 ID 形态的 token（`[minecraft:stone, minecraft:dirt]` 仍保护）。
+    """
+    if len(fragment) < 3 or not fragment.startswith("[") or not fragment.endswith("]"):
+        return False
+    try:
+        json.loads(fragment)
+        return False
+    except (ValueError, TypeError):
+        pass
+    inner = fragment[1:-1]
+    if any(char in _PROSE_STRUCTURAL_CHARS for char in inner):
+        return False
+    if _PROSE_WORD_PAIR.search(inner) is None:
+        return False
+    return _RESOURCE_ID.search(inner) is None
 
 
 def _json_spans(text: str) -> List[Tuple[int, int]]:
@@ -281,8 +295,8 @@ def _json_spans(text: str) -> List[Tuple[int, int]]:
             fragment = text[start : index + 1]
             if "\n" in fragment:
                 continue
-            #: 方括号 UI 标签不是 JSON 碎片 —— 整块保护会让模型看不到原文。
-            if _is_ui_label_block(fragment):
+            #: 方括号 UI 标签 / 方括号散文都不是 JSON 碎片 —— 整块保护会让模型看不到原文。
+            if _is_ui_label_block(fragment) or _is_prose_block(fragment):
                 continue
             spans.append((start, index + 1))
     spans.sort()
@@ -457,7 +471,7 @@ _UI_LABEL_MAX = 42
 
 #: 批级说明：**只在真的需要时**拼进 user 消息顶层 `note`（与 `groups` 同级）。
 #:
-#: 为什么不写进 `SYSTEM_PROMPT`：v6 曾把这两条作为规则 16/17 追加在 17 条规则末尾，
+#: 为什么不写进 `SYSTEM_PROMPT`：曾把这两条作为新规则补在规则末尾，
 #: 实测让模型大幅收缩输出（同 5 组请求连续 4 次只回 1 组，`finish_reason=stop` 非截断）。
 #: 同一语义放在 system 末尾的「否定式禁令」处，模型读成「这批判定有歧义」⇒ 保守少给；
 #: 换成 user 侧、肯定式、逐批按需拼，则 4 次里 3 次回满。改这段文字**必须** bump
@@ -477,7 +491,7 @@ _NOTE_UI_LABEL = (
 def _is_ui_label(text: str) -> bool:
     """这段原文是不是**纯方括号 UI 标签**（`[Next]` / `[ Rounds ]` / `[ Stage `）。
 
-：这类文案在系统提示里已写了「必须译」，模型仍然整批原样回显（实测 19 条全靠
+    这类文案在系统提示里已写了「必须译」，模型仍然整批原样回显（实测 19 条全靠
     V5 才拦下）。逐条打 `hints.ui_label` + 批级 `note` 是把它从「15 条规则里的第 5 条」
     抬到模型眼前；判据只有「方括号包裹 + 里面是文字」，不做任何词表。
 
@@ -549,7 +563,7 @@ def build_body(
     def title_terms(text: str) -> List[str]:
         """标题类槽位命中的术语（`"左列 → 右列"`，恒等行原样成对）。
 
-：书名页 / 告示牌首行 / 物品名这类「标题」槽，模型倾向当作品牌名整串留
+        书名页 / 告示牌首行 / 物品名这类「标题」槽，模型倾向当作品牌名整串留
         英文（Zeropolis、AUDON、Austin 都这么漏过）。系统提示词里整表都在，但一条
         条目要的只是它自己那几个词 —— 命中就单独发一次，明确到「这一行按这个译」。
         """
@@ -597,7 +611,7 @@ def build_body(
             # 断行预算。规则 12 现在允许**整面重新断行**（只移动断点、非空槽数不变），
             # 模型必须知道每槽一行的像素上限才能决定断在哪 —— 只给 `hints.limit` 不够，
             # 那条是「整条译文」的预算，槽位断行是版面级约束。
-            # 数值唯一来源是 `layout.LIMITS["sign_line"]`（那七行），提示词里不另写 88。
+            # 数值唯一来源是 `layout.LIMITS["sign_line"]`（按档取值），提示词里不另写 88。
             # **只进请求体**：与 `face_text` 同一纪律，不进 `hints` / 不改 `cache_key`。
             line_px, line_count, _enforce = layout.LIMITS["sign_line"]
             payload["line_budget"] = {"limit_px": int(line_px), "lines": int(line_count)}
@@ -1076,6 +1090,10 @@ NET_LOG = "lists/net.jsonl"
 #: 每批 start / land 两行（**追加**），`batch` 字段配对。
 BATCH_LOG = "lists/batches.jsonl"
 
+#: `round` 行允许调用方补充的字段（白名单）。刻意只收标量与计数 ——
+#: 观测文件是产物、会被贴进报告，不能混进路径、堆栈、请求体。
+_ROUND_EXTRA_KEYS = ("groups", "batches", "degraded_batches", "stage")
+
 #: `translate --backend agent` 的派工清单（首行 meta + 一行一组，超长组按 `part` 拆行）。
 #: **整文件重写**，不是追加 —— 每一次都必须完全取代上一轮，否则旧组会变成幽灵。
 AGENT_BATCHES_FILE = "lists/agent-batches.jsonl"
@@ -1097,6 +1115,12 @@ AGENT_DISPATCH_DIR = "lists/agent-dispatch"
 #: 而 `entries.json` 是大文件（实测 160 MB+），读它只为看几个数不划算。
 #: 字段表见 `references/agent-backend.md`。
 AGENT_PLAN_FILE = "lists/agent-plan.json"
+
+#: 待译组清单（派生件，每轮整文件重写）：`group_id` / 缺失 uid / 原文首 40 字。
+#:
+#: 主 Agent 想回答「还剩几组、缺的是哪个 uid」时，以前只能去读 `entries.json`
+#: （实测 160 MB+）—— 而那是明令禁止的。这份文件把它变成一行一组的小表。
+AGENT_WAITING_FILE = "lists/agent-waiting.tsv"
 
 #: 派工清单的**单行字符上限**。读取侧（Agent 的 Read 工具）按行截断在 2000 字符，
 #: 这里留 200 字符余量 —— 超限必须拆行，否则子代理拿到的是半条 JSON：组行丢原文
@@ -1163,6 +1187,10 @@ class _Observability:
        足以把请求顺序搅乱（实测：加了同步写之后，补发请求会排到下一批主请求之后）；
     2. 一行完整由「同一线程按顺序写」直接保证，不依赖锁的行为细节（锁仍保留，
        因为它同时保护进度行的 stderr 输出）。
+
+    行类型两种：`event: "net"`（一请求一行，带 `at` / `run`）与 `event: "round"`
+    （**每轮恰好一行**，由 `close()` 写，带本轮请求数与本轮 usage 合计）。
+    只有前者时，文件只是「一串请求」—— 没有轮边界，事后算不出「哪一轮花了多少」。
     """
 
     def __init__(self, out_dir: pathlib.Path, cfg: Mapping[str, object]) -> None:
@@ -1170,6 +1198,20 @@ class _Observability:
         self.workers = _workers_of(cfg)
         self.mode = _proxy_mode_of(cfg)
         self.proxied = self.mode == "proxy"
+        #: 本轮标识与开局时刻（UTC，秒级）。**只进日志、不进任何缓存键**：
+        #: 它唯一的用途是把同一轮的多行请求记录串起来 —— 没有它，`net.jsonl` 就是
+        #: 一串无法归轮的行，事后算不出「哪一轮花了多少 token」。
+        self.started = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+        #: 从 `started` 推出（只取一次时间）⇒ 同一轮里 `started` 与 `run` 永远自洽。
+        self.run_id = self.started[:19].replace("-", "").replace(":", "") + "Z"
+        #: 三条 usage 计数累加（缺字段按 0，不猜）；`round` 行里落这一份。
+        self.totals: Dict[str, int] = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        }
+        #: `close()` 只落一行 —— 正常收尾与异常兜底可能都想调它，这里挡住重复。
+        self._closed = False
         #: 每线程「上一次请求体摘要 + 该链条上已经发了几次」—— 用来数**重试链**：
         #: `_send()` 的重试是**同一线程内连续**重发同一份 body，所以「连续相同摘要」
         #: 就是「上一次是同一次请求」。用全局字典会把「冒烟样本 == 首批内容」
@@ -1190,6 +1232,11 @@ class _Observability:
         attempt = self._attempt_of(str(record.get("digest") or ""))
         line = {
             "event": "net",
+            #: 发生时刻与本轮 id：**没有这两列就无法归轮**。现场 `net.jsonl` 曾经
+            #: 76 行、无时间戳、mtime 恒等于某一刻，于是「21:20 / 21:31 两轮到底发了
+            #: 多少请求」谁也答不上来。
+            "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "run": self.run_id,
             "attempt": attempt,
             "status": str(record.get("status") or ""),
             "error": str(record.get("error") or ""),
@@ -1207,6 +1254,12 @@ class _Observability:
             # 事后只有这一列能分辨；失败请求（无响应）留空串，不臆造。
             "finish_reason": str(record.get("finish_reason") or ""),
         }
+        usage = record.get("usage")
+        if isinstance(usage, Mapping):
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                value = usage.get(key)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    self.totals[key] += value
         with _LOG_LOCK:
             self._pending.append(line)
             # QA 观察 2：计数挪进锁内 —— `+=` 是「读-改-写」，16 并发下理论上可丢计数，
@@ -1225,6 +1278,44 @@ class _Observability:
                 with self.path.open("a", encoding="utf-8") as handle:
                     for line in pending:
                         handle.write(json.dumps(line, ensure_ascii=False) + "\n")
+        except OSError:
+            return
+
+    def close(self, summary: Mapping[str, object]) -> None:
+        """落盘缓冲，再追加**恰好一行**轮次汇总（`event: "round"`）。
+
+        为什么必须有这一行：请求行只回答「这一次请求怎么样」，回答不了「这一轮总共
+        花了多少、发了几次、成没成」。缺了轮边界，事后只能靠 mtime 猜，而 mtime 只
+        记最后一次写 —— 现场就是这样丢掉两轮的。
+
+        `requests` 取 `self.count`（真实请求数，与 `counts.requests` 同源），
+        `usage` 取 `observe()` 累加的三条计数。**agent 后端也要调**：那一轮一条线上
+        请求都没发，`requests=0` 本身就是结论（「这轮没花钱」），不留痕反而像漏记。
+
+        只收白名单里的补充字段，避免把带路径 / 带堆栈的东西写进产物。重复调用只写一行。
+        """
+        if self._closed:
+            return
+        self._closed = True
+        self.flush()
+        line: Dict[str, object] = {
+            "event": "round",
+            "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "run": self.run_id,
+            "started": self.started,
+            "backend": str(summary.get("backend") or ""),
+            "ok": bool(summary.get("ok", True)),
+            "requests": int(self.count),
+            "usage": dict(self.totals),
+        }
+        for key in _ROUND_EXTRA_KEYS:
+            if key in summary:
+                line[key] = summary[key]
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with _LOG_LOCK:
+                with self.path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(line, ensure_ascii=False) + "\n")
         except OSError:
             return
 
@@ -1752,7 +1843,7 @@ def _fill_from_orig(
 
     * `_candidate_groups()` 是按 `status == todo` 重新聚组的，逐条填充会让一组告示牌
       只剩半个面的条目进请求 —— 模型看不到被填掉的那几槽，「非空槽数不变、只改断点」
-      的规则（v5 规则 12）当场失效；
+      的规则当场失效；
     * 半组进请求还会按**子集**算缓存键，把 `grp` 表写成组键与子集键混住。
 
     两条整面判据（不过就整组不发、交给模型）：
@@ -1882,7 +1973,7 @@ def _candidate_groups(
 ) -> List[dict]:
     """前置：聚出「`status == todo` + `translation` 全 null」的候选组（过滤前）。
 
-：`conf == "low"` 的条目**不进候选集合**（不派发、不花钱、不写回），
+    `conf == "low"` 的条目**不进候选集合**（不派发、不花钱、不写回），
     口径由 `entries.conf_of()` 统一给出。`_select_groups` 与 `_no_text_hint` 都经本
     函数取候选，故两处自动一致，不另写第二份判定。
 
@@ -1947,7 +2038,7 @@ def _select_groups(
 
 
 def _dedup_role(row: Mapping[str, object]) -> str:
-    """条目去重角色；字段缺失 / 非法值一律按 `primary`（兼容 C1 之前的产物）。"""
+    """条目去重角色；字段缺失 / 非法值一律按 `primary`（兼容旧产物）。"""
     role = str(row.get("dedup_role") or "").strip()
     return role if role == "alias" else "primary"
 
@@ -2012,6 +2103,50 @@ def _write_alias_unlanded(
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
+
+
+def _write_agent_waiting(
+    out_dir: pathlib.Path,
+    groups: Sequence[Mapping[str, object]],
+    translations: Mapping[str, Optional[str]],
+) -> pathlib.Path:
+    """写 `lists/agent-waiting.tsv`：本轮过后**还没有译文**的组。
+
+    每行 `group_id <TAB> 缺失 uid（逗号分隔） <TAB> 原文首 40 字`，第 1 行是表头。
+    「缺失」的判据与 `_agent_ready()` 完全同源（`uid not in translations`）——
+    两处各写一份判据，迟早会出现「派工单说缺、这份说齐」的对账事故。
+
+    整文件重写（含空表，只留表头）：留着上一轮的内容会让人以为这一轮还缺着。
+    组内**每个** uid 都有译文时（例如 V1 打回、但译文清单里还在），缺失列退化成
+    全组 uid —— 该组仍是待译组，列一个空串等于把「为什么还留着」藏起来。
+    """
+    lines = ["# 本轮过后仍无译文的组：group_id\t缺失 uid（逗号分隔）\t原文首 40 字"]
+    for group in groups:
+        rows = list(group["entries"])  # type: ignore[index]
+        uids = [str(row.get("uid")) for row in rows]
+        missing = [uid for uid in uids if uid not in translations] or uids
+        original = next(
+            (str(row.get("original") or "") for row in rows if str(row.get("original") or "")),
+            "",
+        )
+        original = original.replace("\t", " ").replace("\r", " ").replace("\n", " ")[:40]
+        lines.append(f"{group.get('group_id')}\t{','.join(missing)}\t{original}")
+    path = pathlib.Path(out_dir) / AGENT_WAITING_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _waiting_uids(
+    groups: Sequence[Mapping[str, object]], translations: Mapping[str, Optional[str]]
+) -> int:
+    """待译组里**缺译文的条数**（摘要那一行的「缺 N 条 uid」）。"""
+    total = 0
+    for group in groups:
+        for row in group["entries"]:  # type: ignore[index]
+            if str(row.get("uid")) not in translations:
+                total += 1
+    return total
 
 
 def _no_text_hint(
@@ -2797,10 +2932,10 @@ def _blank_slot(entry: Mapping[str, object]) -> bool:
     """空槽条目判据：`original` 为空（含仅空白）。
 
     空槽**不可能「翻译失败」** —— 它本来就没有待翻文本。它们之所以留在组里，
-    是为了让 `payload["slots"]` 保持固定槽位数（长译文要按槽位分布，见 R19 的
-    告示牌四行位）。整组失败时若一并置 `translate_failed`：
+    是为了让 `payload["slots"]` 保持固定槽位数（长译文要按槽位分布 —— 告示牌就
+    固定四个行位）。整组失败时若一并置 `translate_failed`：
 
-    * `counts["translate_failed"]` 虚高（实测 Sonicraft：31 条空槽被 API 补翻
+    * `counts["translate_failed"]` 虚高（实测某图：31 条空槽被 API 补翻
       落成 `translate_failed`，同类空槽另有 331 条卡在 `todo`）；
     * 下一轮它们又进不了候选（`_select_groups` 只挑有原文的），永久卡在失败态；
     * `--retry-failed` 只会把它们拖回 `todo` 再失败一次，纯空转。
@@ -2968,10 +3103,6 @@ def _items_of_group(items: object) -> List[dict]:
 
 #: **单批**总共最多发几个请求（补发与重出共用这一份预算）。
 #:
-#: G3 之前是两份各 8 的额度：`_repair_missing(cap=REPAIR_CAP)` 一次，
-#: `_reemit()` 里再 `_repair_missing()` 开一份 —— 单批最坏 1 + 8 + 8 = 17~18 个请求
-#: （实测「缺组 + 硬超宽」同批出现时会走到这个量级）。
-#:
 #: 合并口径 = **主请求 1 + 缺组补发至多 2 + 硬超宽重出 1 = 4**。三条都是「这一批能救
 #: 回来的最后一招」：补发救缺组（模型只回前几组），重出救宽度（译文超显示限制）。
 #:
@@ -3122,7 +3253,7 @@ def _repair_missing(
     现场证据（实测重放，`MEASURED`）：2 组 1083 字符的请求 `finish_reason=stop`、只回 1
     组；单组 695 字符必成。⇒ 缺组是**模型合规问题**，工具必须兜，不能整批判死。
 
-    现场数据：上一轮整图 19 分 31 秒里，**22 批退化**（模型只回 1 组），老实现
+    实测一轮 19 分 31 秒里，**22 批退化**（模型只回 1 组），老实现
     「一组一请求」把 22 批放大成约 160 次串行 HTTP（s/次）。合并后同样的缺口只需
     1~3 次请求。
 
@@ -4302,8 +4433,15 @@ def run(
     # 旧缓存自然不命中 —— 这正是我们要的「自动失效」。硬报错反而挡住了一次
     # 合法配置变更，且保护不了任何东西（不同 `prompt_version` 各占一段缓存，不互相污染）。
     cfg = config.load(require_key=not agent_mode)
-    # 写回译文时同样要认配置追加的 structural 词，与 `scan` 保持同一份识别口径。
-    registry.apply_config(cfg)
+    # 写回译文时同样要认配置追加与本图声明的 structural 词，与 `scan` 保持同一份识别口径。
+    try:
+        registry.apply_config(cfg, out_dir)
+    except registry.RegistryError as exc:
+        raise TranslateError(str(exc)) from exc
+    # 观测器**开班即建**（构造无磁盘动作）。理由是「空转轮次也要留痕」：
+    # 「无待翻条目」那条早退路径在它下面几十行就 return 了，建晚了那一轮就一条记录
+    # 都没有 —— 而「这一轮 0 请求」恰恰是需要被记录的结论，不是不需要记录的理由。
+    observe = _Observability(out_dir, cfg)
     if not agent_mode:
         # api 路线过了前三步（产物 / 闸门 / 术语表哈希）才清 agent 派工件：清早了会在
         # 「闸门没过、这一轮根本没跑」的情况下把上一轮可用的派工单删掉。
@@ -4334,7 +4472,14 @@ def run(
                 f"（保留最近 {CACHE_KEEP_VERSIONS} 代，当前"
                 f" {str(cfg.get('prompt_version') or PROMPT_VERSION)}）"
             )
-        orig_filled, orig_groups = _fill_from_orig(payload, connection, cfg, digest)
+        # `--only` 同样不查**原文级**缓存：它按「原文 + 位宽」直接回填译文，
+        # 改译时原文一字未变 ⇒ 必然把旧译文填回来，条目随即不再算候选（整轮 0 请求），
+        # 人点名的「改」被静默吃掉。与下面组缓存那条是同一个理由，两处必须同时跳过
+        # —— 少跳一处，「改了没生效」照样会发生。
+        if only:
+            orig_filled = orig_groups = 0
+        else:
+            orig_filled, orig_groups = _fill_from_orig(payload, connection, cfg, digest)
     if orig_filled:
         # 立刻落盘：下面「无待翻条目」那条早退路径不写 `entries.json`，不写就等于白填。
         entries.save(entries_path, payload)
@@ -4430,9 +4575,15 @@ def run(
                 counts["agent_batches"] = exported["batches"]
                 counts["agent_items"] = exported["items"]
             counts["agent_waiting_groups"] = len(waiting)
+            # 待译组清单与派工单同一次导出（每轮重写）：`--only` 收窄没命中时**不动**它，
+            # 理由与不清派工单相同 —— 那不代表全图没待翻了，写成空表是误报。
+            waiting_uids = _waiting_uids(waiting, translations)
+            if waiting or not only:
+                _write_agent_waiting(out_dir, waiting, translations)
             messages.append(
                 f"translate（agent）：待译组 {len(waiting)} / 导出批 {counts['agent_batches']}"
                 f" / 条目 {counts['agent_items']}"
+                f" / 缺 {waiting_uids} 条 uid（见 {AGENT_WAITING_FILE}）"
             )
             if waiting or not only:
                 messages.append(agentplan.summary_line(plan_obj))
@@ -4460,6 +4611,9 @@ def run(
             manifest["gate_stamp"] = check.refresh_gate_stamp(out_dir, manifest)
             scan.write_manifest(out_dir / "manifest.json", manifest)
         connection.close()  # 连接开得比原来早了，早退路径必须关（Windows 删目录会失败）
+        # 空转轮次也要留一行 `round`（`requests=0`）：没有它，事后无法区分
+        # 「这轮一条没发」与「这轮根本没跑」。
+        observe.close({"backend": backend, "ok": True})
         return {"ok": True, "out_dir": str(out_dir), "counts": counts, "messages": messages}
 
     # ---- 切批阈值（去重与切批都要用，先取出来）
@@ -4511,8 +4665,8 @@ def run(
     retries = int(cfg["retries"])
     use_response_format = bool(cfg.get("response_format"))
     # 观测包在 transport 外层（一行一个**线上请求**）。`observe` 同时是本轮真实
-    # 请求数的唯一计数器（`counts["requests"]` 用它替换掉「待发组数」那个假口径）。
-    observe = _Observability(out_dir, cfg)
+    # 请求数的唯一计数器（`counts["requests"]` 用它替换掉「待发组数」那个假口径）；
+    # 实例在 `cfg` 载入后就已经建好（早退路径也要落 `round` 行，见上）。
     batch_log = _BatchLog(out_dir)
     if agent_mode:
         # 不包 `_observed_sender`：`net.jsonl` 记的是**线上请求**，假 sender 既无 usage
@@ -4629,7 +4783,16 @@ def run(
             if "cached_texts" in group:  # 别名组：恒 None，不查库
                 continue
             lookup.setdefault(str(group["cache_key"]), group["entries"])  # type: ignore[arg-type]
-    cached_by_key = _cache_prefetch(connection, lookup)
+    # `--only` 是**人工点名重翻**（含写回后改译）：这类请求不查缓存。
+    #
+    # 理由很硬：缓存键是「提示词 + 原文」算出来的，改译的输入与上次逐字节相同 ⇒
+    # 必然命中 ⇒ 拿回**同一份旧译文**，人点名的「改」等于没改，而流程一路上报成功
+    # （写回判零字节空转），比报错更难发现。人的裁决优先于历史缓存。
+    #
+    # 代价有界：`only` 已经把候选集合收窄到被点名的组（`_select_groups(payload, only)`），
+    # 不查缓存至多多发这几个组的请求。其余四条重放入口（`rejected` / `translate_failed` /
+    # `todo` / `idle_pending`）本来也没有可用缓存行 —— 它们从没成功落盘过。
+    cached_by_key = _cache_prefetch(connection, lookup) if not only else {}
     for batch in batches:
         for group in batch["groups"]:
             if "cached_texts" in group:
@@ -4846,8 +5009,10 @@ def run(
                     len(group["entries"]) for batch in batches for group in batch["groups"]
                 )
                 connection.close()
-                observe.flush()  # 冒烟那一次请求也要落 net.jsonl
-                # QA 复核未 2：冒烟失败这条路也得把**真实请求数**填上 —— 否则坏端点下
+                # 冒烟失败也要留一行 `round`（`ok=false`）：这条路整批不发，
+                # 但冒烟那一次请求是真的花掉了，轮次记录必须能解释它。
+                observe.close({"backend": backend, "ok": False})
+                # 冒烟失败这条路也得把**真实请求数**填上 —— 否则坏端点下
                 # `net.jsonl` 有 1 行、transport 被调 1 次，而 `counts.requests` 是 0，
                 # CLI 会印「请求 0」，直接顶翻 `counts.requests` 的「真计数」。
                 counts["requests"] = observe.count
@@ -5067,6 +5232,9 @@ def run(
         # 到不了末尾，所以这里只给它兜底。
         if sys.exc_info()[0] is not None:
             _save(force=True)
+            # 异常逃逸这条路走不到函数尾部，`round` 行在这里补（`ok=false`）。
+            # 没有它，最需要解释的那一轮反而一个字都不留。
+            observe.close({"backend": backend, "ok": False})
         # 请求级观测同样按「任何退出路径都不丢」处理（缓冲区余量在这里落盘）。
         observe.flush()
         # 连接也必须在这里关：主循环抛异常时若漏掉，Windows 上 `cache.sqlite` 会一直被占，
@@ -5078,7 +5246,7 @@ def run(
         # 低置信条目本就不派发（不在候选集合内），不计入「未处理组」——
         # 否则熔断了也会把它们算成「被熔断耽误的组」，误导人工判断。
         #
-        # 还要排除「已经派发过、但有成员失败」的组：B3 之后整组失败时**空槽**
+        # 还要排除「已经派发过、但有成员失败」的组：整组失败时**空槽**
         # 保持 `todo`（它们没有待翻文本），若不排除，被熔断/截断过的组会因为
         # 剩下的空槽又冒回 `todo` 而被算成「没发出去的组」，把未处理组数报大。
         failed_groups = {
@@ -5117,7 +5285,10 @@ def run(
         if remaining:
             remaining, remaining_aliases = _split_dedup(remaining)
         counts["agent_waiting_groups"] = len(remaining)
+        waiting_uids = _waiting_uids(remaining, translations)
         if remaining or not only:  # only 收窄没命中时不删清单（同早退分支的理由）
+            # 待译组清单与派工单同进同退（见 `_write_agent_waiting()`）。
+            _write_agent_waiting(out_dir, remaining, translations)
             batches, plan_obj = _agent_pack(remaining, cfg)
             exported = export_agent_batches(
                 batches,
@@ -5196,6 +5367,7 @@ def run(
         messages.append(
             f"translate（agent）：候选组 {counts['groups']} / 已回填 {counts['translated']} 条"
             f" / 待译组 {counts['agent_waiting_groups']}"
+            f" / 缺 {waiting_uids} 条 uid（见 {AGENT_WAITING_FILE}）"
             f" / 导出批 {counts['agent_batches']} / 覆盖 {counts['agent_duplicate_uids']}（总清单优先）"
         )
     else:
@@ -5205,6 +5377,18 @@ def run(
             f"缓存命中 {counts['cache_hit_groups']} / 译文 {counts['translated']} / "
             f"失败 {counts['translate_failed']}"
         )
+    # 正常收尾：先落 `round` 行（含本轮 usage 合计），再返回。
+    observe.close(
+        {
+            "backend": backend,
+            "ok": counts["translate_failed"] == 0
+            and counts["missing_groups"] == 0
+            and not circuit,
+            "groups": counts["groups"],
+            "batches": counts["batches"],
+            "degraded_batches": degraded_batches,
+        }
+    )
     return {
         # 缺组仍让退出码非 0（这一轮确实没译完），只是不再污染失败态与 `rejects.json`。
         "ok": counts["translate_failed"] == 0 and counts["missing_groups"] == 0 and not circuit,

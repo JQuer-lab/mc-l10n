@@ -41,7 +41,7 @@ import layout
 #: 短哈希长度（三处均为 16 位十六进制）。
 HASH_LEN = 16
 
-#: 的 `status` 封闭枚举。
+#: `STATUSES` 的 `status` 封闭枚举。
 #:
 #: 增补两个：
 #: * `written_noop` —— 写回层**内容未变**（译文与原文逐字相同，源文件零字节变更）。
@@ -67,7 +67,7 @@ STATUSES: tuple = (
     "version_exempt",
 )
 
-#: 的 `loc.type` 封闭枚举。
+#: `LOC_TYPES` 的 `loc.type` 封闭枚举。
 LOC_TYPES: tuple = (
     "nbt_path",
     "lang_key",
@@ -92,16 +92,32 @@ REPLAY_FROM_TRANSLATE: tuple = (
     "idle_pending",
 )
 REPLAY_FROM_WRITE: tuple = ("syntax_bad",)
-#: `written_noop` **故意不收录** —— 它已经走完 `write`（源文件零字节变更），
-#: 进重放集合会让 `run --only` 重写已 noop 的条目。
+
+#: 起始阶段仍是 `translate`，但**只在 `--only` 显式点名时可重放**：写回之后发现错译。
 #:
+#: **绝不把这组塞进 `REPLAY_FROM_TRANSLATE`**：那个常量同时是 `translate` 的 agent
+#: 候选集合（`translate._candidate_groups(agent=True)` 与 `dedup.DEDUP_QUEUE_STATUSES`
+#: 都直接取它）。把 `written` 掺进去，等于每轮 `translate` 都把全图已写回条目重翻一遍
+#: —— 一次全图重跑，且真实计费。这两件事的语义不同：一个是「谁还没翻完」，一个是
+#: 「人点名要改哪一条」，混用一个常量迟早出事。
+#:
+#: `written_noop` **收录**：它也已经走完 `write`（源文件零字节变更），但同样可能译错，
+#: 改译后的写回路径与 `written` 完全一致（锚点都在）。不收它才是真正的死路 ——
+#: 唯一差别是它从来没写进去过字节，重放时 `apply` 会按新译文正常落盘。
+REPLAY_FROM_CORRECTION: tuple = ("written", "written_noop")
+
 #: 改口：`idle_pending` **收录**（(c) 档「待人工裁决」）。原来写的是「故意不收录，
 #: 要重翻请走 `--retry-rejected`」—— 而它同时也不在 `RETRY_REJECTED_STATUSES` 里，
 #: 两条路都是死路：实测 12 条既清不掉也重放不了，永远不达标。它不是「已完成」，
 #: 只是「没得出结论」，重放（重翻一遍）正是唯一能自动收敛的处置。
-REPLAY_STATUSES: tuple = REPLAY_FROM_TRANSLATE + REPLAY_FROM_WRITE
+#:
+#: 三个来源不能合并（见 `REPLAY_FROM_CORRECTION` 的注释）：`--only` 接受它们的并集，
+#: `translate` 的候选集合只认 `REPLAY_FROM_TRANSLATE`。
+REPLAY_STATUSES: tuple = (
+    REPLAY_FROM_TRANSLATE + REPLAY_FROM_WRITE + REPLAY_FROM_CORRECTION
+)
 
-#: 的字段顺序；`save()` 按此顺序输出，便于人工比对。
+#: `FIELD_ORDER` 的字段顺序；`save()` 按此顺序输出，便于人工比对。
 FIELD_ORDER: tuple = (
     "uid",
     "group_id",
@@ -127,6 +143,10 @@ FIELD_ORDER: tuple = (
     "dedup_role",
     "dedup_of",
     "dedup_key",
+    #: 盘上现值锚点（可选字段，旧产物没有）：上一次**真正写进源文件**的那一版内层文本。
+    #: 只服务 `apply.ref_current()` 的定位（写回后要补翻时，源里躺的是这一版，不是
+    #: `original`）—— 不参与判分、不进任何缓存键。
+    "written_value",
 )
 
 #: 必填字段。
@@ -217,7 +237,7 @@ def stem_path(field_path: str | None) -> str:
     `slot` 又往往都是 0 ⇒ `uid` 撞车 ⇒ `validate_schema` 抛 `uid 重复` ⇒ **整盘 `scan`
     中止、一个条目都产不出**。
 
-    实测 Timeless（26.1.2 / DataVersion 4790）实测：`region/r.0.-2.mca` 一个文件
+    实测一张 26.1.2 图（DataVersion 4790）：`region/r.0.-2.mca` 一个文件
     558 处重复 / 159 个重复 uid，最严重的一条 uid 出现 25 次；
     `entities/r.1.-2.mca` 的 `Entities[0].CustomName.extra[0].text` 与
     `Entities[1].CustomName.extra[0].text` 也撞在一起。
@@ -238,7 +258,7 @@ def stem_path(field_path: str | None) -> str:
     return _TRAILING_INDEX.sub("", str(field_path))
 
 
-#: 时代的名字：`book` 载体当初是唯一需要「保住容器下标」的载体（`Items[0]` / `Items[1]`
+#: `_book_container_path` 是历史别名：`book` 载体当初是唯一需要「保住容器下标」的载体（`Items[0]` / `Items[1]`
 #: 里两本书的第 0 页）。现在这条规则推广到了**全部** `nbt_path` / `json_string`（见
 #: `stem_path()`），旧名字保留为别名，调用点与注释不必跟着改名。
 _book_container_path = stem_path
@@ -353,8 +373,8 @@ def make_group_id(group_type: str, **kwargs: object) -> str:
             )
         # block_pos = null：退化为「只去末尾下标」的 field_path（**不含 slot**）。
         # 不能用「剥光全部下标」的父路径：结构 NBT 里 `blocks[6158]` / `blocks[6159]`
-        # 两面牌因此算出同一个 group_id、各占 slot 0..3 ⇒ E3 整盘 scan 中止
-        # （Die Jagd `generated/minecraft/structure/reset.nbt`）。`stem_path()` 只去末尾
+        # 两面牌因此算出同一个 group_id、各占 slot 0..3 ⇒ E3 整盘 scan 中止。
+        # `stem_path()` 只去末尾
         # `messages[n]`，容器下标保留 ⇒ 一面一组。
         field_path = _require(kwargs, "field_path")
         return _short([source_file, stem_path(str(field_path))])
@@ -488,7 +508,7 @@ def stable_key(
 
     if loc_type in ("nbt_path", "json_string"):
         # 路径词干一律走 `stem_path()`（只去末尾下标），**不再按 carrier 分流**：
-        # 全剥下标会让「同容器多对象」的 uid 撞车、整盘中止（实测 Timeless 实测
+        # 全剥下标会让「同容器多对象」的 uid 撞车、整盘中止（实测某图
         # 558 处重复），见 `stem_path()` 的注释。唯一的例外是告示牌面 —— 它的身份就是
         # `front_text` / `back_text` **两面**，行号由 `slot` 承载，实测 2208 条告示牌的
         # uid 必须逐条不变。
@@ -516,7 +536,7 @@ def stable_key(
 
 
 def stable_key_str(key: Sequence[object]) -> str:
-    """：`stable_key` 的序列化文本。
+    """`stable_key` 的序列化文本。
 
     单行、无 Tab / 换行，可安全作为 `overrides.tsv` 的列值；与 `canon()` 同口径
     （`ensure_ascii=False, sort_keys=True, separators=(',',':')`），全项目只此一份。
@@ -532,7 +552,7 @@ def new_payload() -> dict:
 
 
 def conf_of(entry: Mapping[str, object]) -> str:
-    """：该条的置信档，返回 `"high"` / `"low"`（缺省 `high`）。
+    """该条的置信档，返回 `"high"` / `"low"`（缺省 `high`）。
 
     唯一实现：`translate` 的候选集合、`apply` 的写回集合、`report` 的审计口径
     都调这里，三处不各写一份判定。大小写与空白宽松：`"LOW"` / `" low "` 都算 low。
@@ -577,7 +597,7 @@ def append(
 
 
 def _group_discriminator(entry: Mapping[str, object]) -> str:
-    """：组内成员的区分依据（`face` 按 `block_pos` + `side`，`book` 按稳定前缀）。
+    """组内成员的区分依据（`face` 按 `block_pos` + `side`，`book` 按稳定前缀）。
 
     追加第三档：带 `hints.item_fingerprint` 的条目按**完整路径 + 位置**区分。
     它们会因「同款物品共组」而落进同一个 `group_id`（组键只由指纹决定），而组内多条的
@@ -902,6 +922,20 @@ def _check_entry(entry: Mapping[str, object], index: int) -> None:
         elif entry.get("dedup_of") is not None:
             raise SchemaError(
                 f"{where}.dedup_role=primary 时 dedup_of 必须为 null，实际 {entry.get('dedup_of')!r}"
+            )
+
+    # `written_value` 是**可选**字段（写回锚点）。旧产物没有它 —— 「字段不存在」是合法的，
+    # 只有「存在」时才校验类型（字符串或 null）。
+    #
+    # **不绑 status**：锚点描述的是**磁盘**（源文件里 `loc` 处那一版是什么），不是流水线
+    # 状态。绑成「只能出现在 written / written_noop」会直接掐死重放 —— 重放要把条目退回
+    # `translated` / `todo` 去重翻，而盘上仍然是上一轮写进去的那一版，锚点必须留着；
+    # 同理 `validate` 之后 `accepted`、`write` 之后再 `accepted` 也都合法。
+    if "written_value" in entry:
+        anchor = entry.get("written_value")
+        if anchor is not None and not isinstance(anchor, str):
+            raise SchemaError(
+                f"{where}.written_value 必须是字符串或 null，实际 {type(anchor).__name__}"
             )
 
 
@@ -1253,6 +1287,11 @@ def prepare_replay(payload: dict, uids: Sequence[str]) -> dict:
       `idle_pending`）
       ⇒ 清空 `translation` 与 `why`、置 `todo`（同组里已有译文的条目只回 `accepted`，
       不必重调 API）；`todo` 的重置是等价 no-op；
+    * 起始 `translate` 的**改译档**（`written` / `written_noop`，`REPLAY_FROM_CORRECTION`）
+      ⇒ 同上，但只对**点名的**那些 uid 生效（改译是人的裁决，不许顺带把整组重翻一遍）；
+      同组其它已写回的兄弟条目只回 `accepted`（保留译文、不重调 API、不二次计费）。
+      `written_value` **一律保留** —— 源文件里躺的是上一版译文，少了这个锚点
+      `apply.ref_current()` 就认不出盘上现值，重放会全部判 `ref_mismatch`；
     * 起始 `write`（`syntax_bad`）⇒ **保留译文**、置 `accepted`、清 `why`
       （不重调 API、不二次计费）；
     * `ref_mismatch` **不在重放集合内**（根因是源已变，重放不重读原文），
@@ -1291,19 +1330,27 @@ def prepare_replay(payload: dict, uids: Sequence[str]) -> dict:
         )
 
     groups = {str(by_uid[uid]["group_id"]) for uid in wanted}
+    #: 点名集合：改译档（`written` / `written_noop`）只对**点名**的条目生效。
+    #: 整组扩展的目的是「同组槽位一起重写一次」，不是「把兄弟条目的译文一并作废」——
+    #: 一条错译改一个字，却让另外三条重新计费重翻，那是放大代价而不是修正错误。
+    wanted_set = {str(uid) for uid in wanted}
     members = [
         entry for entry in payload["entries"] if str(entry.get("group_id")) in groups
     ]
     translate_set: List[str] = []
     for entry in members:
         status = str(entry.get("status"))
-        if status in REPLAY_FROM_TRANSLATE:
+        correct = status in REPLAY_FROM_CORRECTION and str(entry["uid"]) in wanted_set
+        if status in REPLAY_FROM_TRANSLATE or correct:
             entry["translation"] = None
             #: 译文清空 ⇒ 续句并入的凭据一并撤，否则重翻出来的正常译文会带着
             # 「可置空」标记进 write。
             entry.pop("null_slot", None)
             entry["why"] = None
             entry["status"] = "todo"
+            #: `written_value` **不动**：它是「源文件里现在是哪一版」的唯一锚点。
+            #: 清掉它，重放时 `apply.ref_current()` 面对的是一份自己改过的源，
+            #: 每一条都会判 `ref_mismatch`（T6 那一批就是为这一步铺的地基）。
             translate_set.append(str(entry["uid"]))
             continue
         if status in REPLAY_FROM_WRITE:
@@ -1352,7 +1399,7 @@ def reset_statuses(payload: dict, statuses: Iterable[str]) -> dict:
 
 
 def drop_rejects(path: str | pathlib.Path, uids: Iterable[str]) -> int:
-    """：移除 `rejects.json` 里属于被重放 uid 的旧记录（其余行原样保留）。
+    """移除 `rejects.json` 里属于被重放 uid 的旧记录（其余行原样保留）。
 
     `uid` 读进来已由 `load_rejects()` 归一为 `list[str]`，这里直接按集合
     求交集 —— 组级汇总行只要与重放集合有交集就整行移除（该组已被整组重置，
@@ -1390,7 +1437,7 @@ def carry(old_payload: Mapping[str, object], new_payload: dict) -> dict:
     命中后的状态归一（MUST）：
 
     * 新侧已是 `kept` / `skipped` 且 `why` 以 `override:` 开头（`overrides.tsv` 的人工
-      裁决）⇒ **保留新状态，不搬旧译文**，只记 `carried_override`（X-01：否则「先跑
+      裁决）⇒ **保留新状态，不搬旧译文**，只记 `carried_override`（否则「先跑
       `run`、后写 override」的人工裁决会被下一次重扫静默撤销）；
     * 旧 `translation` 非 `null`（含 `face` 清空槽的 `[null]` 凭据）⇒ 搬译文，
       置 `status = translated`、`why = null`；原 `written` / `accepted` **不保留**；

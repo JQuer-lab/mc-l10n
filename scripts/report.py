@@ -23,6 +23,7 @@ import zipfile
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import apply
+import agentplan
 import audit
 import book
 import classify
@@ -39,7 +40,7 @@ import stats
 STAGE_VERIFIED = "verified"
 
 #: 报告抬头用的**互斥 verdict 枚举** —— 任意时刻只有一个值（不并列、不叠加）。
-#: 引入它的原因：抬头的「阶段」在 G3 之前恒等于一句 `verified`（写死的），
+#: 引入它的原因：抬头的「阶段」此前恒等于一句 `verified`（写死的），
 #: 而闸门 blocked 的产物照样印 `verified`，等于报告第一行就在说假话。
 VERDICT_PASS = "pass"
 VERDICT_BLOCKED = "blocked"
@@ -47,11 +48,11 @@ VERDICT_INCOMPLETE = "incomplete"
 VERDICTS: Tuple[str, ...] = (VERDICT_PASS, VERDICT_BLOCKED, VERDICT_INCOMPLETE)
 
 
-#: 补丁（QA 复核未 1）：`verify` 每轮把**本轮结论**写进 manifest 的这个键。
+#: `verify` 每轮把**本轮结论**写进 manifest 的这个键。
 #:
 #: 为什么需要它：`completed_stages` 是**单调链**（跑过的阶段只追加、不删除，这是对的设计），
 #: 所以「链尾 == `verified`」只能说明「曾经验收过一次」，说明不了**本轮**达没达标。
-#: QA 实测的真场景：先跑一次达标 verify（链尾 verified），之后冒出 1 条拒收再跑 verify ——
+#: 真场景：先跑一次达标 verify（链尾 verified），之后冒出 1 条拒收再跑 verify ——
 #: 正文写「全量达标状态（不通过）」，抬头却印「判定：pass」，报告第一行又说了一次假话。
 #:
 #: 只写 `True` 不写 `False` 等于没写（旧的 `True` 会残留），所以**每轮 true / false 都落**。
@@ -122,7 +123,7 @@ _WHITESPACE = re.compile(r"\s+")
 
 #: 残留英文的门限：≥1 个 ASCII 单词即算「像没翻」。
 #:
-#: E：**3 → 1**。3 词门限把 `Iskerside` / `Welcome to` / `[CLICK HERE]`
+#: E：**3 → 1**。3 词门限把 `Exampleton` / `Welcome to` / `[CLICK HERE]`
 #: 这类 1–2 词的残留全放过去了 —— 而实测 2,717 条空转里绝大多数正是 1–2 词（人名、牌面词、
 #: 方括号 UI）。「1–2 词多为专名」这个假设在**译文==原文**的前提下不成立：原样返回的英文
 #: 无论几个词都是没翻。分档看词数由 `_no_cjk_word_count()` 的统计表负责，不需要靠门限。
@@ -210,7 +211,7 @@ def _is_by_design(entry: Mapping[str, object]) -> bool:
 def _looks_english(text: str) -> bool:
     """单串判据：不含 URL / `"translate"` 字面量 / CJK，且 ASCII 词数 ≥ 门限。
 
-    代号 / 玩家 ID 形状（`DW47:`、`OS37：`、`BT - 30`）先放走 —— 本图 93 条
+    代号 / 玩家 ID 形状（`DW47:`、`OS37：`、`BT - 30`）先放走 —— 实测 93 条
     「残留英文」全是 `DW47:` → `DW47：` 这类只做了标点全角化的署名，它们不是
     「该翻没翻」的译文。判据见 `classify.is_codename_shape()`（纯形状，不放宽文案）。
     """
@@ -241,8 +242,8 @@ def _residual_text(entry: Mapping[str, object]) -> str | None:
     恰恰是**最该译却没译**的那部分。现在改成「剥前剥后各判一次，
     任一判成英文就入列」：前缀里若还留着 `Caretakerio`，剥前的判据会把它抓住。
     """
-    #: `kept` / `skipped` 是保护终态，`why` 又落在几类「本来就该留英文」
-    #: 的成因上 —— 它们进残留段等于把正确结果当成缺陷报（实测 6,000+ 条 `protect:border`）。
+    #: `kept` / `skipped` 是保护终态，`why` 又落在几类「本来就该留英文」的成因上
+    #: （实测 6,000+ 条 `protect:border`）—— 它们进残留段等于把正确结果当成缺陷报。
     #: 判据只看状态与本条自己的 `why`，不猜别的条目。
     if _is_by_design(entry):
         return None
@@ -695,7 +696,7 @@ def _cell(text: object, limit: int = 48) -> str:
 
 
 def _low_conf_rows(payload: Mapping[str, object]) -> List[dict]:
-    """：低置信条目（`conf == "low"`）。
+    """低置信条目（`conf == "low"`）。
 
     它们**不派发、不写回**（`translate` 不进候选、`apply` 不进 `write_set`），所以既
     不会出现在「已翻」，也不该被算进「该翻未翻」——单独一段给人确认。与 residual 严格
@@ -1320,7 +1321,7 @@ def _is_noop_entry(entry: Mapping[str, object]) -> bool:
 
     ① `translation[0] == original`（逐字相同，`NOOP_SAME_BYTES`）；
     ② `original` 为空白**且** `translation[0]` 是 `None` / `""` —— 空槽清空：
-       源里本就没有字符，译文写成 `[null]` 也是零字节变更（本图 521 条 `written_noop`
+       源里本就没有字符，译文写成 `[null]` 也是零字节变更（实测 521 条 `written_noop`
        全是这一形态，旧判据认不出，于是「空转累计」印 0、同一批又被算进「真实字节
        变更」（虚报 521）—— 两个口径同时错）。
 
@@ -1373,7 +1374,7 @@ def _write_axes(out_dir: pathlib.Path, payload: Mapping[str, object]) -> dict:
     | 其中形态类 | 上者里 `_is_noop_entry()` 为真 | 译文与原文等价（含空槽清空） |
     | 其中源值类 | 上者减形态类 | 源里本已是目标值（英文副本盖回、语言键同值等） |
 
-    **按状态计数，不按「译文==原文」现算**：本图 521 条 `written_noop` 是
+    **按状态计数，不按「译文==原文」现算**：实测 521 条 `written_noop` 是
     「原文本就空 + `[None]`」，旧算法认不出来 ⇒ 空转印 0，同一批又被算进「真实字节
     变更 2,412」（虚报 521）。现在 write 轴只数 `written`，空转只数 `written_noop`，
     两条互斥且加总恒等于写回层统计的 2,412。
@@ -1905,8 +1906,8 @@ REPORT_MAX_BYTES = 2 * 1024 * 1024
 
 #: 块级明细上限 = `INLINE_LIMIT`。**按块判，不按段判**（QA 裁决 1）。
 #:
-#: 为什么不能按段：一道缺口 5,394 项是**合法**的（每道闸门各自外置），三道 5,000 项
-#: 的段共 600 多行也照样合法 —— 段级行数把它们判成超预算（不该报却报），而单道
+#: 为什么不能按段：一道缺口 5,394 项是**合法**的（每道闸门各自外置），三道 5,000 项的
+#: 段共 600 多行也照样合法 —— 段级行数把它们判成超预算（不该报却报），而单道
 #: 真产物 206 行 < 旧的 210 又漏报（该报不报）。两头都不准。
 #:
 #: 现在判的是「**一次外置块**里到底内联了多少条明细」：`_section_body()` 的结构保证
@@ -2329,6 +2330,13 @@ def run(
         "明细见「拒收清单」段，历史见 `lists/rejects-history.jsonl`）"
     )
     full_ok = full_ok and rejects_now == 0
+    # 收尾闭环估算（**告警，不进判定**）：与 `validate` 收尾摘要同一句话、同一份算术。
+    # 只在报告里也印一份的理由很实在 —— 终端那一闪而过，人真正回头翻的是这一份。
+    finishing_hint = agentplan.finishing_hint(
+        counts["idle_pending"] + rejects_now, len(payload["entries"])
+    )
+    if finishing_hint:
+        full_body.append(f"- {finishing_hint}")
     # 残留英文**计入不达标**（`RESIDUAL_BLOCKS = True`，不得仅告警）
     if residual:
         if RESIDUAL_BLOCKS:
@@ -2365,7 +2373,7 @@ def run(
     else:
         replay_ok, replay_body = _replay_status(payload, replay, reader)
 
-    # QA 复核未 1：**抬头与正文同源** —— 先把本轮结论算出来、写进 manifest，再取抬头。
+    # **抬头与正文同源** —— 先把本轮结论算出来、写进 manifest，再取抬头。
     #
     # 之前抬头只看 `manifest.gate` 与「阶段链尾是否 `verified`」，而阶段链是单调的：
     # 达标过一次就永远停在 `verified`，于是「先达标、后出现拒收」的第二轮抬头照样印
@@ -2767,7 +2775,7 @@ def run(
     _write_verify_stats(out_dir, payload, counts, failures)
     # 体积预算**只告警**（`ok` 与 `full_ok` 都不受它影响 —— 见 `budget_warnings`）。
     messages.extend(budget_warnings(out_dir))
-    # QA 复核未 1：`ok` 与 `manifest.verify_ok` 在抬头之前就定好了（见 `round_ok`）——
+    # `ok` 与 `manifest.verify_ok` 在抬头之前就定好了（见 `round_ok`）——
     # 这里只负责**落盘**，保证「报告抬头」与「manifest 记的」是同一个值。
     ok = round_ok
     if manifest_path.is_file():

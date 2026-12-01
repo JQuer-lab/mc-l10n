@@ -147,9 +147,9 @@ class Literal:
     outer: str | None = None
     #: 引号是否闭合（Q：`False` ⇒ 该字面量一路吞到行尾仍未收引号）。
     closed: bool = True
-    #: （B 批）：管着这个字面量的**最近一个带键数组帧**在行内的字符下标。
+    #: 管着这个字面量的**最近一个带键数组帧**在行内的字符下标。
     #:
-    #: `custom_name=[{"text":"Purifying"},{"text":" Cherry"},…]` 的四个碎片属于
+    #: `custom_name=[{"text":"Ancient"},{"text":" Silver"},…]` 的四个碎片属于
     #: 同一个数组（同一个名字），但它们在 `entries` 里是四条互不可见的 `todo`，
     #: 模型会把这个名字压进前几条、末条留空。`detect` 靠这个下标把同数组成员归到
     #: 一起、把整串写进 `hints.context`。**只读、只进 `as_public()` 给 detect 用**：
@@ -549,7 +549,7 @@ def is_command_shaped(text: str) -> bool:
     """这个值是否具备命令的**形态**（首词是命令字面量）。
 
     只判形态、**不判认不认识** —— 「认不认识」归 `_detect()` + `registry.COMMAND_FAMILIES`
-    （那才是 `census` 与 `unsupported` 的口径）。实测反例（Die Jagd，chunk [23,29] 的
+    （那才是 `census` 与 `unsupported` 的口径）。实测反例（某图 chunk [23,29] 的
     命令方块）：`{Items:[{Slot:13b,id:"minecraft:ghast_tear",count:1}` —— 作者把 SNBT
     片段粘进了 `Command`。它不可能被执行，也不可能是玩家可见文本：首词不是命令
     ⇒ 不该进 `census`（census 数的是命令首词），也不该判 `unsupported`（那是「未知命令」
@@ -792,7 +792,7 @@ def _collect_storage_bare(family: str, text: str, region: int, tokens: List[Lite
 
 
 def _collect(text: str, family: str, mode: str | None, region: int) -> List[Literal]:
-    """组件入口：按键名过滤的组件路径 +  位置参数路径（唯一实现）。
+    """组件入口：按键名过滤的组件路径 + 位置参数路径（唯一实现）。
 
     `scan_line()` 与 `rebuild_line()` 必须共用本函数，否则「扫到的」与「重建的」
     字面量集合会分叉（整行重建的前提）。
@@ -1212,7 +1212,7 @@ def has_cjk(text: str) -> bool:
 
     **判据只有 `_CJK` 这一份**：`validate` 的「已写回条目能否改判 `kept`」与
     `check` 第 6 道的只读镜像必须同口径 —— 各抄一条正则，迟早一边放宽一边收紧，
-    同一条 KEEP 行就会在闸门与 validate 之间来回打架（I-6 的成因之一）。
+    同一条 KEEP 行就会在闸门与 validate 之间来回打架。
     """
     return _CJK.search(text or "") is not None
 
@@ -1322,7 +1322,7 @@ def _missing_comma(view: str, origin: Sequence[int]) -> List[str]:
     属命令参数级，后面跟 `{`/`[` 合法，不报；出栈后栈非空（仍在某个容器内）⇒ 才按
     「同层紧接值」判。类型错配（`[` 配 `}`）不在这里报，交给 `_pairing()` 的 `B` / `K`。
 
-    这条改动**只放宽、不收紧**：所有仍然报出的 `M` 都是改动前就报的（判据是旧判据的
+    这条判据**只放宽、不收紧**：所有报出的 `M` 在原判据下同样会报（新判据是旧判据的
     子集），因此不会产生任何新增报警。
 
     已知假阴性（有意不补特例）：顶层双对象缺逗号
@@ -1551,7 +1551,7 @@ def is_component_literal(text: str) -> bool:
     补漏（**单一来源：全仓只此一份**，`validate` 与 `translate` 都调它）：
     `WrittenBookContent.pages` 的元素是 `Filterable<Component>`（26.3 `javap -p`），
     客户端渲染的是**解析后的文本**，不是页字符串的 JSON 源码。成书页若在源码里写成
-    组件字面量（如 `["---\\n",{"translate":"book.iskerside.rules.madeby"}]`），按源码
+    组件字面量（如 `["---\\n",{"translate":"book.example.rules.madeby"}]`），按源码
     量像素/行数只会得到**假溢出**（实测 `5025fb5f109f6624` 就是这种页）。
 
     判定：`stripped` 以 `[` / `{` 开头，**且**能按 JSON **或** SNBT 解析成功，
@@ -1667,7 +1667,7 @@ def component_inner_text(text: str) -> Optional[str]:
 def is_translate_only_component(text: str) -> bool:
     """这段文本是不是**纯 `translate` 组件**（有 `translate` 键、没有任何 `text`）。
 
-    例：`{"italic":false,"translate":"tool.iskerside.ruler"}`。可见文本由语言文件决定，
+    例：`{"italic":false,"translate":"tool.example.ruler"}`。可见文本由语言文件决定，
     改这个组件毫无意义 —— 送翻只会被模型原样抄回、再判 V5 空转（实测 96 条）。
 
     与 `component_text_span()` 的关系：那边要求「恰好一个 `text`」才可定位下发；本函数

@@ -1,4 +1,4 @@
-"""`validate` 阶段：的 V1–V4 逐条判定 + 阶段入口的整组 / 跨条目扫描。
+"""`validate` 阶段：V1–V5 逐条判定 + 阶段入口的整组 / 跨条目扫描。
 
 职责边界（头段 MUST）：
 
@@ -10,9 +10,11 @@
   上的一致性收敛」，且都自带兜底：`_repair_echoes()`（空转条目借用同原文的既有译文）、
   `_consistency_normalize()`（同原文多种译法归一）、`_align_typewriter_frames()`
   （逐字帧对齐到整句前缀）。三者在写入前都跑一遍 `check()`，过不了就退回原文。
-* 组级 / 跨条目失败按 E4 整组拒收：同组条目在 `write` 侧一律不写。
+* 组级 / 跨条目失败**只拒该条**：同组其余条目照常写回（`E4` 是对单条译文下的结论）。
+* 例外是容量类：译文超过 NBT 字符串长度上限（`NBT_LEN`）时，该条所在组**整组不写**
+  （`apply._drop_blocked_groups()`）—— 那是「写不下」，不是「判据不过」。
 
-`rule` 优先级（同一 `uid` 多条规则合并成一条时取最高）：`V1 > V2 > V3 > V4`。
+`rule` 优先级（同一 `uid` 多条规则合并成一条时取最高）：`V1 > V2 > V3 > V4 > V5`。
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ import re
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import apply
+import agentplan
 import book
 import check as check_gate  # 本模块有同名函数 `check()`，必须起别名
 import classify
@@ -53,7 +56,7 @@ class ValidateError(Exception):
 
 
 # --------------------------------------------------------------------------
-#  V1–V4（纯函数）
+#  V1–V5（纯函数）
 # --------------------------------------------------------------------------
 
 
@@ -74,8 +77,8 @@ def _head(entry: Mapping[str, object]) -> Optional[str]:
 #: **名字必须与下面 `_is_proper_noun()` 那套的 `_SENTENCE_END` 区分开**：本文件后段
 #: （专名候选判据）有一份同名但更宽的集合（含 `，、：,`）。Python 模块级是「后定义覆盖
 #: 前定义」，同名会让本判据在运行时悄悄换成宽集合 —— 通道 A 把 `…,` 当成收句（该放行的
-#: 被拒）、通道 B 把中文逗号当完整句（不该放行的被放）。改名而不是改对方，是因为专名那侧
-#: 的宽度有它自己的理由（`Death Counter:` 这类标签）。
+#: 被拒）、通道 B 把中文逗号当完整句（不该放行的被放）。改名而不是改对方，是因为专名那侧的
+#: 宽度有它自己的理由（`Death Counter:` 这类标签）。
 _TAIL_STOPS = "。！？.!?…；;"
 _FRAGMENT_MAX_CHARS = 40
 _FRAGMENT_MAX_WORDS = 5
@@ -417,7 +420,7 @@ def _v5(entry: Mapping[str, object]) -> List[dict]:
     """空转 —— `translation[0] == original` 且 `idle_shape` 判 (b)(c)。
 
     为什么需要这一条：`V1`–`V4` 全都只看「译文自身合不合法」，一条原样抄回来的英文
-    在 V1–V4 下**全部通过**（长度不变、占位符干净、宽度够、术语和数字都「守恒」）。
+    在 V1–V4 四条下**全部通过**（长度不变、占位符干净、宽度够、术语和数字都「守恒」）。
     实测 2,717 条空转就是这么被计成「已翻」的。
 
     为什么只判 (b)(c)：`idle_shape` 的 (a) 档是**合法保留**（内部 ID / `LastOutput` /
@@ -449,7 +452,7 @@ def _v5(entry: Mapping[str, object]) -> List[dict]:
 def _covered_null_slots(
     candidates: Sequence[Mapping[str, object]], pool: Sequence[Mapping[str, object]]
 ) -> set:
-    """：一次算出「候选里哪些 uid 的 `[null]` 算已被相邻槽覆盖」。
+    """一次算出「候选里哪些 uid 的 `[null]` 算已被相邻槽覆盖」。
 
     桶按 `_slot_container()` 建在**全量条目**上（`pool`）：前槽常常不是本轮候选 ——
     上一轮并入后重扫会把前槽收成中文 `skipped`，它不在 `candidates` 里，只拿候选建桶
@@ -770,12 +773,12 @@ def _cross_term_failures(
     两者口径万一分叉（比如以后放宽术语子项的形状匹配）时仍能出声，且明细里带得出
     「放行了几条」。
 
-    **成员筛选必须带长词优先**（I-4）：`members` 除 `glossary.mentions()` 还要过
+    **成员筛选必须带长词优先**：`members` 除 `glossary.mentions()` 还要过
     `glossary.term_required()`。只看「原文含该词」会把「只出现在更长登记词内部」的
-    条目也算成一种译法（`Eggman Empire` 译作「蛋头帝国」被判缺「蛋头博士」），
-    与 `term_violations()` 的长词优先口径对冲 —— 那正是 I-4 自相矛盾的来源。
+    条目也算成一种译法（`Smith & Sons` 译作「史密斯父子」被判缺「史密斯」），
+    与 `term_violations()` 的长词优先口径对冲 —— 那正是这种自相矛盾的来源。
 
-    **：原样抄回英文的条目不算「第二种定译」。** 实测 `渔网`（译对）与
+    **原样抄回英文的条目不算「第二种定译」。** 实测 `渔网`（译对）与
     同名的 `["",{"text":"Fishing Net","italic":false}]`（模型原样返回、一个字没翻）
     撞在一起，两边一起被拒 —— 而后者根本不是一次翻译选择，它只是没翻。所以先把
     `译文 == 原文` 的成员剔掉再判「两种以上」：它们要么由 V5 另行处理，要么本来就是
@@ -793,9 +796,9 @@ def _cross_term_failures(
             entry
             for entry in candidates
             if glossary.mentions(str(entry.get("original") or ""), term)
-            # 长词优先（I-4）：原文里该短词只出现在更长登记词内部时，这一条不该按
-            # 短词定译判「第二种译法」—— 否则 `Eggman Empire → 蛋头帝国` 会在这里
-            # 被判缺「蛋头博士」，把 `term_violations()` 刚消掉的矛盾重新造出来。
+            # 长词优先：原文里该短词只出现在更长登记词内部时，这一条不该按
+            # 短词定译判「第二种译法」—— 否则 `Smith & Sons → 史密斯父子` 会在这里
+            # 被判缺「史密斯」，把 `term_violations()` 刚消掉的矛盾重新造出来。
             and glossary.term_required(str(entry.get("original") or ""), term, frozen)
         ]
         # 只把**真的动过手**的条目算作一种译法（原样抄回 == 没翻）。
@@ -952,7 +955,7 @@ def _echo_carrier(entry: Mapping[str, object]) -> str:
 #  第 3 层：打字机逐字帧的确定性对齐
 # --------------------------------------------------------------------------
 #
-# 背景（CherryParadise 复盘）：打字机动画把一句英文按「逐字加长」写进 15~20 条
+# 背景：打字机动画把一句英文按「逐字加长」写进 15~20 条
 # `line[N]` 条目，每条各成一个 group ⇒ 请求里彼此不可见，模型只能把碎片当完整句译。
 # `detect` 的 `hints.context`（第 1 层）与请求体的批级 `note`（第 2 层）是「希望它守规矩」，
 # 这里是「不守也一定连贯」：从前缀派生不会引入新语义，只会消除不一致。
@@ -1108,7 +1111,7 @@ def _align_edge_space(text: str, template: str) -> str:
     """把 `text` 的首尾空白换成 `template` 的。
 
     首尾空白不属于「译文内容」，而属于这条串在原文里的位置：`[ PVP ` 尾部那个空格是
-    与下一片拼接用的，` [Delivery Anywhere]` 前导空格是缩进。模型（或同原文的 donor）
+    与下一片拼接用的，` [店铺名]` 前导空格是缩进。模型（或同原文的 donor）
     给的译文若自带别的空白，写回后**原文形态就变了** —— 第二遍 `write` 按
     `entries.original` 去源文件里定位会找不到，报 `ref_mismatch`。实测 `[ PVP ` 被写成
     ` [ PVP ` 正是这条路。所以一律以原文的首尾空白为准，只搬中间的文字。
@@ -1334,7 +1337,7 @@ def _is_clear_predicate(entry: Mapping[str, object]) -> bool:
 def _clear_predicate_failures(
     candidates: Sequence[Mapping[str, object]],
 ) -> List[Tuple[List[Mapping[str, object]], str]]:
-    """：`clear` 谓词的文本必须与物品端同原文同译法，否则只拒 `clear` 侧。
+    """`clear` 谓词的文本必须与物品端同原文同译法，否则只拒 `clear` 侧。
 
     为什么必须同侧：`clear … glass_bottle[lore=[{"text":"A dusty bottle"}]]` 是**按文本
     匹配**的谓词。物品端（`Items[*].components` / `summon` 的 `equipment`）翻了，谓词
@@ -1425,6 +1428,12 @@ def _retry_rejected(payload: dict, out_dir: pathlib.Path, entries_path: pathlib.
             "messages": messages,
         }
     entries.save(entries_path, payload)
+    # 本路径不经过 `run()` 的收尾（那里才写 manifest），所以自己读一次、签完写回：
+    # 不改函数签名，也不依赖调用顺序。没有凭据时不写盘（免得把空结论记成新凭据）。
+    retry_manifest = entries.read_json_map(out_dir / "manifest.json")
+    if _resign_gate_stamp(out_dir, retry_manifest):
+        scan.write_manifest(out_dir / "manifest.json", retry_manifest)
+        messages.append("已按重置后的 entries.json 重签闸门凭据")
     dropped = entries.drop_rejects(out_dir / "rejects.json", reset["expanded"])
     messages.append(
         f"已重置 {len(reset['uids'])} 条 " + " / ".join(RETRY_REJECTED_STATUSES) + " → todo"
@@ -1615,6 +1624,29 @@ def _apply_glossary_keep(
             f"术语表 identity 行命中 {len(rejudged)} 条：已按人工保留改判 kept（why=glossary:keep）"
         )
     return rejudged
+
+
+def _resign_gate_stamp(out_dir: pathlib.Path, manifest: dict) -> bool:
+    """本阶段改过 `entries.json` ⇒ 按**当前**产物重签闸门结论凭据；返回是否签了。
+
+    凭据（`manifest.gate_stamp`）的第一道失效判据是 `entries.json` 的
+    `(size, mtime_ns)`。`validate` 会改 `status` / `why`，还会重写归一后的译文 ⇒
+    stat 必然变；不重签的话，紧随其后的 `translate` 会把自己人刚写的那一版当成
+    「外部改动」，白跑一次全量闸门。实测真图 8 轮 merge 里有 5 轮紧跟 `validate`，
+    每轮重建闸门 6.7–9.6 分钟，而闸门结论一条都没变。
+
+    **只在凭据已存在时重签**：凭空调用会把 `gate` 记成空串（`manifest` 里没有
+    闸门结论），那份凭据永远不可能被判可复用 —— 等于把「没有凭据」伪装成
+    「有凭据但必失效」，比不签更糟。
+
+    **前提**：第 1–7 道的结论只取决于存档内容与三张表（`glossary` / `overrides` /
+    `registry`），与本阶段改的状态、译文无关。若将来某道闸门改成依赖译文内容，
+    这里的重签就不再安全，必须改为重跑那道闸门。
+    """
+    if not isinstance(manifest.get("gate_stamp"), Mapping):
+        return False
+    manifest["gate_stamp"] = check_gate.refresh_gate_stamp(out_dir, manifest)
+    return True
 
 
 def run(
@@ -1808,6 +1840,11 @@ def run(
     normalized, normalize_details = _consistency_normalize(accepted, frozen)
 
     entries.save(entries_path, payload)
+    # 上面这一行一落盘，凭据里的 `entries.json` stat 就过期了 —— 谁写谁负责重签。
+    if _resign_gate_stamp(out_dir, manifest):
+        messages.append(
+            "已按本轮 entries.json 重签闸门凭据（下一轮 translate 可复用第 4 道结论）"
+        )
 
     #: 改判后必须清掉这些条目在 `rejects.json` 里的旧行 —— 否则报告说「有效拒收 N」、
     # `entries.json` 说「kept」，两边自相矛盾。位置**必须在**「0 候选就跳过写 rejects」那段
@@ -1873,7 +1910,7 @@ def run(
     scan.write_manifest(out_dir / "manifest.json", manifest)
 
     if rejected:
-        # X-02：这一句数的是**条目**，直方图也必须按条目的 `why` 算
+        # 这一句数的是**条目**，直方图也必须按条目的 `why` 算
         messages.append(f"拒收 {len(rejected)} 条：规则分布 {_why_histogram(rejected)}")
     if rejects:
         # 第二句单独数**行**：`rejects.json` 的行 = 逐条拒收 + 待裁决 + 组级聚合。
@@ -1896,6 +1933,13 @@ def run(
             "V5 的 (c) 档，`status = idle_pending`，"
             "不是失败态、不计入本阶段 ok，见 reject 清单的 V5 行）"
         )
+    # 第二个请示点：拒收 + 待裁决一旦过阈值，就把「收尾还要多久」摆到人眼前。
+    # 此前这一段零建模 —— 真图 146 分钟里 104 分钟花在这里，而预算句只在首翻前响过一次。
+    finishing_hint = agentplan.finishing_hint(
+        len(rejected) + len(idle_pending), len(candidates)
+    )
+    if finishing_hint:
+        messages.append(finishing_hint)
     if width_warn:
         messages.append(f"V3 soft 告警 {len(width_warn)} 条（不改状态，见 report.md）")
     if digits_warn:
@@ -1949,7 +1993,7 @@ def _rule_histogram(rows: Sequence[Mapping[str, object]]) -> Dict[str, int]:
 
 
 def _why_histogram(entries: Sequence[Mapping[str, object]]) -> Dict[str, int]:
-    """按**条目**的 `why` 计数（X-02：与 `_rule_histogram` 分行计数是两个口径）。
+    """按**条目**的 `why` 计数（与 `_rule_histogram` 分行计数是两个口径）。
 
     「拒收 11 条」数的是条目，「rejects.json 62 行」数的是行（逐条 + 待裁决 + 面组
     聚合），拿行数去配条目的说法，同一句里就混了两个口径。
@@ -1979,7 +2023,7 @@ def _reject_row_split(rows: Sequence[Mapping[str, object]]) -> Tuple[int, int, i
 def _reject_line(row: Mapping[str, object]) -> str:
     """`rejects.json` 一行 → 报告内联行（与 `lists/rejects-<rule>.txt` 的外置行逐字节相同）。
 
-：`uid` 恒为 `list[str]`，单条 / 组级只看 `scope`（不再判类型）。
+    `uid` 恒为 `list[str]`，单条 / 组级只看 `scope`（不再判类型）。
     """
     uids = [str(item) for item in row.get("uid") or []]
     label = (

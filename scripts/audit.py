@@ -26,7 +26,7 @@
     looks_text → auto_skip → keep_shape → protect → is_decoration → is_fixed_slot
     → classify.visible_english（≥2 个 ASCII 单词且不含 CJK）
 
-最后一条是唯一的**新增**门限，刻意又窄又硬：单个英文词（`Iskerside` / `CXXIV`）
+最后一条是唯一的**新增**门限，刻意又窄又硬：单个英文词（`Exampleton` / `CXXIV`）
 放给人工 —— 那是最难自动裁决的一档，宽判据只会把它淹成噪音。
 """
 
@@ -90,8 +90,8 @@ DECIDED_STATUSES = frozenset({"kept", "skipped", "version_exempt", "unsupported"
 #: 通过、源里却没有），这类才是提取/写回链的缺陷。而校验没过是**故意的**——它已经
 #: 进 `rejects.json`、由 `rejects_now` 与「该翻未翻」两道门各挡一次；再算进残留
 #: 就是同一件事记三遍，且会让 `audit_residual == 0` 在存在任何拒收时恒不成立，
-#: 达标判定退化成「永远不达标」。实测实证：228 条 B 里 177+ 条是 `rejected`
-#: 的书页（跨条目两种译法），把真漏写全淹了。
+#: 达标判定退化成「永远不达标」。实测实证：228 条 B 里 177+ 条是 `rejected` 的
+#: 书页（跨条目两种译法），把真漏写全淹了。
 UNSETTLED_STATUSES = frozenset(
     {
         "todo",
@@ -105,7 +105,8 @@ UNSETTLED_STATUSES = frozenset(
 )
 
 #: 源里已经是译文、`write` 走完但没有字节变更 ⇒ 等价于 `written`，不进任何桶。
-#: （另一面：`written_noop` 不得进重放集合 —— 它已经是终态。）
+#: （另一面：它在 `translate` 的候选集合里**也必须**缺席 —— 那是「每轮自动重翻谁」；
+#:  `--only` 点名改译是另一条路，走 `entries.REPLAY_FROM_CORRECTION`，与本判据无关。）
 NOOP_STATUS = "written_noop"
 
 #: 名字里带下标的末段（`messages[0]` → `messages`）。
@@ -130,7 +131,7 @@ TECH_KEYS = frozenset(
 
 _JSON_LEAD = ("[", "{")
 
-#: 方括号 UI 标签的整体形状（`[Next]` / `[ Rounds ]` / `[CLICK HERE]`）。N-01：这类文本
+#: 方括号 UI 标签的整体形状（`[Next]` / `[ Rounds ]` / `[CLICK HERE]`）。这类文本
 #: 在 scan 侧本来就会进队列（`dispatchable()` 没有 `visible_english` 那道门），审计侧
 #: 却按默认 `min_words=2` 把单个英文词一律放过 ⇒ 同一个串两条链结论相反。只对**这一种
 #: 形状**把门槛降到 1 个词，其它文本仍要求 ≥2 个（单英文专名 / 缩写照旧交人工）。
@@ -391,7 +392,7 @@ def _append_text(out: List[str], content: str) -> None:
         if inner is not None:
             out.extend(text for text in inner if text.strip())
             return
-        # N-01：`[Next]` / `[ Rounds ]` / `[CLICK HERE]` 不是合法 JSON，但确实是玩家
+        # `[Next]` / `[ Rounds ]` / `[CLICK HERE]` 不是合法 JSON，但确实是玩家
         # 能看见的方括号 UI 文案（要求必须译）。原先一律按「NBT 碎片」丢弃，于是
         # 审计这一层天生看不见这类文本（漏扫 + 空转双盲）。真正的 NBT / JSON 碎片里
         # 一定有 `{` / `:` / `"` 之一（键名冒号、带引号的值、嵌套对象），按这条分开；
@@ -408,7 +409,7 @@ def _append_text(out: List[str], content: str) -> None:
 
 
 def _gunzip_if_needed(raw: bytes) -> bytes:
-    """：`.dat` / `level.dat` / `.nbt` 可能是 gzip（只认魔数，不猜）。"""
+    """`.dat` / `level.dat` / `.nbt` 可能是 gzip（只认魔数，不猜）。"""
     return gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
 
 
@@ -660,7 +661,7 @@ def _override_kept_single_word(
     index: "Index",
     allowed: set,
 ) -> dict | None:
-    """：`skip:one-word` 但对账到**人工保留**的条目 ⇒ 返回该条目。
+    """`skip:one-word` 但对账到**人工保留**的条目 ⇒ 返回该条目。
 
     `judge()` 对单英文词返回 `skip:one-word`（专名 / 缩写交人工），于是 41 条人工 KEEP
     的单词串既不在 A/B、也不进 D —— 报告印「残留 0」，读的人以为是「画面里一个英文词

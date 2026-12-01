@@ -10,8 +10,8 @@
   三列）与 `glossary.tsv`（人工定稿并冻结的正式表，两列）。
 * 术语表**允许显式空文件**：空表即通过闸门，V4 的术语子项自动跳过，数字守恒照常。
 
-停用词表与缩写表是 `glossary.py` 的内置常量（第 1 条：`SOURCE` 旧实现的
-`STOPWORDS` / `ACRONYMS` 判据，按其口径只继承知识、不复制代码）。
+停用词表与缩写表是 `glossary.py` 的内置常量：口径继承自旧实现的 `STOPWORDS` /
+`ACRONYMS`，只继承判据、不复制代码。
 """
 
 from __future__ import annotations
@@ -24,13 +24,13 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 #: 候选正则。原文给的是 `{0,2}`（最多 3 个词），放宽到 `{0,4}`（最多 5 个词）。
 #:
-#: 为什么要放宽：`You obtained the Purifying Cherry Blossom Sword.` 里的剑名是 4 个词，
-#: `{0,2}` 会在第 4 个词处切断，产出 `Purifying Cherry Blossom` + `Sword` 两个残片。
-#: **危害不是噪声**——人工若照着残片冻结 `Purifying Cherry Blossom → 净化樱花`，
+#: 为什么要放宽：`You obtained the Ancient Silver Long Sword.` 里的剑名是 4 个词，
+#: `{0,2}` 会在第 4 个词处切断，产出 `Ancient Silver Long` + `Sword` 两个残片。
+#: **危害不是噪声**——人工若照着残片冻结 `Ancient Silver → 远古银`，
 #: V4 会全图强推这个半截译名。候选表只是建议、不进闸门，但「建议错了」代价是真的。
 #:
-#: 词间分隔必须写成 `[ \t]+` 而**不是** `\s+`：`\s` 吃换行，打字机逐字帧 / 多行书页
-#: 的每行首词会连成一个跨行的假专名（实测：`Tha\nThan\nThank\nThanks\nThanks`、
+#: 词间分隔必须写成 `[ \t]+` 而**不是** `\s+`：`\s` 吃换行，打字机逐字帧 / 多行书页的
+#: 每行首词会连成一个跨行的假专名（实测：`Tha\nThan\nThank\nThanks\nThanks`、
 #: `Stage \nPackage Distribution Center`）。放宽到 5 个词后这种拼接会更长，所以在这里
 #: 一并收掉——候选名必须是**一行之内**的连续词。
 #:
@@ -405,11 +405,11 @@ def _term_stats(pool: Iterable[Mapping[str, object]]) -> List[dict]:
 
 
 def candidates(entries_of_payload: Iterable[Mapping[str, object]]) -> List[dict]:
-    """只对 `status == "todo"` 的条目提候选（第 1 条）；`todo` 全空时回退全量。
+    """只对 `status == "todo"` 的条目提候选；`todo` 全空时回退全量。
 
     返回 `[{"term", "count", "example"}]`，按频次降序、同频按字母序（确定性）。
 
-    **：噪声过滤（只降噪声，不放松任何闸门）** —— 一个 token 要进候选表，必须同时满足
+    **噪声过滤（只降噪声，不放松任何闸门）** —— 一个 token 要进候选表，必须同时满足
 
     1. **至少有一次不在句首**：句首大写的词绝大多数只是句子开头（`Ready` / `Welcome`），
        不是专名；真正专名总会在句中再出现一次；
@@ -419,7 +419,7 @@ def candidates(entries_of_payload: Iterable[Mapping[str, object]]) -> List[dict]
     口径注意：候选表**只影响「建议冻结哪些词」**，不影响 `V4` 术语校验 —— 冻结表由人工
     定稿，`check` 第 5 道仍按「非空候选 ⇒ 必须给冻结表」判，行数变少不会让闸门变松。
 
-    ****：重扫后 `todo` 归零时回退全量原文（见 `_candidate_pool()`），否则候选表
+    **兜底**：重扫后 `todo` 归零时回退全量原文（见 `_candidate_pool()`），否则候选表
     会变成 0 字节。
     """
     return [
@@ -570,7 +570,8 @@ def load_frozen(path: str | pathlib.Path) -> Dict[str, str]:
 
     **文件不存在 ⇒ 抛 `GlossaryError`**（`check` 据此 blocked 并给创建指引）；
     **显式空文件 ⇒ 返回 `{}`**（合法，第一版可不使用术语表）；
-    列数不对 / 空列 / 重复登记 ⇒ `GlossaryError` 且带行号。
+    **`#` 起头的行是注释**（与 `overrides.tsv` 同语法）—— 只有注释没有数据也算显式空表；
+    列数不对 / 空列 / 重复登记 ⇒ `GlossaryError` 且带行号（物理行号，注释行照计）。
     """
     target = pathlib.Path(path)
     if not target.is_file():
@@ -586,6 +587,11 @@ def load_frozen(path: str | pathlib.Path) -> Dict[str, str]:
     frozen: Dict[str, str] = {}
     for lineno, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
+            continue
+        #: `#` 起头是注释行（与 `overrides.tsv` 同语法）：只认**行首**，
+        #: 所以 `Foo<TAB>#bar` 里的 `#` 仍是第二列的正文。行号按物理行计，
+        #: 报错定位不受注释影响。
+        if line.lstrip().startswith("#"):
             continue
         columns = line.split("\t")
         if len(columns) != 2:
@@ -675,7 +681,12 @@ def load_candidates(path: str | pathlib.Path) -> List[dict]:
 
 
 def frozen_hash(path: str | pathlib.Path) -> str:
-    """冻结表的 `sha256`；文件不存在按空字节串哈希（`sha256(b"")`）。"""
+    """冻结表的 `sha256`；文件不存在按空字节串哈希（`sha256(b"")`）。
+
+    **按文件原始字节算，剥注释再哈希是不行的**：改一行注释确实会让哈希变、从而要求
+    重跑 `check`，但那正是「你动过术语表」应有的反应 —— 一旦把注释剥掉再哈希，
+    「只改注释」就会静默复用旧缓存键，事后审计时没人解释得清「表变了、键没变」。
+    """
     target = pathlib.Path(path)
     data = target.read_bytes() if target.is_file() else b""
     return hashlib.sha256(data).hexdigest()
@@ -789,7 +800,7 @@ def term_required(source: str, term: str, frozen: Mapping[str, str]) -> bool:
 
     与 `term_violations()` 同一份判据，供跨条目一致性（`validate._cross_term_failures`）
     对齐：那边若按「命中即算一种译法」，会把只出现在长词内部的短词也算进来，
-    重新制造 B4 刚消掉的矛盾（`Eggman Empire` 译作「蛋头帝国」被判「缺蛋头博士」）。
+    重新制造刚刚消掉的矛盾（`Smith & Sons` 译作「史密斯父子」被判缺「史密斯」）。
     """
     candidate = str(term).strip()
     if not candidate or not frozen:
@@ -812,8 +823,8 @@ def term_violations(
     中文不成立）。`default ≤3 字符不查`，单字母 / 纯数字 / 占位符片段不查；
     未登记词不受约束，不得据译名猜测拒收。
 
-    **长词优先**（I-4）：登记表里同时有 `Eggman` 与 `Eggman Empire` 时，原文的
-    `Eggman Empire` 会同时命中两条 —— 若两条都要求定译，译文永远只能满足一个，
+    **长词优先**：登记表里同时有 `Smith` 与 `Smith & Sons` 时，原文的
+    `Smith & Sons` 会同时命中两条 —— 若两条都要求定译，译文永远只能满足一个，
     必然自相矛盾。判据是「短词的**每一次**出现都被某个更长登记词的区间包住 ⇒ 本轮
     不单独要求它」；短词只要在别处独立出现一次，照旧要求（不整词放过）。
     """

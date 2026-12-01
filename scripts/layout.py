@@ -1,6 +1,6 @@
 """显示宽度预算与整面断行（证据等级 `STANDARD`）。
 
-* `LIMITS` 逐行落地宽度预算表的七行数值，**数值一个不改**。
+* `LIMITS` 逐档落地宽度预算表，**数值一个不改**。
 * `width()` 默认可见 ASCII 6 px，`_NARROW` 例外表逐项照，全角字符
   （汉字 / 全角标点 / 假名）9 px。
 * `check()` 只做单串判定，宽度必须在**占位符还原后**的字符串上计算；
@@ -16,7 +16,7 @@ import re
 import unicodedata
 from typing import Dict, List, Tuple
 
-#: 七行，`(limit_px, lines, enforce)`；数值不得改动。
+#: 每档一行，`(limit_px, lines, enforce)`；数值不得改动。
 LIMITS: Dict[str, Tuple[int, int, str]] = {
     "sign": (88, 4, "hard"),
     "hanging": (88, 4, "hard"),
@@ -28,7 +28,7 @@ LIMITS: Dict[str, Tuple[int, int, str]] = {
     # `text_display` 的**默认档**。行宽 200 来自 26.3 字节码
     # `net/minecraft/world/entity/Display$TextDisplay.class` 的两个 `sipush 200`
     # （`defineSynchedData` 与 `readAdditionalSaveData` 的默认 `line_width`），
-    # 常量池里除 200 外没有别的行宽常量（plan 原写的 112 是书档，不是这个）。
+    # 常量池里除 200 外没有别的行宽常量。
     #
     # 实际预算按**实例**的 `line_width` 覆盖（`detect` 把实例值作为 `hints.width`
     # 的覆盖档发出，见 `TEXT_DISPLAY_WIDTH_PREFIX`）；读不到字段才回落到本档。
@@ -39,7 +39,7 @@ LIMITS: Dict[str, Tuple[int, int, str]] = {
     "text_display": (200, 0, "soft"),
 }
 
-#: 的窄字符例外表（其余 ASCII 按 6 px）。
+#: `_NARROW` 窄字符例外表（其余 ASCII 按 6 px）。
 _NARROW: Dict[str, int] = {
     " ": 4,
     "!": 2,

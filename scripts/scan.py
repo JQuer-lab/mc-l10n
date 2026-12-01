@@ -91,7 +91,7 @@ SRC_MAX_FORMAT = "pack.mcmeta:max_format"
 SRC_PACK_FORMAT = "pack.mcmeta:pack_format"
 SRC_SUPPORTED = "pack.mcmeta:supported_formats"
 
-#: 不参与 `detect` 的文件种类：语言键与 JSON 载体属 packs 批次（本批不实现）。
+#: 不参与 `detect` 的文件种类：语言键与 JSON 载体由 `packs` 单独处理。
 _NON_TEXT_KINDS = ("json", "lang", "mcmeta", "other")
 
 #: `why` →  `manifest.protect` 的规则名（只列保护类，筛除类不计）。
@@ -586,7 +586,7 @@ def _apply_group_collisions(payload: dict, scan_failures: List[dict]) -> int:
             entry["translation"] = None  # 该组不可写，不留与 unsupported 矛盾的已翻态
             # E5（`loc = null ⟺ status = unsupported`）：本函数是**第二个**写 unsupported 的
             # 入口，必须与 detect 侧同口径，否则 `entries.validate_schema()` 抛错、整图 scan
-            # 零产物（Die Jagd 实测 8 条）。**只清 loc，`field_path` 必须保留** —— `audit`
+            # 零产物（实测 8 条）。**只清 loc，`field_path` 必须保留** —— `audit`
             # 的 D 桶按 `(source_file, field_path)` 认领条目，清掉路径会让这批原文被误报成
             # 残留英文；`write` 只看 accepted，留着路径不会被写回去。
             entry["loc"] = None
@@ -669,7 +669,7 @@ RUNTIME_OVERRIDE_KEY_PAIRS: Sequence[Sequence[str]] = (
 
 
 def _is_runtime_override_command(entry: Mapping[str, object]) -> bool:
-    """：该条目是不是「运行时会用英文重写牌面/成书」的命令侧条目。"""
+    """该条目是不是「运行时会用英文重写牌面/成书」的命令侧条目。"""
     loc = entry.get("loc")
     if not (isinstance(loc, Mapping) and str(loc.get("type") or "") in RUNTIME_OVERRIDE_LOC_TYPES):
         return False
@@ -681,7 +681,7 @@ def _is_runtime_override_command(entry: Mapping[str, object]) -> bool:
 
 
 def runtime_override_map(payload: Mapping[str, object]) -> Dict[str, dict]:
-    """：建「命令侧文本 → 静态牌」的内存映射（**只读纯函数**，不落盘）。
+    """建「命令侧文本 → 静态牌」的内存映射（**只读纯函数**，不落盘）。
 
     命令侧条目（`loc.type ∈ {cmd_snbt, line_key}`）的 `original_component` 在玩家
     触发时会用**英文**整面重写静态告示牌 / 成书—— 静态牌翻得再好也会被盖
@@ -1040,14 +1040,20 @@ def _write_fingerprint(
 def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
     """执行 `scan`；返回 `{"ok", "out_dir", "counts", "messages"}`。"""
     messages: List[str] = []
-    # 不调模型的阶段：缺 `DASHSCOPE_API_KEY` 不得阻塞（本批变更 0）
+    # 不调模型的阶段：缺 `DASHSCOPE_API_KEY` 不得阻塞
     try:
         cfg = config.load(require_key=False)
     except config.ConfigError as exc:
         raise ScanError(f"默认配置不可用: {exc}") from exc
-    # 把 `extra_structural_commands` 灌进登记表视图（本进程内 `cmdkit._detect`
-    # 立刻按 structural 认这些词、0 字面量）。census / coverage 都基于同一份视图。
-    extra_structural = registry.apply_config(cfg)
+    # 把 `extra_structural_commands` 与本图 `structural.tsv` 灌进登记表视图（本进程内
+    # `cmdkit._detect` 立刻按 structural 认这些词、0 字面量）。census / coverage 都基于
+    # 同一份视图。产物目录必须在**这里**算出来（纯路径计算、无副作用）：
+    # 声明文件就住在里面，算晚了这一轮就读不到，`check` 第 2 道照样报表外前缀。
+    out_dir = out_dir_for(root, work)
+    try:
+        extra_structural = registry.apply_config(cfg, out_dir)
+    except registry.RegistryError as exc:
+        raise ScanError(str(exc)) from exc
     if extra_structural:
         messages.append(
             f"配置追加 structural：{len(extra_structural)} 族"
@@ -1091,7 +1097,6 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
         objective_displays,
     ) = _scan_sources(source_list, mc_band)
 
-    out_dir = out_dir_for(root, work)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     overrides = classify.load_overrides(out_dir / "overrides.tsv")

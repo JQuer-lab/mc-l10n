@@ -38,7 +38,7 @@ MAX_BATCHES_EXTENDED = 6
 
 #: 吞吐标定（缓存实测，取保守值）：
 #:
-#: * Die Jagd 2 批 × 96 组 / 680 条 / 22.5k 字符 ≈ 11 分钟 ⇒ 约 2.2k 字符/分钟、61 条/分钟；
+#: * 实测一次 2 批 × 96 组 / 680 条 / 22.5k 字符 ≈ 11 分钟 ⇒ 约 2.2k 字符/分钟、61 条/分钟；
 #: * 语言文件短句快得多，但不能代表剧情图，所以一律按长文本那一档估。
 CHARS_PER_MIN = 2200.0
 ITEMS_PER_MIN = 65.0
@@ -54,7 +54,7 @@ BATCH_OVERHEAD_MIN = 0.5
 PACK_SLACK = 1.05
 
 #: 非翻译阶段的固定开销（scan / check / validate / write / verify + 拒收修补）。
-#: A Veszett 实测全流程 14 分钟、子代理只占 3 分钟，故取 4 分钟偏保守。
+#: 实测单图全流程 14 分钟、子代理只占 3 分钟，故取 4 分钟偏保守。
 STAGE_OVERHEAD_MIN = 4.0
 
 #: api 路线的**量级**估算参数（只给 `AskUserQuestion` 一个数，不做精确预测）：
@@ -72,6 +72,23 @@ API_REQUEST_MIN = 1.5
 #: 全流程预算：超过「最宜」就建议 api，超过「硬上限」必须问。
 BUDGET_MIN = 15.0
 HARD_BUDGET_MIN = 20.0
+
+#: **收尾闭环**的估算（纯算术，两档都是「估算」，不是承诺）。
+#:
+#: 为什么单列：`budget_min` / `hard_budget_min` 只覆盖「首翻派工」。真图的 146 分钟里
+#: 104 分钟（71%）发生在 `validate` 拒收之后的收尾：逐条看拒收、补 `overrides.tsv`、
+#: 重翻、再验收。那一段此前**零建模**，于是「预算 15 分钟」在拒收一多之后就再也不响，
+#: 全程没有第二个请示点。
+#:
+#: 标定依据（本机实测，取保守值）：一次 559 条待裁决的收尾约 32 分钟 ⇒ 每条 ≈ 3.4 秒；
+#: 固定开销取 3 分钟（清单整理 + 一轮回归验证）。
+FINISH_FIXED_MIN = 3.0
+FINISH_MIN_PER_ITEM = 0.06
+
+#: 收尾告警阈值：`max(50, 判定条数 × 10%)`。**这是告警，不是验收判据** ——
+#: 超过它只说明「该问人了」，不代表这一轮不合格，也不改变任何条目的状态。
+FINISH_ALERT_FLOOR = 50
+FINISH_ALERT_RATIO = 0.10
 
 #: 配置键名（`agent_plan` 对象的子键）→ 缺省值。
 DEFAULTS: Dict[str, float] = {
@@ -370,6 +387,39 @@ def fmt_number(value: object) -> str:
     except (TypeError, ValueError):
         return str(value)
     return str(int(number)) if number.is_integer() else str(number)
+
+
+def finishing_min(items: int) -> float:
+    """收尾闭环耗时估算（分钟）：`固定开销 + 每条 × 条数`，**估算**不是承诺。
+
+    `0` 条 ⇒ `0`（没有收尾这回事，别凭空报 3 分钟）；其余至少取固定开销。
+    """
+    count = max(int(items), 0)
+    if count == 0:
+        return 0.0
+    return round(FINISH_FIXED_MIN + FINISH_MIN_PER_ITEM * count, 2)
+
+
+def finishing_hint(pending: int, judged: int) -> str:
+    """超阈值时的收尾提示；**阈值内返回空串**（不要天天喊狼来了）。
+
+    阈值 = `max(50, 本轮判定条数 × 10%)`，严格大于才报。`pending` 是
+    `rejected + idle_pending` 的条数，`judged` 是本轮进了判定的条目总数。
+
+    这一段是**告警**：它不拦任何东西、不改任何状态，只做一件事 —— 把「接下来要花多久」
+    摆到人眼前，并点名这是第二个请示点（第一个是首翻派工前的预算确认）。
+    """
+    count = max(int(pending), 0)
+    total = max(int(judged), 0)
+    threshold = max(FINISH_ALERT_FLOOR, int(total * FINISH_ALERT_RATIO))
+    if count <= threshold:
+        return ""
+    return (
+        f"收尾闭环：{count} 条待人工裁决 ⇒ 按 {fmt_number(FINISH_FIXED_MIN)} + "
+        f"{fmt_number(FINISH_MIN_PER_ITEM)}×N 估算 ≈ {fmt_number(finishing_min(count))} 分钟"
+        f"（估算）。超过 {fmt_number(HARD_BUDGET_MIN)} 分钟必须先问用户："
+        "人工裁决 / 重翻 / 继续"
+    )
 
 
 def summary_line(obj: Mapping[str, object]) -> str:

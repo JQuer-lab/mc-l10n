@@ -24,7 +24,7 @@ import zipfile
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Tuple
 
-#: 的四类输入。
+#: `detect_kind()` 认的四类输入。
 KINDS: tuple = ("world", "datapack", "resourcepack", "shaderpack")
 
 #: `Source.file_kind` 的封闭枚举。

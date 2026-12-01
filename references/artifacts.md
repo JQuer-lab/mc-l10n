@@ -14,6 +14,7 @@
 | `glossary.candidates.filtered.tsv` | 被自动剔掉的普通名词（词 / 次数 / 原因 / 示例）；`reason = rare:<句数>` 表示只出现 1–2 句的低频候选 | `scan` | 派生，可删 |
 | `glossary.tsv` | 术语表，人工定稿后由 `check` 冻结、之后只读 | 人写 | **不能删** |
 | `overrides.tsv` | 人工「不翻」决定（三列），工具永不改写 | 人写 | **不能删** |
+| `structural.tsv` | 本图专用命令族声明（一行一个首词，`#` 注释）；`scan` / `check` / `write` / `translate` 四个入口都读它，把该首词按「无玩家可见文本」处理。**首次 `scan` 之前建好才生效** | 人写 | **不能删**（删了闸门 1 / 2 立刻回到「表外前缀」） |
 | `rejects.json` | 条目级与组级拒收记录（`uid` 恒为数组，`scope` 区分 entry / group） | `validate` | 派生，可删 |
 | `report.md` | 面向人工阅读的验收报告与各类清单 | `verify` | 派生，可删 |
 | `replay.txt` | 未完成组清单：一行一个 uid（可直接抄进 `run --only`） | `validate` / `verify` | 派生，可删 |
@@ -22,6 +23,7 @@
 | `lists/rejects-<rule>.txt` | 某条规则拒收超过 200 条时的外置明细（如 `rejects-v4.txt`），与报告内联行逐字节相同 | `validate` | 派生，可删 |
 | `lists/agent-batches.jsonl` | 派工清单（仅 agent 后端） | `translate` | 派生（每次整文件重写；api 路线启动时也清） |
 | `lists/agent-plan.json` | 派工计划（仅 agent 后端）：批数 / 每批体量 / 耗时估算 / 建议后端 / 每批绝对回填路径 | `translate` | 派生（每次重写，无待译组即删） |
+| `lists/agent-waiting.tsv` | 待译组（仅 agent 后端）：`group_id` / 缺失 uid（逗号分隔）/ 原文首 40 字；「缺失」与 `_agent_ready()` 同源，每轮整文件重写（无待译组时只留表头） | `translate` | 派生，可删 |
 | `lists/agent-system.txt` | 派工用系统提示（仅 agent 后端），原样 `system`、不转义 | `translate` | 派生（同上） |
 | `lists/agent-translations.jsonl` | 译文修正层（仅 agent 后端），`uid` / `translation`，追加写；同一 uid 优先于派工文件 | **人 / 主 Agent 写**（子代理写自己那批） | **不能删**（是输入不是产出） |
 | `lists/agent-dispatch/batch-<n>.md` | 指派文件（仅 agent 后端）：模板 + 本批条目，整份交给子代理；路径列在清单 meta 的 `dispatch_files` | `translate` | 派生（每次导出重写，批次归零即删） |

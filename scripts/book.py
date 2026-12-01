@@ -8,7 +8,7 @@
 （哪条是书页、书页属于哪个容器、拆几页、讲台指针偏移几格）与 `detect` / `validate` /
 `report` 三处都要用，放一个模块里只写一遍。
 
-## 三条硬约束（与需求逐条对应）
+## 三条硬约束
 
 * **绝不丢字**：超长译文由 `layout.split_pages()` 切成整页，第 2 页起作为**新页**
   插在原页正后方 ⇒ 每一个字都在存档里、都看得见。
@@ -20,9 +20,9 @@
   「有没有可见字面」—— 实测规则书的分隔页是「一段 `---` + `extra` 里的键」，
   先判可见文本会把它误判成 `text` 页并写书页（见 `page_kind()`）。
 
-## 层号
+## 依赖方向
 
-L3：只 import `nbt` / `layout`（以及标准库）。不 import `apply` / `detect`，避免环。
+只 import `nbt` / `layout`（以及标准库）。不 import `apply` / `detect`，避免环。
 """
 
 from __future__ import annotations
@@ -91,7 +91,6 @@ def page_index(path: str | None) -> int | None:
 def is_page_path(path: str | None) -> bool:
     """该 `field_path` 是否指向**某一页**（`…pages[N]`）。
 
-    实测形态（`.mc-l10n/s4` 的 `entries.json` 实证）：
     `block_entities[9].Items[0].components.minecraft:written_book_content.pages[0]`
     —— 纯点号路径，键名 `minecraft:written_book_content` 含冒号但不含 `.` / `[`。
     """
@@ -404,7 +403,7 @@ def page_kind(tag: nbt.Tag) -> str:
     * `empty` —— 没有任何带字的可见槽（空页 / `{raw:""}` / 非文本类型）。
 
     **`translate` 必须最先判**：实测规则书的分隔页形态是
-    `{raw:{text:"-------------------\\n", extra:[{translate:"book.iskerside.rules.madeby"}]}}`
+    `{raw:{text:"-------------------\\n", extra:[{translate:"book.example.rules.madeby"}]}}`
     —— 页首有可见字面（分隔线）、`extra` 里是键。若按「先判可见文本」的顺序，这页会被
     判成 `text`、建出一条「分隔线」条目，模型一旦返回非空译文就会**写书页**，
     直接违反「`translate` 页书页一个字节都不改」。判定顺序是这条不变量的

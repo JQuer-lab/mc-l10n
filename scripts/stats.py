@@ -61,7 +61,7 @@ COUNT_KEYS = (
     "stale_rejects",
 )
 
-#: 六阶段名（0.3：实现状态一律登记为阶段名）。
+#: 六阶段名（实现状态一律登记为阶段名）。
 PHASES = ("scan", "check", "translate", "validate", "write", "verify")
 
 #: 计数键的**产出方**（对账表：每个键至少有一个阶段写它，不得有死键）。

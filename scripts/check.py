@@ -1,10 +1,8 @@
-"""`check` 阶段：的七道闸门（翻译前覆盖闸门）+  的第 0 道。
+"""`check` 阶段：七道闸门（翻译前覆盖闸门）+ 第 0 道（存档指纹漂移）。
 
-**第 0 道先跑、先报**：存档在 `scan` 之后有没有被改过。真事故里 `scan` 23:55
-跑完，用户凌晨开游戏跑了一局，`level.dat` / `region/*.mca` / `entities/*.mca` /
-`scoreboard.dat` 全被重写，次日 `check` 报 **1,159 条 `ref 不符`** —— 检测没错，但一屏
-条目级差异里没人看得出根因是「你开过游戏」。第 0 道用**一句话**把这个根因摆在最前面，
-后面那 1,159 条自然就读成「后果」而不是「谜题」。
+**第 0 道先跑、先报**：存档在 `scan` 之后有没有被改过（事故经过见 `fingerprint.py`
+模块头）。把根因用一句话摆在最前面，后面成片的条目级 `ref 不符` 才读得成「后果」
+而不是「谜题」。
 
 三态（口径见 `fingerprint.drift()`，与 `write` 侧共用同一份判定，不各写一套）：
 
@@ -131,6 +129,20 @@ def known_prefixes() -> frozenset:
     )
 
 
+def _family_hint(out_dir: pathlib.Path) -> str:
+    """第 1 / 2 道的**唯一指路文案**（两处必须一模一样，否则人会以为说法不同）。
+
+    三种去向，按「影响面从小到大」排：本图声明 → 全局配置 → 登记表源码。
+    """
+
+    return (
+        f"若该命令族确实没有玩家可见文本，在 {out_dir / registry.MAP_STRUCTURAL_FILE} "
+        "写一行 <首词> 后重跑 check（本图声明，不影响别的图）；"
+        "不要改 config.default.json。若族内确有玩家可见文本，必须按现有渠道登记与抽取，"
+        "写声明不算修复"
+    )
+
+
 # --------------------------------------------------------------------------
 # 第 4 道：重建器往返自检
 # --------------------------------------------------------------------------
@@ -250,13 +262,19 @@ def _rebuild_copy(member: Mapping[str, object]) -> dict:
        `mismatch`（真产物 4249 项），补翻一次就再也过不去。这类条目保留真实译文。
     3. 其余（`accepted` / `translated` / `todo` / `skipped`）：源里仍是英文 ⇒ 必须用
        `original`；用译文反而把「已翻未写」判成不一致（反方向的误判）。
+       **这三档还要摘掉 `written_value`**：副本模拟的是「源里还是英文」的写回前状态，
+       而锚点记的是「源里现在是什么」。带着锚点进 `apply.ref_current()`，就等于让副本
+       承认源里那份中文 —— 于是 `ref` 漂移（本该报「源已被改写」）被改写成一个恒等的
+       英文回写，报错变成「重建往返产生变更」，根因反而看不出来了（实测 1 项）。
 
     `status` 刻意不改写：`plan_file()` 一路只看 `translation` 与 `ref`，不读 `status`
     （`apply.run()` 里那三处 `status == "accepted"` 是挑写回条目的，与重建无关）。
     """
     if str(member.get("status") or "") == "written" and entries.loc_type(member) != "lang_key":
         return dict(member)
-    return dict(member, translation=[str(member.get("original") or "")], status="accepted")
+    copy = dict(member, translation=[str(member.get("original") or "")], status="accepted")
+    copy.pop("written_value", None)
+    return copy
 
 
 def _gate_rebuild(
@@ -421,9 +439,9 @@ def _gate_glossary(out_dir: pathlib.Path, bucket: dict, empty_input: bool) -> st
             "空表是唯一可能的表",
         )
     _note(bucket, f"glossary_hash = {digest[:12]}…")
-    # 重叠登记是**合法且常见**的（`Eggman` / `Eggman Empire`）：V4 按「长词优先」
+    # 重叠登记是**合法且常见**的（`Smith` / `Smith & Sons`）：V4 按「长词优先」
     # 处理，短词只在独立出现时才被要求定译。这里只把组合摆出来，不参与判定 ——
-    # 不做这条提示的话，人看到译文里没有「蛋头博士」会以为漏译，实际是长词的定译
+    # 不做这条提示的话，人看到译文里没有「史密斯」会以为漏译，实际是长词的定译
     # 已经覆盖（`term_violations()` 的口径）。
     for short, long in glossary.overlapping_terms(frozen):
         _note(
@@ -575,7 +593,7 @@ def _gate_overrides(
                 and (
                     str(entry.get("status") or "") not in _SETTLED_STATUSES
                     # `written` 一般算已定局，但「已落盘 + 译文不含中文」的 KEEP
-                    # 仍会被 `validate` 改判 ⇒ 那是 pending，不是 settled（I-6）。
+                    # 仍会被 `validate` 改判 ⇒ 那是 pending，不是 settled。
                     or _keep_reopenable(entry, record)
                 )
             ]
@@ -597,7 +615,7 @@ def _gate_overrides(
             if not applied:
                 # 全命中项都已定局 ⇒ 这行字面完全不起作用。以前这种行被判「未生效」
                 # 永远过不了闸门（validate 又不许改判 written），人工只能删行。
-                # I-6 之后 `written` + 译文不含中文仍可改判，所以「已落盘」不再等于
+                # 但 `written` + 译文不含中文仍可改判，所以「已落盘」不再等于
                 # 「一定拦得住」—— 这里只报事实，不再指向「按 uid 写行」这条死路
                 # （stable_key 行同样要被 validate 应用，换写法并不能绕过终态判断）。
                 if record.get("flag") == "KEEP":
@@ -655,7 +673,7 @@ def _gate_overrides(
                 f"{str(entry.get('original') or '')[:80]}"
             )
         # stable_key 行本来不校验「决定是否生效」（校验要读全量条目，代价在 text: 行那边
-        # 已经付过）。但 I-6 之后出现了一个**新的死路**：KEEP 行对准已落盘条目时，
+        # 已经付过）。但这里有一个**新的死路**：KEEP 行对准已落盘条目时，
         # 译文含中文的不会被 validate 改判，用户在闸门上完全看不到任何提示。这里只计数、
         # 不拦闸门 —— 拦了会让老产物里那些历史行突然全红。
         if (
@@ -748,12 +766,14 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     entries_path = out_dir / "entries.json"
     if not entries_path.is_file():
         raise CheckError(f"缺少 {entries_path.name}，请先跑 scan")
-    # check 是独立进程入口，配置追加的 structural 命令必须在本进程同样生效 ——
-    # 否则 `scan` 认得出、`check` 第 2 道却判「表外前缀」，人工放行口形同虚设。
+    # check 是独立进程入口，配置追加与本图声明的 structural 命令必须在本进程同样生效
+    # —— 否则 `scan` 认得出、`check` 第 2 道却判「表外前缀」，人工放行口形同虚设。
     try:
-        registry.apply_config(config.load(require_key=False))
+        registry.apply_config(config.load(require_key=False), out_dir)
     except config.ConfigError as exc:
         raise CheckError(f"默认配置不可用: {exc}") from exc
+    except registry.RegistryError as exc:
+        raise CheckError(str(exc)) from exc
     try:
         payload = entries.load(entries_path)
     except entries.EntriesError as exc:
@@ -786,7 +806,8 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
             _fail(
                 bucket,
                 f"`{entry.get('uid')}` {entry.get('source_file')}：{entry.get('original')!r}"
-                f"（why={entry.get('why')}）—— 须补 registry 或显式登记 exempt",
+                f"（why={entry.get('why')}）—— 须补 registry 或显式登记 exempt；"
+                + _family_hint(out_dir),
             )
     # 原版闸门：**信息项**，不参与本道判定。它们不是 `unsupported`（有正式条目、
     # 有 why），所以只如实报条数，让人知道「为什么这些语言键没翻」。
@@ -815,7 +836,8 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
             continue
         _fail(
             bucket,
-            f"表外前缀 {word!r} × {count}：补 registry.COMMAND_PATTERNS 或显式登记 exempt",
+            f"表外前缀 {word!r} × {count}：补 registry.COMMAND_PATTERNS 或显式登记 exempt；"
+            + _family_hint(out_dir),
         )
     _note(bucket, f"表内前缀 {len(known)} 个；census {len(census)} 个桶")
     checks.append(bucket)

@@ -1,11 +1,11 @@
-"""唯一「该不该翻」判据（+  的 `WHY_CODES`）。
+"""唯一「该不该翻」判据（+ 原因码 `WHY_CODES`）。
 
 职责边界：
 
 * `classify()` 是**唯一**的「该不该翻」判据实现；`detect` / `packs` / `validate`
   都不得另写一套。
 * `WHY_CODES` 是原因码的**封闭枚举**；写 `Entry.why` 前必须过 `validate_why()`，
-  枚举外的原因码一律抛错（0.6 变更控制）。
+  枚举外的原因码一律抛错（要新增原因码，必须先进这份枚举）。
 * `load_overrides()` 只读 `overrides.tsv`，**永不改写**该文件；
   文件不存在或显式空文件均视为空，不阻断首次 `scan`。
 * 判定优先级：人工 override → 保护集 → `scope_exempt` →
@@ -23,7 +23,7 @@
 条目一致才算命中。`scan` 侧应把已算好的串经 `ctx["stable_key"]` 传入，避免重算。
 两处键与 `entries` 模块同源，不得另造一套格式。
 
- 起第一列还可以写 `text:<原文>`（`OVERRIDE_TEXT_PREFIX`）：按原文命中**所有载体**，
+第一列还可以写 `text:<原文>`（`OVERRIDE_TEXT_PREFIX`）：按原文命中**所有载体**，
 省掉「先跑 scan 抄 stable_key」这一步。第三列对这类行是**原文的自校验位**，必须逐字
 相等；原文含制表符或换行时不能用这种写法（TSV 会断行），仍走 `stable_key`。
 """
@@ -79,16 +79,16 @@ _ID_WORDS = frozenset(
 _IDENT_LIKE = re.compile(r"[a-z0-9_.\-/:]+")
 #: 末段：含 2 个以上连续 ASCII 字母才算文本。
 _LETTERS2 = re.compile(r"[A-Za-z]{2,}")
-#: 点分隔缩写（`R.I.P` / `U.S.A` / `R.I.P.`）。每个字母单独成段 ⇒ `_LETTERS2`
-#: 的「2 个连续字母」永远不命中，会掉进 `skip:nontext`。它不是任何形式的标识符
+#: 点分隔缩写（`R.I.P` / `U.S.A` / `R.I.P.`）。每个字母单独成段 ⇒ `_LETTERS2` 的
+#: 「2 个连续字母」永远不命中，会掉进 `skip:nontext`。它不是任何形式的标识符
 #: （标识符不会逐字母加点、再逐字母大写），故**任何键位**都判文本。
 #: 计划给的正则 `^[A-Z]\.(?:[A-Z]\.)+$` 只覆盖带尾点的 `R.I.P.`，实测两例都无尾点，
 #: 这里放宽成 `\.?` 结尾。
 _DOTTED_ABBR = re.compile(r"[A-Z](?:\.[A-Z])+\.?")
 
 #: 单 token 相对路径（`file/Gorify_FREE_1.21.11.zip`、`data/fkgm/...mcfunction`）。
-#: 玩家**不读文件名**：实测 `click_event.command` 里 `/datapack disable "file/xxx.zip"`
-#: 的引号参数，scan 侧因 `click_event` 是保护字段没建条目，audit 侧却会递归进 `command`
+#: 玩家**不读文件名**：实测 `click_event.command` 里 `/datapack disable "file/xxx.zip"` 的
+#: 引号参数，scan 侧因 `click_event` 是保护字段没建条目，audit 侧却会递归进 `command`
 #: 把参数当英文句子 ⇒ 三图各报一条 A 桶漏扫，每次都要写 `audit_allow.txt` 绕。
 _PATH_TOKEN = re.compile(r"[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+")
 #: 带**字母开头**扩展名的末段。`Chapter 1/Prologue.2`（数字扩展名）不算文件、
@@ -148,7 +148,7 @@ _CJK_ANY = re.compile(r"[\u2e80-\u9fff\uf900-\ufaff]")
 #: 只认「斜杠 + 字母」，`//////////` 这种分隔线不匹配。
 _COMMAND_PAGE = re.compile(r"^//?[A-Za-z]")
 
-#: 的 `why` 封闭枚举；`exempt:<键名>` 由 `registry.EXEMPT_KEYS` 派生。
+#: `WHY_CODES` 的 `why` 封闭枚举；`exempt:<键名>` 由 `registry.EXEMPT_KEYS` 派生。
 #: 只增补 `skip:empty` / `skip:nontext` / `protect:border` 三个码，
 #: **不设** `protect:fixed`（固定槽复用 `exempt:<键名>` / `protect:ident`，会重复）。
 WHY_CODES: frozenset = frozenset(
@@ -188,7 +188,7 @@ WHY_CODES: frozenset = frozenset(
         "shape",
         # `DisplayName` 与内部 `Name` 逐字相同（作者没给自造标题）⇒ 内部 ID。
         # 只在 `scoreboard.dat` 的辅助键位置生效，**不进** `classify()` 的全局链
-        #（全局「全大写 + 下划线 ⇒ ID」会把玩家可见的 `ISKERSIDE_EXPELLED` 保护成英文）。
+        #（全局「全大写 + 下划线 ⇒ ID」会把玩家可见的 `EXAMPLE_TITLE` 保护成英文）。
         "shape:id",
         # 该名字被命令选择器按名引用（`@e[name=Guide]` / `@e[nbt={CustomName:…}]`）。
         # 翻了会让红石 / 交易 / `clear` / `kill` 全部落空 ⇒ 保原样。
@@ -210,7 +210,7 @@ WHY_CODES: frozenset = frozenset(
         # 译文与原文逐字相同（空转）。`idle_shape` 判 (b) 拒收(c) 待人工。
         "V5",
         # H1_LINE 是**旧产物兼容码**（之前 `syntax_bad` 只有这一个原因码）。
-        # 起按「原行基线差分」分三档（见 `apply._rebuild_lines`）：
+        # 按「原行基线差分」分三档（见 `apply._rebuild_lines`）：
         #   * `H1_LINE_BAD_TRANSLATION` —— 单点修补定位到真凶槽：译文自己把结构弄坏了
         #   * `H1_LINE_UNLOCALIZED`     —— 定位不到真凶槽（多槽相互作用）⇒ 整行退回英文
         #   * `H1_CHECKER_MISJUDGE`     —— 原行本来就有同样的结构问题（不是本次译文引入）
@@ -237,7 +237,7 @@ WHY_CODES: frozenset = frozenset(
 KEEP_WHY_CODES: frozenset = frozenset({"override:KEEP", "glossary:keep"})
 
 #: 失败态 / 跳过态 / 保护态**不得**留空 `why`（`unsupported` 不在此列：
-#: 的原因码表未给该状态发码，其理由由 `unsupported` 清单本身承载）。
+#: `WHY_CODES` 未给该状态发码，其理由由 `unsupported` 清单本身承载）。
 WHY_REQUIRED_STATUSES: frozenset = frozenset(
     {
         "kept",
@@ -295,7 +295,7 @@ def _spaced_letters(text: str) -> bool:
 def looks_text(text: str, display: bool = False) -> bool:
     """`looks_text` 精确规则（逐字照伪代码，不得自行放宽）。
 
-    显式放宽了「拉丁」这一条：需求原文写「逐字照伪代码」，但实测有 31 条纯俄文串
+    显式放宽了「拉丁」这一条：判据原本要求逐字照伪代码，但实测有 31 条纯俄文串
     （`Учёный Медведь` / `Научный Труд` / `Ультра супер крутой меч 220`）被判
     `skip:nontext` 永远进不了翻译队列。故末段从「只认 `[A-Za-z]{2,}`」扩成
     「ASCII 字母**或**希腊 / 西里尔字母」，其余判据（CJK 拦截、`spaced_letters`、
@@ -500,7 +500,7 @@ def _is_coupled(entry: Mapping[str, object], context: Mapping[str, object]) -> b
 
 #: **内部 ID 键位**的路径后缀。只有落在这几处的字符串才可能被判「内部标识符」。
 #:
-#: 为什么必须先钉键位、再判形态：实测里 `ISKERSIDE_EXPELLED`（uid `02ccfcdb671eef9e`，
+#: 为什么必须先钉键位、再判形态：实测里 `EXAMPLE_TITLE`（
 #: `block_entities[16].Command`）是**玩家可见的标题**，形态上完全符合「全大写下划线」。
 #: 只按形态判会把这类真标题永久保护成英文 —— 那是比漏翻更糟的「静默漏翻」。
 #: 钉在内部 ID 键位上以后，`Command` / `talk.*` / `text.*` / `custom_name` 这些位置
@@ -568,7 +568,7 @@ def internal_id_shape(text: str, path: str) -> bool:
       或后来新增的 lowerCamel（`genericTimer`）/ UpperCamel（`LockedCantOpen…`）/
       带引号 ID（`"…"`）；前两种至少一个下划线、长度 ≥ 6、不含空格。
 
-    不满足键位的一律 `False` —— 这是「不保护 `ISKERSIDE_EXPELLED`」的唯一保障。
+    不满足键位的一律 `False` —— 这是「不保护 `EXAMPLE_TITLE`」的唯一保障。
     """
     value = (text or "").strip()
     if not value:
@@ -598,7 +598,7 @@ _BOOK_PLACEHOLDER = frozenset({"book title", "book author"})
 def keep_shape(text: str) -> bool:
     """`keep_shape`：西文人名缩写与网址本来就该是英文。
 
-    补一条**裸域名**（`YouTube.com` / `example.net`）：需求原文只写「网址」，
+    补一条**裸域名**（`YouTube.com` / `example.net`）：判据只写「网址」，
     既有正则是 `[a-z]+://`（只看带协议的），于是告示牌上写个裸域名会被当成要翻的
     英文句子。判据刻意做窄 —— 无空格 + 末段是 2+ 字母的 TLD —— 不碰 `26.3` 这类
     数字、也不碰 `J. R. R. Tolkien`（那档由 `_NAME_ABBR` 负责）。
@@ -715,7 +715,7 @@ def visible_english(text: str, min_words: int = 2) -> bool:
 
     * **不含 CJK** —— 含汉字就不再是「残留英文」；
     * **≥ `min_words` 个 ASCII 单词**（`[A-Za-z]{2,}`）—— 单个词一律放过：专名
-      （`Iskerside`）、缩写（`CXXIV`）、单个英文词是既有判据里最难自动裁决的一档，
+      （`Exampleton`）、缩写（`CXXIV`）、单个英文词是既有判据里最难自动裁决的一档，
       交给人工；这类噪音在实测里占绝大多数。
 
     残留审计（`audit.py`）与 `overrides.tsv` 的 SKIP 风险提示共用本函数（同一口径
@@ -726,7 +726,7 @@ def visible_english(text: str, min_words: int = 2) -> bool:
         return False
     if _ESCAPE_ONLY.fullmatch(s):
         # `\uE010\uE011` 会被数成 2 个「英文词」，在残留审计里误报 A 桶
-        #（实测 P 图 38 行白名单大半是这么来的）。
+        #（实测白名单 38 行大半是这么来的）。
         return False
     if _CJK_ANY.search(s):
         return False

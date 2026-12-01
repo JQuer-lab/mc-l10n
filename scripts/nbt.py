@@ -495,7 +495,7 @@ def _unwrap_filterable(tag: Tag) -> Tag:
 def component_text_tag(tag: Tag) -> Tag | None:
     """解析一行 26.3 文本组件，返回承载可见文本的 `TAG_String`。
 
-    * `TAG_String` → 原样返回（旧版 / 简单组件，行为与修复前完全一致）；
+    * `TAG_String` → 原样返回（旧版 / 简单组件）；
     * `TAG_Compound` → **先解 `Filterable` 包装**（`raw` / `filtered`，只一层），
       再按 `COMPONENT_TEXT_KEYS` 顺序找第一个 `TAG_String` 子键；
     * `translate` 键值是客户端翻译键（不得 patch），`click_event` /
@@ -538,8 +538,8 @@ def set_str(node: Node | Tag, path: str, value: str) -> None:
 
     路径末端若为 26.3 文本组件 `TAG_Compound`，先由
     `component_text_tag()` 解析出承载可见文本的 `TAG_String` 再写；`TAG_String`
-    路径的行为与修复前完全一致。`color` / `extra` / `obfuscated` / `click_event` /
-    `translate` 等兄弟字段一律不动（`dump()` 后逐字节保留）。
+    路径则直接写 —— 它本身就是承载可见文本的那一格。`color` / `extra` /
+    `obfuscated` / `click_event` / `translate` 等兄弟字段一律不动（`dump()` 后逐字节保留）。
     """
     tag = get_path(node, path)
     target = component_text_tag(tag)
@@ -693,7 +693,7 @@ def _walk_strings(tag: Tag, path: str) -> Iterator[Tuple[str, str]]:
 
 
 # --------------------------------------------------------------------------
-# 构造辅助（供自测与后续写回模块使用）
+# 构造辅助（写回与测试共用）
 # --------------------------------------------------------------------------
 
 

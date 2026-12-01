@@ -3,7 +3,7 @@
 职责边界：
 
 * 配置**两层**，都在 skill 根、都相对 `__file__` 定位（禁止绝对路径）：
-  - `config.default.json`：16 个非敏感键，随 skill 分发、全局共用，
+  - `config.default.json`：非敏感键的默认值，随 skill 分发、全局共用，
     不进产物目录、不随单图目录复制；
   - `config.local.json`（**可选**）：允许 `api_key` / `base_url` / `proxy` 三键，
     外加两个调优键：`concurrency`（本机并发度）、`agent_plan`（派工批数 / 每批体量 /
@@ -281,7 +281,7 @@ OPTIONAL_KEYS: Dict[str, object] = {
     # 缺省即 `agentplan.DEFAULTS`（批数首选 4 / 上限 6）。**深拷贝**：字典值若共用同一份，
     # 谁改了 `merged["agent_plan"]` 就改掉了模块级缺省，后续所有轮次跟着漂。
     AGENT_PLAN_FIELD: dict(agentplan.DEFAULTS),
-    # 缺省即「不追加任何表外命令」，行为与改动前完全一致（老部署零改动可跑）。
+    # 缺省即「不追加任何表外命令」，行为与不设这个键时完全一致（老部署零改动可跑）。
     "extra_structural_commands": [],
 }
 

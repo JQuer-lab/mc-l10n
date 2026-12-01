@@ -88,6 +88,13 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 - `run --only <uid>`（可重复）：只重放指定条目，自动扩展到同组全部槽位；只挂在 `run` 上。
   四槽全空的告示牌面**不建条目**（`stats.scan.skipped_empty_faces` 记数），拿这类旧 uid
   重放会报「未命中」，属正常现象。
+  **已写回的条目（`written` / `written_noop`）同样可重放** —— 写回之后发现错译，
+  `run --only <uid>` 会把它退回 `todo` 重翻一次并重新写回：起始阶段 `translate`，
+  定位靠写回时记下的锚点 `written_value`，**不重扫**。三点要知道：
+  ① `run` 恒走 api，所以这一轮会**真发一次请求**（需要密钥；`--only` 不查缓存 ——
+  缓存键只看「提示词 + 原文」，改译的输入一字未变，查缓存只会把旧译文原样还回来）；
+  ② 只重翻**点名的**那条，同组其它已写回的兄弟条目只重写一遍、不重调 API；
+  ③ 锚点不是「想写就写」的许可证：源文件若被人改过照样报 `ref_mismatch`、一个字节不写。
 - `translate --retry-failed`：先把上一轮 `translate_failed` 的条目**整组**退回 `todo` 再重翻。
 - `validate --retry-rejected`：把 `rejected` / `capacity_rejected` 退回 `todo`，**只做重置、
   不进校验**，随即返回并打印条数。这是 api 路线的开关：重置后是 `todo` 而非 `translated`，
@@ -170,7 +177,8 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 
 **任何 Agent（子代理与主 Agent）都不得直接读写 `entries.json`**：要翻什么，一律由
 `translate`（默认 agent）扫进派工清单；要查进度，看 `translate` / `validate` 摘要、
-`lists/agent-plan.json` 或 `rejects.json`（小文件，只列被拒的那几条）。`replay.txt`（一行一个 uid）也是给 `run --only`
+`lists/agent-plan.json`、`lists/agent-waiting.tsv`（待译组 / 缺哪个 uid / 原文首 40 字，
+一行一组，**每轮重写**）或 `rejects.json`（小文件，只列被拒的那几条）。`replay.txt`（一行一个 uid）也是给 `run --only`
 用的，不是条目表。
 
 `rejects.json` 只回答「为什么被拒」，**不是待办单**（按阶段整体替换、旧行会残留、组级行
@@ -243,6 +251,16 @@ leet、驼峰内数字）降为 warn 并记进报告；**坐标三元组、`#编
    选 agent ⇒ 按批派。
 4. **禁止**在 `recommend=api` 时静默直接派 —— 那等于把「单图 ≤20 分钟」的承诺作废。
 
+**收尾检查点（第二个请示点）**：上面四步只管「首翻派工」。`validate` 之后还有一段真正的
+长尾 —— 逐条看拒收、补 `overrides.tsv`、重翻、再验收。它一旦过阈值，`validate` 的收尾摘要
+与 `report.md` 的验收段都会印一句 `收尾闭环：N 条待人工裁决 ⇒ … ≈ M 分钟（估算）`：
+
+- 看到这一句，**必须**用 `AskUserQuestion` 问：`人工裁决（估 ~M 分钟）` / `重翻` / `继续`；
+- `M` 只能用那一句里给的数，**不许自己估**（估算口径是 `agentplan.finishing_min()`：
+  固定 3 分钟 + 每条 0.06 分钟）；
+- 那句是**告警不是判据**：它不改变任何条目的状态、不影响 `ok`，别拿它当验收结论；
+- 阈值是 `max(50, 本轮判定条数 × 10%)`，所以小图不会天天喊。
+
 批数 / 每批体量 / 吞吐量 / 预算都可调，**改配置不改代码**（`agent_plan` 对象）：
 
 ```json
@@ -271,12 +289,14 @@ leet、驼峰内数字）降为 warn 并记进报告；**坐标三元组、`#编
   glossary.tsv              术语表（人写，check 冻结后只读）
   glossary.candidates.tsv   专名候选表（旁路）；.filtered.tsv = 被剔掉的普通名词
   overrides.tsv             人工「不翻」决定（三列）
+  structural.tsv            本图专用命令族声明（人写，一行一个首词；首次 scan 前建才生效）
   lists/audit_allow.txt     残留审计白名单（每行 `路径|原文`）
   lists/idle-pending.tsv    待人工裁决（V5 的 c 档）
   lists/v5-keep-candidates.txt  V5 疑似署名 / 代号：数据行可直接贴进 glossary.tsv
   lists/alias-unlanded.txt  同键别名本轮没抄到译文的槽（保持 todo，非失败）
   lists/agent-batches.jsonl 派工清单（仅 agent 后端）
   lists/agent-plan.json    派工计划（仅 agent 后端）：批数 / 每批体量 / 耗时估算 / 建议后端
+  lists/agent-waiting.tsv  待译组（仅 agent 后端）：group_id / 缺失 uid / 原文首 40 字
   lists/agent-system.txt    派工用系统提示（仅 agent 后端）
   lists/agent-translations.jsonl  译文修正层（仅 agent 后端，追加写；同 uid 优先于派工文件）
   lists/agent-dispatch/batch-<n>.md  指派文件（仅 agent 后端）：模板 + 本批条目，整份交给子代理
@@ -287,13 +307,33 @@ leet、驼峰内数字）降为 warn 并记进报告；**坐标三元组、`#编
     stats.<阶段>.jsonl / fingerprint.json / cache.sqlite / report.md
 ```
 
-**真正不能删的只有四件**：`glossary.tsv`、`overrides.tsv`、`lists/audit_allow.txt`、
-`lists/agent-translations.jsonl`（它是输入不是产出）—— 外加 `lists/agent-dispatch/*.translated.jsonl`
-（同样是写进去的译文）。其余全是派生，删了下次跑到相应阶段会重建；
+**真正不能删的只有五件**：`glossary.tsv`、`overrides.tsv`、`structural.tsv`、
+`lists/audit_allow.txt`、`lists/agent-translations.jsonl`（它是输入不是产出）—— 外加
+`lists/agent-dispatch/*.translated.jsonl`（同样是写进去的译文）。其余全是派生，删了下次跑到相应阶段会重建；
 `agent-batches` / `agent-plan` / `agent-system` / `agent-dispatch/*.md` 每次整文件重写，
 没有待译组时一并删除；**`translate --backend api` 启动时也会先清掉它们**（清单还在就
 等于说「还没翻完」，会让人对着已被 api 取代的清单反复派工）。
 逐文件的语义与写入方见 `references/artifacts.md`。
+
+## 本图专用命令族（`structural.tsv`）
+
+模组注入的命令族（`metfunction` 这类）不在原版命令表里，按表外前缀会把闸门 1 / 2 卡死。
+别改代码、也别改全局 `config.default.json`，在本图的产物目录写一行声明：
+
+```
+./.mc-l10n/<图名>_<hash>/structural.tsv
+metfunction
+# `#` 起头是注释行；一行一个首词，重复自动去重
+```
+
+- **先建文件，再跑 `scan`**：四个入口（`scan` / `check` / `write` / `translate`）都读它，
+  但 `scan` 决定的 census 与条目表已经定型，声明晚建就得重跑 `scan`。
+- 只在**确实没有玩家可见文本**时写。族内真有文本却写进声明，等于把漏翻洗成正常 ——
+  那不是修复，是把缺口藏起来（闸门 2 的报错文案里也是这句）。
+- 词形：小写字母 / 数字 / `_` / `-` / `.` / `:`；带空格或参数的行会**报错并给行号**，
+  不会被静默忽略。
+- 全局登记表（`registry.py` 的 `COMMAND_FAMILIES`）只收「所有图都成立」的族；
+  一张图的特例一律走这个文件。
 
 报告里有三条**互不顶替**的口径，读表时别混：
 
@@ -388,6 +428,11 @@ leet、驼峰内数字）降为 warn 并记进报告；**坐标三元组、`#编
 哈希写进 `manifest.glossary_hash`，`validate` 入口逐字比对，不一致直接停下报「术语表在 check
 之后被改动」—— 它不会拿旧哈希继续跑，也不会自己重算。补完术语表（含 identity 行）一律先
 `check`。
+
+`glossary.tsv` 的行语法与 `overrides.tsv` 一致：**`#` 开头的行是注释**（只认行首，
+第二列的 `#` 仍是正文），空行忽略，行号按物理行算。只有注释没有数据行等同于显式空表。
+「只加注释」同样会让 `glossary_hash` 变、要求重跑 `check` —— 哈希按文件原始字节算、
+不剥注释，这样「表动过」与「键变了」永远一致。
 
 其余几条（手改 `entries.json` 的四元组写法、`manual:credit` 只给创作者墙、区域编号三种
 写法要在术语表钉死）**只适用于用户亲手改产物，agent 不得照做** —— 尤其 `entries.json`，

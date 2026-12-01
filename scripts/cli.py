@@ -10,14 +10,11 @@
 段、不进 `run` 编排、不改状态。`scan` 末尾已自动打标，只有在「旧产物」「改了
 `prompt_version` / `model`」或「怀疑标错」时才需要它。
 
-本批已接入全部七个命令：六个阶段各自真实执行并打印一行摘要，`run` 按两套判据
-串六阶段（常规路径与 `--only` 重放路径）。
-
 `write` / `verify` 不传输入路径：输入路径记录在 `manifest.root`，产物目录
 由 `--work` 或可选位置参数 `<图名_hash>` 按产物目录结构自识别。
 
 退出码（`--help` 与 `SKILL.md` 同口径）：
-`0` 成功、`1` 阶段判据不通过、`2` 用法 / 配置错误、`3` 阶段未实现。
+`0` 成功、`1` 阶段判据不通过、`2` 用法 / 配置错误。
 """
 
 from __future__ import annotations
@@ -43,9 +40,8 @@ import validate as validate_mod
 EXIT_OK = 0
 EXIT_GATE_FAILED = 1
 EXIT_USAGE = 2
-EXIT_NOT_IMPLEMENTED = 3
 
-#: 六个阶段名（0.3：实现状态一律登记为阶段名）。
+#: 六个阶段名（实现状态一律登记为阶段名）。
 STAGES = ("scan", "check", "translate", "validate", "write", "verify")
 #: `run` 为六阶段编排；`dedup` 是维护命令，**不是第七阶段** —— 它不写 `stats` 段、
 #: 不进 `run` 编排，只给已有产物补打 primary / alias 标记。
@@ -69,7 +65,6 @@ _EPILOG = """\
   0  成功
   1  阶段判据不通过
   2  用法 / 配置错误
-  3  阶段未实现（本里程碑占位）
 
 产物根：--work（默认 ./.mc-l10n），可指向产物根或单图目录两种形态。
 多图显式指定：check/translate/validate/write/verify 均接受一个可选位置参数
@@ -101,7 +96,6 @@ def _common_parent() -> argparse.ArgumentParser:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """构造七个命令的解析器。"""
     parser = argparse.ArgumentParser(
         prog="mc-l10n",
         description="把 Minecraft 存档 / 数据包 / 资源包 / 光影包中的玩家可见英文就地换成中文。",
@@ -126,7 +120,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=None,
         metavar="UID",
-        help="重放指定条目（可重复）；仅 run 接受，自动扩展到同 group_id 全部条目",
+        help=(
+            "重放指定条目（可重复）；仅 run 接受，自动扩展到同 group_id 全部条目。"
+            "已写回的条目也可重放（written / written_noop）：起始阶段 translate，"
+            "定位靠写回时记下的锚点 written_value，不重扫"
+        ),
     )
 
     for name in ("check", "translate", "validate", "write", "verify"):
@@ -186,7 +184,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 class CliError(Exception):
-    """产物根 / 图目录解析失败⇒ 退出码 2。"""
+    pass
 
 
 def _is_map_dir(path: pathlib.Path) -> bool:
@@ -290,7 +288,7 @@ def _run_write(args: argparse.Namespace) -> int:
 
 
 def _run_verify(args: argparse.Namespace) -> int:
-    """`verify` 的真实实现（最小版）。"""
+    """`verify` 的真实实现。"""
     try:
         root, work = _stage_work(args)
         result = report.run(root, work=work)
@@ -365,7 +363,7 @@ def _run_dedup(args: argparse.Namespace) -> int:
 
 
 def _run_validate(args: argparse.Namespace) -> int:
-    """`validate` 的真实实现：V1–V4 + 整组 / 跨条目扫描。
+    """`validate` 的真实实现：V1–V5 + 整组 / 跨条目扫描。
 
     `--retry-rejected`：只把 `rejected` / `capacity_rejected` 退回 `todo`，
     随即返回（不进入校验）；摘要行会说明「重置了几条」，下一步要重跑 `translate`。
@@ -786,7 +784,6 @@ def _print_fix(stage: str, root: str, work: str, replay: dict | None) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """解析参数并分发。"""
     raw: List[str] = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     if not raw:
@@ -816,8 +813,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_pipeline(args)
     if args.command == "dedup":
         return _run_dedup(args)
-    print(f"阶段 {args.command} 在后续里程碑实现")
-    return EXIT_NOT_IMPLEMENTED
+    # 上面已按 `COMMANDS` 全表分发过一遍；这里兜底返回用法错误，免得以后加了命令
+    # 却忘了接 handler 时静默返回 0、看起来像成功。
+    return EXIT_USAGE
 
 
 if __name__ == "__main__":

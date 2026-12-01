@@ -8,18 +8,19 @@
   `extractor` / `rebuilder` / `truth_case` / `prefilter` / `source`。
 * **14 条路由逐条落地**（不按载体行或键名去重）；`front_text` /
   `back_text` **只登记类型号 10**，类型号 9 的旧路由不得出现。
-* `extractor` / `rebuilder` 只是**函数名登记**：落地在后续批次的 `cmdkit.py` /
-  `apply.py`；名字缺失（`None`）的条目落 `unsupported`。
+* `extractor` / `rebuilder` 只是**函数名登记**：真实函数在 `cmdkit.py` /
+  `apply.py` 里，这里只存名字；名字缺失（`None`）的条目落 `unsupported`。
   `truth_case` 同理只登记数据（schema 要求的「一条」用例），
-  其**执行**属 `cmdkit` 落地后的真值用例，本批不执行。
+  其**执行**在 `cmdkit` 的真值用例里。
 * `registry_hash()` 取 `sha256(canon(serialize()))`（64 位全哈希）；
   `serialize()` 按 `key` 排序，保证跨进程稳定。
 """
 
 from __future__ import annotations
 
+import pathlib
 import re
-from typing import Dict, List, Mapping, Sequence
+from typing import Dict, Iterable, List, Mapping, Sequence
 
 import entries
 
@@ -188,8 +189,8 @@ RECALL_ONLY: Dict[str, str] = {
     # 不被 `prefilter` 整块跳过，从而把机会交给内容启发式与路径模式。
     #
     # 注意 prefilter **只作用于 `.mca`**（`detect._scan_mca` 是唯一调用点）：
-    # 本图的 bossbar/scoreboard 都来自 `data/*.dat`，本来就不走这层 —— 加词是为
-    # 以后换成把这些串写进区块 NBT 的图兜底，本图预期 +0。
+    # 实测某图的 bossbar/scoreboard 都来自 `data/*.dat`，本来就不走这层 —— 加词是为
+    # 以后换成把这些串写进区块 NBT 的图兜底，预期 +0。
     "bossbar": "来源词（命令族 / custom_boss_events.dat 的 Name），纯召回；"
     "实际收路径在 detect 的 `_aux_simple_key`，不靠键名匹配。",
     "team": "来源词（命令族 / scoreboard.dat 的 Teams），纯召回；"
@@ -234,8 +235,8 @@ COMMAND_PATTERNS: Sequence[tuple] = (
 #: 「已认出、无字面量」，不建条目、不产生 `unsupported`，也**不登记 exempt**
 #: （判据本身不放宽，更不许把 35 族一把梭 exempt 掉）。
 #:
-#: 分类依据（只读实测）：实测地图 `Against Iskerside [26.3]` 的
-#: 37 个 census 首词桶与 3836 条 `unsupported` 逐族扫描。30 个表外前缀里
+#: 分类依据（只读实测）：实测一张 26.3 图的 37 个 census 首词桶与 3836 条
+#: `unsupported` 逐族扫描。30 个表外前缀里
 #: 只有 `execute` / `data` / `summon` 三族出现非空可收字面量（分别 14 / 3 / 10 行），
 #: 其余 27 族非空可收字面量均为 0。`say` 不在实测 census 内，但属自有前缀，
 #: 一并登记以保持表内前缀与 `EXTRA_PATTERNS` 同源。
@@ -335,6 +336,15 @@ COMMAND_FAMILIES: Dict[str, str] = {
     "waypoint": "structural",      "weather": "structural",
     "whitelist": "structural",     "worldborder": "structural",
     "xp": "structural",
+    # -- 实测见过的模组注入族（不属于原版命令表，按「无玩家可见文本」登记）---------
+    #
+    # `metfunction`：Animated Java 编译产物注入的函数调用族（`metfunction <id> …`），
+    # 实测该图 `SuccessCount=0`、行内无自由文本，属纯结构。**不带编号** —— 命令族是
+    # 词不是槽位，登记在这里只影响「认不认识」，不产生条目。
+    #
+    # 未来再撞上别的模组族：优先在该图写 `structural.tsv`（`load_map_structural()`），
+    # 别为一张图往这张表里加词 —— 这张表是全局口径，加错会让所有图一起静默漏扫。
+    "metfunction": "structural",
 }
 
 #: 追加命令的词形（与 `config._check_command_list()` 同一口径；小写、无空格）。
@@ -355,14 +365,12 @@ def set_extra_structural(words: Sequence[str] | None = None) -> frozenset:
     词形由 `config._check_command_list()` 把关；这里再兜一次（同进程内直接调用时
     可能绕过配置校验），非法词**静默丢弃**而不是抛错 —— 它是「放行口」，不是数据源。
     """
-    global _EXTRA_STRUCTURAL
     cleaned = set()
     for word in words or ():
         text = str(word).strip().lower()
         if _EXTRA_COMMAND_WORD.match(text):
             cleaned.add(text)
-    _EXTRA_STRUCTURAL = frozenset(cleaned)
-    return _EXTRA_STRUCTURAL
+    return _install_extra(sorted(cleaned))
 
 
 def extra_structural() -> frozenset:
@@ -382,14 +390,85 @@ def family_class(word: str) -> str | None:
     return "structural" if word in _EXTRA_STRUCTURAL else None
 
 
-def apply_config(cfg: Mapping[str, object] | None) -> frozenset:
-    """把配置里的 `extra_structural_commands` 灌进本进程。
+# --------------------------------------------------------------------------
+# 本图专用命令族声明（`<out_dir>/structural.tsv`）
+# --------------------------------------------------------------------------
 
-    不读文件、不校验（那是 `config.py` 的事）—— 只取一个键，让 `scan` / `check` /
-    `apply` / `translate` 在各自的 `config.load()` 之后调用一行即可。
+
+class RegistryError(ValueError):
+    """命令族声明不合法。带行号抛出，**不静默丢弃**。"""
+
+
+#: 声明文件的名字（产物目录下，人写）。首次 `scan` **之前**建好才生效。
+MAP_STRUCTURAL_FILE = "structural.tsv"
+
+#: 声明允许的词形：比配置那条（`_EXTRA_COMMAND_WORD`）略宽 —— 模组命令常带命名空间
+#: （`animated_java:metfunction` 这类），把 `:` 与 `.` 放进来才收得住。
+_MAP_COMMAND_WORD = re.compile(r"^[a-z0-9_.:-]{1,64}$")
+
+
+def _install_extra(words: Iterable[str]) -> frozenset:
+    """装进进程级集合（调用方保证已归一）。"""
+    global _EXTRA_STRUCTURAL
+    _EXTRA_STRUCTURAL = frozenset(str(word) for word in words)
+    return _EXTRA_STRUCTURAL
+
+
+def load_map_structural(out_dir: str | pathlib.Path | None = None) -> frozenset:
+    """读本图专用命令族声明；文件不存在 ⇒ 空集（**不报错**）。
+
+    格式：一行一个命令首词，`#` 起头是注释行，空行忽略，重复去重。
+    非法行（带空白 / 词形不合法）⇒ `RegistryError` 并给出行号：这种文件是
+    「人工声明放行」的凭据，写错了必须立刻知道，静默忽略等于让人以为声明生效了。
+
+    为什么需要它：`metfunction` 这类**模组注入**的命令族不在原版命令表里，也没有
+    玩家可见文本。按老路只能改 `registry.py` 或 `config.default.json` —— 前者是
+    工具源码（跑图期间不该动），后者是全局配置（一张图的特例不该进全局）。
+    所以给一张图一份自己的声明，`scan` / `check` / `write` / `translate` 四个入口
+    都读它（`apply_config()` 的那一路），口径与配置追加完全相同。
+    """
+    if out_dir is None:
+        return frozenset()
+    path = pathlib.Path(out_dir) / MAP_STRUCTURAL_FILE
+    if not path.is_file():
+        return frozenset()
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        raise RegistryError(f"{MAP_STRUCTURAL_FILE} 无法读取：{exc}") from exc
+    words: set = set()
+    for number, line in enumerate(raw.splitlines(), 1):
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        word = text.lower()
+        if not _MAP_COMMAND_WORD.match(word):
+            raise RegistryError(
+                f"{MAP_STRUCTURAL_FILE} 第 {number} 行 {text!r} 不是合法命令字"
+                "（只允许小写字母 / 数字 / `_` / `-` / `.` / `:`，1–64 位；"
+                "一行一个首词，不要带空格或参数）"
+            )
+        words.add(word)
+    return frozenset(words)
+
+
+def apply_config(
+    cfg: Mapping[str, object] | None, out_dir: str | pathlib.Path | None = None
+) -> frozenset:
+    """把配置里的 `extra_structural_commands` 与本图声明灌进本进程。
+
+    不读文件（除 `structural.tsv` 外）、不校验配置（那是 `config.py` 的事）——
+    `scan` / `check` / `apply` / `translate` 在各自的 `config.load()` 之后调用一行即可。
+
+    `out_dir` 非空时叠加该图的 `structural.tsv`；**每次调用都整体重建**进程级集合
+    （不是累加），所以同一进程里连着跑两张图不会把前一张的声明带过去。
     """
     value = (cfg or {}).get("extra_structural_commands")
-    return set_extra_structural(value if isinstance(value, (list, tuple)) else None)
+    declared = set_extra_structural(value if isinstance(value, (list, tuple)) else None)
+    if out_dir is None:
+        return declared
+    merged = declared | load_map_structural(out_dir)
+    return _install_extra(sorted(merged))
 
 #: 从登记表派生的只读集合（**只含表内族**；判定一律走 `family_class()`，它会并上
 #: 配置追加的 `structural` 词。直接拿这两个集合做 `in` 判断会漏掉追加项）。
@@ -642,7 +721,7 @@ def registry_hash() -> str:
 
 
 def prefilter_words() -> tuple:
-    """22 个预筛词（`prefilter.py` 的唯一词表来源）。"""
+    """预筛词表（`prefilter.py` 的唯一词表来源）。"""
     return PREFILTER_WORDS
 
 

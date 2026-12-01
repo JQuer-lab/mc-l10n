@@ -373,7 +373,7 @@ def plan_lang(
     omitted_present: List[str] = []
     for key, text in source_map.items():
         if key in FORCED:
-            # G2：这三键写死，`translations` 说什么都不作数 ⇒ 不进「跳过 / 相等」两栏，
+            # 这三键写死，`translations` 说什么都不作数 ⇒ 不进「跳过 / 相等」两栏，
             # 由下面的 FORCED 段统一处置（否则同一键会同时落进 skipped_existing 和 equal）
             continue
         if key in omitted:

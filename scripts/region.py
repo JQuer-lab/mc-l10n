@@ -144,7 +144,7 @@ def _salvage(
 ) -> Tuple[bytes, bytes] | None:
     """长度字段不可信时的兜底：把整段候选都喂进去，成功则返回 `(解压结果, 精确载荷)`。
 
-    只在「按声明的长度解压失败」时才走这里（实测 Timeless 有 422 个 chunk 的 4 字节
+    只在「按声明的长度解压失败」时才走这里（实测某图有 422 个 chunk 的 4 字节
     长度字段比实际 zlib 流短：声明 507 字节、实际流 4231 字节，`zlib.decompress`
     报 `Error -5 incomplete or truncated stream`，正文其实完好）。
     zlib / gzip 自带 Adler-32 / CRC 校验，喂进来的尾巴是邻块数据或补零都只会解出
@@ -208,7 +208,7 @@ def read(path: str | pathlib.Path) -> Region:
         declared = max(0, min(declared_raw, allowance))
         payload = data[start + 5:start + 5 + declared]
         nbt_bytes = _decompress(compression, payload)
-        # 长度字段与「本块被分配的字节数」对不上就说明它不可信（实测 Timeless
+        # 长度字段与「本块被分配的字节数」对不上就说明它不可信（实测
         # `r.1.-2.mca` / `r.0.-2.mca` 共 422 个 chunk 声明得比实际 zlib 流短）：
         # 声明短了 ⇒ 上面必然解压失败，用整段重试；声明长了 ⇒ 载荷里混进了补零，
         # 用 `unused_data` 修回精确长度。声明正好时一步都不多做。

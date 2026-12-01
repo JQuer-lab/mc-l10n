@@ -70,11 +70,7 @@ RULE_NBT_LEN = "NBT_LEN"
 RULE_CHUNK_SECTORS = "CHUNK_SECTORS"
 #: 行级体检不过时的规则码（`rejects.json` 的 `rule`；`why` 见下面三档）。
 RULE_H1_LINE = "H1_LINE"
-#: 行级体检的三档归因码，与 `classify.WHY_CODES` 同名同义。
-#: * `H1_LINE_BAD_TRANSLATION` —— 单点修补定位到真凶槽：译文自己把结构弄坏了
-#: * `H1_LINE_UNLOCALIZED`     —— 定位不到真凶槽（多槽相互作用）⇒ 整行退回英文
-#: * `H1_CHECKER_MISJUDGE`     —— 原行本来就有同样的结构问题（不是本次译文引入）
-#: ⇒ **放行写回**，只记 warning，`status` 照常 `written`
+#: 行级体检的三档归因码，与 `classify.WHY_CODES` 同名同义（各档释义见该枚举处）。
 H1_WHY_BAD_TRANSLATION = "H1_LINE_BAD_TRANSLATION"
 H1_WHY_UNLOCALIZED = "H1_LINE_UNLOCALIZED"
 H1_WHY_MISJUDGE = "H1_CHECKER_MISJUDGE"
@@ -116,7 +112,7 @@ SUPPORTED_LOCS = frozenset(
     {"nbt_path", "json_string", "lang_key", "line_key", "cmd_component", "cmd_snbt"}
 )
 
-#: 的「整行重建」载体：`loc.type` 落在这些值上时，写回单元是一整行文本。
+#: `LINE_LOCS` 的「整行重建」载体：`loc.type` 落在这些值上时，写回单元是一整行文本。
 LINE_LOCS = frozenset({"line_key", "cmd_component", "cmd_snbt"})
 
 #: 不经整行重建、直接把字符串写回字段的载体（裸字符串没有行语法）。
@@ -199,10 +195,15 @@ def _unwrap_quoted(entry: Mapping[str, object], raw: str) -> str:
 
 
 def ref_current(entry: Mapping[str, object], source_value: object) -> bool:
-    """三接受：`original` / 已写译文 / 刻意清空，三者之一即幂等命中。
+    """四接受：`original` / 已写译文 / 盘上锚点 / 刻意清空，四者之一即幂等命中。
 
     「刻意清空」的白名单是 `entries.null_slot_allowed()`（`face` 组，或
     打了 `null_slot="sibling"` 的续句槽）—— 与 schema 自检共用同一份判据，不另写。
+
+    「盘上锚点」是 `written_value`：上一次**真正写进源**的那一版。它的用处只有一个 ——
+    写回之后发现错译、改了 `translation` 再重放时，源里躺的是上一次的译文而不是新译文，
+    没有锚点这条就会被判 `ref_mismatch`（写回后条目再也改不动）。锚点**不放宽判据**：
+    只有「源里确实是上一次我们自己写的那一版」才命中，改成别的值照样 `ref_mismatch`。
 
     **不按 status 分支、不额外放宽**：`accepted` 与 `written` 走同一判据，
     否则第一次写完后重跑会把已写条目全判成 `ref_mismatch`。
@@ -211,10 +212,24 @@ def ref_current(entry: Mapping[str, object], source_value: object) -> bool:
     if value == str(entry.get("original") or ""):
         return True
     translation = _translation_list(entry)
+    if translation is not None and len(translation) == 1:
+        if isinstance(translation[0], str) and value == translation[0]:
+            return True
+    anchor = entry.get("written_value")
+    if isinstance(anchor, str) and anchor and value == anchor:
+        return True
+    if (
+        isinstance(anchor, str)
+        and anchor
+        and _is_book_page(entry)
+        and value == book.stored_value(anchor)
+    ):
+        # 成书一页在盘上只存**首块**（其余块在紧跟其后的溢出页里）⇒ 锚点必须按同一份
+        # 换算比，否则每一条多页译文在二次写时都会被判 `ref_mismatch`，
+        # 重放则会重复插溢出页。
+        return True
     if translation is None or len(translation) != 1:
         return False
-    if isinstance(translation[0], str) and value == translation[0]:
-        return True
     if entries.null_slot_allowed(entry) and translation[0] is None and value == "":
         return True
     if isinstance(translation[0], str) and _is_book_page(entry):
@@ -224,6 +239,25 @@ def ref_current(entry: Mapping[str, object], source_value: object) -> bool:
         if head and value == book.stored_value(head):
             return True
     return False
+
+
+def _anchor_of(item: Mapping[str, object], wrote: bool) -> object:
+    """这条写完之后，**它自己的 `loc` 上**应该是什么值 —— 记进 `written_value`。
+
+    口径只有一条：`ref_current()` 比的是「源文件里 `loc` 处的现值」，所以锚点必须记
+    那一处的值，而不是「我们想让它看见的中文」。
+
+    * 写进了自己的源载体（NBT 字段 / 命令文本 / 书页）⇒ 锚点 = 写进去的 `target`；
+    * 一个字节没动的（`equal`）⇒ 锚点 = 现值 `current`；
+    * **`lang_key` 特殊**：译文写进的是同目录的 `zh_cn.*`，`en_us.*` 这个源文件一个字节
+      都没变 ⇒ `loc` 处的值仍是源语言原文，锚点只能记 `current`。记 `target` 会把中文
+      当成「源文件现值」，`ref_current()` 事后拿它比对等于凭空多一个永不成立的分支。
+    """
+    loc = item["entry"].get("loc")
+    is_lang = isinstance(loc, Mapping) and str(loc.get("type")) == "lang_key"
+    if wrote and not is_lang:
+        return item.get("target")
+    return item.get("current")
 
 
 def apply_one(entry: Mapping[str, object], current_value: str) -> str | None:
@@ -364,14 +398,24 @@ def _book_pages_of(node: nbt.Node, entry: Mapping[str, object]) -> nbt.Tag:
 
 
 def _page_anchors(entry: Mapping[str, object]) -> List[str]:
-    """该页在列表里「可能长什么样」的文本锚：`original` / 已写译文首块 / 整段译文。
+    """该页在列表里「可能长什么样」的文本锚：`original` / 写回锚点 / 译文首块或整段。
 
     首块优先于整段：单页译文两者相同，多页译文的首块才是存档里实际存的值。
+
+    **`written_value` 也必须在内**：改译（写回后重放）时 `translation` 已经是新译文，
+    盘上那一页仍是上一版 —— 少了这个锚点，`_book_page_index()` 会在整本里一页都对不上，
+    直接抛「书页在源里定位不到」，再被上层记成 `ref_mismatch`（改译永远改不动）。
+    这与 `ref_current()` 认锚点是同一条理由，两处必须同时有，只补一处等于没修。
     """
     anchors: List[str] = []
     original = str(entry.get("original") or "")
     if original:
         anchors.append(original)
+    written = entry.get("written_value")
+    if isinstance(written, str) and written:
+        for candidate in (book.stored_value(written), written):
+            if candidate and candidate not in anchors:
+                anchors.append(candidate)
     translation = _translation_list(entry)
     if translation and isinstance(translation[0], str) and translation[0]:
         head = translation[0]
@@ -452,7 +496,7 @@ def _book_hover_path(node: nbt.Node, entry: Mapping[str, object]) -> str:
     3. 遍历全部页，取「值等于已写译文」的第一页 —— `verify` 二次读的场景。
 
     不拿整页可见文本当锚（那是 `book` 页的口径）：悬停可以挂在 `extra[i].text`
-    为空串的组件上，整页可见文本与它无关（N-1 记录的正是这种形态），按页文本锚
+    为空串的组件上，整页可见文本与它无关，按页文本锚
     会认错页。两级都比较**剥掉包裹引号后**的值，与读侧同一口径。
     """
     field_path = str(entry.get("field_path") or "")
@@ -872,10 +916,10 @@ def _rebuild_lines(
 
         # ③ 定位不到真凶槽（多槽相互作用）⇒ 整行退回英文
         #
-        # **可达性说明（要求保留三级，故不删；但当前判据下这一档走不到）**：
+        # **可达性说明（要求保留三级；当前判据下这一档走不到）**：
         # 走 ③ 需要「`fresh` 非空，却没有任何单个槽独自产生 fresh 问题」。实测与推演都
         # 指向它不可达 ——
-        #   * 本图 426 条命令载体重建后 `baseline` 全为空（15/17 条放宽后 `cmd_issue` 已
+        #   * 实测 426 条命令载体重建后 `baseline` 全为空（15/17 条放宽后 `cmd_issue` 已
         #     不再误报 M），所以「原文自带问题」这条路进不来；
         #   * 引号槽重建一律**转义**（`rebuild_line`），译文无法靠引号/括号真的破坏结构；
         #   * `Q` / `B` / `K` 三类**不带位置**，谁的译文改动都改变不了它们（原文有就有、
@@ -1222,7 +1266,7 @@ def _plan_single(
 
 
 def plan_container(container: pathlib.Path, member_plans: Sequence[dict]) -> dict:
-    """：把若干条 zip 成员的变更整包重打包成一个归档级计划。
+    """把若干条 zip 成员的变更整包重打包成一个归档级计划。
 
     非目标条目连 `ZipInfo` 原样带回；成员计划里的 `writes` 若指向归档里**原本不存在**
     的条目（典型：新建 `zh_cn.json`），按新增条目补写在末尾、时间戳固定。
@@ -2070,14 +2114,16 @@ def _refresh_fingerprint(
 def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict:
     """执行 `write`；返回 `{"ok", "out_dir", "counts", "messages"}`。"""
     messages: List[str] = []
+    out_dir = scan.out_dir_for(root, work)
     try:
-        # `write` 也要认配置追加的 structural 词 —— 整行重建时 `_detect` 与本轮
+        # `write` 也要认配置追加与本图声明的 structural 词 —— 整行重建时 `_detect` 与本轮
         # `scan` 必须同口径，否则同一行会算出不同的字面量集合（体检会整行退回英文）。
-        registry.apply_config(config.load(require_key=False))
+        registry.apply_config(config.load(require_key=False), out_dir)
     except config.ConfigError as exc:
         raise ApplyError(f"默认配置不可用: {exc}") from exc
+    except registry.RegistryError as exc:
+        raise ApplyError(str(exc)) from exc
 
-    out_dir = scan.out_dir_for(root, work)
     entries_path = out_dir / "entries.json"
     if not entries_path.is_file():
         raise ApplyError(f"缺少 {entries_path.name}，请先跑 scan")
@@ -2141,7 +2187,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         messages.append(f"保护集再查命中 {len(protected)} 条，已跳过（不改状态）")
     candidates = [item for item in supported if item not in protected]
 
-    # **不再按组连坐**。判据（–V5）是对**单条译文**下的结论，同组另一条被
+    # **不再按组连坐**。判据（V1–V5）是对**单条译文**下的结论，同组另一条被
     # 拒收不代表这条也翻坏了 —— 旧逻辑按 `group_id` 把整组从 `candidates` 剔除，实测
     # 因此白丢 12 条好译文。`write_set` 只收 `accepted`，`rejected` 本身进不来，无需过滤。
     # 容量类（`NBT_LEN` / `CHUNK_SECTORS` / 整本超容）的「整组不写」规则**保持原样**：
@@ -2157,10 +2203,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         if "rejected" in statuses and statuses & {"accepted", "written", "written_noop"}
     )
     if mixed_groups:
-        messages.append(
-            f"组内混排 {mixed_groups} 组（同组有 rejected，其余照常写回；"
-            "E4 连坐已取消，判据只对单条生效）"
-        )
+        messages.append(f"组内混排 {mixed_groups} 组（同组有 rejected，其余照常写回）")
 
     missing = sorted({str(item["source_file"]) for item in candidates} - set(source_map))
     if missing:
@@ -2298,9 +2341,11 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
             for item in plan["applied"]:
                 item["entry"]["status"] = "written"
                 item["entry"]["why"] = None
+                item["entry"]["written_value"] = _anchor_of(item, wrote=True)
             for item in plan["equal"]:
                 item["entry"]["status"] = "written_noop"
                 item["entry"]["why"] = NOOP_SAME_BYTES
+                item["entry"]["written_value"] = _anchor_of(item, wrote=False)
             for item in plan["verdicts"]:
                 if item["kind"] == "mismatch":
                     item["entry"]["status"] = "ref_mismatch"
@@ -2315,6 +2360,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
                     # 复用既有终态 `written_noop`（「已处理、零字节变更」），不新增状态。
                     item["entry"]["status"] = "written_noop"
                     item["entry"]["why"] = NOOP_SAME_BYTES
+                    item["entry"]["written_value"] = _anchor_of(item, wrote=False)
             for summary in plan["chunk_rejects"]:
                 for victim in summary["entries"]:
                     victim["status"] = "capacity_rejected"
@@ -2368,7 +2414,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
     if not dry_run:
         entries.save(entries_path, payload)
         # 不再整体覆盖 —— 只替换 `stage=="write"` 的行，`translate` 的
-        # RESP_TRUNCATED 与 `validate` 的 V1–V4 行原样保留（以前这里会把它们全抹掉，
+        # RESP_TRUNCATED 与 `validate` 的 V1–V5 行原样保留（以前这里会把它们全抹掉，
         # 导致补表导出缺料）。
         entries.write_stage_rejects(out_dir / "rejects.json", rejects, REJECT_STAGE)
         counter = stats_mod.Stats()

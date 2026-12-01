@@ -121,7 +121,7 @@ _ARRAY_INDEX = re.compile(r"\[(\d+)\]")
 #: `scoreboard.dat` 里「一条记录 compound」的父路径。
 #: 只看路径，不依赖 source rel —— `data/minecraft/scoreboard.dat` 走的是 `dat` 形态，
 #: `walk()` 的 path 从 `data.Teams[i]` 起算，两条族都落在这里。
-#: 本图的 `data` 下没有 `DisplaySlots`，所以这些 `DisplayName` 一个都不会显示给玩家，
+#: 实测某图的 `data` 下没有 `DisplaySlots`，所以这些 `DisplayName` 一个都不会显示给玩家，
 #: 值也与同项的 `Name` 相同 ——  护栏会把它们判 `kept / shape:id`，属预期。
 _AUX_PARENT = re.compile(r"(?:^|\.)data\.(?:Teams|Objectives)\[\d+\]$")
 
@@ -146,7 +146,7 @@ _OBJ_LISTED = re.compile(r"(?:^|\s)scoreboard\s+objectives\s+list(?:\s|$)")
 
 
 
-#: 语言文件的 `loc.carrier`：的六个载体都不含语言文件，`packs.py` 自己就是重建器，
+#: 语言文件的 `loc.carrier`：这六个载体都不含语言文件，`packs.py` 自己就是重建器，
 #: 所以这里用 `"lang"`（`registry.APPLIES_TO` 里也有这一档），不得往 `CARRIERS` 里塞
 #: 第七个载体 —— 那会让 `DERIVED_KEYS` 从 14 变多（定死）。
 LANG_CARRIER = "lang"
@@ -195,8 +195,8 @@ def _nearest_slot(field_path: str | None, fallback: int = 0) -> int:
     `stable_key` 中的 `chunk` 坐标分开，本函数只负责 chunk 内部的兄弟消歧。
 
     只解析**最后一个** `[n]`：复合标签递归时 path 不变，最后一个下标正是最近一次
-    进入数组的下标；没有下标（如 `level.dat` 的标量字段）退回 `fallback`（0），
-    行为与修复前完全一致。`face` 的 slot 是行号 0–3，走 `_build_face()` 直接 emit，
+    进入数组的下标；没有下标（如 `level.dat` 的标量字段）退回 `fallback`（0）。
+    `face` 的 slot 是行号 0–3，走 `_build_face()` 直接 emit，
     **不经过本函数**；`line_key` / `cmd_*` / `loc = null` 三档同理。
     """
     if not field_path:
@@ -241,7 +241,7 @@ def _entity_id_of(tag: nbt.Tag) -> str | None:
 
 
 def _loc_type_for(family: str) -> str:
-    """：`give` / `setblock` 走 SNBT 重建，其余命令族走组件重建。"""
+    """`give` / `setblock` 走 SNBT 重建，其余命令族走组件重建。"""
     return "cmd_snbt" if family in ("give", "setblock") else "cmd_component"
 
 
@@ -259,10 +259,10 @@ def _loc_type_for(family: str) -> str:
 #: 但它是 `Component`，落 NBT 时会展开成组件形态。
 #:
 #: 实测（`data/minecraft/custom_boss_events.dat`）只有两个字符串字段：
-#: `.data.minecraft:iskerside.Overlay = 'notched_10'` 与
-#: `.data.minecraft:iskerside.Name.translate = 'text.iskerside.robot_bossbar'`。
-#: 即本图的 `Name` 已经是 `{translate: …}` 组件，`translate` 由 `cmdkit` 的
-#: `NEVER_COLLECT_KEYS` 拦住（翻译键不得 patch）⇒ 本图 +0 条，这是**正确结果**。
+#: `.data.minecraft:example.Overlay = 'notched_10'` 与
+#: `.data.minecraft:example.Name.translate = 'text.example.robot_bossbar'`。
+#: 即实测某图的 `Name` 已经是 `{translate: …}` 组件，`translate` 由 `cmdkit` 的
+#: `NEVER_COLLECT_KEYS` 拦住（翻译键不得 patch）⇒ +0 条，这是**正确结果**。
 #:
 #: 真正需要覆盖的是作者直接写 `Name:{text:"…"}` 的形态 —— 见 `_BOSSBAR_TEXT_PATH`。
 BOSSBAR_SOURCE = "data/minecraft/custom_boss_events.dat"
@@ -292,7 +292,7 @@ def _aux_bossbar_key(rel: str, path: str, name: str) -> bool:
       - `data.<命名空间:id>.Name.text` —— `Name` 是组件容器，其下的 `text` 才是字面。
 
     `Name.translate` **不算**：`translate` 是翻译键，翻它等于改坏指向（`cmdkit` 的
-    `NEVER_COLLECT_KEYS` 也拦着），本图正是这一形态 ⇒ 预期 +0。
+    `NEVER_COLLECT_KEYS` 也拦着），实测某图正是这一形态 ⇒ 预期 +0。
     """
     if not _is_bossbar_source(rel):
         return False
@@ -331,10 +331,10 @@ def _aux_id_status(
 ) -> Tuple[str, str | None]:
     """护栏：`DisplayName` 与内部 `Name` 逐字相同 ⇒ `kept / shape:id`。
 
-    依据是**身份**而不是形态：本图 14 条 `DisplayName` 的值都等于同项 `Name`，
-    说明作者没给人话标题，翻了也没人看见（本图 `data` 下无 `DisplaySlots`）。
+    依据是**身份**而不是形态：实测某图 14 条 `DisplayName` 的值都等于同项 `Name`，
+    说明作者没给人话标题，翻了也没人看见（该图 `data` 下无 `DisplaySlots`）。
     不能用全局「全大写 + 下划线 ⇒ ID」的正则 —— 那会把玩家可见的
-    `ISKERSIDE_EXPELLED` 一起保护成英文，正是要翻的真英文之一。
+    `EXAMPLE_TITLE` 一起保护成英文，正是要翻的真英文之一。
 
     第二档纯形态判据只覆盖「拿不到 `Name`」的场合（snake_case 小写标识符）；
     只要能拿到 `Name` 且两者不同，就说明作者给了人话标题 ⇒ 照常 `todo`。
@@ -771,10 +771,10 @@ class _Context:
         self.item_slots: Dict[str, set] = {}
         #: 本书里**靠 `translate` 键显示**的页（书页不动，中文落在语言文件）。
         #: 每条形如 `{source_file, container, page, field_path, keys: [...]}`。
-        #: 交给 `scan` 汇总成 `manifest.book_translate`，供报告审计「有多少 translate 页
-        #: 的键在语言文件里查不到」。**不产出条目** —— 它没有可见字面，没东西可写回书页。
+        #: 交给 `scan` 汇总成 `manifest.book_translate`，供报告审计「有多少 translate 页的
+        #: 键在语言文件里查不到」。**不产出条目** —— 它没有可见字面，没东西可写回书页。
         self.book_translate: List[dict] = []
-        #: （B 批）：`(条目, 该条目对应的 cmdkit 字面量)`。只收带 `array_start` 的
+        #: `(条目, 该条目对应的 cmdkit 字面量)`。只收带 `array_start` 的
         #: （即命令里的组件数组元素），`finalize()` 靠它把「同一数组的连续片段」归组、
         #: 把整串写进 `hints.context`。
         self.array_pairs: List[Tuple[dict, Mapping[str, object]]] = []
@@ -1807,7 +1807,7 @@ class _Context:
         self._assign_line_contexts()
         entries.validate_schema(self.payload)
 
-    # --  /：命令行语境（B 批） -------------------------------------
+    # --  命令行语境 ---------------------------------------------
     def _assign_line_contexts(self) -> None:
         """给命令族条目补两类语境：同一数组的连续片段、打字机逐字帧。
 
@@ -1818,9 +1818,9 @@ class _Context:
         self._assign_typewriter_contexts()
 
     def _assign_array_contexts(self) -> None:
-        """：同一数组里的多条片段，把「按顺序拼接」的整串告诉每一条。
+        """同一数组里的多条片段，把「按顺序拼接」的整串告诉每一条。
 
-        形态：`custom_name=[{"text":"Purifying"},{"text":" Cherry"},{"text":" Blossom"},
+        形态：`custom_name=[{"text":"Ancient"},{"text":" Silver"},{"text":" Long"},
         {"text":" Sword"}]` —— 四条各自成条目、请求里互不可见，模型就会把整个名字压进
         前几条、末条留空（实测 `item/open_box.mcfunction:4`）。拼好的整串一给，模型才
         知道该按槽位分布落字。串超过 200 字不写（成书页 / 长 lore 拼起来没意义且撑请求）。
@@ -1844,7 +1844,7 @@ class _Context:
                 _append_context(entry, note)
 
     def _assign_typewriter_contexts(self) -> None:
-        """：认出「打字机逐字帧」链，告诉每一帧它只是整句的一个前缀。
+        """认出「打字机逐字帧」链，告诉每一帧它只是整句的一个前缀。
 
         签名：同一文件、`line[N]` 条目、后一条原文是前一条的严格前缀、长度差 ≤3、
         至少 3 个不同原文。命中后整链成员（含同原文的重复帧）都写同一句语境。
@@ -1902,7 +1902,7 @@ class _Context:
     def _assign_contexts(self) -> None:
         usable = [face for face in self.faces if face["block_pos"] is not None]
         # **性能**：三档判据原本每个面都要扫全部面 / 全部实体（O(面数²)）。
-        # 一个区块文件里出现几千个带字面时（实测 Timeless 的 r.0.-1.mca 有 3950 面、
+        # 一个区块文件里出现几千个带字面时（实测某图 r.0.-1.mca 有 3950 面、
         # 3698 个方块实体）单文件就要 100 秒以上，整图 scan 跑不完。
         # 这里先把面 / 实体装进空间索引，逐面查询时只看同一排 / 3×3 桶 / 27 个实体格，
         # 判据本身（半径、跨度、去重、排序、并列时取先出现者）一个字都没改。
@@ -2118,7 +2118,7 @@ def _chain_on_axis(
     # 是从 `low` 起切的子列表 ⇒ 拿去索引 `chain` 必须先减 `low`。此前直接用
     # `chain[index ± 1]`：`low > 0` 时读到的是错位的一块（「前一块」变成别人的块），
     # `low == 0` 且 `index == high` 时 `chain[index + 1]` 直接越界。
-    # 实测 Timeless（26.1.2）`dimensions/minecraft/overworld/entities/r.1.-2.mca` 就是
+    # 实测一张 26.1.2 图的 `dimensions/minecraft/overworld/entities/r.1.-2.mca` 就是
     # 「取 context 的牌在链中间、且 `low > 0`」⇒ `IndexError: list index out of range`，
     # 整个 `scan` 中止。上一张图的告示牌链恰好 `low == 0` 才没炸。
     offset = index_of_face - low
@@ -2267,7 +2267,7 @@ def _page_texts(tag: nbt.Tag) -> List[str]:
 
 
 def _maybe_gunzip(raw: bytes) -> bytes:
-    """：`.dat` / `level.dat` / `.nbt` 可能是 gzip；不是就按裸 NBT 处理。"""
+    """`.dat` / `level.dat` / `.nbt` 可能是 gzip；不是就按裸 NBT 处理。"""
     if raw[:2] == b"\x1f\x8b":
         return gzip.decompress(raw)
     return raw
@@ -2509,7 +2509,7 @@ def _scan_lang(src: sources.Source, ctx: "_Context") -> None:
     if info is None:
         return
     language, extension = info
-    #  G4：条目的 `loc.lang` 存**归一化后**的语言码（`en_US` / `en_us_legacy` → `en_us`），
+    #  条目的 `loc.lang` 存**归一化后**的语言码（`en_US` / `en_us_legacy` → `en_us`），
     # 免得下游为了比一个代码再实现一份别名表。
     language = packs.normalize_code(language)
     try:
@@ -2521,7 +2521,7 @@ def _scan_lang(src: sources.Source, ctx: "_Context") -> None:
     families = _line_family(mapping)
     for key, text in mapping.items():
         if key in packs.FORCED:
-            #  G2：`FORCED` 三键由 `packs.plan_lang` **无条件写死**（简体中文 / 中国 /
+            #  `FORCED` 三键由 `packs.plan_lang` **无条件写死**（简体中文 / 中国 /
             # zh_cn），不参与翻译。给它们建条目只会让 `verify` 把「译文 ≠ 写死值」
             # 判成该翻未翻，也会白花 API 调用 —— 所以不建条目，不是静默漏译。
             continue
