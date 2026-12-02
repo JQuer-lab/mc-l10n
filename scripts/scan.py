@@ -32,6 +32,7 @@ import hashlib
 import json
 import pathlib
 import re
+import time
 from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 
 import agentplan
@@ -1039,6 +1040,8 @@ def _write_fingerprint(
 
 def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
     """执行 `scan`；返回 `{"ok", "out_dir", "counts", "messages"}`。"""
+    # 阶段墙钟计时（写进 `stats.scan.elapsed`，诊断量、不进任何判定）。
+    started = time.monotonic()
     messages: List[str] = []
     # 不调模型的阶段：缺 `DASHSCOPE_API_KEY` 不得阻塞
     try:
@@ -1229,7 +1232,11 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
     extra_counts["dedup_alias_groups"] = dedup_summary["alias_groups"]
     extra_counts["dedup_saved_chars"] = dedup_summary["saved_chars"]
     stats_payload = stats_mod.merge(
-        out_dir, "scan", counter.to_dict()["scan"], extra=extra_counts
+        out_dir,
+        "scan",
+        counter.to_dict()["scan"],
+        extra=extra_counts,
+        elapsed=time.monotonic() - started,
     )
     # 阶段收尾追加一行快照（`stats.scan.jsonl`），供跨轮比对
     stats_mod.snapshot(out_dir, "scan", stats_payload)

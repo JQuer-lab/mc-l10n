@@ -23,6 +23,7 @@ import json
 import math
 import pathlib
 import re
+import time
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import apply
@@ -686,7 +687,7 @@ def _write_idle_pending_list(
     改译文重放。列：`原文 / 条数 / 载体 / 示例路径`。
 
     没有待裁决时也写一份只有表头的文件 —— 否则上一轮的旧内容会留着，读的人以为
-    这一轮还有待裁决。
+    这一轮还有待裁决。首行 `# scope:` 标明它与 `lists/decisions.tsv` 的分工。
     """
     buckets: Dict[str, Dict[str, object]] = {}
     for entry in rows:
@@ -700,6 +701,7 @@ def _write_idle_pending_list(
         if not bucket["example"]:
             bucket["example"] = f"{entry.get('source_file')} · {entry.get('field_path')}"
     lines = [
+        *entries.scope_header("idle-pending"),
         "# 待人工裁决（(c) 档，`status = idle_pending`）：按原文分组",
         "# 处置：该保留整串（品牌 / 密码 / 人名）⇒ 在 overrides.tsv 写 `text:<原文>\\tKEEP\\t<原文>`"
         "，重跑 scan；否则改译文重放",
@@ -739,18 +741,182 @@ def _write_v5_keep_candidates(
             continue
         original = str(entry.get("original") or "")
         if not original or "\t" in original or "\n" in original:
-            # TSV 断列 / 断行：这类原文贴不进术语表，只能按 uid 写 override 行
+            # TSV 断列 / 断行：这类原文贴不进术语表 —— 它们去
+            # `lists/override-candidates.tsv`（`text:` + 转义，一行写完）。
             continue
         counts[original] = counts.get(original, 0) + 1
     lines = [
+        *entries.scope_header("v5-keep-candidates"),
         "# V5 疑似署名 / 代号（按原文分组）：确认保留就把下面的「数据行」贴进 glossary.tsv",
         "# 数据行是严格两列 `英文<TAB>英文`（identity 行）；以 # 开头的是注释，不要贴",
+        "# 含换行 / Tab 的原文在这里装不下，见 lists/override-candidates.tsv",
         "# 每行上方注释写它命中多少个槽 / 载体",
     ]
     for original in sorted(counts, key=lambda key: (-counts[key], key)):
         lines.append(f"# {counts[original]} 条")
         lines.append(f"{original}\t{original}")
     path = pathlib.Path(out_dir) / "lists" / "v5-keep-candidates.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path, len(counts)
+
+
+#: 需要人工给一个决定的条目状态（**不含** `todo` / `translate_failed`：那两类是「待补翻」，
+#: 处置路径唯一，逐条列出来只会把清单淹掉，计数写进表头即可）。
+DECISION_STATUSES = ("unsupported", "idle_pending", "rejected")
+
+
+def _decision_advice(entry: Mapping[str, object]) -> str:
+    """`lists/decisions.tsv` 的「建议」列：这条该往哪走（不替人做决定）。"""
+    status = str(entry.get("status") or "")
+    why = str(entry.get("why") or "")
+    original = str(entry.get("original") or "")
+    if status == "unsupported":
+        # `unsupported` 是终态：`validate._apply_overrides()` 明确不改判它，所以这里
+        # **不能**给「写 KEEP」的建议（实测写进 overrides.tsv 只会得到一句「命中已终态」，
+        # 闸门 1 照旧卡住）。出口只有补载体 / 解析器后重扫。
+        if why.startswith("carrier:"):
+            advice = "载体没解析出来：补 registry / 解析器后**重扫**（KEEP 对它不生效）"
+        else:
+            advice = "命令族未登记：补 registry.COMMAND_FAMILIES 后**重扫**（KEEP 对它不生效）"
+    elif status == "idle_pending":
+        advice = "V5 疑似署名：改译文重放（translate --only）或整串 KEEP（overrides.tsv）"
+    elif status == "rejected":
+        advice = "按 rejects.json 的规则改译文；确认是专名就整串 KEEP（overrides.tsv）"
+    else:  # pragma: no cover - DECISION_STATUSES 之外不会进这张表
+        advice = "按状态处置"
+    if status != "unsupported" and any(char in original for char in "\n\r\t"):
+        advice += "（原文含换行 / Tab：用 lists/override-candidates.tsv 的 text: 行）"
+    return advice
+
+
+def _write_decisions(
+    out_dir: pathlib.Path, payload: Mapping[str, object]
+) -> Tuple[pathlib.Path, int]:
+    """写 `lists/decisions.tsv`：**所有需要人工给一个决定的条目**，一行一条。
+
+    I-05 的现场：为了判断 604 条该翻还是该保留，先后读了 `rejects.json` /
+    `idle-pending.tsv` / `v5-keep-candidates.txt` / `rejects-v5.txt` / `override-keep.txt`，
+    再用六个临时脚本交叉比对 —— 五份清单各记一部分，没有任何一份能直接回答
+    「这 604 条分别是什么、该不该翻」。
+
+    本文件就是那个答案：`unsupported` / `idle_pending` / `rejected` 三类逐条列出
+    （`todo` / `translate_failed` 属「待补翻」，只写计数），每行带 `建议` 列。
+    它**不替代**其余清单：`idle-pending.tsv` 仍按原文分组（一次决定覆盖多条），
+    `v5-keep-candidates.txt` 仍给可直接粘贴的两列 identity 行。各份文件首行的
+    `# scope:` 说明分工，不再靠文件名猜。
+
+    `original` / `translation` 里的换行、Tab、反斜杠按 `classify.escape_override()`
+    写成两字符（与 `overrides.tsv` 同规则），一行一条不断行；多槽条目的译文以
+    半角 ` | ` 连接。每轮重写（含空表），不留上一轮内容。
+    """
+    status_counts: Dict[str, int] = {}
+    rows: List[Mapping[str, object]] = []
+    for entry in payload.get("entries", []):  # type: ignore[union-attr]
+        if not isinstance(entry, Mapping):
+            continue
+        status = str(entry.get("status") or "")
+        status_counts[status] = status_counts.get(status, 0) + 1
+        if status in DECISION_STATUSES:
+            rows.append(entry)
+    rows.sort(
+        key=lambda item: (
+            DECISION_STATUSES.index(str(item.get("status"))),
+            str(item.get("source_file") or ""),
+            str(item.get("field_path") or ""),
+            str(item.get("uid") or ""),
+        )
+    )
+
+    why_counts: Dict[str, int] = {}
+    for entry in rows:
+        key = str(entry.get("why") or "-")
+        why_counts[key] = why_counts.get(key, 0) + 1
+    pending = {
+        status: count
+        for status, count in sorted(status_counts.items())
+        if status not in ("accepted", "written", "written_noop", "kept", "skipped")
+    }
+
+    lines = [
+        *entries.scope_header("decisions"),
+        "# 列：uid / status / why / source_file / field_path / slot / original / translation / 建议",
+        "# 转义：original 与 translation 里的 \\n \\r \\t \\\\ 写成两字符（与 overrides.tsv 同规则）",
+        "# 多槽条目的译文以 ` | ` 连接；没有译文写 `-`",
+        "# 未到终态合计："
+        + (" / ".join(f"{status} {count}" for status, count in pending.items()) or "无"),
+        "# 其中 todo / translate_failed 属「待补翻」，不逐条列出（清单见 replay.txt）",
+        f"# 本文件列出 {len(rows)} 条；按 why："
+        + (" / ".join(f"{why} {count}" for why, count in sorted(why_counts.items())) or "无"),
+        "# 处置：待裁决（idle_pending / rejected）确认保留英文 ⇒ 写 overrides.tsv"
+        "（含换行 / Tab 的原文用 lists/override-candidates.tsv）；改译文重放 ⇒ translate --only <uid>",
+        "# unsupported 两样都不适用（它是终态，KEEP 与重放都不改判）：补载体 / 解析器后重扫",
+        "uid\tstatus\twhy\tsource_file\tfield_path\tslot\toriginal\ttranslation\t建议",
+    ]
+    for entry in rows:
+        translation = [
+            classify.escape_override(part)
+            for part in (entry.get("translation") or [])
+            if isinstance(part, str)
+        ]
+        lines.append(
+            "\t".join(
+                (
+                    str(entry.get("uid") or ""),
+                    str(entry.get("status") or ""),
+                    str(entry.get("why") or "-"),
+                    str(entry.get("source_file") or ""),
+                    str(entry.get("field_path") or "-"),
+                    str(entry.get("slot") if entry.get("slot") is not None else "-"),
+                    classify.escape_override(str(entry.get("original") or "")),
+                    " | ".join(translation) or "-",
+                    _decision_advice(entry),
+                )
+            )
+        )
+    path = pathlib.Path(out_dir) / "lists" / "decisions.tsv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path, len(rows)
+
+
+def _write_override_candidates(
+    out_dir: pathlib.Path, rows: Sequence[Mapping[str, object]]
+) -> Tuple[pathlib.Path, int]:
+    """写 `lists/override-candidates.tsv`：术语表装不下的 V5 原文，直接可贴进 overrides.tsv。
+
+    I-11 的现场：`v5-keep-candidates.txt` 的数据行是 glossary 的严格两列 identity 行，
+    含换行 / Tab 的原文根本写不进去（`_write_v5_keep_candidates()` 直接跳过）——
+    实测 604 条里 210 条因此只能另写 35 行 `text:` override 才生效，而候选表看起来
+    像「已经处理过」。
+
+    这里补上那条出口：`text:<转义原文>\\tKEEP\\t<转义原文>`，与 `overrides.tsv`
+    **逐字节同形**，转义走 `classify.escape_override()`（`load_overrides()` 的逆），
+    整段追加即生效。仍然只收 `why = V5` 的行（署名 / 代号那一档）：普通拒收该改译文，
+    不该被这张表引导成 KEEP。每轮重写（含空表）。
+    """
+    counts: Dict[str, int] = {}
+    for entry in rows:
+        if str(entry.get("why") or "") != "V5":
+            continue
+        original = str(entry.get("original") or "")
+        if not original or not any(char in original for char in "\n\r\t"):
+            continue
+        counts[original] = counts.get(original, 0) + 1
+    lines = [
+        *entries.scope_header("override-candidates"),
+        "# 这些原文含换行 / Tab，写不进 glossary.tsv（严格两列单行）。确认整串保留就把",
+        "# 数据行原样追加进 overrides.tsv（`cat lists/override-candidates.tsv >> overrides.tsv`",
+        "# 会连注释一起带上 —— 注释行是合法的，`load_overrides()` 会跳过），再重跑 validate。",
+        "# 数据行是 `text:<转义原文><TAB>KEEP<TAB><转义原文>`；\\n \\r \\t \\\\ 按两字符写。",
+        f"# 命中 {sum(counts.values())} 条 · {len(counts)} 种原文",
+    ]
+    for original in sorted(counts, key=lambda key: (-counts[key], key)):
+        escaped = classify.escape_override(original)
+        lines.append(
+            f"{classify.OVERRIDE_TEXT_PREFIX}{escaped}\tKEEP\t{escaped}"
+        )
+    path = pathlib.Path(out_dir) / "lists" / "override-candidates.tsv"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path, len(counts)
@@ -1657,6 +1823,7 @@ def run(
     `retry_rejected`：只做「把 `rejected` / `capacity_rejected` 退回 `todo`」
     这一件事，然后返回（不进入校验，理由见 `_retry_rejected`）。
     """
+    started = time.monotonic()
     messages: List[str] = []
     out_dir = scan.out_dir_for(root, work)
     entries_path = out_dir / "entries.json"
@@ -1825,6 +1992,21 @@ def run(
             f"V5 疑似署名 {v5_groups} 种原文，可直接用身份行裁决"
             f"（见 lists/{v5_candidates.name}）"
         )
+    # 术语表装不下的那些（含换行 / Tab）另出一份 `text:` 行 —— I-11 的出口。
+    override_candidates, override_groups = _write_override_candidates(
+        out_dir, [*idle_pending, *rejected]
+    )
+    if override_groups:
+        messages.append(
+            f"另有 {override_groups} 种原文含换行 / Tab（术语表装不下），"
+            f"KEEP 行见 lists/{override_candidates.name}"
+        )
+    # 「该不该翻」的唯一入口：unsupported / idle_pending / rejected 逐条 + 建议列。
+    decisions_path, decided = _write_decisions(out_dir, payload)
+    if decided:
+        messages.append(
+            f"待裁决 {decided} 条已汇总（含建议列，见 lists/{decisions_path.name}）"
+        )
 
     # 放行条目里「同原文多种译法」收敛到基准译文（改译文、不改状态）。
     # 必须在 `entries.save()` 之前、`accepted` 定稿之后 —— 只碰已放行的条目，绝不改写
@@ -1887,6 +2069,7 @@ def run(
         "validate",
         counter.to_dict()["validate"],
         extra={"digits_warn": len(digits_warn)},
+        elapsed=time.monotonic() - started,
     )
     # 阶段收尾追加一行快照（`stats.validate.jsonl`）
     stats_mod.snapshot(out_dir, "validate", stats_payload)

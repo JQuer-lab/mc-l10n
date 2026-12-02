@@ -19,6 +19,9 @@
 | `report.md` | 面向人工阅读的验收报告与各类清单 | `verify` | 派生，可删 |
 | `replay.txt` | 未完成组清单：一行一个 uid（可直接抄进 `run --only`） | `validate` / `verify` | 派生，可删 |
 | `lists/idle-pending.tsv` | 待人工裁决（V5 的 c 档）按原文分组：原文 / 条数 / 载体 / 示例路径 | `validate` | 派生，可删 |
+| `lists/decisions.tsv` | **待裁决统一清单**：`unsupported` / `idle_pending` / `rejected` 逐条一行，9 列（`uid` / `status` / `why` / 来源 / 位置 / `slot` / 原文 / 译文 / `建议`）；`todo` / `translate_failed` 只在表头计数。原文与译文按 `\n\r\t\\` 两字符转义、一行一条；每轮重写（含空表） | `validate` | 派生，可删 |
+| `lists/override-candidates.tsv` | 术语表装不下的多行原文（`why=V5` 且含换行 / Tab）：`text:<转义原文>\tKEEP\t<转义原文>`，与 `overrides.tsv` 逐字节同形，整段追加即生效；单行原文不进这张表（走 glossary 的 identity 行） | `validate` | 派生，可删 |
+| `lists/residual-audit.txt` | 残留审计逐**片段**明细（报告内联按 `(桶, 文件, 行)` 聚合、行尾 `×N`）；白名单就是照着这份抄 | `verify` | 派生，可删 |
 | `lists/audit_allow.txt` | 残留审计白名单（每行 `路径\|原文`），唯一降噪口 | 人写 | **不能删** |
 | `lists/rejects-<rule>.txt` | 某条规则拒收超过 200 条时的外置明细（如 `rejects-v4.txt`），与报告内联行逐字节相同 | `validate` | 派生，可删 |
 | `lists/agent-batches.jsonl` | 派工清单（仅 agent 后端） | `translate` | 派生（每次整文件重写；api 路线启动时也清） |
@@ -38,6 +41,16 @@
 （`uid` / 状态 / 原文→译文 / 路径，单值截 200 字符）并在段尾写明「其余 N 条见 …」。
 **段头数字仍按全量统计**，截断只影响排版、不影响判定。
 
+残留审计例外：内联按 `(桶, 文件, 行)` 聚合（同一行的多个文本片段合成一条、行尾 `×N`），
+外置 `lists/residual-audit.txt` 仍逐**片段**列出且不截断 —— 它是照着抄进白名单的输入，
+聚合或截断都会把 `路径|原文` 抄错。
+
+## 清单开头的作用域注释
+
+`lists/` 下各清单首行统一写 `# scope: …`（条目级 / 组级、判决 / 待办），由
+`entries.LIST_SCOPES` 一处定义、`validate` / `translate` / `report` 三处取同一句话。
+读清单先看这一行：文件名看不出「一条 = 一个条目」还是「一条 = 一个组」。
+
 ## 白名单 `lists/audit_allow.txt` 的写法
 
 - 「原文」可写**完整原文**，也可写**前缀**（≥32 字符即生效，命中同前缀的长串）：
@@ -51,7 +64,9 @@
   都读它）：只记 `(size, mtime)`、不读内容，`session.lock` 不登记；删了不损坏东西，但这两处会
   退化成「跳过存档变更检测」并提示重跑 `scan`，下一次 `scan` 自动重新生成。
 - `stats.json` 是**各阶段最后一次运行的合并视图**：每段只由该阶段替换，其余段原样保留，
-  每段都带 `ran_at`（零计数也写 `{"ran_at": …}`，所以「没跑」与「跑了零失败」分得清）。
+  每段都带 `ran_at`（零计数也写 `{"ran_at": …}`，所以「没跑」与「跑了零失败」分得清），
+  完整跑完的阶段另带 `elapsed`（秒，一位小数）—— 它是**诊断量**，不进任何判定，
+  `verify` 报告的「阶段耗时」段读的就是它；旧产物没有这个键时整段省略。
   它不留历史，跨轮比对看 `stats.<阶段>.jsonl`（每阶段收尾追加一行，只增不改）。
 
 ## `entries.json` 的可搬运性

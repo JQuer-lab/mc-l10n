@@ -15,9 +15,10 @@
 1. `unsupported` 清单为空；
 2. `census` 无表外前缀；
 3. `registry.check_routes()` 双向断言通过；
-4. **重建器往返自检**：按 `group_id` 聚合已认领条目（`loc != null`），每组构造
+4. **重建器往返自检**：按 `group_id` 聚合已认领条目（`loc != null`），构造
    「组内全部槽取 `original`（**已写回的条目取真实译文**，见 `_rebuild_copy`）」的
-   临时副本，调用 `apply.plan_file()` **一次**，
+   临时副本，**每个源文件调用一次** `apply.plan_file()`（同一文件的多组共享一次
+   文件级重建，见 `_gate_rebuild`），
    比对**载荷层**是否与源逐字节相同；`.mca` 只校验**本次有条目参与的 chunk**；
 5. `glossary.tsv` 存在且格式合法（允许显式空文件），写 `manifest.glossary_hash`；
 6. `overrides.tsv` 格式合法 + 能反查到 `uid` + `ref` 一致，写 `manifest.overrides_hash`；
@@ -48,6 +49,7 @@ import hashlib
 import json
 import os
 import pathlib
+import time
 from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 
 import apply
@@ -211,8 +213,9 @@ def _payload_identity(
     if source.file_kind == "mcfunction":
         for line_no, line in enumerate(reader.lines_of(source)):
             try:
-                texts = [literal["text"] for literal in cmdkit.scan_line(line)["literals"]]
-                if cmdkit.rebuild_line(line, texts) != line:
+                # 物理序号重建（未给值 ⇒ 逐字节原样回写）：走的是写回侧同一条路，
+                # 顺带把「纯空白余量不参与定位」这条也纳入恒等自检。
+                if cmdkit.rebuild_line_tokens(line, {}) != line:
                     return False, f"{source.rel} 第 {line_no + 1} 行整行重建不一致"
             except cmdkit.CmdkitError as exc:
                 return False, f"{source.rel} 第 {line_no + 1} 行不可重建：{exc}"
@@ -277,18 +280,142 @@ def _rebuild_copy(member: Mapping[str, object]) -> dict:
     return copy
 
 
+def _judge_rebuild_group(
+    group_id: str,
+    members: Sequence[Mapping[str, object]],
+    rel: str,
+    verdicts: Sequence[dict],
+    bucket: dict,
+    recorder: List[str],
+    identity_of,
+    byte_changed: bool | None = None,
+) -> None:
+    """按组给出第 4 道结论（批量路径与逐组慢路径共用，**文案逐字一致**）。
+
+    `byte_changed`：慢路径传「本组计划是否改了文件字节」，批量路径传 `None` ——
+    批量计划的新字节是整文件的，别组的改动不能算到本组账上。组内 verdict 全是
+    `equal` 时 `apply_one()` 一律返回 `None`，本组一个写回目标都没有 ⇒ 字节恒等
+    由构造保证；整文件「零 `apply` 却改了字节」的极端情形由调用方整体退回慢路径。
+    """
+    kinds = [str(item["kind"]) for item in verdicts]
+    if any(kind != "equal" for kind in kinds):
+        bad = sorted({kind for kind in kinds if kind != "equal"})
+        where = f"{group_id}（{rel} · {entries.loc_type(members[0])}）"
+        if "mismatch" in bad:
+            # 根因几乎总是「源已被改写」：本道闸门拿 `ref` 与**当前源**比对，
+            # 写回后源里已是译文，ref 一定不符 ⇒ 只能点明前提，别让人去查重建器。
+            # `current is None` 是「源里定位不到字段」（`_verdicts_of` 的取不到分支），
+            # 与 ref 漂移不同因，报错也必须不同，否则照样看不出根因。
+            drifted = all(
+                item.get("current") is not None
+                for item in verdicts
+                if str(item["kind"]) == "mismatch"
+            )
+            if drifted:
+                _fail(
+                    bucket,
+                    f"{where}源已被改写（ref 不符）："
+                    f"闸门 4 只在写回前有意义，请重跑 scan 后再 check",
+                )
+            else:
+                _fail(
+                    bucket,
+                    f"{where}源里取不到该字段（定位失败）："
+                    f"源可能已被改写，或 field_path / slot 与源不符；请重跑 scan 后再 check",
+                )
+            recorder.append(group_id)
+            return
+        _fail(bucket, f"{where}重建往返产生变更（应恒等）：{bad}")
+        recorder.append(group_id)
+        return
+    if len(kinds) != len(members):
+        _fail(bucket, f"{group_id}：逐条判定数 {len(kinds)} 与组内条数 {len(members)} 不符")
+        recorder.append(group_id)
+        return
+    if byte_changed:
+        # 语言文件例外：译文写进**同目录的 `zh_cn.*`**，源 `en_us.*` 一个字节
+        # 都不该动。它的「往返恒等」体现在 `verdicts` 全是 `equal`（上面已独立断言）
+        # 与 `writes` 不指向源文件，而不是「新字节 == 源字节」——拿后者判必然误报。
+        _fail(bucket, f"{group_id}（{rel}）重建往返仍改动了文件字节")
+        recorder.append(group_id)
+        return
+
+    ok, why = identity_of(rel)
+    if not ok:
+        _fail(bucket, f"{group_id}（{rel}）：{why}")
+        recorder.append(group_id)
+
+
 def _gate_rebuild(
     payload: Mapping[str, object],
     source_map: Mapping[str, sources.Source],
     bucket: dict,
     recorder: List[str],
 ) -> dict:
-    """第 4 道：按组重建往返（每组只调一次 `apply.plan_file`）。"""
+    """第 4 道：重建器往返自检。
+
+    **按源文件批量重建**：同一文件的所有组一次交给 `apply.plan_file()`。
+    按组调用做的是同一件文件级工作，代价却随组数线性增长 —— 实测 10061 组里
+    5796 组来自同一个语言文件（单组 51 ms，整文件一次 0.08 s）。
+
+    批量计划只用来**给通过的组出结论**：任何一组出现非 `equal`、verdict 缺失，
+    或整文件计划抛错，该组（或该文件全部组）退回逐组慢路径，用旧口径原样复现
+    精确报错 —— 判定条件一条没放宽。
+    """
     reader = apply.Reader(source_map)
     identity: Dict[str, Tuple[bool, str]] = {}
     touched = _touched_chunks(payload)
     groups = _groups_of(payload)
     bucket["groups"] = len(groups)
+
+    #: `source_file → [group_id]`（组名保持字典序，报告顺序与逐组路径一致）
+    by_file: Dict[str, List[str]] = {}
+    for group_id in sorted(groups):
+        rel = str(groups[group_id][0].get("source_file") or "")
+        by_file.setdefault(rel, []).append(group_id)
+    bucket["files"] = len(by_file)
+
+    #: `group_id → List[verdict]`（批量命中）或 `"slow"`（退回逐组）
+    prepared: Dict[str, object] = {}
+    for rel, gids in by_file.items():
+        source = source_map.get(rel)
+        if source is None:
+            continue  # 交给逐组路径报「源文件不在输入中」，文案不变
+        copies: List[dict] = []
+        for group_id in gids:
+            copies.extend(_rebuild_copy(member) for member in groups[group_id])
+        try:
+            plan = apply.plan_file(source, copies, reader=reader)
+        except (apply.ApplyError, nbt.NbtError, region.RegionError, sources.SourcesError):
+            for group_id in gids:
+                prepared[group_id] = "slow"
+            continue
+
+        by_uid = {str(item["entry"].get("uid")): item for item in plan["verdicts"]}
+        for group_id in gids:
+            members = groups[group_id]
+            items = [by_uid.get(str(member.get("uid"))) for member in members]
+            if any(item is None for item in items) or len(items) != len(members):
+                prepared[group_id] = "slow"
+                continue
+            prepared[group_id] = items
+
+        # 防御：整文件一条 `apply` 都没有却改了字节 ⇒ 重建器自身不等价。
+        # 全组退回慢路径，让旧口径的「仍改动了文件字节」原样报出来。
+        if (
+            not plan.get("langs")
+            and plan["new_bytes"] != plan["old_bytes"]
+            and all(str(item["kind"]) != "apply" for item in plan["verdicts"])
+        ):
+            for group_id in gids:
+                prepared[group_id] = "slow"
+
+    def identity_of(rel: str) -> Tuple[bool, str]:
+        if rel not in identity:
+            identity[rel] = _payload_identity(
+                source_map[rel], reader, touched.get(rel, set())
+            )
+        return identity[rel]
 
     for group_id in sorted(groups):
         members = groups[group_id]
@@ -298,10 +425,16 @@ def _gate_rebuild(
             _fail(bucket, f"{group_id}：源文件不在输入中（{rel}）")
             continue
 
+        ready = prepared.get(group_id, "slow")
+        if ready != "slow":
+            _judge_rebuild_group(
+                group_id, members, rel, ready, bucket, recorder, identity_of  # type: ignore[arg-type]
+            )
+            continue
+
         # 临时副本（不写回 entries.json）：已写回的保留真实译文、其余回到 original，
         # 逐条理由见 `_rebuild_copy` 的 docstring。
         copies = [_rebuild_copy(member) for member in members]
-        calls = len(copies)
         try:
             plan = apply.plan_file(source, copies, reader=reader)
         except (apply.ApplyError, nbt.NbtError, region.RegionError, sources.SourcesError) as exc:
@@ -312,57 +445,16 @@ def _gate_rebuild(
             recorder.append(group_id)
             continue
 
-        kinds = [str(item["kind"]) for item in plan["verdicts"]]
-        if any(kind != "equal" for kind in kinds):
-            bad = sorted({kind for kind in kinds if kind != "equal"})
-            where = (
-                f"{group_id}（{rel} · {entries.loc_type(members[0])}）"
-            )
-            if "mismatch" in bad:
-                # 根因几乎总是「源已被改写」：本道闸门拿 `ref` 与**当前源**比对，
-                # 写回后源里已是译文，ref 一定不符 ⇒ 只能点明前提，别让人去查重建器。
-                # `current is None` 是「源里定位不到字段」（`_verdicts_of` 的取不到分支），
-                # 与 ref 漂移不同因，报错也必须不同，否则照样看不出根因。
-                drifted = all(
-                    item.get("current") is not None
-                    for item in plan["verdicts"]
-                    if str(item["kind"]) == "mismatch"
-                )
-                if drifted:
-                    _fail(
-                        bucket,
-                        f"{where}源已被改写（ref 不符）："
-                        f"闸门 4 只在写回前有意义，请重跑 scan 后再 check",
-                    )
-                else:
-                    _fail(
-                        bucket,
-                        f"{where}源里取不到该字段（定位失败）："
-                        f"源可能已被改写，或 field_path / slot 与源不符；请重跑 scan 后再 check",
-                    )
-                recorder.append(group_id)
-                continue
-            _fail(bucket, f"{where}重建往返产生变更（应恒等）：{bad}")
-            recorder.append(group_id)
-            continue
-        if len(kinds) != calls:
-            _fail(bucket, f"{group_id}：逐条判定数 {len(kinds)} 与组内条数 {calls} 不符")
-            recorder.append(group_id)
-            continue
-        if plan["new_bytes"] != plan["old_bytes"] and not plan.get("langs"):
-            # 语言文件例外：译文写进**同目录的 `zh_cn.*`**，源 `en_us.*` 一个字节
-            # 都不该动。它的「往返恒等」体现在 `verdicts` 全是 `equal`（下面已独立断言）
-            # 与 `writes` 不指向源文件，而不是「新字节 == 源字节」——拿后者判必然误报。
-            _fail(bucket, f"{group_id}（{rel}）重建往返仍改动了文件字节")
-            recorder.append(group_id)
-            continue
-
-        if rel not in identity:
-            identity[rel] = _payload_identity(source, reader, touched.get(rel, set()))
-        ok, why = identity[rel]
-        if not ok:
-            _fail(bucket, f"{group_id}（{rel}）：{why}")
-            recorder.append(group_id)
+        _judge_rebuild_group(
+            group_id,
+            members,
+            rel,
+            plan["verdicts"],
+            bucket,
+            recorder,
+            identity_of,
+            plan["new_bytes"] != plan["old_bytes"] and not bool(plan.get("langs")),
+        )
 
     return bucket
 
@@ -854,7 +946,11 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     bucket = _check(4, "rebuild", "按组重建器往返自检")
     broken: List[str] = []
     _gate_rebuild(payload, source_map, bucket, broken)
-    _note(bucket, f"按组自检 {bucket.get('groups', 0)} 组，每组调用 plan_file 一次")
+    _note(
+        bucket,
+        f"往返自检 {bucket.get('groups', 0)} 组：按源文件批量重建"
+        f"（{bucket.get('files', 0)} 次 plan_file 覆盖全文件，逐组判定）",
+    )
     _note(bucket, "载荷自检只覆盖参与 chunk（未建条目的 chunk 不解析）")
     checks.append(bucket)
 
@@ -1090,6 +1186,8 @@ def _gap_line(item: object) -> str:
 
 def run(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     """执行 `check`（`gate` + 落盘）；返回 `{"ok", "out_dir", "counts", "messages", "gaps"}`。"""
+    # 计时必须**包住 `gate()`** —— 八道闸门才是本阶段的全部耗时，落在后面等于只量落盘。
+    started = time.monotonic()
     result = gate(root, work)
     out_dir = pathlib.Path(result["out_dir"])
     messages: List[str] = []
@@ -1098,6 +1196,13 @@ def run(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     if not manifest:
         raise CheckError("缺少 manifest.json，请先跑 scan")
     manifest["gate"] = result["gate"]
+    # 缺口清单（道号 / 标题 / 项数）落进 manifest：报告抬头要在**不重跑闸门**的前提下
+    # 说出「哪一道没过」。以前抬头只能写「闸门未过」，正文却印着写回与验收数字 ——
+    # 两句话互相矛盾，读者只能靠猜。通过时写空表，避免上一轮的缺口残留。
+    manifest["gate_gaps"] = [
+        {"no": int(bucket["no"]), "title": str(bucket["title"]), "count": len(bucket["items"])}
+        for bucket in result["gaps"]
+    ]
     manifest["empty_input"] = bool(result["empty_input"])
     manifest["glossary_hash"] = result["hashes"]["glossary_hash"]
     manifest["registry_hash"] = result["hashes"]["registry_hash"]
@@ -1124,7 +1229,9 @@ def run(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     counter.set("check", "unsupported", 0)
     counter.set("check", "scan_failed", 0)
     # 只替换 `check` 段，其余段原样保留（`stats.merge()` 是唯一写入口）
-    stats_payload = stats_mod.merge(out_dir, "check", counter.to_dict()["check"])
+    stats_payload = stats_mod.merge(
+        out_dir, "check", counter.to_dict()["check"], elapsed=time.monotonic() - started
+    )
     # 阶段收尾追加一行快照（`stats.check.jsonl`）
     stats_mod.snapshot(out_dir, "check", stats_payload)
 

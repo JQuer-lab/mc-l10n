@@ -131,6 +131,21 @@ TECH_KEYS = frozenset(
 
 _JSON_LEAD = ("[", "{")
 
+#: 资源位置形态的**引用**：`#minecraft:is_fire`（物品/方块标签）、`#cb_ok`（计分板
+#: 假玩家名）。`#` 前缀在命令语法里就是「这是标识符，不是文本」，玩家永远看不到它。
+#: 只认「整串就是标识符」（不含空格），所以 `#1 best seller` 这类真文本不会被顺手放过。
+_IDENTIFIER = re.compile(r"#[A-Za-z0-9_.\-]+(?::[A-Za-z0-9_./\-]+)?")
+
+#: 宏占位 `$(name)`。判「整串是不是纯占位」用的是**去掉占位后残渣里还有没有字母**；
+#: 只按「含 `$(`」一刀切会把 `"Click $(key) to continue"` 这种真文本一起丢掉。
+_MACRO = re.compile(r"\$\([^)]*\)")
+
+#: 宏变量与**资源位置 / 文件路径**模板混排：`minecraft:item/custom/$(model)`、
+#: `file/$(name)`。去掉占位后残渣仍是「带 `:` 或 `/` 的标识符」（无空白、无大写句子
+#: 结构）—— 变量展开后是资源 ID 的一段，永远不会成为玩家要读的一句话。
+#: 与纯占位同一处置（`skip:macro`）；带空格的 `"Hello $(name)"` 不命中，照旧报。
+_MACRO_TEMPLATE = re.compile(r"[A-Za-z0-9_.\-]+[:/][A-Za-z0-9_./\-]*")
+
 #: 方括号 UI 标签的整体形状（`[Next]` / `[ Rounds ]` / `[CLICK HERE]`）。这类文本
 #: 在 scan 侧本来就会进队列（`dispatchable()` 没有 `visible_english` 那道门），审计侧
 #: 却按默认 `min_words=2` 把单个英文词一律放过 ⇒ 同一个串两条链结论相反。只对**这一种
@@ -223,6 +238,20 @@ def judge(text: str, path: str = "") -> str | None:
     s = str(text or "").strip()
     if not s:
         return "skip:empty"
+    if _IDENTIFIER.fullmatch(s):
+        # `{"score":{"name":"#cb_ok"}}` / `#minecraft:is_fire`：标识符引用，不是可见文本。
+        # 实测本图 1055 处 A 桶（占 32%）全是这一种 —— 提取侧从来不收（`name` 不在
+        # 可收键集合、`#` 值也不在文本键上），审计侧却当英文残留报。
+        return "skip:identifier"
+    if _MACRO.search(s) and not re.search(r"[A-Za-z]", _MACRO.sub(" ", s)):
+        # 整串是宏占位（`$(finish_command)` / `{load:["$(name)"]}` 这类片段）：
+        # 宏在**运行期**展开成玩家名之类，逐图不同，翻它既翻不出也写不回。
+        return "skip:macro"
+    if _MACRO.search(s) and _MACRO_TEMPLATE.fullmatch(_MACRO.sub("", s).strip()):
+        # `minecraft:item/custom/$(model)`：变量只是资源位置 / 文件名的一段（B12 后
+        # `$tellraw` 会对宏行解析内层，这类值在提取侧由宏护栏整条剔掉，审计侧必须
+        # 同结论 —— 否则闸门 1 挂着一条换机也修不掉的 `unsupported`）。
+        return "skip:macro"
     if classify.is_blob(s):
         # base64 载荷（盔甲架皮肤 `properties.value`）。`command_texts()` 会把
         # `value` 一并收进来，不拦就成 A 漏扫假缺陷。与 `dispatchable()` 同判据。
@@ -265,21 +294,29 @@ def judge(text: str, path: str = "") -> str | None:
 
 
 def _read_quoted(text: str, index: int) -> Tuple[str, int]:
-    """从 `index`（引号本身）读出一段引号串，返回 `(内容, 下一个下标)`。"""
+    """从 `index`（引号本身）读出一段引号串，返回 `(内容, 下一个下标)`。
+
+    解码走 `cmdkit.unescape()` —— 与提取/重建层**同一套**（`\\\\ \\" \\' \\n \\r \\t`），
+    未知转义（`\\uE063`）原样保留。原先这里把 `\\X` 一律压成 `X`，于是
+
+    * `"\\uE063 \\uE062"` 被读成 `"uE063 uE062"`：既不是源里的字面量（对不上条目，
+      恒判 A 漏扫），又是一串「长得像英文」的东西（1055 处假缺陷里它占 210 处）；
+    * `\\"` 被读成裸 `"`，后续解析的引号配对整体错位，一条 tellraw 能被切成
+      `'The new'` / `'function adds the'` 这类碎片（实测 253 条 `other` 多半是这么来的）。
+
+    这两件事都属「审计侧解码与提取侧不一致」，不是判据问题 —— 判据再调也修不掉。
+    """
     quote = text[index]
     cursor = index + 1
-    buffer: List[str] = []
     while cursor < len(text):
         char = text[cursor]
         if char == "\\" and cursor + 1 < len(text):
-            buffer.append(text[cursor + 1])
             cursor += 2
             continue
         if char == quote:
-            return "".join(buffer), cursor + 1
-        buffer.append(char)
+            return cmdkit.unescape(text[index + 1 : cursor]), cursor + 1
         cursor += 1
-    return "".join(buffer), cursor  # 未闭合：吃到行尾（行级体检另有专职判据）
+    return cmdkit.unescape(text[index + 1 :]), cursor  # 未闭合：吃到行尾（行级体检另有专职判据）
 
 
 def component_texts(text: str) -> List[str] | None:
@@ -784,7 +821,8 @@ def lang_summary(source_list: Sequence[sources.Source]) -> dict:
 def audit(root: str, payload: Mapping[str, object], out_dir: pathlib.Path | str | None = None) -> dict:
     """跑一遍审计，返回 `{"rows", "counts", "lang"}`。
 
-    `counts`：`{"A","B","C","D","E","residual"}`（`residual = A + B`）；`rows` 已按
+    `counts`：`{"A","B","C","D","E","residual","lines"}`（`residual = A + B`；
+    `lines` 是 A/B 按 `(source_file, field_path)` 去重后的行数）；`rows` 已按
     A → B → D → E → C 排序（报告顺序，E 在 D 之后：先看真缺陷，再看该翻没翻的）。
     只读：不改 `entries.json`、不写源文件（`lists/audit_allow.txt` 是人写的输入）。
     """
@@ -832,7 +870,47 @@ def audit(root: str, payload: Mapping[str, object], out_dir: pathlib.Path | str 
         )
     rows.sort(key=lambda row: ("ABDEC".index(str(row["bucket"])), str(row["source_file"]), str(row["field_path"])))
     counts["residual"] = counts["A"] + counts["B"]
+    #: 「处」与「行」两个口径必须都给：`residual` 数的是**文本片段**，一条 tellraw 里
+    #: 三个组件碎片算三处；外置清单却是按 `(文件, 行)` 列人看的。只报「处」会让人
+    #: 打开清单发现行数只有一半，以为清单被截断（实测 2266 处落在 1761 行）。
+    counts["lines"] = len(
+        {
+            (str(row.get("source_file") or ""), str(row.get("field_path") or ""))
+            for row in rows
+            if row.get("bucket") in ("A", "B")
+        }
+    )
     return {"rows": rows, "counts": counts, "lang": lang_summary(source_list)}
+
+
+def group_rows(rows: Sequence[Mapping[str, object]]) -> List[dict]:
+    """按 `(桶, 文件, 行)` 聚合审计明细：一行一条路径，`count` 记同路径的片段数。
+
+    为什么聚合：一条 `tellraw` 里的三个组件碎片是**同一行**的三个片段（本图 2266 处
+    落在 1761 行，504 行有多个片段）。报告里逐个片段列一遍，人看到的是「同一行刷了
+    三遍」，反而看不出「这一行有 3 个地方要处理」。外置清单
+    （`lists/residual-audit.txt`）仍按片段**逐条**列出 —— 它的用途是照着抄进白名单，
+    聚合会把 `路径|原文` 抄错。
+    """
+    grouped: Dict[tuple, dict] = {}
+    order: List[tuple] = []
+    for row in rows:
+        key = (
+            str(row.get("bucket") or ""),
+            str(row.get("source_file") or ""),
+            str(row.get("field_path") or ""),
+        )
+        item = grouped.get(key)
+        if item is None:
+            item = dict(row)
+            item["count"] = 1
+            item["texts"] = [str(row.get("text") or "")]
+            grouped[key] = item
+            order.append(key)
+        else:
+            item["count"] = int(item["count"]) + 1
+            item["texts"].append(str(row.get("text") or ""))
+    return [grouped[key] for key in order]
 
 
 def row_line(row: Mapping[str, object], full: bool = False) -> str:
@@ -840,14 +918,18 @@ def row_line(row: Mapping[str, object], full: bool = False) -> str:
 
     `full=True` 不打码：外置清单的用途就是「照着抄进白名单」，截断 120 字会让长串
     永远抄不全。报告内联仍按 120 字截，体积不变。
+    `row["count"] > 1`（聚合行）时行尾补 `×N`：同一路径下 N 个文本片段，
+    逐个片段的全量清单仍在外置文件里。
     """
     status = str(row.get("status") or "")
     tail = f" [{status}]" if status else ""
     text = str(row.get("text") or "")
     if not full:
         text = text[:120]
+    count = int(row.get("count") or 1)
+    repeat = f" ×{count}" if count > 1 else ""
     return (
         f"- [{row.get('bucket')}]{tail} `{row.get('source_file')}` · "
-        f"{row.get('field_path')} · {text!r}"
+        f"{row.get('field_path')} · {text!r}{repeat}"
         f"（{row.get('carrier')}）"
     )

@@ -10,8 +10,10 @@
   夹在 `1 .. max_batches_cap` 之间；超过 `max_batches` 标 `extended`。
 * **每批上限跟着批数走**：`caps = min(硬上限, ceil(总量/批数))` —— 批数定了才铺得开，
   不然「按目标值装箱」会装出比计划更多的批（贪心装箱 + 同 `group_id` 不同批）。
-* **估算是全流程**：`est_translate` 只算子代理翻，`est_total` 再加非翻译阶段的固定开销
-  （scan / check / validate / write / verify 与拒收修补）。
+* **估算是全流程**：`est_translate` 只算子代理翻，`est_check` 按组数估闸门耗时，
+  `est_total` = 翻译 + 非翻译阶段固定开销 + `check`。少了 `check` 那一项时，
+  万级组的图会被估成「15 分钟内可完成」，而实测光 `check` ×4 就 18 分钟。
+  固定开销那一项覆盖 scan / validate / write / verify 与拒收修补（不再含 `check`）。
 
 所有数值都可在 `config.default.json` / `config.local.json` 的 `agent_plan` 里改
 （见 `DEFAULTS` 的键名）；`settings()` 负责合并，改配置不用改代码。
@@ -53,9 +55,21 @@ BATCH_OVERHEAD_MIN = 0.5
 #: 容下这种取整损失，同时仍远低于硬上限（硬上限才是模型上下文的真约束）。
 PACK_SLACK = 1.05
 
-#: 非翻译阶段的固定开销（scan / check / validate / write / verify + 拒收修补）。
+#: 非翻译阶段的固定开销（scan / validate / write / verify + 拒收修补）。
 #: 实测单图全流程 14 分钟、子代理只占 3 分钟，故取 4 分钟偏保守。
+#: **不含 `check`** —— 它由 `check_minutes()` 按组数单独估（以前拍进这 4 分钟里，
+#: 结果 10k 组的图每跑一次 `check` 就吃掉 5 分钟，预算却一直说「15 分钟内能做完」）。
 STAGE_OVERHEAD_MIN = 4.0
+
+#: `check` 阶段耗时模型：`固定 + 组数 × 系数`（分钟）。
+#:
+#: 标定依据（B1 把闸门 4 从「逐组重建」改成「按源文件批量重建」之后实测）：
+#: 本图 10061 组 / 559 文件一次 `check` 全量 **10.8 秒**；同一张图在 B1 之前是 329 秒。
+#: 系数按新口径取 5 倍余量（0.00006 分/组 ⇒ 10k 组约 0.6 分钟），
+#: 固定项 0.4 分钟覆盖进程启动 + 指纹 + 读 `entries.json`。
+#: 旧口径的 329 秒正是「预算说 15 分钟、实际 44 分钟」里最大的那一块。
+CHECK_FIXED_MIN = 0.4
+CHECK_MIN_PER_GROUP = 0.00006
 
 #: api 路线的**量级**估算参数（只给 `AskUserQuestion` 一个数，不做精确预测）：
 #:
@@ -104,6 +118,8 @@ DEFAULTS: Dict[str, float] = {
     "items_per_min": ITEMS_PER_MIN,
     "batch_overhead_min": BATCH_OVERHEAD_MIN,
     "stage_overhead_min": STAGE_OVERHEAD_MIN,
+    "check_fixed_min": CHECK_FIXED_MIN,
+    "check_min_per_group": CHECK_MIN_PER_GROUP,
     "budget_min": BUDGET_MIN,
     "hard_budget_min": HARD_BUDGET_MIN,
 }
@@ -211,6 +227,19 @@ def api_minutes(groups: int, tune: Mapping[str, float]) -> float:
     return round(waves * float(API_REQUEST_MIN) + float(tune["stage_overhead_min"]), 1)
 
 
+def check_minutes(groups: int, tune: Mapping[str, float]) -> float:
+    """`check` 阶段耗时估算（分钟，一位小数）：固定 + 组数 × 系数。
+
+    单列的理由：闸门 4 的耗时与**组数**同阶，而其余非翻译阶段与体量关系不大。
+    混在 `stage_overhead_min` 里时，一张 10k 组的图会被估成「全流程 15 分钟」，
+    实际光 `check` 就吃掉 5 分钟 ×4 轮。系数标定见 `CHECK_FIXED_MIN` 的注释。
+    """
+    count = max(int(groups), 0)
+    return round(
+        float(tune["check_fixed_min"]) + count * float(tune["check_min_per_group"]), 1
+    )
+
+
 def _reasons(obj: Mapping[str, object], tune: Mapping[str, float]) -> List[str]:
     """按优先级收集「该走 api」的原因；顺序固定 ⇒ 同样的输入产出同样的串。"""
     reasons: List[str] = []
@@ -271,6 +300,7 @@ def plan(
             },
             "per_batch": [],
             "est_translate": 0.0,
+            "est_check": 0.0,
             "est_total": 0.0,
             "est_api": 0.0,
             "budget_min": float(s["budget_min"]),
@@ -320,7 +350,10 @@ def plan(
         "caps": caps,
         "per_batch": [],
         "est_translate": est_translate,
-        "est_total": round(est_translate + float(s["stage_overhead_min"]), 1),
+        "est_check": check_minutes(groups, s),
+        "est_total": round(
+            est_translate + float(s["stage_overhead_min"]) + check_minutes(groups, s), 1
+        ),
         "est_api": api_minutes(groups, s),
         "budget_min": float(s["budget_min"]),
         "hard_budget_min": float(s["hard_budget_min"]),
@@ -373,7 +406,12 @@ def attach_packing(plan_obj: Mapping[str, object], batches: Sequence[Mapping[str
         1,
     )
     obj["est_translate"] = est_translate
-    obj["est_total"] = round(est_translate + float(s["stage_overhead_min"]), 1)
+    # `check` 按**实际装箱的组数**重估：`--only` 收窄后 pending 与 packed 可能不同，
+    # 沿用计划值会把「只重放 3 组」的图估成整图的闸门耗时。
+    obj["est_check"] = check_minutes(total_groups, s)
+    obj["est_total"] = round(
+        est_translate + float(s["stage_overhead_min"]) + obj["est_check"], 1
+    )
     obj["est_api"] = api_minutes(total_groups, s)
     # 装入的组可能比 pending 少（`--only` 收窄 / 部分组已有译文）：以实际装箱为准。
     obj["packed"] = {"groups": total_groups, "items": total_items, "chars": total_chars}

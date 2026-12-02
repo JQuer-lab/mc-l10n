@@ -1114,6 +1114,37 @@ REJECT_SCOPE_ENTRY = "entry"
 REJECT_SCOPE_GROUP = "group"
 
 
+#: `lists/` 下各份派生清单的**作用域**（写进文件首行的 `# scope: …`）。
+#:
+#: 现场（I-05 / I-09）：`done` / `by-design` / `override-keep` /
+#: `v5-keep-candidates` / `idle-pending` 五份清单各记一部分，同一原文在不同文件里
+#: 形态还不一样。读的人必须先摸清「这份是条目级还是组级、是判决还是待办」才能交叉
+#: 比对 —— 而文件名从来不说。作用域写进文件首行，不靠文件名猜；`decisions.tsv` 是
+#: 「该不该翻」的唯一入口，其余各份保留但标明分工。
+#:
+#: 只登记 `lists/` 下的文件；`replay.txt`（产物目录根）不在此列。
+LIST_SCOPES = {
+    "decisions": "条目级 · 待人工裁决（统一入口，含 建议 列）",
+    "override-candidates": "条目级 · 可直接贴进 overrides.tsv 的 `text:` KEEP 行",
+    "idle-pending": "条目级 · 待裁决（按原文分组）",
+    "v5-keep-candidates": "条目级 · 疑似署名（按原文分组，可贴进 glossary.tsv）",
+    "done": "条目级 · 译文与源内现值逐条相等",
+    "by-design": "条目级 · 保留英文是正确结果（kept / skipped）",
+    "override-keep": "条目级 · 人工 KEEP",
+    "done-groups": "组级 · 每个已完成组一行",
+}
+
+
+def scope_header(slug: str) -> List[str]:
+    """`lists/<slug>.{txt,tsv}` 的首行作用域注释；未登记的文件返回空表。
+
+    跨阶段统一：`validate` / `translate` 自己写的清单与 `report` 外置的清单都从这里
+    取同一句话 —— 一句话写两处，迟早一份说「条目级」另一份说「组级」。
+    """
+    label = LIST_SCOPES.get(str(slug))
+    return [f"# scope: {label}"] if label else []
+
+
 def normalize_reject_row(row: Mapping[str, object]) -> dict:
     """把一行拒收归一成「`uid` 恒为 `list[str]` + `scope` 显式」的形态。
 

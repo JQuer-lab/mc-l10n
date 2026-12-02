@@ -20,9 +20,10 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 | `resourcepack` | 含 `pack.mcmeta` 与 `assets/`                        |
 | `shaderpack` | 含 `shaders/`                                          |
 
-覆盖的文本形态：区块内方块实体与物品的自定义名称、告示牌正反面四行、成书页面、
-命令与 `.mcfunction` 中的文本组件与 SNBT、记分板 / Boss 栏 / 地图的名称、
-`level.dat` 的世界名（只 `LevelName` 一个字段）、资源包与光影包的 `en_us` 语言文件。
+覆盖的文本形态：区块内方块实体与物品的自定义名称（含 `lore` 多段）、告示牌正反面四行、
+成书页面、命令与 `.mcfunction` 中的文本组件与 SNBT（含 `$` 宏行按内层命令解析）、
+记分板 / Boss 栏 / 地图的名称、`level.dat` 的世界名与 Boss 栏名称
+（`LevelName`、`Data.CustomBossEvents.*.Name`）、资源包与光影包的 `en_us` 语言文件。
 
 **只翻玩家看得见的显示名**：命令动词 / 子命令 / 选择器 / 坐标 / ID / NBT 键 /
 组件字段名 / `LastOutput` / 计分板内部名一律不翻 —— 翻到标识符即命令失效、地图逻辑崩。
@@ -63,10 +64,10 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 | 命令                | 作用                                              |
 | ----------------- | --------------------------------------------- |
 | `scan <路径>`       | 只读盘点，建 `entries.json` / `manifest.json` / census、专名候选表与存档指纹 |
-| `check`           | 翻译前覆盖闸门：**先查存档指纹**，再是缺口清单、登记表自检、按组重建往返、术语表冻结 |
+| `check`           | 翻译前覆盖闸门：**先查存档指纹**，再是缺口清单、登记表自检、重建往返（每个源文件批量重建、判定仍逐组）、术语表冻结 |
 | `translate`       | 默认 `--backend agent`：把待译内容导出成派工单（不联网、不要密钥）；`--backend api` 联网批量回填 |
 | `validate`        | 逐条校验译文（分段完整、占位符残留、显示宽度、术语与数字）                   |
-| `write`           | 事务写回，动第一个文件前先复查存档指纹；`--dry-run` 算到写盘前一步，一个字节不落盘 |
+| `write`           | 事务写回，动第一个文件前先复查存档指纹；还有未到终态的条目时**默认拒绝**（`--allow-pending` 放行）；`--dry-run` 算到写盘前一步，一个字节不落盘 |
 | `verify`          | 验收并导出报告与清单                                      |
 | `run <路径>`       | 串六阶段，任一阶段不过即停止                                  |
 
@@ -83,6 +84,11 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 - `--mcver <版本串>`：版本判定不出来时人工指定（如 `1.21.11` / `26.3`）。**只有 `scan` 读它**，
   给别的命令加上不报错、也不起作用。
 - `write --dry-run`：只在 `translate` 与 `validate` 之后可用。
+- `write --allow-pending`：放行「仍有未到终态条目」的写回。默认拒绝的理由是死锁：写回后源
+  已是中文，闸门 4 要重扫才能复核，而 `translate` 要求 `gate=pass` —— 带着待翻条目写回，
+  等于把补翻通道关死。非终态指 `todo` / `translate_failed` / `rejected` / `idle_pending` /
+  `ref_mismatch` / `syntax_bad` / `capacity_rejected`；正常收尾是补翻或写 `overrides.tsv`
+  后重跑 `validate`，让它们都落到终态，而不是加这个开关。
 - `verify --export-unsupported`：导出「结构认得出、但没有写回能力」的 `unsupported.tsv`，
   供补登记表。**只有 `verify` 读它**。
 - `run --only <uid>`（可重复）：只重放指定条目，自动扩展到同组全部槽位；只挂在 `run` 上。
@@ -231,7 +237,8 @@ leet、驼峰内数字）降为 warn 并记进报告；**坐标三元组、`#编
 | `pending` | 待译体量（`groups` / `items` / `chars` / `max_item`） |
 | `plan.batches` / `plan.extended` | 实际批数 / 是否超过首选 4 批 |
 | `plan.per_batch` | 每批 `groups` / `items` / `chars` / `minutes` |
-| `plan.est_translate` / `plan.est_total` | 子代理翻译估算 / **全流程**估算（含非翻译阶段 4 分钟） |
+| `plan.est_translate` / `plan.est_check` | 子代理翻译估算 / 闸门 `check` 单轮估算（按组数：固定项 + 每组系数） |
+| `plan.est_total` | **全流程**估算 = 翻译 + 非翻译阶段固定开销（4 分钟，**不含** `check`）+ `est_check` |
 | `plan.est_api` | 改走 api 时的**量级**估算（按每批 32 组 / 12 并发 / 单请求 1.5 分钟，同轮去重会让实际更快） |
 | `plan.recommend` / `plan.reason` | `agent` 或 `api`；`over_budget` / `over_hard_budget` / `over_cap` / `infeasible_caps` |
 | `plan.api_ready` | 本机是否已配密钥（只判有无，不回显） |
@@ -292,6 +299,8 @@ leet、驼峰内数字）降为 warn 并记进报告；**坐标三元组、`#编
   structural.tsv            本图专用命令族声明（人写，一行一个首词；首次 scan 前建才生效）
   lists/audit_allow.txt     残留审计白名单（每行 `路径|原文`）
   lists/idle-pending.tsv    待人工裁决（V5 的 c 档）
+  lists/decisions.tsv       待裁决统一清单：unsupported / idle_pending / rejected 逐条 + 建议列
+  lists/override-candidates.tsv  术语表装不下的多行原文：`text:` KEEP 行，可直接追加进 overrides.tsv
   lists/v5-keep-candidates.txt  V5 疑似署名 / 代号：数据行可直接贴进 glossary.tsv
   lists/alias-unlanded.txt  同键别名本轮没抄到译文的槽（保持 todo，非失败）
   lists/agent-batches.jsonl 派工清单（仅 agent 后端）
@@ -306,6 +315,12 @@ leet、驼峰内数字）降为 warn 并记进报告；**坐标三元组、`#编
   其余派生（不要手改）：entries.json / manifest.json / stats.json /
     stats.<阶段>.jsonl / fingerprint.json / cache.sqlite / report.md
 ```
+
+`lists/` 下每份清单的首行是 `# scope: …`（条目级 / 组级、判决 / 待办）—— 文件名看不出
+这一层，读清单先看那一行。要回答「这几百条分别是什么、该翻还是该留」看 `decisions.tsv`：
+它逐条列出 `unsupported` / `idle_pending` / `rejected` 并给处置建议，`todo` /
+`translate_failed` 只在表头计数（待补翻，清单见 `replay.txt`）。原文里的换行 / Tab 按
+`\n` / `\t` 两字符写，一行一条，不会把 TSV 撑断。
 
 **真正不能删的只有五件**：`glossary.tsv`、`overrides.tsv`、`structural.tsv`、
 `lists/audit_allow.txt`、`lists/agent-translations.jsonl`（它是输入不是产出）—— 外加
@@ -357,10 +372,20 @@ metfunction
 它们已经分别被「该翻未翻」与「有效拒收」两道门各挡一次，再算进残留会让
 `A + B = 0` 在有任一条拒收时永远不成立，真漏写反而被淹掉。
 
+A 桶里不会出现 `#minecraft:is_fire` / 假玩家名 `#cb_ok` 这类**整串资源标识符**，也不会
+出现 `$(finish_command)` 这类**纯宏占位**、或 `minecraft:item/custom/$(model)` 这类
+**宏变量 + 资源位置模板** —— 审计侧分别判 `skip:identifier` / `skip:macro`，
+与提取侧「本来就不收」是同一个结论，不是漏掉了。明细里同一条路径的多个文本片段会聚合成
+一行、行尾标 `×N`（真正逐片段的清单在 `lists/residual-audit.txt`）。
+
+报告摘要另有一行 `agent_ready`：`lists/agent-translations.jsonl` 里**译文已交出、条目仍未
+写回**的条数。它不是门、不进达标判定，只说明「差一次 `translate → validate → write`」。
+
 ## 退出码
 
 `0` 成功；`1` 阶段判据不通过（缺口、拒收、验收不达标）；`2` 用法 / 配置错误（含缺密钥、
-未知配置键、多图未指定）。`3` 未使用 —— 七个命令均已实现，不会出现。
+未知配置键、多图未指定、`write` 因「仍有未到终态条目」拒绝写回）。`3` 未使用 ——
+七个命令均已实现，不会出现。
 
 `run` 只有六阶段全部通过才返回 0；带 `--only` 的重放按「本次重放集合」判定，
 其它组仍存在的待处理项会单列成清单，不影响本次重放的判定结果。
@@ -368,6 +393,12 @@ metfunction
 ## 人工收尾
 
 跑完常有几十条要人工收尾，**agent 在这里只做一件事：写 `overrides.tsv`**。
+
+从 `lists/decisions.tsv` 开始看：它把 `unsupported` / `idle_pending` / `rejected` 逐条列出，
+每行带 `建议` 列（补登记 / 改译文重放 / 整串 KEEP）。`unsupported` 那一档例外 —— 它只能
+补载体 / 解析器后重扫，KEEP 不改判它。确认整串保留英文时，含换行 / Tab 的原文用
+`lists/override-candidates.tsv` 里现成的 `text:` KEEP 行（整段追加进 `overrides.tsv`
+即生效），单行原文走下面的 identity 行或 `text:` 行。
 
 术语表里把两列写成同一个词（`Unbound<TAB>Unbound`，即 identity 行）= 人工决定「保留原文」。
 条目**整串**等于该术语时，`validate` 会直接改判 `kept`（`why=glossary:keep`），不必再补
@@ -447,6 +478,9 @@ metfunction
   已经是中文，重扫会把它们判成固定槽跳过；未替换的文件 `ref` 没变，重扫按 `stable_keys`
   把译文搬回来。恢复路径就是 `scan → check → write`，不必手工改 `fingerprint.json`；
   也别把「半新半旧」的存档拍成新基线 —— 那等于把扫描后的外部改动一起吃掉。
+- **写回之后再跑 `check` 不会卡在第 4 道**：`written` 条目按磁盘现值做恒等往返，只有
+  `accepted` / `translated` / `todo` 那几档按原文模拟。所以「写完复核」直接 `check` 即可，
+  不必重扫 —— 重扫会把源里已经是译文的内容当成新基线。
 - 资源包只补中文缺失的键，不覆盖已有的 `zh_cn`，也不删除任何现有键。**唯一例外**：该值与
   `en_us` 源值逐字相同时必须覆盖 —— 那只是上次「新建模板」留下的英文副本。
 - **`uid` 会把「容器内第几格」算进去**（`Items[0]` / `extra[2]` 都算数），否则同一容器里
@@ -464,6 +498,13 @@ metfunction
   产物根 `<新根>`、产物目录正好是副本自身，`manifest.root` 仍指原存档（只读）。
 - 一次性交付：验收目标是「该翻未翻 = 0」，不是「没有无法识别的结构」；真有漏网时只补
   登记表并重放相关条目，不重扫整图。
+- **认得出的命令族、却一条字面量都没抽到、而独立审计读法能看到可见英文 ⇒ 建 `unsupported`
+  条目，闸门 1 当场拦住**（以前是静默跳过，报告却按漏扫点名，两头都不对）。`why` 两档：
+  `carrier:unregistered` = 载体键没登记；`carrier:macro-line` = `$` 宏行**内层解析不出来**
+  （内层仍是宏 `$$(cmd)` / `$(thecommand)`、内层首词未登记，或可见文本整条挂在宏变量上）。
+  两档的出口都只有「补 `registry` / 解析器后重扫」—— `unsupported` 是终态，`overrides.tsv`
+  的 KEEP 对它不生效。内层是已登记命令的宏行（`$tellraw` / `$title` / `$execute … run …`）
+  已按内层解析：文本照常进条目、`$` 与 `$(…)` 原样写回，明细见 `lists/decisions.tsv`。
 - **派工清单按内容去重**（`scan` 打 `primary` / `alias` 标记）：同键别名不进派工单、不占请求，
   primary 落盘时工具按位置把译文抄过去（实测 1168 → 120 组）；派工单里会印
   「本批另有 N 组同键别名」，不需要子代理处理。

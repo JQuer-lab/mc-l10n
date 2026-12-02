@@ -116,6 +116,15 @@ COMPONENT_ARG_FAMILIES: frozenset = frozenset({"tellraw"})
 #: 把 `"`/`'` 算进来会让 `_positional_span()` 早退、退回键名扫描器，整条静默丢失。
 _COMPONENT_HEADS = "{["
 
+#: 被 `registry` 归为 `structural`、但**参数是 SNBT 复合**的族。
+#:
+#: `function <命名空间:路径> {line1:"…",line2:"…"}` 是地图对话的标准写法：参数里的
+#: `line1` / `line2` 就是玩家逐帧看到的对白。`structural` 的语义是「纯结构命令、
+#: 无玩家可见文本」，这一族在**带 SNBT 参数**时不成立 —— 同一族不带参数（
+#: `function demo:noop`）本来也收不到任何字面量，所以放行不会带来噪音。
+#: 只放 `function` 一个：其余 structural 族（`tag` / `advancement` …）的参数是
+#: 资源位置或计分项，把它们的引号串收进来只会送翻机器标识。
+SNBT_ARG_FAMILIES: frozenset = frozenset({"function"})
 #: 单引号 / 双引号包住的「组件字符串」：`item_name='"Magic Wand"'`。
 _INNER_QUOTED = re.compile(r"^([\"'])(.*)\1$", re.DOTALL)
 
@@ -155,9 +164,17 @@ class Literal:
     #: 一起、把整串写进 `hints.context`。**只读、只进 `as_public()` 给 detect 用**：
     #: 不进 `entries.hints` schema、不参与骨架 / 重建（行为零变化）。
     array_start: int | None = None
+    #: **物理序号**：本字面量在「整行全部字符串字面量」（含未收、含空串）里的下标。
+    #:
+    #: 与 `slot` 的区别是这一条存在的全部理由：`slot` 数的是**已收**列表，一条译文的
+    #: 余量变成纯空白后（`'\n\n The '` → `'\n\n '`），`_filter_component_tokens()`
+    #: 会把它从已收列表里剔掉，后续 `slot` 整体前移 ⇒ 写回把译文怼进下一个槽。
+    #: 物理序号不受内容影响（只随引号单元增减），是**跨写回稳定**的定位键。
+    #: `slot` 语义保持不变（`stable_key` / `uid` 不漂）。
+    lex: int = 0
 
     def as_public(self, width: str) -> dict:
-        """对外形态（`detect` / `apply` 依赖前 5 个键；第 6 个只给 `detect` 分组用）。"""
+        """对外形态（`detect` / `apply` 依赖前 5 个键；后两个只给分组与定位用）。"""
         return {
             "slot": self.slot,
             "key": self.key,
@@ -165,6 +182,7 @@ class Literal:
             "quote": self.quote,
             "width": width,
             "array_start": self.array_start,
+            "lex": self.lex,
         }
 
 
@@ -201,6 +219,17 @@ def _unescape(raw: str) -> str:
         out.append(char)
         index += 1
     return "".join(out)
+
+
+def unescape(raw: str) -> str:
+    """命令串内容解码的**公开入口**（审计侧也要同一套，别再各写一份）。
+
+    语义与 `_unescape()` 完全一致：只认 `\\\\ \\" \\' \\n \\t \\r`，其余转义
+    （`\\uE063` 这类）原样保留。审计原先自带一份「`\\X` → `X`」的解码，于是
+    同一个字面量在提取侧是 `\\uE063`、在审计侧是 `uE063` —— 对不上条目则判漏扫、
+    又被 `looks_text` 认成待翻文本，一条串同时制造「漏扫 + 假翻」两个结论。
+    """
+    return _unescape(raw)
 
 
 def escape_text(text: str, quote: str | None) -> str:
@@ -635,8 +664,31 @@ _COMPILED_PATTERNS = tuple(
 #: `say` 的行首前缀（前缀之外的整段都是可见文本）。
 _SAY_PATTERN = re.compile(r"^\s*say\s+", re.IGNORECASE)
 
+#: 宏变量 `$(name)`。名字只由 `[A-Za-z0-9_]` 组成（官方宏语法），不会嵌套括号。
+_MACRO_REF = re.compile(r"\$\([^()]*\)")
 
-def _detect(line: str) -> tuple:
+
+def is_macro_line(line: str) -> bool:
+    """这一行是不是 `.mcfunction` 宏行（行首 `$`，允许前导空白）。
+
+    `.mcfunction` 的宏行以 `$` 起头，`$(name)` 之类的宏变量在**运行期**展开 ——
+    静态看不到它会被替换成什么。`_detect()`（是否剥 `$` 解析内层）与 `_collect()`
+    （引号内含宏变量的字面量不收）共用这一份判据，两处不得各写一个 `startswith`。
+    """
+    return (line or "").lstrip().startswith("$")
+
+
+def has_macro_ref(text: str) -> bool:
+    """`text` 里是否含宏变量 `$(…)`。
+
+    引号**内**的宏变量同样算：替换发生在命令解析之前，`{text:"Hello $(name)"}` 到游戏里
+    是一句完整的话 —— 但静态只有「变量名 + 固定文本」混在一起的一个片段。整条不收
+    （宁可留着英文让人看见），绝不把 `$(name)` 当译文的一部分翻掉或写坏。
+    """
+    return _MACRO_REF.search(text or "") is not None
+
+
+def _detect(line: str, _allow_macro: bool = True) -> tuple:
     """返回 `(family, mode, region_start)`；`mode` 只对 `title` 族有意义。
 
      的正则以 `\\s+` 结尾，而 `team add red`（不带显示名）行尾没有空格；故匹配
@@ -652,17 +704,35 @@ def _detect(line: str) -> tuple:
       census 同源）：已登记的族一律判「已认出」，未登记的才落 `other`。
       `"pattern"` 类的合法子命令（`scoreboard players reset …`）判「已认出、无字面量」；
       `"component"` / `"structural"` 类把 `region` 落在首词之后交给 `_collect`。
+
+    **`$` 宏行剥掉一层 `$` 后按内层命令解析**：`$tellraw @s {…}` 与 `tellraw @s {…}`
+    的组件结构完全一样，`region` 加上 `$` 的偏移后仍是**原文下标**，所以写回天然保留
+    `$`（token 带绝对下标，`rebuild_line_tokens()` 原样回写）。三条退化路径退回
+    `MACRO_FAMILY`（已认出、0 字面量）而不是硬猜：
+
+    * 内层仍以 `$` 开头（`$$(cmd)` / `$(thecommand)`）—— 整条命令由运行期决定；
+    * 内层首词未登记（`$(x) foo`）—— 认不出就没有可信的字面量边界；
+    * 内层非宏但 `_detect()` 判 `other`（同上，另含空内层）。
+
+    引号内含宏变量的字面量由 `_collect()` 逐条剔掉（见 `has_macro_ref()`）—— 覆盖的
+    是**文本**，不是宏：`$tellraw` 里的 `[Click to save]` 该翻，`{text:"$(name)"}`
+    整条不动。
     """
     text = line or ""
     stripped = text.lstrip()
     lead = len(text) - len(stripped)
     slash = 1 if stripped.startswith("/") else 0
     probe = stripped[slash:].rstrip() + " "
-    # `.mcfunction` 宏行（行首 `$`）。宏参数 `$(var)` 可以落在引号内或 NBT 里，
-    # 剥掉 `$` 再当普通命令解析会把宏变量当字面量、写回时把命令撕开 —— 所以整体判
-    # 「已认出、无字面量」，**不**做任何后续解析。region 取行尾 ⇒ `_collect` 见空 raw。
+    # `.mcfunction` 宏行（行首 `$`）：剥一层 `$` 后按内层命令解析（见 docstring）。
     if probe.startswith("$"):
-        return registry.MACRO_FAMILY, None, len(text)
+        inner_start = lead + slash + 1
+        inner = text[inner_start:]
+        if not _allow_macro or not inner.strip() or is_macro_line(inner):
+            return registry.MACRO_FAMILY, None, len(text)
+        family, mode, inner_region = _detect(inner, _allow_macro=False)
+        if family == "other":
+            return registry.MACRO_FAMILY, None, len(text)
+        return family, mode, min(inner_start + inner_region, len(text))
     for pattern, family in _COMPILED_PATTERNS:
         match = pattern.match(probe)
         if match is None:
@@ -791,20 +861,51 @@ def _collect_storage_bare(family: str, text: str, region: int, tokens: List[Lite
     return tokens
 
 
-def _collect(text: str, family: str, mode: str | None, region: int) -> List[Literal]:
+def _collect(
+    text: str, family: str, mode: str | None, region: int, keep_all: bool = False
+) -> List[Literal]:
+    """按族收字面量 + 宏行护栏（`_collect_raw()` 的唯一外层）。
+
+    宏行的护栏**只从「可翻」一侧剔**，物理序号一律不动：
+
+    * `keep_all=False`：含 `$(…)` 的字面量整条丢掉 —— 它不该进条目、不该被翻；
+    * `keep_all=True`：**保留 token**（`lex` 是整行字面量的物理序号，剔一个就让后面
+      全部前移、写回串位），只把它的 `collected` 置 `False` —— `scan_line()` 的
+      `literals` 与 `tokens` 都据此过滤，两侧同序。
+
+    这就是 B2「slot 会漂、lex 不漂」的同一条分工。
+    """
+    tokens = _collect_raw(text, family, mode, region, keep_all=keep_all)
+    if not is_macro_line(text):
+        return tokens
+    if keep_all:
+        for token in tokens:
+            if has_macro_ref(str(token.text)):
+                token.collected = False
+        return tokens
+    return [token for token in tokens if not has_macro_ref(str(token.text))]
+
+
+def _collect_raw(
+    text: str, family: str, mode: str | None, region: int, keep_all: bool = False
+) -> List[Literal]:
     """组件入口：按键名过滤的组件路径 + 位置参数路径（唯一实现）。
 
-    `scan_line()` 与 `rebuild_line()` 必须共用本函数，否则「扫到的」与「重建的」
-    字面量集合会分叉（整行重建的前提）。
+    `scan_line()` 与 `rebuild_line()` / `rebuild_line_tokens()` 必须共用本函数，否则
+    「扫到的」与「重建的」字面量集合会分叉（整行重建的前提）。
 
     `structural` 族（纯结构命令、无玩家可见文本）直接 0 字面量；
     `component` 族复用既有通用扫描器并过滤空串，不新造逐族重建器。
     `data … storage …` 的裸字符串值额外补收（见 `_collect_storage_bare()`）——
     必须在**过滤 `collected` 之前**跑，否则那条 `value` 早被丢掉了。
+
+    `keep_all=True` 时**不做任何过滤**（未收的、空串的、纯空白的全留），并按物理顺序
+    给每个 token 打上 `lex`。这是写回侧的定位轴：内容变了只要引号单元数不变，`lex`
+    就不变（`slot` 是已收列表下标，纯空白余量会被剔掉而整体前移）。
     """
     if family in ("other", "say") or family == registry.MACRO_FAMILY:
         return []
-    if registry.family_class(family) == "structural":
+    if registry.family_class(family) == "structural" and family not in SNBT_ARG_FAMILIES:
         return []
     raw = text[region:]
     if not raw.strip():
@@ -816,8 +917,12 @@ def _collect(text: str, family: str, mode: str | None, region: int) -> List[Lite
     component_root = "[" in raw or "{" in raw or family in COMPONENT_ARG_FAMILIES
 
     def _picked(all_tokens: List[Literal]) -> List[Literal]:
-        """补收 storage 裸串 ⇒ 只留 collected ⇒ 组件族再滤空串（顺序不可换）。"""
+        """补收 storage 裸串 ⇒ 打物理序号 ⇒ （非 keep_all）只留 collected、组件族再滤空串。"""
         _collect_storage_bare(family, text, region, all_tokens)
+        for order, token in enumerate(all_tokens):
+            token.lex = order
+        if keep_all:
+            return list(all_tokens)
         return _filter_component_tokens(
             family, [token for token in all_tokens if token.collected]
         )
@@ -1090,13 +1195,18 @@ def skeleton_hash(line_or_skeleton: str) -> str:
     return hashlib.sha1(shape.encode("utf-8")).hexdigest()[:8]
 
 
-def scan_line(line: str) -> dict:
+def scan_line(line: str, keep_all: bool = False) -> dict:
     """提取一行里的可译字面量（纯函数，不改入参、不写文件）。
 
     返回 `{"family", "skeleton", "literals", "recognized"}`；`literals` 的元素为
-    `{"slot", "key", "text", "quote", "width"}`，`slot` 按字面量在行内出现顺序从 0 起。
-    只有**完全未登记**的族返回空列表 + `recognized=False`；`execute … run tellraw …`
-    这类嵌套命令一律判为已认出，并把内嵌组件里的可见文本一并按通用扫描器收出。
+    `{"slot", "key", "text", "quote", "width", "array_start", "lex"}`，`slot` 按字面量在
+    **已收**列表里的出现顺序从 0 起；`lex` 是它在**整行全部字符串字面量**里的物理序号
+    （见 `Literal.lex`）。只有**完全未登记**的族返回空列表 + `recognized=False`；
+    `execute … run tellraw …` 这类嵌套命令一律判为已认出，并把内嵌组件里的可见文本
+    一并按通用扫描器收出。
+
+    `keep_all=True` 时额外返回 `"tokens"`：整行全部字符串字面量的 `lex` / `text` /
+    `collected`（按物理顺序），供写回侧按物理序号取值与重建。
     """
     text = line or ""
     family, mode, region = _detect(text)
@@ -1107,10 +1217,15 @@ def scan_line(line: str) -> dict:
             "skeleton": skeleton(text),
             "literals": [],
             "recognized": False,
+            **({"tokens": []} if keep_all else {}),
         }
 
+    tokens: List[dict] = []
     if family == "say":
         body = text[region:]
+        # 宏行的 `say` 体里若含 `$(…)`，整段不收（与 `_collect()` 同一护栏：
+        # 变量名进了译文就等于翻掉了运行期内容）。
+        held = is_macro_line(text) and has_macro_ref(body)
         literals = (
             [
                 {
@@ -1119,23 +1234,107 @@ def scan_line(line: str) -> dict:
                     "text": body.strip(),
                     "quote": None,
                     "width": "none",
+                    "array_start": None,
+                    "lex": 0,
                 }
             ]
-            if body.strip()
+            if body.strip() and not held
             else []
         )
+        if keep_all and body.strip():
+            # 物理序号 0 恒在（`say` 的整段就是一个字面量单元），被护栏挡住时只置
+            # `collected=False` —— 与 `_collect()` 的 keep_all 一侧同一条规矩。
+            tokens = [{"lex": 0, "text": body.strip(), "collected": not held}]
     else:
-        tokens = _collect(text, family, mode, region)
-        literals = [token.as_public(_width_of(token, family, mode)) for token in tokens]
+        collected = _collect(text, family, mode, region, keep_all=keep_all)
+        literals = [
+            token.as_public(_width_of(token, family, mode))
+            for token in collected
+            if token.collected
+        ]
         for order, item in enumerate(literals):
             item["slot"] = order
+        if keep_all:
+            tokens = [
+                {"lex": token.lex, "text": token.text, "collected": token.collected}
+                for token in collected
+            ]
 
-    return {
+    result = {
         "family": family,
         "skeleton": skeleton(text),
         "literals": literals,
         "recognized": True,
     }
+    if keep_all:
+        result["tokens"] = tokens
+    return result
+
+
+def _render_token(token: Literal, new_value: str) -> str:
+    """把一个字面量的新值渲染成命令行片段（`rebuild_line*` 共用的一份写法）。
+
+    原样回写的判断在调用方：这里只管「值确实变了」时的转义与补引号。
+    """
+    body = new_value
+    if token.wrap:
+        body = escape_text(body, token.wrap)
+        body = token.wrap + body + token.wrap
+    content = escape_text(body, token.quote)
+    if token.quote:
+        return token.quote + content + token.quote
+    if token.wrap:
+        return content
+    if _needs_quote(new_value):
+        # 裸值（SNBT `text:Test` / 位置参数显示名）：译文含中文、空格或引号时
+        # 按裸词写回会解析失败，补双引号并转义。
+        return '"' + escape_text(new_value, '"') + '"'
+    return content
+
+
+def rebuild_line_tokens(line: str, new_by_lex: Mapping[int, str]) -> str:
+    """按**物理序号**重建整行：`{lex: 新值}`，未给值的位置逐字节原样回写。
+
+    定位轴是 `Literal.lex`（整行全部字符串字面量的物理下标），不是 `slot`
+    （已收列表下标）。这一条差别就是本函数存在的理由：某条译文的余量变成纯空白后
+    （`'\\n\\n The '` → `'\\n\\n '`），`_filter_component_tokens()` 会把它从已收列表
+    剔掉、后续 `slot` 整体前移；物理序号不受内容影响，写回不会串槽。
+
+    `new_by_lex` 为空时**恒等返回**（第 4 道闸门的 `.mcfunction` 往返判据即
+    `rebuild_line_tokens(line, {}) == line`）。
+    """
+    text = line or ""
+    family, _mode, region = _detect(text)
+    if family == "other":
+        # 未登记族没有可信的字面量序列：不重建（恒等），交给闸门 1/2 去报。
+        return text
+    if family == "say":
+        raw = text[region:]
+        body = raw.strip()
+        if 0 not in new_by_lex or not body:
+            return text
+        value = str(new_by_lex[0])
+        if value == body:
+            return text  # 原样回写，保字节保真
+        lead = raw[: len(raw) - len(raw.lstrip())]
+        trail = raw[len(raw.rstrip()) :]
+        return text[:region] + lead + escape_text(value, None) + trail
+
+    tokens = _collect(text, family, _mode, region, keep_all=True)
+    if not tokens:
+        return text
+    pieces: List[str] = []
+    cursor = 0
+    for token in tokens:
+        pieces.append(text[cursor : token.start])
+        value = new_by_lex.get(token.lex)
+        if value is None or str(value) == token.text:
+            pieces.append(text[token.start : token.end])  # 原样回写，保字节保真
+        else:
+            pieces.append(_render_token(token, str(value)))
+        cursor = token.end
+    pieces.append(text[cursor:])
+    return "".join(pieces)
 
 
 def rebuild_line(line: str, new_texts: Sequence[str]) -> str:
@@ -1149,6 +1348,9 @@ def rebuild_line(line: str, new_texts: Sequence[str]) -> str:
     * 裸字面量（SNBT 裸键值 `text:Test`、位置参数显示名 `team add red red`）的新值
       不能作裸词时（含中文 / 空格 / 引号）补双引号并转义 —— 否则 `text:测试` 在游戏里
       解析失败。原文不变时仍走上面的逐字节回写，往返恒等式不受影响。
+
+    写回侧**优先用 `rebuild_line_tokens()`**（物理序号定位，不受纯空白余量影响）；
+    本函数保留给「按已收顺序逐个给值」的场合（测试与整行恒等自检）。
     """
     text = line or ""
     scan = scan_line(text)
@@ -1179,21 +1381,7 @@ def rebuild_line(line: str, new_texts: Sequence[str]) -> str:
         if new_value == token.text:
             pieces.append(text[token.start : token.end])  # 原样回写，保字节保真
         else:
-            body = new_value
-            if token.wrap:
-                body = escape_text(body, token.wrap)
-                body = token.wrap + body + token.wrap
-            content = escape_text(body, token.quote)
-            if token.quote:
-                pieces.append(token.quote + content + token.quote)
-            elif token.wrap:
-                pieces.append(content)
-            elif _needs_quote(new_value):
-                # 裸值（SNBT `text:Test` / 位置参数显示名）：译文含中文、空格或引号时
-                # 按裸词写回会解析失败，补双引号并转义。
-                pieces.append('"' + escape_text(new_value, '"') + '"')
-            else:
-                pieces.append(content)
+            pieces.append(_render_token(token, new_value))
         cursor = token.end
     pieces.append(text[cursor:])
     return "".join(pieces)

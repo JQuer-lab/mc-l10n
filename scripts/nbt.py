@@ -380,7 +380,13 @@ def dump(node: Node) -> bytes:
 
 
 def parse_path(path: str) -> List[str | int]:
-    """把 `a.b[3].c` 切成 token 序列；点号宽容，下标必须是整数。"""
+    """把 `a.b[3].c` 切成 token 序列；点号宽容，下标必须是整数。
+
+    键名里含 `.` / `[` / `"` 时必须用双引号包住该段 —— 与 Minecraft `/data` 的路径
+    语法同形：`Data.CustomBossEvents."minecraft:ccf.render".Name`。段内 `\\"` / `\\\\`
+    还原成 `"` / `\\`。实图里 Boss 栏 id 就带点（`minecraft:ccf.render` /
+    `minecraft:ccf.project`），不加引号会被切成两段键、写回时导航失败。
+    """
     tokens: List[str | int] = []
     index = 0
     length = len(path)
@@ -399,11 +405,48 @@ def parse_path(path: str) -> List[str | int]:
             tokens.append(int(digits))
             index = close + 1
             continue
+        if char == '"':
+            index += 1
+            chars: List[str] = []
+            while index < length:
+                current = path[index]
+                if current == "\\" and index + 1 < length and path[index + 1] in ('"', "\\"):
+                    chars.append(path[index + 1])
+                    index += 2
+                    continue
+                if current == '"':
+                    index += 1
+                    break
+                chars.append(current)
+                index += 1
+            else:
+                raise NbtError(f"field_path 引号未闭合: {path!r}")
+            tokens.append("".join(chars))
+            continue
         start = index
         while index < length and path[index] not in ".[":
             index += 1
         tokens.append(path[start:index])
     return tokens
+
+
+def format_key(name: str) -> str:
+    """单个 compound 键名 → 一个路径段；含 `.` / `[` / `"` / `\\` 或为空时加双引号。
+
+    与 `parse_path()` 的引号段互逆：`parse_path(format_key(name)) == [name]`。
+    含这四类字符的键名不加引号会被当成两段键（Boss 栏 id 实测带点）。
+    """
+    if name and not any(char in name for char in '.["\\'):
+        return name
+    escaped = name.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def join_path(prefix: str, name: str) -> str:
+    """在 `prefix` 后接一个键名段（`discover` 的 `walk()` 与 `format_path()` 同源）。"""
+    segment = format_key(name)
+    return f"{prefix}.{segment}" if prefix else segment
+
 
 
 def _as_tag(node: Node | Tag) -> Tag:
@@ -556,8 +599,9 @@ def format_path(tokens: Sequence[str | int]) -> str:
 
     `parse_path(format_path(tokens)) == list(tokens)` 恒成立（`nbt` 自测用例守住）：
     字符串 token 之间用 `.`、整数 token 用 `[n]` 且**紧跟**前一个 token（首 token
-    是整数时直接以 `[n]` 开头）。键名里含 `.` / `[` 时无法用本格式表达 —— 实测的
-    书页路径（`components.minecraft:written_book_content.pages[0]`）不含这两个字符。
+    是整数时直接以 `[n]` 开头）。含 `.` / `[` / `"` / `\\` 的键名由 `format_key()`
+    加双引号 —— 实图 `Data.CustomBossEvents` 的 id 带点，不加引号会被 `parse_path()`
+    切成两段键，写回时导航失败。
     """
     out: List[str] = []
     for token in tokens:
@@ -566,7 +610,7 @@ def format_path(tokens: Sequence[str | int]) -> str:
         else:
             if out:
                 out.append(".")
-            out.append(str(token))
+            out.append(format_key(str(token)))
     return "".join(out)
 
 

@@ -19,6 +19,7 @@ import json
 import os
 import pathlib
 import re
+import time
 import zipfile
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -87,14 +88,44 @@ def header_verdict(manifest: Mapping[str, object]) -> str:
     return VERDICT_INCOMPLETE
 
 
+def _gate_gap_note(manifest: Mapping[str, object]) -> str:
+    """闸门未过时抬头里的「哪一道」—— 读 `manifest.gate_gaps`（`check.run()` 落的）。
+
+    旧产物没有这个键（`check` 只在 `gate()` 的返回值里带缺口），那时只写「闸门未过」，
+    不编造道号。三条上限（前 3 道 + 「等 N 道」）是体积控制：缺口可能有 8 道，
+    抬头是一行字，不是清单。
+    """
+    gaps = manifest.get("gate_gaps")
+    if not isinstance(gaps, list) or not gaps:
+        return ""
+    parts: List[str] = []
+    for item in gaps[:3]:
+        if not isinstance(item, Mapping):
+            continue
+        parts.append(
+            f"第 {int(item.get('no') or 0)} 道 · {item.get('title')}"
+            f"（{int(item.get('count') or 0)} 项）"
+        )
+    if not parts:
+        return ""
+    if len(gaps) > len(parts):
+        parts.append(f"等 {len(gaps)} 道")
+    return "、".join(parts)
+
+
 def _verdict_note(manifest: Mapping[str, object], verdict: str) -> str:
     """判定后面那句依据（**不含 `verified` 字样**：抬头里这个单词只属于阶段名）。"""
     gate = str(manifest.get("gate") or "unset")
     stage = header_stage(manifest)
     if verdict == VERDICT_BLOCKED:
+        # 旧文案是「本报告不含写回与验收结论」，可正文里明明印着写回 / 验收的实测值
+        # （`report.md` 是增量合并的，上一阶段的段还在）。抬头与正文各说一套，读者只能猜。
+        # 现在点名「哪一道没过」并说明这些数字的性质：是实测值，但不是达标依据。
+        where = _gate_gap_note(manifest)
+        head = f"闸门未过（{where}）" if where else "`manifest.gate = blocked`：闸门未过"
         return (
-            f"`manifest.gate = blocked`：闸门未过，阶段链停在 `{stage}`，"
-            "本报告不含写回与验收结论（修掉缺口后重跑 check）"
+            f"{head}，阶段链停在 `{stage}`；下方写回 / 验收数字是实测值，"
+            "不得据此判达标（缺口明细见「闸门缺口」段）"
         )
     if verdict == VERDICT_PASS:
         return f"闸门 {gate} + 阶段链已到 `{stage}`"
@@ -859,6 +890,11 @@ def _audit_body(
         f"| E 未写成 | {counts.get('E', 0)} | 已建档但本轮没写成：`todo` / `idle_pending` /"
         " `rejected` 等失败态（已由「该翻未翻」与「有效拒收」各挡一次） | 否 |",
         "",
+        # 两个口径必须同时印：外置清单按行列出，只报「处」会让人以为清单被截断
+        # （实测 2266 处落在 1761 行）。
+        f"A + B 共 **{int(counts.get('A', 0)) + int(counts.get('B', 0))} 处**，"
+        f"落在 **{int(counts.get('lines', 0))} 行**（同一行的多个组件碎片算多处）。",
+        "",
         "白名单写法：`lists/audit_allow.txt` 每行 `路径|原文`（`路径` 可写 `source_file` 或 "
         "`field_path`；`#` 开头为注释）。写了才不计数 —— 这是唯一降噪口，别改判据。",
         "",
@@ -866,8 +902,26 @@ def _audit_body(
         "（`say Hello` / `title @p title Victory`）不在本审计范围内，那类漏扫由 `entries` "
         "侧的提取路径负责（见「四族引号位置参数」那条已知缺陷）。",
         "",
+        "解码口径：引号串的转义解码与提取/重建层**同一份**（`cmdkit.unescape()`），"
+        "未知转义（`\\uE063`）原样保留 —— 两边各写一份会让同一条串在这里是 `uE063`、"
+        "在 `entries` 里是 `\\uE063`：既对不上条目（判漏扫），又像待翻英文（判假翻）。",
+        "",
+        "本段**不报**三类不是文本的串：标识符引用（`#minecraft:is_fire`、计分板假玩家名"
+        " `#cb_ok`）、整串为宏占位（`$(finish_command)`）、`#` 开头的整行注释。",
+        "",
+        # 明细口径：报告按行聚合，外置清单按片段逐条 —— 两个形态各有用途，
+        # 只给一个会让人以为「清单被截断」或「同一行刷了三遍」。
+        "明细按 `(文件, 行)` 聚合，行尾 `×N` = 同一行里 N 个文本片段；"
+        "按片段逐条的全量清单（可直接照抄进白名单）见 `lists/residual-audit.txt`。",
+        "",
     ]
-    body.extend(_section_body(list(rows), out_dir, "residual-audit", render=audit.row_line))
+    grouped = audit.group_rows(rows)
+    body.extend(audit.row_line(item) for item in grouped[:INLINE_LIMIT])
+    if len(grouped) > INLINE_LIMIT:
+        body.append(
+            f"- …（其余 {len(grouped) - INLINE_LIMIT} 行见 lists/residual-audit.txt；"
+            f"该清单按片段逐条列出，共 {len(rows)} 条）"
+        )
     # **总是**落一份全量清单（`_section_body` 只在超出内联上限时才写，且只写后半截）。
     # 审计的用途就是「照着这份名单逐条处理」，只给前 200 条等于没给。
     # `full=True`：外置清单不打码 —— 白名单要能被照抄，而 684 字符的载荷串
@@ -1219,6 +1273,7 @@ def _write_verify_stats(
     payload: Mapping[str, object],
     counts: Mapping[str, int],
     failures: Mapping[str, int],
+    elapsed: float | None = None,
 ) -> None:
     """`stats.json` 的 `verify` 段：记**验收时的观测值**（`set`，幂等）。
 
@@ -1249,7 +1304,9 @@ def _write_verify_stats(
     counter.set("verify", "rejects_now", int(counts.get("rejects_now", 0)))
     counter.set("verify", "stale_rejects", int(counts.get("stale_rejects", 0)))
     # 只替换 `verify` 段，其余段原样保留（`stats.merge()` 是唯一写入口）
-    payload_stats = stats.merge(out_dir, "verify", counter.to_dict()["verify"])
+    payload_stats = stats.merge(
+        out_dir, "verify", counter.to_dict()["verify"], elapsed=elapsed
+    )
     # 阶段收尾追加一行快照（`stats.verify.jsonl`）
     stats.snapshot(out_dir, "verify", payload_stats)
 
@@ -1309,6 +1366,59 @@ def _count_status(payload: Mapping[str, object], status: str) -> int:
     return sum(
         1 for entry in payload["entries"] if str(entry.get("status") or "") == status
     )
+
+
+#: 译文真的落到源里的终态（`agent-translations.jsonl` 的「已回填」口径）。
+LANDED_STATUSES = ("written", "written_noop")
+
+
+def _agent_ready(out_dir: pathlib.Path, payload: Mapping[str, object]) -> dict:
+    """`lists/agent-translations.jsonl` 里「已交出、还没落到源里」的译文条数。
+
+    为什么单列这个数：译文修正层是**输入**（`SKILL.md` 写明「不能删」），可它此前
+    在报告里完全不可见。本图事故的实际形状就是 —— 72 条译文已经写在清单里，
+    但条目还停在 `translate_failed` / `todo`，报告照样只说「失败态 56、待翻 16」，
+    没人看得出「译文其实已经有了，只差重跑 `translate` + `validate`」。
+    `agent_ready` 就是这句话的机器可读版本：**0 才说明修正层没有未消化的输入**。
+
+    只数「条目还在、且状态不是 `written*`」的 uid：清单是追加写的历史，
+    早期已落地的行不该一直算作待办（实测 14234 条图里清单只有 72 行，
+    但不是每张图都这么干净）。清单缺失 ⇒ 全 0（agent 路线根本没用过修正层）。
+    """
+    path = pathlib.Path(out_dir) / "lists" / "agent-translations.jsonl"
+    result = {"count": 0, "rows": 0, "orphan": 0, "file": str(path.name)}
+    if not path.is_file():
+        return result
+    by_uid = {
+        str(entry.get("uid")): entry for entry in payload["entries"]  # type: ignore[index]
+    }
+    ready: Dict[str, str] = {}
+    rows = 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        rows += 1
+        uid = str(row.get("uid") or "")
+        translation = row.get("translation")
+        if not uid or translation in (None, "", []):
+            continue
+        ready[uid] = uid
+    result["rows"] = rows
+    for uid in ready:
+        entry = by_uid.get(uid)
+        if entry is None:
+            result["orphan"] += 1
+            continue
+        if str(entry.get("status") or "") not in LANDED_STATUSES:
+            result["count"] += 1
+    return result
 
 
 # --------------------------------------------------------------------------
@@ -1839,13 +1949,20 @@ def _write_list(
 
     `render`：与内联侧**同一份**渲染函数 —— 外置文件里的每一行与它本来会内联
     的那一行逐字节相同（口径统一，不另生一套格式）。
+
+    首行作用域注释由 `entries.scope_header()` 统一给（`done` / `by-design` /
+    `override-keep` 这类文件名看不出「条目级还是组级、判决还是待办」）。
+    它只是 `#` 注释：`_list_row_count()` 与任何读清单的人都会跳过，
+    数据行仍与内联行逐字节相同。
     """
     base = pathlib.Path(out_dir) / "lists"
     base.mkdir(parents=True, exist_ok=True)
     path = base / f"{slug}.txt"
     line_of: Callable[[object], str] = render if render is not None else _list_line
     body = "\n".join(line_of(entry) for entry in rows)
-    path.write_text((body + "\n") if body else "", encoding="utf-8")
+    header = entries.scope_header(slug)
+    text = "\n".join([*header, body]) if body else "\n".join(header)
+    path.write_text((text + "\n") if text else "", encoding="utf-8")
     return path
 
 
@@ -2107,6 +2224,49 @@ def write_header(path: pathlib.Path, header: Sequence[str]) -> None:
     target.write_text("\n".join(body).rstrip("\n") + "\n", encoding="utf-8")
 
 
+def _timing_body(out_dir: pathlib.Path) -> List[str]:
+    """「阶段耗时」段正文（只读 `stats.json`；一段 `elapsed` 都没有时返回空表 → 省略）。
+
+    为什么值得单列一段：`stats.json` 每段只留 `ran_at` 的时候，阶段耗时只能靠相邻两段
+    相减，中间插了别的阶段就减错。实测 44 分钟的图里 `check` 占 18'32"（42%），
+    却是翻 `at` 才发现 —— 问题不是没有数据，是数据不在一个能读的地方。
+
+    `elapsed` 是**诊断量**：它不进任何闸门、不影响达标判定，只回答「慢在哪」。
+    旧产物没有这个键 ⇒ 整段省略（不印一张空表）。
+    """
+    groups = stats.read_payload(out_dir)
+    rows: List[str] = []
+    total = 0.0
+    for phase in stats.PHASES:
+        group = groups.get(phase) or {}
+        value = group.get(stats.ELAPSED_KEY)
+        if value is None:
+            continue
+        seconds = float(value)  # type: ignore[arg-type]
+        total += seconds
+        rows.append(
+            f"| {phase} | {seconds:.1f} s | {group.get(stats.RAN_AT_KEY) or '-'} |"
+        )
+    if not rows:
+        return []
+    body = [
+        "墙钟耗时（`stats.json` 各段的 `elapsed`，**诊断量，不进任何判定**）：",
+        "",
+        "| 阶段 | 耗时 | 收尾时刻（UTC） |",
+        "| --- | --- | --- |",
+    ]
+    body.extend(rows)
+    body.append(f"| **合计** | **{total:.1f} s** | — |")
+    body.extend(
+        [
+            "",
+            "口径：只统计**完整跑完**的阶段（`write --dry-run` 不落统计；中途抛错也不落）。"
+            "同一阶段重跑会覆盖本段，历史看 `stats.<阶段>.jsonl`。",
+        ]
+    )
+    return body
+
+
 def run(
     root: str,
     work: str = scan.DEFAULT_WORK,
@@ -2122,6 +2282,7 @@ def run(
     输出分类照七类 + `version_exempt` 清单 + 两段组清单（由 `translate` 写）+
     全图命令体检 + 两段达标状态（全量 / 重放）。
     """
+    started = time.monotonic()
     messages: List[str] = []
     out_dir = scan.out_dir_for(root, work)
     entries_path = out_dir / "entries.json"
@@ -2183,7 +2344,7 @@ def run(
     try:
         audit_result = audit.audit(root, payload, out_dir)
     except audit.AuditError as exc:
-        audit_result = {"rows": [], "counts": {"A": 0, "B": 0, "C": 0, "D": 0, "residual": 0},
+        audit_result = {"rows": [], "counts": {"A": 0, "B": 0, "C": 0, "D": 0, "residual": 0, "lines": 0},
                         "lang": {"files": 0, "keys": 0, "missing": 0, "same": 0}}
         messages.append(f"残留审计未跑（{exc}）；本项按 0 条计")
     audit_rows = list(audit_result["rows"])
@@ -2213,6 +2374,8 @@ def run(
         "audit_decided": int(audit_counts.get("D", 0)),
         "audit_unsettled": int(audit_counts.get("E", 0)),
         "audit_residual": int(audit_counts.get("residual", 0)),
+        #: 同一批 A/B 按 `(文件, 行)` 去重后的行数（外置清单的「行」口径）。
+        "audit_lines": int(audit_counts.get("lines", 0)),
     }
     # 待翻条目拆两个口径（与 scan / check 共用 `scan.todo_split` 一份实现）。
     # 「仍英文」那一栏**看不见空槽** —— 它要求 `original` 非空，而空槽正是原文为空
@@ -2299,6 +2462,12 @@ def run(
     # 同键别名里本轮没抄到译文的槽（`translate` 落的外置清单，不是 stats 键 ——
     # `stats.COUNT_KEYS` 是封闭白名单，不为它扩键）。
     counts["alias_unlanded"] = _list_row_count(out_dir / "lists" / "alias-unlanded.txt")
+    # 译文修正层里「已交出、还没落到源里」的条数（详见 `_agent_ready()`）。
+    # 不进验收门：它不改任何状态，只回答「是不是差一次重跑」。0 才说明修正层已消化完。
+    agent_ready = _agent_ready(out_dir, payload)
+    counts["agent_ready"] = int(agent_ready["count"])
+    counts["agent_ready_rows"] = int(agent_ready["rows"])
+    counts["agent_ready_orphan"] = int(agent_ready["orphan"])
     # `rejects.json` 里的**当前有效**拒收（任何阶段、任何规则）。
     # 以前它有写没人读：`write_stage_rejects` 每轮都在维护这份清单，但没有任何判定
     # 消费它 —— 带着一串「该人工补表」的拒收照样能报「达标」（这本该是一道门）。
@@ -2337,6 +2506,15 @@ def run(
     )
     if finishing_hint:
         full_body.append(f"- {finishing_hint}")
+    # 修正层未消化的译文：**不是门**（不改任何状态），但必须可见 ——
+    # 它正是「失败态 56 / 待翻 16，其实译文已经在清单里」这句话的唯一出口。
+    if counts["agent_ready"] or counts["agent_ready_rows"]:
+        full_body.append(
+            f"- 未回填译文（`lists/agent-translations.jsonl`）= {counts['agent_ready']}"
+            f"（清单共 {counts['agent_ready_rows']} 行，其中 {counts['agent_ready_orphan']}"
+            " 行 uid 已不在 `entries.json`；本项不进判定，只说明「差一次重跑」："
+            "`translate` → `validate` → `write`）"
+        )
     # 残留英文**计入不达标**（`RESIDUAL_BLOCKS = True`，不得仅告警）
     if residual:
         if RESIDUAL_BLOCKS:
@@ -2455,6 +2633,9 @@ def run(
     # 同键别名本轮没抄到译文的槽（0 时不显示，免得空表占位）
     if counts.get("alias_unlanded"):
         table.append(f"| alias_unlanded | {counts['alias_unlanded']} |")
+    # 修正层未消化的译文（0 时不显示；非 0 时它解释了「失败态 / 待翻」为何还能救）
+    if counts.get("agent_ready"):
+        table.append(f"| agent_ready | {counts['agent_ready']} |")
     table.append(f"| noop_idle_kept | {tiers['kept']} |")
     table.append(f"| noop_idle_reject | {tiers['reject']} |")
     table.append(f"| noop_idle_pending | {tiers['idle_pending']} |")
@@ -2474,6 +2655,13 @@ def run(
     table.append(f"| audit_unsettled | {counts['audit_unsettled']} |")
     table.append(f"| audit_residual | {counts['audit_residual']} |")
 
+    # `stats.json` 的 `verify` 段必须**在写报告之前**落盘：下面的「阶段耗时」表读的就是
+    # 它。以前这一步在全文末尾，于是耗时表永远只看到上一轮的 `verify`（本节自己的
+    # 27.6 秒压根不出现）—— 数据是对的，读的位置错了。
+    _write_verify_stats(
+        out_dir, payload, counts, failures, elapsed=time.monotonic() - started
+    )
+
     # `report.md` 只合并自己这几段：`check` / `validate` 写的段原样保留
     report_path = out_dir / "report.md"
     write_header(report_path, lines)
@@ -2481,6 +2669,11 @@ def run(
     # `check` 的闸门段与 `verify` 的十几段明细，最先要看的是这张计数表与达标结论 ——
     # 让它沉在几千行明细之后等于没有。
     merge_section(report_path, "摘要", table, heading="## 摘要（计数）", first=True)
+    # 阶段耗时紧贴摘要（慢在哪是这个报告最常被问的第二个问题）。
+    # 旧产物没有 `elapsed` ⇒ 不写这一段（`_timing_body` 返回空表）。
+    timing = _timing_body(out_dir)
+    if timing:
+        merge_section(report_path, "阶段耗时", timing, heading="## 阶段耗时")
     for title, rows, slug in (
         ("已翻", done, "done"),
         # `missing` 与验收门（`should_translate`）**不是同一个集合**：
@@ -2772,7 +2965,6 @@ def run(
         messages.append(
             f"未校验 {len(unverified)} 条（loc.type 不在载体清单内，没有对应写回器）"
         )
-    _write_verify_stats(out_dir, payload, counts, failures)
     # 体积预算**只告警**（`ok` 与 `full_ok` 都不受它影响 —— 见 `budget_warnings`）。
     messages.extend(budget_warnings(out_dir))
     # `ok` 与 `manifest.verify_ok` 在抬头之前就定好了（见 `round_ok`）——
@@ -2791,6 +2983,7 @@ def run(
         f" / 仍英文 {counts['still_english']} / 失败态 {counts['failed']}"
         f" / 残留 {counts['residual']} / 书本缺口 {counts['book_gaps']}"
         f" / 有效拒收 {rejects_now}"
+        f" / 未回填译文 {counts['agent_ready']}"
         f" / 全量段 {'达标' if full_ok else '不达标'}"
         + ("" if replay_ok is None else f" / 重放段 {'达标' if replay_ok else '不达标'}")
     )

@@ -480,9 +480,12 @@ STRUCTURAL_FAMILIES: frozenset = frozenset(
 )
 
 #: `.mcfunction` 宏行（行首 `$`）。宏参数 `$(var)` 可以在任意位置出现（引号内、NBT 里、
-#: 甚至整个首词就是 `$(thecommand)`），静态解析不可靠；实测 140 条宏行里 25 条带
-#: 引号字面量，逐条看完全是物品 ID / `tag=` / NBT 键值，没有一句自然语言
-#: （`[A-Za-z]{2,}\s+[A-Za-z]{2,}` 零命中）⇒ 整体归 structural、不抽任何文本，零损失。
+#: 甚至整个首词就是 `$(thecommand)`）。
+#:
+#: 它只表示「**内层解析不出来**的宏行」：`cmdkit._detect()` 对 `$` 剥一层后按内层命令
+#: 解析（`$tellraw …` 就是 `tellraw`），只有三种情况退回本族 —— 内层仍以 `$` 开头
+#: （`$$(cmd)` / `$(thecommand)`）、内层首词未登记、内层派不出族。退回时它们判「已认出、
+#: 0 字面量」，写回与重建都恒等（宏变量在运行期才展开，静态边界不可信）。
 #:
 #: 单独成族而**不塞进 `COMMAND_FAMILIES`**：它没有「首词 + 参数」的固定形态，
 #: 塞进去会破坏 `check_routes()` 的合成行校验（那里会拿族名造一行命令去跑）。
@@ -517,6 +520,14 @@ INLINE_TEXT_KEYS: tuple = (
     "description",
     "fallback",
     "CustomName",
+    # 对话函数的文本参数：`function assets:dialogue/queue_add {key:"a",
+    # line1:"All tapes have been retrieved,", line2:"…", color1:"white"}`
+    # —— 值是**玩家逐帧看到的对话文本**，键名却不是任何已登记载体，于是整批
+    # 静默漏翻（本图 `data/assets/function/dialogue/msg/` 下 2009 处）。
+    # 只登记这两个：`key` 是对白索引（作者可能已本地化过键名）、`color1` /
+    # `color2` 是颜色枚举、`speed` / `hold` 是数字，翻掉任何一个都会让对话断链。
+    "line1",
+    "line2",
 )
 
 #: `.mcfunction` 内联键 = INLINE_TEXT_KEYS ∪ {name}（JSON 的 name 常为模型部件名，不得处理）。

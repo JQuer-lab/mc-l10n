@@ -42,6 +42,7 @@ import json
 import os
 import pathlib
 import re
+import time
 import zipfile
 from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 
@@ -336,8 +337,21 @@ def _line_index_of(entry: Mapping[str, object]) -> int | None:
 
 
 def _line_literal(entry: Mapping[str, object], raw_line: str) -> str:
-    """行载体的「条目当前值」= 该行第 `slot` 个字面量的文本（不是整行）。"""
-    texts = [literal["text"] for literal in cmdkit.scan_line(raw_line)["literals"]]
+    """行载体的「条目当前值」= 该行该字面量的文本（不是整行）。
+
+    定位轴优先用**物理序号**（`_lex_map`）：写回后某条余量可能只剩纯空白，
+    它会被 `_filter_component_tokens()` 剔出已收列表，按 `slot` 取就会读到**下一个**
+    槽（那正是闸门 4 报「源里取不到该字段」与补翻死锁的成因）。物理序号不受内容影响。
+    `slot` 越界的报错口径与取值兜底保持原样（旧产物缺 `original_component` 时走它）。
+    """
+    scan = cmdkit.scan_line(raw_line, keep_all=True)
+    lex_map = _lex_map([entry])
+    if lex_map is not None:
+        lex = lex_map.get(str(entry.get("uid")))
+        for token in scan["tokens"]:
+            if lex is not None and int(token["lex"]) == lex:
+                return str(token["text"])
+    texts = [literal["text"] for literal in scan["literals"]]
     slot = entry.get("slot")
     if not isinstance(slot, int) or isinstance(slot, bool) or not 0 <= slot < len(texts):
         raise ApplyError(f"slot {slot!r} 超出该行字面量范围（{len(texts)} 条）")
@@ -1526,6 +1540,35 @@ def plan_nbt(
 # --------------------------------------------------------------------------
 
 
+def _lex_map(entries_list: Sequence[Mapping[str, object]]) -> Dict[str, int] | None:
+    """组内条目 → **整行物理序号** `{uid: lex}`；算不出就返回 `None`。
+
+    序号取自已落盘的 `original_component`（该行原文）：用 `scan_line()` 重扫一遍，
+    `literals[slot]["lex"]` 就是这条译文在整行全部字符串字面量里的物理位置。
+    `slot` 指的是**已收列表**下标，正是它在纯空白余量出现后整体前移（35 组闸门失败
+    与补翻死锁的共同根因），物理序号不受内容影响。
+
+    三条落空都退回 `None`（调用方走旧的 `slot` 路径，旧产物不会因此更差）：
+    没有 `original_component`、`slot` 越界、`slot` 不是整数。**不猜**。
+    """
+    reference = ""
+    for entry in entries_list:
+        candidate = str(entry.get("original_component") or "")
+        if candidate:
+            reference = candidate
+            break
+    if not reference:
+        return None
+    literals = cmdkit.scan_line(reference)["literals"]
+    mapping: Dict[str, int] = {}
+    for entry in entries_list:
+        slot = entry.get("slot")
+        if not isinstance(slot, int) or isinstance(slot, bool) or not 0 <= slot < len(literals):
+            return None
+        mapping[str(entry.get("uid"))] = int(literals[slot]["lex"])
+    return mapping
+
+
 def check_line(
     entry: Mapping[str, object], new_value: str, *, line: str | None = None
 ) -> List[str]:
@@ -1555,15 +1598,34 @@ def check_line(
     if not isinstance(slot, int) or isinstance(slot, bool) or not 0 <= slot < len(texts):
         raise ApplyError(f"slot {slot!r} 超出该行字面量范围（{len(texts)} 条）")
     baseline = set(cmdkit.cmd_issue(line))
-    texts[slot] = new_value
-    after = cmdkit.cmd_issue(cmdkit.rebuild_line(line, texts))
+    lex_map = _lex_map([entry])
+    if lex_map is None:
+        texts[slot] = new_value
+        rebuilt = cmdkit.rebuild_line(line, texts)
+    else:
+        # 物理序号定位：同组其它槽（尤其已写回的空白余量）不参与本次重建，
+        # 未给值的位置由 `rebuild_line_tokens` 逐字节原样回写。
+        rebuilt = cmdkit.rebuild_line_tokens(line, {lex_map[str(entry.get("uid"))]: new_value})
+    after = cmdkit.cmd_issue(rebuilt)
     return [item for item in after if item not in baseline]
 
 
 def _rebuilt_line(
     line: str, group: Sequence[Mapping[str, object]], targets: Mapping[str, str]
 ) -> str:
-    """按组一次性重建整行（**不得逐条重建**，后写会覆盖先写）。"""
+    """按组一次性重建整行（**不得逐条重建**，后写会覆盖先写）。
+
+    优先按物理序号重建（`_lex_map`）：组内已写回的条目可能留着一个纯空白余量，
+    已收列表因它少一项，按 `slot` 写就会把译文怼进下一个槽。算不出序号
+    （旧产物缺 `original_component`）才退回 `slot` 路径。
+    """
+    lex_map = _lex_map(group)
+    if lex_map is not None:
+        new_by_lex = {
+            lex_map[uid]: value for uid, value in targets.items() if uid in lex_map
+        }
+        return cmdkit.rebuild_line_tokens(line, new_by_lex)
+
     texts = [literal["text"] for literal in cmdkit.scan_line(line)["literals"]]
     for entry in group:
         slot = entry.get("slot")
@@ -1603,21 +1665,32 @@ def plan_text(
         by_line.setdefault(index, []).append(entry)
 
     for line_no in sorted(by_line):
-        current = [literal["text"] for literal in cmdkit.scan_line(lines[line_no])["literals"]]
-        for entry in by_line[line_no]:
-            slot = entry.get("slot")
-            if not isinstance(slot, int) or isinstance(slot, bool) or not 0 <= slot < len(current):
+        line_entries = by_line[line_no]
+        scan = cmdkit.scan_line(lines[line_no], keep_all=True)
+        #: 物理序号 → 当前文本（整行全部字符串字面量，含未收 / 空串 / 纯空白）
+        phys = {int(token["lex"]): str(token["text"]) for token in scan["tokens"]}
+        current = [literal["text"] for literal in scan["literals"]]
+        lex_map = _lex_map(line_entries)
+        for entry in line_entries:
+            value: str | None = None
+            if lex_map is not None:
+                lex = lex_map.get(str(entry.get("uid")))
+                if lex is not None:
+                    value = phys.get(lex)
+            else:
+                slot = entry.get("slot")
+                if isinstance(slot, int) and not isinstance(slot, bool) and 0 <= slot < len(current):
+                    value = current[slot]
+            if value is None:
                 verdicts.append({"entry": entry, "kind": "mismatch", "current": None, "target": None})
                 continue
             try:
-                target = apply_one(entry, current[slot])
+                target = apply_one(entry, value)
             except RefMismatch:
-                verdicts.append(
-                    {"entry": entry, "kind": "mismatch", "current": current[slot], "target": None}
-                )
+                verdicts.append({"entry": entry, "kind": "mismatch", "current": value, "target": None})
                 continue
             if target is None:
-                item = {"entry": entry, "kind": "equal", "current": current[slot], "target": None}
+                item = {"entry": entry, "kind": "equal", "current": value, "target": None}
                 verdicts.append(item)
                 equal.append(item)
                 continue
@@ -1626,7 +1699,7 @@ def plan_text(
                     {
                         "entry": entry,
                         "kind": "toolong",
-                        "current": current[slot],
+                        "current": value,
                         "target": target,
                         "detail": (
                             f"译文编码后 {len(nbt._encode_modified(target))} 字节"
@@ -1636,7 +1709,7 @@ def plan_text(
                 )
                 continue
             verdicts.append(
-                {"entry": entry, "kind": "apply", "current": current[slot], "target": target}
+                {"entry": entry, "kind": "apply", "current": value, "target": target}
             )
 
     _drop_blocked_groups(verdicts)
@@ -2026,6 +2099,33 @@ def _plan_writes(
     ]
 
 
+#: 未到终态的状态（`write` 默认据此拒绝，见 `run()` 的 docstring）。
+PENDING_STATUSES: Tuple[str, ...] = (
+    "todo",
+    "translate_failed",
+    "rejected",
+    "idle_pending",
+    "ref_mismatch",
+    "syntax_bad",
+    "capacity_rejected",
+)
+
+
+def pending_counts(payload: Mapping[str, object]) -> Dict[str, int]:
+    """未到终态的条目按状态计数（只列非零项，顺序即 `PENDING_STATUSES`）。
+
+    口径只看 `status`：`kept` / `skipped` / `written` / `written_noop` / `accepted`
+    （待写回本身是本阶段的输入）都不是「遗留」。上面七类都意味着「还需要人做点什么」，
+    写回之后补做就得多一轮重扫（源已是译文，闸门 4 的 `ref` 对不上）。
+    """
+    tally: Dict[str, int] = {}
+    for entry in payload["entries"]:  # type: ignore[index]
+        status = str(entry.get("status") or "")
+        if status in PENDING_STATUSES:
+            tally[status] = tally.get(status, 0) + 1
+    return {name: tally[name] for name in PENDING_STATUSES if tally.get(name)}
+
+
 def _refused_counts() -> dict:
     """整轮拒绝时的计数：**全零**，键集合与正常返回完全一致。
 
@@ -2111,8 +2211,21 @@ def _refresh_fingerprint(
     )
 
 
-def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict:
-    """执行 `write`；返回 `{"ok", "out_dir", "counts", "messages"}`。"""
+def run(
+    root: str,
+    work: str = scan.DEFAULT_WORK,
+    dry_run: bool = False,
+    allow_pending: bool = False,
+) -> dict:
+    """执行 `write`；返回 `{"ok", "out_dir", "counts", "messages"}`。
+
+    `allow_pending=False`（默认）：内存里还有未到终态的条目就**拒绝写回**。
+    理由是一次真实事故：604 条未裁决 + 56 条 `translate_failed` 的情况下先写了回，
+    之后闸门 4 必然要重扫才能复核（源已是译文），而 `translate` 要求 `gate=pass`
+    —— 补翻通道当场关闭，只能整图重扫重翻。默认拒绝把这条死锁挡在写回之前；
+    确实要先写回（例如只写回已判定部分）再显式加 `--allow-pending`。
+    """
+    started = time.monotonic()
     messages: List[str] = []
     out_dir = scan.out_dir_for(root, work)
     try:
@@ -2145,6 +2258,23 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
     refused = _refuse_if_save_changed(root, out_dir, dry_run, messages)
     if refused is not None:
         return refused
+
+    # **未到终态就不写回**（第二道前置，见 `run()` 的 docstring）。放在指纹之后：
+    # 「存档已变」是更根本的前提，两个都不满足时先说那一个。
+    pending = pending_counts(payload)
+    if pending and not allow_pending:
+        detail = "、".join(f"{name} {count}" for name, count in pending.items())
+        raise ApplyError(
+            f"仍有 {sum(pending.values())} 条未到终态（{detail}），拒绝写回："
+            "写回后闸门 4 需要重扫才能复核，这些条目将无法补翻。"
+            "请先补翻（`translate`）/ 写 `overrides.tsv` 后重跑 `validate`；"
+            "确实要先写回请加 `--allow-pending`"
+        )
+    if pending:
+        messages.append(
+            f"`--allow-pending`：{sum(pending.values())} 条未到终态照常写回"
+            f"（{'、'.join(f'{name} {count}' for name, count in pending.items())}）"
+        )
 
     #: `conf == "low"` 不写回（保持 `accepted` 等人工确认），口径统一取
     # `entries.conf_of()`，与 `translate` 的派发口径同源。
@@ -2431,7 +2561,9 @@ def run(root: str, work: str = scan.DEFAULT_WORK, dry_run: bool = False) -> dict
         counter.set("write", "protected_skipped", counts["protected_skipped"])
         counter.set("write", "file_failed", counts["file_failed"])
         # 只替换 `write` 段，其余段原样保留（`stats.merge()` 是唯一写入口）
-        stats_payload = stats_mod.merge(out_dir, "write", counter.to_dict()["write"])
+        stats_payload = stats_mod.merge(
+            out_dir, "write", counter.to_dict()["write"], elapsed=time.monotonic() - started
+        )
         # 阶段收尾追加一行快照（`stats.write.jsonl`）
         stats_mod.snapshot(out_dir, "write", stats_payload)
         manifest_path = out_dir / "manifest.json"

@@ -196,6 +196,12 @@ STATS_FILE = "stats.json"
 #: 而存在。`stats.json` 的每个段都恒有它。
 RAN_AT_KEY = "ran_at"
 
+#: 段内耗时键（秒，保留 1 位小数）：与 `ran_at` 同级，同样**不是**计数键。
+#: 为什么单列：以前只有 `ran_at`，阶段耗时只能靠相邻两段相减 —— 中间插了别的阶段
+#: 就减错，跨轮对比更是无从下手（实测 44 分钟的图里 `check` 占 42%，却是翻 `at`
+#: 才发现）。它是诊断量，不进任何判定。
+ELAPSED_KEY = "elapsed"
+
 
 def read_payload(out_dir: pathlib.Path | str) -> Dict[str, Dict[str, object]]:
     """读 `stats.json` 的六阶段结构；缺 / 坏 / 结构不对一律按空结构（不猜、不抛）。
@@ -223,6 +229,7 @@ def merge(
     phase: str,
     counts: Mapping[str, object],
     extra: Mapping[str, object] | None = None,
+    elapsed: float | None = None,
 ) -> Dict[str, Dict[str, object]]:
     """把 `phase` 段并进 `stats.json`：**只替换自己那一段**，其余段原样保留。
 
@@ -233,6 +240,8 @@ def merge(
     * `counts`：本阶段计数（通常就是 `Stats().to_dict()[phase]`），只列非零键；
     * `extra`：阶段内附加计数（`carried_override` 这类不在 `COUNT_KEYS` 里的键）——
       与 `counts` 分开是为了明示「它们不经 `Stats` 的白名单校验」；
+    * `elapsed`：本阶段墙钟秒数，写成段内的 `elapsed`（与 `ran_at` 同级，**不是计数键**）。
+      不走 `extra` 是因为 `extra` 一律 `int()` 取整 —— 3.6 秒会被压成 3，跨阶段相加就漂了；
     * 段内**恒写** `ran_at`（UTC ISO 秒级）：零计数的段也是 `{"ran_at": ...}` 而不是
       `{}`，读的人才能分清「这轮没跑」与「跑了、零失败」；
     * `verify.audit_residual` 等 `ALWAYS_WRITTEN` 里的键与 `Stats._dump()` 同口径恒写
@@ -252,6 +261,8 @@ def merge(
             group[str(key)] = int(value)
     for key in ALWAYS_WRITTEN.get(phase, ()):
         group.setdefault(key, 0)
+    if elapsed is not None:
+        group[ELAPSED_KEY] = round(float(elapsed), 1)
     group[RAN_AT_KEY] = datetime.datetime.now(datetime.timezone.utc).isoformat(
         timespec="seconds"
     )

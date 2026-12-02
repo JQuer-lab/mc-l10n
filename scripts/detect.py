@@ -74,6 +74,18 @@ COMMAND_KEYS: Tuple[str, ...] = ("Command", "command")
 BOOK_LIST_KEYS: Tuple[str, ...] = ("pages",)
 LIST_KEYS: Tuple[str, ...] = ("lore", "separator")
 
+
+def _bare_key(name: str) -> str:
+    """剥掉 `minecraft:` 命名空间。
+
+    物品组件的键**在 NBT 里一律带命名空间**（`components:{"minecraft:lore":[…]}`），
+    `LIST_KEYS` 里写的是裸键，于是 `minecraft:lore` 从来没命中过 —— 本图
+    `data/command_storage_met.dat` 里那条 `A custom MET utility tool` 就是这么漏的
+    （`NAME_KEYS` 早就同时列了两种写法，`LIST_KEYS` 漏了这一档）。
+    """
+    return name[len("minecraft:") :] if name.startswith("minecraft:") else name
+
+
 #: 成书的作者字段。**必须**限定在成书内容复合之下才建条目 ——
 #: `author` 是极常见的键名（书、模组数据、记分板存档都可能用），无条件建条目会
 #: 把无关字符串送进翻译。实测基线里 `author` 0 条（此前没有任何分支认它）。
@@ -84,6 +96,42 @@ FACE_SLOTS = 4
 
 #: `level.dat` 唯一放行的字段（`scope_exempt` 的 `allow`）。
 LEVEL_NAME = "LevelName"
+
+#: `level.dat` 里**第二个**放行字段：Boss 栏名称（玩家可见，R2① 明列必翻）。
+#:
+#: 判据按**路径段**（`nbt.parse_path`）而不是正则：id 本身可能带点
+#: （`minecraft:ccf.project`），而含点的键名在 `field_path` 里是**带引号**的一段
+#: （`Data.CustomBossEvents."minecraft:ccf.project".Name`）—— 正则按 `.` 切会在引号
+#: 段上切错。`Name.text` / `Name.extra[i].text` 由 `_handle_scope` 下沉后的常规链路
+#: 处理，不在这里重复列。
+def _leveldat_bossbar_tail(path: str) -> List[str] | None:
+    """`Data.CustomBossEvents` 之后的路段；不在该子树下返回 `None`。
+
+    便宜的字符串前置判断先挡住绝大多数调用（`level.dat` 其余字段都走这里）。
+    """
+    if "CustomBossEvents" not in (path or ""):
+        return None
+    try:
+        tokens = nbt.parse_path(path)
+    except nbt.NbtError:
+        return None
+    head = tokens[:2]
+    if head != ["Data", "CustomBossEvents"]:
+        return None
+    return [str(token) for token in tokens[2:]]
+
+
+def _is_leveldat_bossbar_name(path: str) -> bool:
+    """`Data.CustomBossEvents.<id>.Name` —— 恰好多一层 `Name`。"""
+    tail = _leveldat_bossbar_tail(path)
+    return tail is not None and len(tail) == 2 and tail[1] == "Name"
+
+
+def _is_leveldat_bossbar_tree(path: str) -> bool:
+    """`Data.CustomBossEvents` 本身或其下某个 id 的 compound。"""
+    tail = _leveldat_bossbar_tail(path)
+    return tail is not None and len(tail) <= 1
+
 
 #: 语境判据常量。
 CHAIN_SPAN = 3
@@ -268,9 +316,11 @@ def _loc_type_for(family: str) -> str:
 BOSSBAR_SOURCE = "data/minecraft/custom_boss_events.dat"
 
 #: bossbar 记录里 `Name` 字段本身的路径终点：`data.<命名空间:id>.Name`。
-_BOSSBAR_NAME_PATH = re.compile(r"(?:^|\.)data\.[^.\[\]]+\.Name$")
+#: 判据按**路径段**（`nbt.parse_path`），不按正则 —— id 可以带点
+#: （`minecraft:ccf.render`），正则在引号段上切不开。
+_BOSSBAR_NAME_TAIL = ("Name",)
 #: `Name` 是组件容器时，其下的字面文本 `data.<命名空间:id>.Name.text`。
-_BOSSBAR_TEXT_PATH = re.compile(r"(?:^|\.)data\.[^.\[\]]+\.Name\.text$")
+_BOSSBAR_TEXT_TAIL = ("Name", "text")
 
 
 def _is_bossbar_source(rel: str) -> bool:
@@ -296,9 +346,18 @@ def _aux_bossbar_key(rel: str, path: str, name: str) -> bool:
     """
     if not _is_bossbar_source(rel):
         return False
-    if name in registry.AUX_TEXT_KEYS["bossbar"] and _BOSSBAR_NAME_PATH.search(path):
+    if not (path or "").startswith("data."):
+        return False
+    try:
+        tokens = nbt.parse_path(path)
+    except nbt.NbtError:
+        return False
+    if not tokens or tokens[0] != "data":
+        return False
+    tail = tuple(str(token) for token in tokens[2:])
+    if tail == _BOSSBAR_NAME_TAIL and name in registry.AUX_TEXT_KEYS["bossbar"]:
         return True
-    return _BOSSBAR_TEXT_PATH.search(path) is not None
+    return tail == _BOSSBAR_TEXT_TAIL
 
 
 def _aux_scoreboard_key(path: str, name: str) -> bool:
@@ -1044,7 +1103,7 @@ class _Context:
             self.current_item = f"item={own_item}"
         try:
             for name, child in sorted(tag.value, key=lambda item: item[0]):  # type: ignore[union-attr]
-                child_path = f"{path}.{name}" if path else name
+                child_path = nbt.join_path(path, name)
                 self._handle(
                     name,
                     child,
@@ -1239,7 +1298,13 @@ class _Context:
                 )
                 self._emit_book_hovers(child, path, chunk, block_pos)
                 return
-            if name in LIST_KEYS:
+            if _bare_key(name) in LIST_KEYS and any(_string_items(child)):
+                # 只有**字符串元素**的 list 走 `_emit_list`（一个元素一条）。
+                # 元素是组件 compound 时（`minecraft:lore:[{text:"…"}]`，26.3 的物品
+                # 描述）必须落回下面的通用递归：那条路径会走到 `text` 叶子上，仍带着
+                # 物品指纹；用 `_emit_list` 会把复合元素折成空串、整条 lore 静默消失
+                # （`case_p1e_fingerprint_reaches_nested_literal` 咬的正是这一处）。
+                #
                 # `lore` 的字面在 `Items[i].components.minecraft:lore[k]`，
                 # 指纹在 `Items[i]`。本分支同样由 `_handle()` 直调、不经 `walk` 递归，
                 # 指纹只能经参数带进来 —— 不传就丢（与组件形态名字面同一个问题）。
@@ -1278,7 +1343,9 @@ class _Context:
         chunk: Sequence[int] | None,
         block_pos: Sequence[int] | None,
     ) -> None:
-        """`level.dat` 边界：**只有 `LevelName` 进条目**，其余一概不建。
+        """`level.dat` 边界：**只放行两个玩家可见名称字段**，其余一概不建。
+
+        放行清单：`LevelName`（世界名）与 `Data.CustomBossEvents.<id>.Name`（Boss 栏名）。
 
         早先的实现是「`LevelName` 之外一律 skipped 但仍建条目」，本意是留痕。实测回归
         证明这笔留痕只有坏处：`Data.WorldGenSettings` / `Data.Player.attributes[*]`
@@ -1289,12 +1356,43 @@ class _Context:
 
         不建条目不等于漏扫：`audit` 是独立再读源文件对账的，它不查条目表，真有可见英文
         照样进 A 桶。所以这里只需管住「该翻的那一个字段」。
+
+        **放行第二个字段：Boss 栏名称**（`Data.CustomBossEvents.<id>.Name`）。
+        R2① 明列「记分板 / Boss 栏 / 地图名」属必翻，R2③ 说的是「level.dat 只许改
+        世界名这类**玩家可见名称**」—— Boss 栏名正是玩家可见名称，不属于被保护的
+        游戏语义。它和 26.x 的 `custom_boss_events.dat` 同语义，那条路径早已覆盖
+        （`_aux_bossbar_key()`），`level.dat` 里这一份却从来没认过：本图 2 条
+        `Path Name: ` / `Rendering frame: ` 因此从未建条目（审计 A 桶）。
         """
-        if child.type_id != nbt.TAG_STRING or name != LEVEL_NAME:
+        if child.type_id == nbt.TAG_STRING and name == LEVEL_NAME:
+            self._emit_simple(
+                str(child.value), path, chunk, block_pos, carrier="text", width="none"
+            )
             return
-        self._emit_simple(
-            str(child.value), path, chunk, block_pos, carrier="text", width="none"
-        )
+        if not _is_leveldat_bossbar_name(path):
+            # 还没到 `Name`：只在 `CustomBossEvents` 子树里继续下钻（`scope=True`
+            # 照旧，其它字段仍走本函数的「一概不建」）。
+            if child.type_id == nbt.TAG_COMPOUND and _is_leveldat_bossbar_tree(path):
+                self.walk(child, path, chunk, block_pos, scope=True)
+            return
+        # `Name` 有两种形态：组件 compound（`Name.text` + `Name.extra[i].text`，
+        # 26.3 实测）与纯字符串。组件形态**下沉到常规链路**（`scope=False`）——
+        # `Name.text` 会命中 `TEXT_KEYS` 分支，`Name.color` 之类落不到任何文本分支，
+        # 不新造第二套组件遍历。
+        if child.type_id == nbt.TAG_COMPOUND:
+            self.walk(child, path, chunk, block_pos, scope=False)
+            return
+        if child.type_id == nbt.TAG_STRING and str(child.value).strip():
+            self.emit(
+                original=str(child.value),
+                loc={"type": "nbt_path", "carrier": "name"},
+                width="none",
+                field_path=path,
+                slot=0,
+                chunk=chunk,
+                block_pos=block_pos,
+                group_type="single",
+            )
 
     # -- 各载体 -------------------------------------------------------------
     def _emit_simple(
@@ -1775,6 +1873,13 @@ class _Context:
 
             literals = scan["literals"]
             if not literals:
+                # 「族认得、字面量为 0」有两种：族本身没有文本载体（`data modify
+                # storage … set value …`），与**载体键没登记**（对话的 `line1` /
+                # `line2`、`$` 宏行里的 tellraw）。后者原先被这一行静默吞掉 ——
+                # 本图 2009 处对话文本就是这么漏的，审计侧却一直报 A 桶漏扫。
+                # 现在只要有「审计侧判得出该翻」的可见文本，就建 `unsupported`
+                # 条目让第 1 道闸门卡住：宁可卡住要人补 registry，也不静默跳过。
+                self._note_unregistered(stripped, lineno, first)
                 continue
 
             pattern_key = cmdkit.skeleton_hash(scan["skeleton"])
@@ -1801,6 +1906,51 @@ class _Context:
                     self.array_pairs.append((entry, literal))
 
     # --  语境 -----------------------------------------------------------
+    def _note_unregistered(self, line: str, lineno: int, first: str) -> None:
+        """`recognized` 且 0 条已收字面量：把「有可见文本却没载体」的行记成 `unsupported`。
+
+        判据只用审计侧那份**独立**读法（`audit.command_texts` + `audit.judge`）：
+        拿提取层自己判「有没有文本」等于让漏扫点自己作证。两条链结论一致 ⇒ 这行确实
+        有玩家可见英文，而 `cmdkit` 一个字面量都没收到。
+
+        `why` 分两档，处置路径不同：
+        * `carrier:unregistered` —— 载体键没登记，去补 `registry`（本图对话的 `line1/line2`）；
+        * `carrier:macro-line` —— `$` 宏行**仍然**没解析出字面量：内层首词由运行期决定
+          （`$$(cmd)` / `$(thecommand)`）、内层命令未登记，或可见文本整条挂在宏变量上
+          （`{text:"$(x)"}` 由 `_collect()` 剔掉）。`$tellraw` 这类内层能解析的宏行已经
+          走正常条目，落不到这里。
+        """
+        import audit  # 局部导入：audit 的依赖面很宽，放模块级会把加载顺序耦死
+
+        path = f"line[{lineno}]"
+        hits = [
+            text
+            for text in audit.command_texts(line)
+            if audit.judge(text, path) is None
+        ]
+        if not hits:
+            return
+        why = (
+            "carrier:macro-line"
+            if cmdkit.is_macro_line(line)
+            else "carrier:unregistered"
+        )
+        pattern_key = f"cmd:{first}" if first else "cmd:"
+        hit_no = self.bump(pattern_key)
+        self.emit(
+            original=line,
+            loc=None,
+            width="none",
+            field_path=None,
+            slot=0,
+            group_type="single",
+            status="unsupported",
+            why=why,
+            pattern_key=pattern_key,
+            hit_no=hit_no,
+            original_component=line,
+        )
+
     def finalize(self) -> None:
         """收完所有面后统一算 `hints.context`，最后过 `entries` 的 schema 自检。"""
         self._assign_contexts()

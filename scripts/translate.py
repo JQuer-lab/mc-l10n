@@ -3672,19 +3672,22 @@ def _reemit(
     return replaced
 
 
-def _write_stats(out_dir: pathlib.Path, counts: Mapping[str, int]) -> None:
+def _write_stats(
+    out_dir: pathlib.Path, counts: Mapping[str, int], elapsed: float | None = None
+) -> None:
     """`stats.json` 的 `translate` 段：只记本次增量。
 
     `stats` 的计数键取自 `stats.COUNT_KEYS` 的封闭集合，其中与 `translate` 相关的只有
     `translate_failed`；`translated` / `cache_hit_groups` 等属**批次统计**
     （`counts` 返回值），不写进 `stats.json`（`Stats` 会拒收表外键）。
+    `elapsed` 是阶段墙钟秒数（诊断量，与 `ran_at` 同级，不进任何判定）。
     """
     counter = stats_mod.Stats()
     counter.set("translate", "translate_failed", int(counts["translate_failed"]))
-    # 只替换 `translate` 段（零失败时该段只剩 `ran_at`，不再变成 `{}` ——
+    # 只替换 `translate` 段（零失败时该段只剩段内时间戳，不再变成 `{}` ——
     # 读的人能分出「没跑」与「跑了、零失败」）
     stats_payload = stats_mod.merge(
-        out_dir, "translate", counter.to_dict()["translate"]
+        out_dir, "translate", counter.to_dict()["translate"], elapsed=elapsed
     )
     # 阶段收尾追加一行快照（`stats.translate.jsonl`）
     stats_mod.snapshot(out_dir, "translate", stats_payload)
@@ -3797,7 +3800,13 @@ def _write_aux_lists(
                                           encoding="utf-8")
         lists_dir = out_dir / "lists"
         lists_dir.mkdir(parents=True, exist_ok=True)
-        done_body = "\n".join(["# 已完成组（重发可跳过）：列 = group_id<TAB>条目数"] + list(done_lines))
+        done_body = "\n".join(
+            [
+                *entries.scope_header("done-groups"),
+                "# 已完成组（重发可跳过）：列 = group_id<TAB>条目数",
+            ]
+            + list(done_lines)
+        )
         (lists_dir / "done-groups.txt").write_text(done_body + "\n", encoding="utf-8")
     except OSError:  # pragma: no cover - 磁盘只读等环境问题，不该打断已完成的 translate
         return
@@ -4332,6 +4341,7 @@ def run(
     同一段代码。默认取 `agent` 的理由：不吃密钥、不计量、长文本译风稳定；`api` 是
     **提速选项**，体量超出预算时由主 Agent 问过用户再显式指定。
     """
+    started = time.monotonic()
     messages: List[str] = []
     if backend not in ("api", "agent"):
         raise TranslateError(f"未知的 backend：{backend!r}（只支持 api / agent）")
@@ -5315,7 +5325,7 @@ def run(
         else:
             messages.append("派工清单未动（--only 收窄没命中，全图可能仍有待翻）")
 
-    _write_stats(out_dir, counts)
+    _write_stats(out_dir, counts, elapsed=time.monotonic() - started)
     # **无条件**调用 —— 本次没失败就传空 rows，等于清掉上一轮遗留的 translate 行
     #（「失败后重试成功也不清旧行」正是无条件写回要修的缺陷之一）。
     _write_stage_rejects(out_dir / "rejects.json", rejects)

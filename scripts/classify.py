@@ -180,6 +180,12 @@ WHY_CODES: frozenset = frozenset(
         # （零 API 回填）。状态仍是 `accepted`，同样只为可追溯。
         "consistency:echo-repaired",
         "protect:border",
+        # 「这一行认得出族、却没有任何字面量落在**已登记载体**上，而审计侧判得出
+        # 它该翻」—— 载体键没登记（对话的 `line1` / `line2`）时原先被 scan 静默跳过，
+        # 本图 2009 处对话文本就是这么漏的。状态 `unsupported`（第 1 道闸门会卡住），
+        # `why` 只用来区分「该补 registry」还是「`$` 宏行」两条处置路径。
+        "carrier:unregistered",
+        "carrier:macro-line",
         "override:KEEP",
         "override:SKIP",
         # 术语表登记了 `Term⇥Term`（人工决定保留原文）且条目整串就是该术语。
@@ -1005,6 +1011,23 @@ def overrides_key(
 #:
 #: 只认这四个，别的反斜杠原样保留 —— 原文里的 `C:\Users` 这类路径不会被吃掉。
 _OVERRIDE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\"}
+
+
+def escape_override(value: str) -> str:
+    """`_unescape_override()` 的逆：多行 / 含 Tab 的原文写成**一行**。
+
+    `\\` 先换成 `\\\\`，再把真换行 / 回车 / 制表符换成 `\\n` / `\\r` / `\\t` —— 顺序
+    不能反，否则刚生成的 `\\n` 两字符会在下一步被当成真换行再编码一遍。结果恒能被
+    `load_overrides()` 原样还原成同一个字符串（`decisions.tsv` 与
+    `lists/override-candidates.tsv` 都用这一份写，读侧才有唯一口径）。
+    """
+    return (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
 
 
 def _unescape_override(value: str) -> str:

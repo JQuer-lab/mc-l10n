@@ -57,6 +57,39 @@
 「术语表在 check 之后被改动」并停下。补 identity 行、加定译、修错别字都属于改术语表 ——
 **每次都要先 `check`**，否则 `validate` 只会拦住你，不会替你把哈希刷新。
 
+### 认得出的命令却没抽出字面量 ⇒ `unsupported`（不是漏扫）
+
+命令被认出（首词已登记），但静态解析一条字面量都没抽到、独立审计读法又确实看到可见英文 ⇒
+建一条 `status = unsupported`、`loc = null` 的条目，**闸门 1 会当场拦住**。`why` 分两档，
+处置完全不同：
+
+- `carrier:unregistered`：载体键没登记（作者自造的参数键 `greeting:"…"`，或新的对话键如
+  `line1` / `line2`）—— 补 `registry` 的载体表后**重扫**。
+- `carrier:macro-line`：`$` 宏行**内层解析不出来** —— 内层仍是宏（`$$(cmd)` /
+  `$(thecommand)`）、内层首词未登记，或这条可见文本整条挂在宏变量上（`{text:"$(x)"}`）。
+  内层是已登记命令的宏行（`$tellraw` / `$title` / `$execute … run tellraw …`）已按内层
+  命令解析，文本照常进条目、`$` 原样写回，落不到这一档。剩下的这几条只能等解析器支持；
+  逐条明细在 `lists/decisions.tsv`。
+
+**`overrides.tsv` 的 KEEP 清不掉它**：`unsupported` 是终态（`validate._apply_overrides()`
+的 `_OVERRIDE_TERMINAL` 里有它），写了只会得到一句「命中已终态条目」，闸门 1 照旧卡住。
+`structural.tsv` 也不适用 —— 它按首词整族放行，会把该命令的可见文本全部洗成正常。
+
+反控：整串是 `#minecraft:is_fire` 这类资源标识符、`$(finish_command)` 这类纯宏占位、或
+`minecraft:item/custom/$(model)` 这类宏变量 + 资源位置模板时不会命中 —— 审计侧判
+`skip:identifier` / `skip:macro`，与提取侧「本来就不收」同结论。
+
+### `write` 报「仍有 N 条未到终态，拒绝写回」
+
+`write` 默认要求条目都落到终态：`todo` / `translate_failed` / 各类 `rejected` /
+`idle_pending` / `ref_mismatch` / `syntax_bad` / `capacity_rejected` 只要还有一条，就拒绝
+写回。这不是工具在刁难 —— 写回后源已是中文，闸门 4 要重扫才能复核，而 `translate` 要求
+`gate=pass`，带着待翻条目写回等于把补翻通道关死。
+
+处置：补翻（`translate`，或 `translate --retry-failed` 重来一轮）或写 `overrides.tsv` 后
+重跑 `validate`；先看 `lists/decisions.tsv` 点名的条数。确实只写已判定部分时才加
+`--allow-pending`，输出会逐类点名。
+
 ### 其余
 
 - 光影包的选项说明文字由源码注释生成，工具改不到，交付时会注明。

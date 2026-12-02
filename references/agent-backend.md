@@ -14,7 +14,7 @@
     "planned_batches": 6, "batches": 6, "extended": true, "over_cap": false,
     "caps": {"chars": 7167, "items": 137, "groups": 35},
     "per_batch": [{"batch": 1, "groups": 35, "items": 137, "chars": 7000, "minutes": 3.6, "oversize": false}],
-    "est_translate": 22.5, "est_total": 26.5, "est_api": 20.5,
+    "est_translate": 22.5, "est_check": 0.6, "est_total": 27.1, "est_api": 20.5,
     "budget_min": 15, "hard_budget_min": 20,
     "recommend": "api", "reason": "over_hard_budget", "api_ready": true,
     "tuning": {"target_chars": 8000, "max_batches": 4, "max_batches_cap": 6}
@@ -27,7 +27,10 @@
 
 - `batches` 是**实际装箱**结果（可能大于 `planned_batches`：贪心装箱且同一 `group_id`
   的两片不能同批）；`over_cap` 在 `batches > max_batches_cap` 时为真。
-- `est_total = est_translate + stage_overhead_min`（非翻译阶段固定预留，默认 4 分钟）。
+- `est_total = est_translate + stage_overhead_min + est_check`：`stage_overhead_min` 是
+  scan / validate / write / verify 与拒收修补的固定预留（默认 4 分钟，**不含** `check`）；
+  `est_check` 是闸门按组数的估算（固定 0.4 分钟 + 每组 0.00006 分钟）。闸门必须单列：
+  万级组的图光 `check` 就可能吃掉十几分钟，混进 4 分钟会把「全流程 15 分钟」说成真的。
 - `est_api` 是改走 api 的**量级**估算：`ceil(ceil(组数/32)/12) × 1.5 + 4`。它是上限侧
   （重复原文会被同轮去重合成一个请求），只能写成「估 ~X 分钟」；实测 541k 字符 / 4016 组
   的图按此口径 20.5 分钟、实际 6 分钟跑完。

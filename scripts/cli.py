@@ -142,6 +142,15 @@ def build_parser() -> argparse.ArgumentParser:
                 action="store_true",
                 help="执行到 apply_one 为止，一个字节不落盘",
             )
+            stage.add_argument(
+                "--allow-pending",
+                action="store_true",
+                help=(
+                    "内存里还有未到终态的条目（todo / translate_failed / rejected / "
+                    "idle_pending / ref_mismatch / syntax_bad / capacity_rejected）时"
+                    "仍然写回。写回后闸门 4 需要重扫才能复核，这些条目将无法补翻"
+                ),
+            )
         if name == "translate":
             stage.add_argument(
                 "--retry-failed",
@@ -270,7 +279,9 @@ def _run_write(args: argparse.Namespace) -> int:
     """`write` 的真实实现（含 `--dry-run`）。"""
     try:
         root, work = _stage_work(args)
-        result = apply.run(root, work=work, dry_run=bool(args.dry_run))
+        result = apply.run(
+            root, work=work, dry_run=bool(args.dry_run), allow_pending=bool(args.allow_pending)
+        )
     except (CliError, apply.ApplyError) as exc:
         print(f"write 失败: {exc}", file=sys.stderr)
         return EXIT_USAGE

@@ -54,7 +54,8 @@ agent 路线把待译体量折成批次，参数都在这个对象里（`config.
 | `max_batches_cap` | 6 | 批数上限；再超就标 `over_cap` 并建议 api（**不截断体量**） |
 | `chars_per_min` / `items_per_min` | 2200 / 65 | 吞吐标定（长文本实测取保守值） |
 | `batch_overhead_min` | 0.5 | 每批固定开销（子代理起停 + 读派工单） |
-| `stage_overhead_min` | 4 | 非翻译阶段固定开销（scan / check / validate / write / verify） |
+| `stage_overhead_min` | 4 | 非翻译阶段固定开销（scan / validate / write / verify；**不含** `check`） |
+| `check_fixed_min` / `check_min_per_group` | 0.4 / 0.00006 | 闸门 `check` 的单轮估算：固定分钟 + 每组分钟（万级组约 0.6 分钟，替代以前拍进上一条的 5 分钟） |
 | `budget_min` / `hard_budget_min` | 15 / 20 | 全流程预算：超过前者建议 api，超过后者必须问用户 |
 
 只在 `config.local.json` 写要改的那几个，其余沿用默认：
