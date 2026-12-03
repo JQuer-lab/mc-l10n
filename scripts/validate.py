@@ -922,6 +922,118 @@ def _write_override_candidates(
     return path, len(counts)
 
 
+def _write_codename_candidates(
+    out_dir: pathlib.Path, payload: Mapping[str, object]
+) -> Tuple[pathlib.Path, int, int]:
+    """写 `lists/codename-keep-candidates.txt`：**现成的 `text:` KEEP 行**。
+
+    B4 把 `is_codename_shape()` 的「含数字 ⇒ 代号」收紧之后，实测 203 条从
+    `kept/shape` 翻回「该翻」。其中确有作者有意打码的（`XX COOL GUY XX` 这类整串保留），
+    但它们 B4 之后仍命中代号判据 ⇒ 不会翻回。真正需要人扫一眼的是「B4 判该翻、但可能
+    真该保留」的那批 —— 本文件就是那份候选。
+
+    选材（三条全部成立）：
+    * `status == "kept"` 且 `why == "shape"`（B4 之前的代号档）；
+    * `classify.is_codename_shape()` **现在为假**（即 B4 把它翻回了「该翻」）；
+    * 原文**不含空格** 或 **≤3 个 token**（长句子不可能是打码串，不必进候选）。
+
+    每行渲染成 `text:<escape_override(原文)>\\tKEEP\\t<escape_override(原文)>` ——
+    转义只走 `classify.escape_override()`（唯一实现，`load_overrides()` 的逆），
+    可整行贴进 `overrides.tsv`。
+
+    **清单是建议，不是裁决**：不贴就不生效（`overrides.tsv` 仍是唯一入口）。
+    返回 `(路径, 翻回总数, 进候选数)` —— 报告要两个数（⑦ 段）。
+    """
+    flipped: List[Mapping[str, object]] = []
+    for entry in payload.get("entries", []):  # type: ignore[union-attr]
+        if not isinstance(entry, Mapping):
+            continue
+        if str(entry.get("status") or "") != "kept":
+            continue
+        if str(entry.get("why") or "") != "shape":
+            continue
+        if classify.is_codename_shape(str(entry.get("original") or "")):
+            continue  # B4 之后仍是代号 ⇒ 没翻回，不必进候选
+        flipped.append(entry)
+
+    counts: Dict[str, int] = {}
+    for entry in flipped:
+        original = str(entry.get("original") or "")
+        if not original:
+            continue
+        if " " in original.strip() and len(original.split()) > 3:
+            continue  # 长句子不是打码串
+        counts[original] = counts.get(original, 0) + 1
+
+    lines = [
+        *entries.scope_header("codename-keep-candidates"),
+        "# B4 收紧了「含数字 ⇒ 代号」，下列原文从 `kept/shape` 翻回「该翻」。",
+        "# 若确认某条**作者有意打码、该保留英文**，把那行整行追加进 overrides.tsv 再重跑",
+        "# validate（`cat lists/codename-keep-candidates.txt >> overrides.tsv` 会连注释",
+        "# 一起带上 —— 注释行合法，`load_overrides()` 会跳过）。",
+        "# 数据行是 `text:<转义原文><TAB>KEEP<TAB><转义原文>`；\\n \\r \\t \\\\ 按两字符写。",
+        f"# 翻回 {len(flipped)} 条 · 其中 ≤3 token 的 {len(counts)} 种原文进候选"
+        f"（共 {sum(counts.values())} 条）",
+    ]
+    for original in sorted(counts, key=lambda key: (-counts[key], key)):
+        escaped = classify.escape_override(original)
+        lines.append(f"{classify.OVERRIDE_TEXT_PREFIX}{escaped}\tKEEP\t{escaped}")
+    path = pathlib.Path(out_dir) / "lists" / "codename-keep-candidates.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path, len(flipped), len(counts)
+
+
+def _write_mixed_residue(
+    out_dir: pathlib.Path, payload: Mapping[str, object]
+) -> Tuple[pathlib.Path, int]:
+    """写 `lists/mixed-residue.txt`：**中英混排待裁决**（不阻断交付）。
+
+    I-03 的现场：`looks_text()` 的 CJK 拦截让「含一个汉字」的串一律判 `skip:nontext`
+    ⇒ 「上一轮翻了一半、这轮剩下的英文」（`AIaA 门禁卡`、`第 3 关 · The Factory`）
+    既不翻、也不进任何清单。真图 316 条条目 / 22 文件。
+
+    **不改 `looks_text()`**：改了会让它们进 translate 队列，模型可能改写已有中文
+    （触碰 R22）。按 2026-12-02 裁决走非阻断清单 —— 状态仍是 `skipped`，写回行为不变。
+
+    每行分开列中文段与拉丁段：人扫一眼就能看出「`AIaA` 是专名、不必动」。
+    这份文件**不是待办**：不进 `pending_counts`、不拦 `write`。
+    """
+    rows = [
+        entry
+        for entry in payload.get("entries", [])  # type: ignore[union-attr]
+        if isinstance(entry, Mapping)
+        and str(entry.get("why") or "") == "mixed:latin"
+    ]
+    rows.sort(
+        key=lambda item: (
+            str(item.get("source_file") or ""),
+            str(item.get("field_path") or ""),
+        )
+    )
+    lines = [
+        *entries.scope_header("mixed-residue"),
+        "# 这类串含已有中文 + 剩余拉丁字母。工具按 R22 **不改写**已有中文，所以不翻；",
+        "# 列出来只为人看一眼：「AIaA」这类是专名、应当保留；真该译的拉丁段得上游改。",
+        "# 若确认某条的拉丁段该译：人工改源文件后重跑 scan（不要让工具去改它）。",
+        "# 不阻断交付：本文件不进 pending_counts、不拦 write。",
+        "# 列：source_file · field_path · 原文 · 中文段 · 拉丁段",
+        f"# 共 {len(rows)} 条",
+    ]
+    for entry in rows:
+        original = str(entry.get("original") or "")
+        chinese = "".join(re.findall(r"[\u4e00-\u9fff]+", original))
+        latin = ",".join(re.findall(r"[A-Za-z]{2,}", original))
+        lines.append(
+            f"{entry.get('source_file') or '-'} · {entry.get('field_path') or '-'}"
+            f" · 原文={original} · 中文段={chinese} · 拉丁段={latin}"
+        )
+    path = pathlib.Path(out_dir) / "lists" / "mixed-residue.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path, len(rows)
+
+
 def _cross_term_failures(
     candidates: Sequence[Mapping[str, object]], frozen: Mapping[str, str]
 ) -> List[Tuple[str, List[Mapping[str, object]], str]]:
@@ -2006,6 +2118,22 @@ def run(
     if decided:
         messages.append(
             f"待裁决 {decided} 条已汇总（含建议列，见 lists/{decisions_path.name}）"
+        )
+    # B4 收紧了代号判据 ⇒ 从 `kept/shape` 翻回的那批里，可能有一批是该保留的。
+    # 产现成 `text:` KEEP 行，人扫一眼即可裁决（不自动写进 overrides.tsv）。
+    codename_path, codename_flipped, codename_listed = _write_codename_candidates(
+        out_dir, payload
+    )
+    if codename_flipped:
+        messages.append(
+            f"代号判据收紧后从 kept/shape 翻回 {codename_flipped} 条；"
+            f"其中 {codename_listed} 种原文已列 KEEP 候选（见 lists/{codename_path.name}）"
+        )
+    # 中英混排待裁决（非阻断）：含已有中文 + 剩余拉丁字母。不翻（R22），只列出来。
+    mixed_path, mixed_count = _write_mixed_residue(out_dir, payload)
+    if mixed_count:
+        messages.append(
+            f"中英混排 {mixed_count} 条待裁决（不阻断交付，见 lists/{mixed_path.name}）"
         )
 
     # 放行条目里「同原文多种译法」收敛到基准译文（改译文、不改状态）。

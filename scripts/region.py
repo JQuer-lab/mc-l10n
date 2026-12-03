@@ -13,6 +13,10 @@
 * 未改 chunk **保留原始压缩字节**（连压缩类型字节一起），改后 chunk 统一写
   zlib 级别 `6` + 类型字节 `2`。
 * **timestamp 表原样保留**：header 第 4096–8191 字节逐字节沿用原值（MUST）。
+* **`.mcc` 外部块与截断头的 header 原值逐字节保留**：`rebuild()` 先把
+  `raw_entries` 整块铺回，再覆写本轮搬运的索引。官方规范只规定「压缩方案 +128、
+  长度 1、数据存 `c.x.z.mcc`」，未规定 header offset 哨兵值 ⇒ 只能原样保留，
+  既不许钉死某个值，也不许归零（归零 = 该区块判空 ⇒ 数据销毁）。
 * 单 chunk 压缩后**不得超过 255 扇区**；超限抛 `OversizedChunk(index, sectors)`，
   由调用方按 chunk 整体拒收，本模块只抛异常、不做状态处置。
 * 压缩类型 `4`（LZ4）/ `127`（custom）**不解压、不重压**，`nbt_bytes = None`
@@ -108,7 +112,7 @@ class Chunk:
 class Region:
     """一个 `.mca` 文件的读侧结果。"""
 
-    __slots__ = ("path", "chunks", "broken", "timestamps", "size")
+    __slots__ = ("path", "chunks", "broken", "timestamps", "size", "raw_entries")
 
     def __init__(self) -> None:
         self.path: pathlib.Path | None = None
@@ -119,6 +123,11 @@ class Region:
         #: 1024 格 timestamp 表原始字节（重建时逐字节沿用）
         self.timestamps: bytes = b"\x00" * 4096
         self.size: int = 0
+        #: 1024 条 header 位置表的**原始 4 字节**（含 `.mcc` 外置块与截断头）。
+        #: 重建时原样写回未被搬运的索引 —— 这是 `.mcc` 指针不丢的唯一保证：
+        #: 官方 wiki 只规定「压缩方案 +128、长度=1」，**没有**规定 header offset 的哨兵值，
+        #: 所以既不能钉死 `0xFFFFFF`，也不能把它归零（归零 = 删区块）。
+        self.raw_entries: bytes = b"\x00" * SECTOR_BYTES
 
     def __repr__(self) -> str:
         return f"Region(path={self.path!r}, chunks={len(self.chunks)}, broken={len(self.broken)})"
@@ -186,6 +195,7 @@ def read(path: str | pathlib.Path) -> Region:
         region.timestamps = b"\x00" * SECTOR_BYTES
 
     offset_table = data[:SECTOR_BYTES]
+    region.raw_entries = offset_table.ljust(SECTOR_BYTES, b"\x00")
     readable_entries = min(ENTRIES, len(offset_table) // 4)
     for index in range(readable_entries):
         raw = offset_table[index * 4:index * 4 + 4]
@@ -270,6 +280,9 @@ def rebuild(region: Region, changed: Dict[int, bytes]) -> bytes:
         blocks.append((index, block, sectors))
 
     header = bytearray(HEADER_BYTES)
+    # 先把原始位置表整块铺上，再把本轮搬运的 chunk 覆盖掉 —— 顺序不能反：
+    # 反了就等于「先把 broken 归零，再补 chunks」，`.mcc` 指针照样丢。
+    header[:SECTOR_BYTES] = region.raw_entries.ljust(SECTOR_BYTES, b"\x00")
     header[SECTOR_BYTES:HEADER_BYTES] = region.timestamps[:SECTOR_BYTES].ljust(
         SECTOR_BYTES, b"\x00"
     )

@@ -172,6 +172,13 @@ class Literal:
     #: 物理序号不受内容影响（只随引号单元增减），是**跨写回稳定**的定位键。
     #: `slot` 语义保持不变（`stable_key` / `uid` 不漂）。
     lex: int = 0
+    #: 本字面量属于**哪个外层载体字面量**（B8 嵌套命令下钻）。
+    #:
+    #: `{Command:"give @a …[fallback:\"8 Digits\"]"}` 里 `8 Digits` 是外层 `Command`
+    #: 值的**内层文本**：它的 `start` / `end` 是**内层命令串自己的**下标，不是整行的。
+    #: 所以它不参与整行的线性拼接（`rebuild_line_tokens()` 见到 `nest_of is not None`
+    #: 就跳过），而是由外层节点先重建内层串、再整体转义回写。值是外层的 `lex`。
+    nest_of: int | None = None
 
     def as_public(self, width: str) -> dict:
         """对外形态（`detect` / `apply` 依赖前 5 个键；后两个只给分组与定位用）。"""
@@ -654,6 +661,53 @@ def looks_like_prose(text: str) -> bool:
 
 
 # --------------------------------------------------------------------------
+# 嵌套命令串：`data … {Command:"<整条命令>"}` 里的可见文本
+# --------------------------------------------------------------------------
+
+#: 命令串下钻的深度上限。B3 之后 `audit.command_texts()` 已改为复用 `scan_line()`，
+#: 所以「同源」由结构保证，深度只在本模块维护一份。
+CMD_NEST_DEPTH = 2
+
+#: 命令的**子命令**词（`execute as` / `data merge` / `data modify storage` …）。
+#: 这些词不是参数、也不是可见文本，但它们的出现证明「这串是一条命令」。
+_SUBCOMMANDS = frozenset(
+    {
+        "as", "at", "if", "unless", "run", "in", "positioned", "facing", "rotated",
+        "anchored", "align", "on", "summon", "store",
+        "merge", "modify", "get", "remove", "insert", "append", "prepend", "set",
+        "block", "entity", "storage",
+    }
+)
+
+#: 第二个 token 形似命令参数（选择器 / 数字 / SNBT / 资源位置 / 引号串）。
+_ARG_LIKE = re.compile(r"@[apresn]|^-?\d|\{|\[|:|/|\"|'")
+
+
+def _looks_like_command(text: str) -> bool:
+    """判「这段字面量是不是一条命令」——**不做形状猜测**，只认三种硬证据。
+
+    为什么不能只看首词：`give` 是命令族，但 `"give me a break"` 是一句台词。
+    实测这一条会把它当命令去解析，然后把 `me` / `break` 当参数丢掉。
+
+    三条证据任一成立才算：
+    1. 以 `/` 开头且去掉斜杠后的首词是已登记命令族；
+    2. 第二个 token 是**子命令词**（`execute as` / `data merge`）；
+    3. 第二个 token 形似参数（`@a` / 数字 / `{` / `[` / `:` / `/` / 引号）。
+
+    12 个边界样本实测全过（`give me a break` / `say hi` / `Kill the boss` 全判否）。
+    """
+    s = (text or "").strip()
+    if not s:
+        return False
+    if s.startswith("/"):
+        return _detect(s[1:].split(" ", 1)[0])[0] != "other"
+    tokens = s.split()
+    if len(tokens) < 2 or _detect(tokens[0])[0] == "other":
+        return False
+    return tokens[1] in _SUBCOMMANDS or bool(_ARG_LIKE.search(tokens[1]))
+
+
+# --------------------------------------------------------------------------
 # family 判定
 # --------------------------------------------------------------------------
 
@@ -861,6 +915,66 @@ def _collect_storage_bare(family: str, text: str, region: int, tokens: List[Lite
     return tokens
 
 
+def _expand_nested(text: str, outer: Sequence[Literal]) -> List[Literal]:
+    """对「载体键的值是一条命令」的字面量做**一层下钻**，收出内层可见文本（B8）。
+
+    I-06 的现场：`data merge block … {Command:"/give @a cyan_dye[custom_name=
+    {translate:"ftt.item.digits8",fallback:"8 Digits",…}]"}` 里 `Command` 的值是
+    **另一条命令**，串内还有 SNBT（`fallback:"8 Digits"`）。`_scan_literals()` 遇到
+    `\\"` 就跳过两个字符，于是把整串当一个字面量收下、**不递归进串内的引号** ——
+    `fallback:"8 Digits"` 从来没被收集，真图 11 条语言分支（`8 Digits` / `8 dígitos` /
+    `8 chiffres` / …）与 `reset.mcfunction` 里 7 条全属此类。
+
+    为什么必须下钻而不是「整串当文本」：`Command` 的值本身不是可见文本，是命令。
+    整串收进来会被 `looks_text` 判成英文、送翻、再写回成中文 ⇒ 命令直接废掉。
+
+    **只收内层、不收外层**：外层那个 `Command` 字面量保持 `collected=False`，
+    它的任务是「当内层重建的容器」（见 `rebuild_line_tokens()` 的 `nest_of` 分支）。
+
+    深度上限 `CMD_NEST_DEPTH`，且**只认 `_looks_like_command()` 判为命令的串** ——
+    `Command:"give me a break"` 是一句台词，下钻会把 `me` / `break` 当参数丢掉。
+    内层串在**它自己的一串下标**里扫描（`start` 从 0 起），所以 `nest_of` 必须带外层
+    `lex`：内层的 `start` / `end` 不能拿去拼整行。
+    """
+    if CMD_NEST_DEPTH <= 0:
+        return []
+    out: List[Literal] = []
+    for index, token in enumerate(outer):
+        holder = str(token.outer or token.key or "")
+        if holder not in registry.CMD_CARRIER_KEYS:
+            # `command` / `Command` 两种形态都在 `CMD_CARRIER_KEYS` 里；其余键的值
+            # 不是命令串（`LastOutput` 是输出快照，明确不碰）。
+            continue
+        if token.quote is None:
+            continue
+        inner = str(token.text or "")
+        if not inner.strip() or not _looks_like_command(inner):
+            continue
+        family, mode, region = _detect(inner)
+        if family in ("other", "say") or family == registry.MACRO_FAMILY:
+            # 认不出族 ⇒ 内层没有可信的字面量边界。`say` 同理：它是位置参数，
+            # 由内层的 `_positional_span` 处理，但内层注定要交给 `scan_line()` 自己跑，
+            # 这里只做「一层」的展开。
+            continue
+        if registry.family_class(family) == "structural" and family not in SNBT_ARG_FAMILIES:
+            continue
+        if not inner[region:].strip():
+            continue
+        component_root = (
+            "[" in inner[region:] or "{" in inner[region:] or family in COMPONENT_ARG_FAMILIES
+        )
+        children = _scan_literals(
+            inner, region, len(inner), component_root=component_root
+        )
+        _collect_storage_bare(family, inner, region, children)
+        for child in children:
+            if not child.collected:
+                continue
+            child.nest_of = index
+            out.append(child)
+    return out
+
+
 def _collect(
     text: str, family: str, mode: str | None, region: int, keep_all: bool = False
 ) -> List[Literal]:
@@ -917,15 +1031,19 @@ def _collect_raw(
     component_root = "[" in raw or "{" in raw or family in COMPONENT_ARG_FAMILIES
 
     def _picked(all_tokens: List[Literal]) -> List[Literal]:
-        """补收 storage 裸串 ⇒ 打物理序号 ⇒ （非 keep_all）只留 collected、组件族再滤空串。"""
+        """补收 storage 裸串 ⇒ 嵌套下钻 ⇒ 打物理序号 ⇒（非 keep_all）只留 collected。"""
         _collect_storage_bare(family, text, region, all_tokens)
+        nested = _expand_nested(text, all_tokens)
         for order, token in enumerate(all_tokens):
             token.lex = order
+        for order, token in enumerate(nested):
+            # 内层字面量的物理序号接在外层之后（互不重叠：它们属于另一条串）
+            token.lex = len(all_tokens) + order
         if keep_all:
-            return list(all_tokens)
+            return list(all_tokens) + list(nested)
         return _filter_component_tokens(
             family, [token for token in all_tokens if token.collected]
-        )
+        ) + [token for token in nested if token.collected]
 
     if raw.strip()[0] in _COMPONENT_HEADS:
         return _picked(_scan_literals(text, region, len(text), component_root=component_root))
@@ -1195,6 +1313,55 @@ def skeleton_hash(line_or_skeleton: str) -> str:
     return hashlib.sha1(shape.encode("utf-8")).hexdigest()[:8]
 
 
+def loose_texts(line: str, skip_holders: Iterable[str] = ()) -> List[str]:
+    """一行里**不认识的写法也能收**的候选文本 —— 只给 `detect._note_unregistered()` 当绊线。
+
+    与 `scan_line()` 的分歧只有一处、且有方向性：
+
+    * `scan_line()` 按**已登记的族与键表**严格收（宁缺）—— 载体键没登记（`greeting:`）
+      就一个字面量都收不到；
+    * 本函数不看族、不看键表（宁滥）—— 只要「带引号 + 键名不是 `NEVER_COLLECT_KEYS`」
+      就算候选，`greeting:"…"` 也能收出来。
+
+    前者漏的正是后者多出来的，这就是「绊线」的全部作用：**发现**提取层漏了东西，
+    再交给 `judge()` 判该不该翻。它不参与建条目、不参与重建、不改任何既有输出。
+
+    为什么必须有这一份（2026-12-02 B3 之后）：`detect._note_unregistered()` 原先拿
+    `audit.command_texts()` 当「独立第二意见」，而 B3 把那个函数改成了 `scan_line()`
+    的薄封装 —— 同源之后绊线永远看不见「提取层没收」的东西，`carrier:unregistered`
+    这条路径就彻底失效了（`case_b5_unregistered_carrier_is_unsupported` 当场变红）。
+    所以「宽松看一遍原文」这件事必须由提取层自己提供，且**不能**与严格路径共用判据。
+
+    `skip_holders`：已知的机器标识键（调用方传 `audit.TECH_KEYS`）。这些键下的引号串
+    是实体标签 / 资源 ID（`Tags:["CRT_TV"]`），不是玩家可见文本 —— 不跳过就会把
+    每一行展示实体召唤都判成漏扫（实测本图 174 行里 173 行是这一类）。键名知识**不**
+    在这里复制一份：`audit.TECH_KEYS` 是唯一来源，调用方负责传。
+
+    只看引号串：裸值（`function demo:noop` 的 `noop`）是命令参数，不是文本。
+    """
+    skip = frozenset(skip_holders)
+    text = str(line or "")
+    out: List[str] = []
+    for token in _scan_literals(text, 0, len(text)):
+        if token.quote is None:
+            continue
+        key = str(token.key or "")
+        holder = str(token.outer or "")
+        if key in NEVER_COLLECT_KEYS or holder in NEVER_COLLECT_KEYS:
+            continue  # `translate` 翻译键 / `LastOutput` 输出快照
+        if key in registry.CMD_CARRIER_KEYS or holder in registry.CMD_CARRIER_KEYS:
+            # `{Command:"execute as @a run …"}` 的值**是一条命令**，不是可见文本 ——
+            # 整串当文本会把每一行命令都判成漏扫。内层可见文本由 `scan_line()`
+            # 的递归负责，那部分不属「漏收」范畴。
+            continue
+        if holder in skip:
+            continue
+        value = str(token.text or "").strip()
+        if value:
+            out.append(value)
+    return out
+
+
 def scan_line(line: str, keep_all: bool = False) -> dict:
     """提取一行里的可译字面量（纯函数，不改入参、不写文件）。
 
@@ -1323,17 +1490,64 @@ def rebuild_line_tokens(line: str, new_by_lex: Mapping[int, str]) -> str:
     tokens = _collect(text, family, _mode, region, keep_all=True)
     if not tokens:
         return text
+    # 内层字面量（`nest_of is not None`）不参与整行的线性拼接：它的 `start` / `end`
+    # 是**内层命令串自己的**下标，拿去拼整行会切错位。它的新值先按 `nest_of` 归到
+    # 外层节点，由外层节点重建内层串、再整体转义回写（见下面的 `nested` 分支）。
+    nested: Dict[int, Dict[int, str]] = {}
+    for token in tokens:
+        if token.nest_of is None:
+            continue
+        value = new_by_lex.get(token.lex)
+        if value is not None:
+            nested.setdefault(token.nest_of, {})[token.lex] = str(value)
     pieces: List[str] = []
     cursor = 0
     for token in tokens:
+        if token.nest_of is not None:
+            continue  # 内层：由它的外层节点负责写回
         pieces.append(text[cursor : token.start])
+        inner_map = nested.get(token.lex)
         value = new_by_lex.get(token.lex)
-        if value is None or str(value) == token.text:
+        if inner_map:
+            # 外层是命令载体：先在内层串自己的下标里重建，再按外层引号风格整体转义。
+            rebuilt_inner = _rebuild_inner(str(token.text), inner_map, tokens, token.lex)
+            pieces.append(_render_token(token, rebuilt_inner))
+        elif value is None or str(value) == token.text:
             pieces.append(text[token.start : token.end])  # 原样回写，保字节保真
         else:
             pieces.append(_render_token(token, str(value)))
         cursor = token.end
     pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
+def _rebuild_inner(
+    inner: str, new_by_lex: Mapping[int, str], tokens: Sequence[Literal], outer_lex: int
+) -> str:
+    """在内层命令串**自己的下标**里重建（B8 的配套）。
+
+    内层字面量的 `start` / `end` 相对于内层串，所以这里对 `inner` 独立跑一遍重建 ——
+    不能复用整行那份 `tokens` 的下标。`lex` 映射按 `nest_of == outer_lex` 过滤后
+    重新编号成内层局部序号。
+    """
+    members = [token for token in tokens if token.nest_of == outer_lex]
+    if not members:
+        return inner
+    base = min(token.lex for token in members)
+    local = {token.lex - base: new_by_lex[token.lex] for token in members if token.lex in new_by_lex}
+    if not local:
+        return inner
+    pieces: List[str] = []
+    cursor = 0
+    for token in sorted(members, key=lambda item: item.start):
+        pieces.append(inner[cursor : token.start])
+        value = local.get(token.lex - base)
+        if value is None or value == token.text:
+            pieces.append(inner[token.start : token.end])
+        else:
+            pieces.append(_render_token(token, value))
+        cursor = token.end
+    pieces.append(inner[cursor:])
     return "".join(pieces)
 
 

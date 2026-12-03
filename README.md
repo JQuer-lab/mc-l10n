@@ -25,6 +25,7 @@
 - [仓库结构](#仓库结构)
 - [贡献](#贡献)
 - [致谢](#致谢)
+- [AI 生成声明](#ai-生成声明)
 - [许可](#许可)
 
 ## 安装
@@ -107,6 +108,29 @@
 术语表由主 Agent 起草并冻结，之后所有译文以它为准。如需指定某个专名的译法，可在开始前一并说明。
 
 **收尾判定同样由主 Agent 负责**：校验未通过的条目由其自行补译，「该段应保留英文」的判断也由其提出，不需要逐条转交确认。
+
+## 产物
+
+产物默认落在 `./.mc-l10n/<图名_hash>/`，全部是纯文本，可直接用编辑器打开。
+
+| 文件 | 内容 |
+| --- | --- |
+| `entries.json` | 条目表：原文、译文、状态、原因码、定位信息 |
+| `manifest.json` | 产物元数据：版本、阶段链、闸门凭据、`scanner` 签名、`gate_gaps`（闸门缺口） |
+| `stats.json` / `stats.<阶段>.jsonl` | 各阶段计数与耗时（`stats.*.elapsed`，诊断量，不进任何判定） |
+| `overrides.tsv` | 人工决定：`KEEP` 保留英文 / `SKIP` 不翻（唯一入口） |
+| `glossary.tsv` | 冻结的术语表；`Term⇥Term` 是「整串保留原文」的写法 |
+| `rejects.json` | 本轮拒收明细（`rule` + 原文 + 原因） |
+| `lists/decisions.tsv` | **该不该翻的唯一入口**：`unsupported` / `idle_pending` / `rejected` 逐条 + `建议` 列 |
+| `lists/override-candidates.tsv` | 术语表装不下的多行原文，现成的 `text:` KEEP 行 |
+| `lists/codename-keep-candidates.txt` | 代号判据收紧后翻回的那批里，疑似打码串的现成 KEEP 行（**建议，不贴不生效**） |
+| `lists/mixed-residue.txt` | 中英混排待裁决：分开列中文段 / 拉丁段，**不阻断交付** |
+| `lists/idle-pending.tsv` / `lists/by-design.txt` / `lists/done.txt` | 按状态外置的明细清单（各份首行 `# scope:` 说明分工） |
+| `lists/residual-audit.txt` | 残留审计逐片段清单（A/B 桶来源） |
+| `report.md` | 验收报告：摘要、阶段耗时、各档明细 |
+
+各份 `lists/` 文件的首行都写 `# scope: <作用域>`，说明它是条目级还是组级、是判决还是待办 ——
+不靠文件名猜。
 
 ## 安全边界
 
@@ -199,7 +223,7 @@ mc-l10n/
 ├── SKILL.md                  入口说明，Agent 加载时首先读取
 ├── config.default.json       默认参数：模型、批次、超时、重试、批数
 ├── scripts/                  27 个 Python 模块，仅依赖标准库
-│   ├── cli.py                命令行入口：六个阶段 + run + dedup
+│   ├── cli.py                命令行入口：六个阶段 + run + dedup（共八个命令）
 │   ├── detect.py             载体识别：NBT、命令、JSON、语言文件
 │   ├── translate.py          派工清单与 API 后端
 │   ├── apply.py              写回：单文件原子替换
@@ -234,6 +258,13 @@ mc-l10n/
 - **[AXin-Minecraft-Map-Translation-Tool](https://github.com/chxlovezmf/AXin-Minecraft-Map-Translation-Tool)** —— Minecraft 地图翻译可视化工具，早期的扫描范围与 NBT 读取方式参考过该项目
 - **[InventivetalentDev/minecraft-assets](https://github.com/InventivetalentDev/minecraft-assets)** —— `data/snap/` 下原版语言快照的来源，用于比对官方译名；内容版权归 Mojang Studios，此处仅作译名参照
 - **Mojang Studios** —— 官方语言文件为译名基准
+
+## AI 生成声明
+
+本项目的代码、文档与提交信息均借助生成式人工智能工具产出，经维护者审阅后发布。
+
+- 实现未经逐行人工复核，测试覆盖有限，可能存在未被发现的缺陷
+- 写回操作不可逆，使用前请自行备份，详见[安全边界](#安全边界)
 
 ## 许可
 

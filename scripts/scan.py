@@ -69,6 +69,35 @@ MANIFEST_SCHEMA = 2
 STAGE_SCANNED = "scanned"
 GATE_UNSET = "unset"
 
+#: 扫描器签名：**改了「能扫出什么」就必须变**。
+#:
+#: 计算方式见 `scanner_signature()`。它与 `MANIFEST_SCHEMA` 分工不同：
+#: * `MANIFEST_SCHEMA` —— manifest **字段结构**变了（读不懂旧文件）；
+#: * `SCANNER_KEY` —— **覆盖范围**变了（文件读得懂，但扫出来的条目数不一样）。
+#: 2026-12-02 之前只有前者，于是「B5 加 `line1`/`line2` 键」这类改动完全没有痕迹，
+#: 旧产物比新代码少 2529 条却照样被当成有效产物继续跑（I-05）。
+SCANNER_NAME = "mc-l10n-scan"
+#: 手工版本号：判据/提取逻辑改了、但 `registry.serialize()` 没变时，**必须手工加一**。
+#: 改了 `detect` / `classify` / `cmdkit` 里任何「收不收 / 收哪些键」的逻辑都要加。
+#:
+#: 2026-12-02 审计修复期间一次性设为 4，覆盖 B3（判据链同源）/ B4（代号收紧）/
+#: B6（混排归因）/ B8（嵌套命令下钻）四批改动 —— 逐批 +1 只会得到一串假版本号
+#: （中间态产物本就不该被认），一个覆盖全部改动的终值才是可核对的。
+SCANNER_REVISION = 4
+
+
+def scanner_signature() -> str:
+    """`sha256(SCANNER_NAME + revision + registry.serialize())` 前 16 位。
+
+    三项合起来覆盖「扫出什么」的全部决定因素：
+    * `registry.serialize()` —— 载体键表（`INLINE_TEXT_KEYS` / `ARRAY_TEXT_KEYS` /
+      `CMD_CARRIER_KEYS` / `ROUTES` 等）。B5 那类改动直接改它 ⇒ 签名自动变；
+    * `SCANNER_REVISION` —— 纯逻辑改动（判据顺序、抽取出入口）；
+    * `SCANNER_NAME` —— 防串用。
+    """
+    blob = entries.canon([SCANNER_NAME, SCANNER_REVISION, registry.serialize()])
+    return hashlib.sha256(blob).hexdigest()[:16]
+
 #: 六个阶段的**合法取值**。判定从不按顺序推（允许跳级：实测里 `write` 之后可以
 #: 直接重跑 `verify`），它只在 `write_manifest()` 里当**名字白名单**用 —— 阶段名写岔
 #: （`verifed` / `Verified`）会让报告抬头印出一个谁都不认识的阶段，必须当场炸。
@@ -884,29 +913,44 @@ def read_manifest(out_dir: str | pathlib.Path) -> dict:
 
 
 def schema_error(manifest: Mapping[str, object]) -> str | None:
-    """旧产物（`manifest.schema != 2`）的**拒跑提示**；当前产物返回 `None`。
+    """旧产物的**拒跑提示**；当前产物返回 `None`。两条判据：结构 + 覆盖。
 
     为什么必须拒跑而不是「按缺键兜底」：schema 2 的 `stage` 是 `completed_stages[-1]`
     的派生量，「本阶段跑完没有」这件事在 schema 1 里根本无法表达（旧产物只有一个
     自报的 `stage`）。按缺键兜底会让报告抬头、闸门复用、拒收历史三处同时读到
     假结论 —— 那比让人重扫一次贵得多。
 
+    第二条判据（`scanner` 签名）解决的是**另一种**过期：文件读得懂、字段都在，
+    但扫描器的载体键表 / 提取判据变了 ⇒ 旧产物是在**旧覆盖面**上建的。本图实测
+    旧产物 14234 条、当前代码 16763 条（差 2488 条对话）—— 不拦就会在一个少 2500 条
+    的集合上宣布「100% 翻完」。
+
     提示必须是**可执行**的：只说「重跑 scan」，且点明不会丢已翻内容（`scan` 按
-    `entries.stable_keys` 搬运旧译文）。
+    `source_file + stable_key` 搬运旧译文）。
     """
     schema = manifest.get("schema")
-    if schema == MANIFEST_SCHEMA:
-        return None
     if not manifest:
         # 空 dict（文件缺失 / 损坏）走各阶段自己的「缺少产物，请先跑 scan」，不在这里重复。
         return None
-    found = "缺失" if schema is None else repr(schema)
-    return (
-        f"产物由旧版 scan 生成（manifest.schema={found}，当前需要 {MANIFEST_SCHEMA}）："
-        "schema 2 把 `stage` 改成 `completed_stages[-1]` 的派生量，旧产物无从判定"
-        "「哪个阶段真的跑完了」。请重跑 scan（不会丢已翻内容：重扫按 stable_keys 搬运"
-        "旧译文）后继续"
-    )
+    if schema != MANIFEST_SCHEMA:
+        found = "缺失" if schema is None else repr(schema)
+        return (
+            f"产物由旧版 scan 生成（manifest.schema={found}，当前需要 {MANIFEST_SCHEMA}）："
+            "schema 2 把 `stage` 改成 `completed_stages[-1]` 的派生量，旧产物无从判定"
+            "「哪个阶段真的跑完了」。请重跑 scan（不会丢已翻内容：重扫按 stable_keys 搬运"
+            "旧译文）后继续"
+        )
+    expected = scanner_signature()
+    found_sig = str(manifest.get("scanner") or "")
+    if found_sig != expected:
+        return (
+            f"产物由**不同版本**的扫描器生成（manifest.scanner="
+            f"{found_sig or '缺失'}，当前需要 {expected}）："
+            "扫描器的载体键表或提取判据已变，沿用旧产物会在**旧覆盖面**上继续跑 ——"
+            "本图实测旧产物 14234 条、当前代码 16763 条（差 2488 条对话）。"
+            "请重跑 scan（不会丢已翻内容：重扫按 source_file + stable_key 搬运旧译文）后继续"
+        )
+    return None
 
 
 def stage_of(manifest: Mapping[str, object]) -> str:
@@ -976,10 +1020,11 @@ def write_manifest(path: str | pathlib.Path, manifest: Mapping[str, object]) -> 
     entries.write_json(pathlib.Path(path), dict(manifest))
 
 
-#: 重扫搬运的五个计数键 —— `_carry_previous()` 的三处返回（无旧产物 / 旧产物坏 /
+#: 重扫搬运的六个计数键 —— `_carry_previous()` 的三处返回（无旧产物 / 旧产物坏 /
 #: 正常搬运）必须同一形态，抽成常量免得三处抄错。
 _CARRIED_KEYS: Tuple[str, ...] = (
     "carried_translation",
+    "carried_anchor",
     "carried_manual",
     "carried_override",
     "carried_auto",
@@ -1007,7 +1052,8 @@ def _carry_previous(out_dir: pathlib.Path, payload: dict, messages: List[str]) -
         carried[key] for key in ("carried_translation", "carried_manual", "carried_auto")
     ):
         messages.append(
-            f"重扫搬运：译文 {carried['carried_translation']} 条、"
+            f"重扫搬运：译文 {carried['carried_translation']} 条"
+            f"（其中带盘上锚点 {carried['carried_anchor']} 条）、"
             f"人工决定 {carried['carried_manual']} 条（`override:`）、"
             f"自动判定 {carried['carried_auto']} 条"
         )
@@ -1180,6 +1226,9 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
 
     manifest = {
         "schema": MANIFEST_SCHEMA,
+        # 扫描器签名：覆盖范围变了就变（见 `scanner_signature()`）。与 `schema` 分工
+        # 不同 —— schema 管结构，它管「扫出来的是不是同一批条目」。
+        "scanner": scanner_signature(),
         "root": root,
         "kind": kind,
         "mc_version": version["mc_version"],
@@ -1231,6 +1280,14 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
     extra_counts["dedup_primary_groups"] = dedup_summary["primary_groups"]
     extra_counts["dedup_alias_groups"] = dedup_summary["alias_groups"]
     extra_counts["dedup_saved_chars"] = dedup_summary["saved_chars"]
+    # 中英混排条目数（B6）。状态是 `skipped`、`why = mixed:latin` —— 它不是状态名，
+    # 所以只能走 `extra`（`stats.COUNT_KEYS` 是冻结集合）。报告 ⑧ 段与
+    # `lists/mixed-residue.txt` 的行数都用这个数对账。
+    extra_counts["mixed_latin"] = sum(
+        1
+        for entry in payload.get("entries", [])  # type: ignore[union-attr]
+        if isinstance(entry, Mapping) and str(entry.get("why") or "") == "mixed:latin"
+    )
     stats_payload = stats_mod.merge(
         out_dir,
         "scan",
@@ -1284,6 +1341,7 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
             "scan_failed": len(scan_failures),
             "version_exempt": len(version_exempt),
             "carried_translation": int(carried["carried_translation"]),
+            "carried_anchor": int(carried["carried_anchor"]),
             "carried_override": int(carried["carried_override"]),
             "carried_auto": int(carried["carried_auto"]),
             "dedup_primary_groups": dedup_summary["primary_groups"],

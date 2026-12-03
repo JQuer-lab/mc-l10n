@@ -31,6 +31,7 @@ import re
 from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 
 import book
+import classify
 import cmdkit
 import entries
 import packs
@@ -1909,9 +1910,18 @@ class _Context:
     def _note_unregistered(self, line: str, lineno: int, first: str) -> None:
         """`recognized` 且 0 条已收字面量：把「有可见文本却没载体」的行记成 `unsupported`。
 
-        判据只用审计侧那份**独立**读法（`audit.command_texts` + `audit.judge`）：
-        拿提取层自己判「有没有文本」等于让漏扫点自己作证。两条链结论一致 ⇒ 这行确实
-        有玩家可见英文，而 `cmdkit` 一个字面量都没收到。
+        **绊线不能复用审计侧抽取**（2026-12-02 B3 改法）：`audit.command_texts()` 现在是
+        `cmdkit.scan_line()` 的薄封装，拿它当「独立第二意见」等于让同一份实现自己证明
+        自己 —— 提取层没收的，绊线也必然看不见。
+
+        改用 `cmdkit.loose_texts()`：对**同一行原文**按「引号串 + 文本键名」做一次
+        **不认识的写法也能收**的宽松扫描，再过 `judge()` 确认「确实像玩家可见英文」。
+        它与 `scan_line()` 的分歧点只有一处、且有方向性：`scan_line()` 按已登记的族与
+        键表**严格**收（宁缺），`loose_texts()` 不看族与键表（宁滥）。前者漏的正是后者
+        多出来的 —— 这就是「绊线」的全部作用，不需要也不该是第二套完整实现。
+
+        `judge()` 在这里不构成自证：它判的是**文本形状**（该不该翻），与「提取层收没
+        收到」是两件不同的事，恰恰要用前者去否证后者的遗漏。
 
         `why` 分两档，处置路径不同：
         * `carrier:unregistered` —— 载体键没登记，去补 `registry`（本图对话的 `line1/line2`）；
@@ -1925,8 +1935,13 @@ class _Context:
         path = f"line[{lineno}]"
         hits = [
             text
-            for text in audit.command_texts(line)
-            if audit.judge(text, path) is None
+            for text in cmdkit.loose_texts(line, skip_holders=audit.TECH_KEYS)
+            # 绊线只认**句子**（≥2 个 ASCII 词）。为什么不直接用 `judge()` 一档到底：
+            # `judge()` 的词数门是 1（R41 要求，审计清单不得漏单单词 UI 文案），拿它当
+            # 绊线会把机器标识的单单词值全判成漏扫 —— 实测本图 447 行全是假缺陷。
+            # 绊线要发现的是「整句可见英文没建条目」，那一档必然 ≥2 词；
+            # 单单词该不该翻交审计清单（R41）与人工，不在这里卡闸门。
+            if classify.visible_english(text, 2) and audit.judge(text, path) is None
         ]
         if not hits:
             return

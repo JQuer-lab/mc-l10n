@@ -1059,6 +1059,75 @@ def _by_design_rows(payload: Mapping[str, object]) -> List[dict]:
     ]
 
 
+def _mixed_residue_body(out_dir: pathlib.Path) -> List[str]:
+    """⑧ 中英混排待裁决：**只计数，不阻断**。
+
+    数据源是 `validate` 落盘的 `lists/mixed-residue.txt`（本段不自己重算 —— 与
+    `_mixed_rows()` 的「译文里混排」是两件事：那是成品译文抽检，这是**源里本来就有
+    中文**的待裁决串）。
+    """
+    path = pathlib.Path(out_dir) / "lists" / "mixed-residue.txt"
+    if not path.is_file():
+        return ["无（尚未跑 `validate`，本段数据来自 `lists/mixed-residue.txt`）"]
+    total = _list_row_count(path)
+    files = 0
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("#") or not line.strip():
+                continue
+            files += 1 if line.split(" · ")[0] else 0
+    except OSError:
+        files = 0
+    distinct = len(
+        {
+            line.split(" · ")[0]
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.startswith("#")
+        }
+    ) if files else 0
+    return [
+        f"共 {total} 条（{distinct} 个文件）已列 `lists/{path.name}`。",
+        "",
+        "这类串含**既有中文**：工具按 R22 不改写，所以它们整条 `skipped`。",
+        "每行分开列「中文段 / 拉丁段」，人扫一眼即可判断「`AIaA` 是专名、不必动」。",
+        "若确认某条的拉丁段该译：**人工改源文件后重跑 scan** —— 不要让工具去改它。",
+        "",
+        "**不阻断交付**：本文件不进 `pending_counts`，`write` 不会因此要求 `--allow-pending`。",
+    ]
+
+
+def _codename_candidates_body(out_dir: pathlib.Path) -> List[str]:
+    """⑦ 代号判据收紧后的候选：**只计数 + 指路径**，不内联全量。
+
+    数据源是 `validate` 落盘的 `lists/codename-keep-candidates.txt`（本段不自己重算 ——
+    重算就是第二套判据，那正是 B3 根除的毛病）。文件首行的 `# 翻回 N 条 · 其中 ≤3 token
+    的 M 种原文进候选` 是 `validate` 写的真实数字，这里原样读出来。
+
+    文件不存在（没跑过 `validate`）⇒ 整段写「无」，不编数字。
+    """
+    path = pathlib.Path(out_dir) / "lists" / "codename-keep-candidates.txt"
+    if not path.is_file():
+        return ["无（尚未跑 `validate`，本段数据来自 `lists/codename-keep-candidates.txt`）"]
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return ["无（清单不可读）"]
+    summary = ""
+    for line in lines:
+        if line.startswith("# 翻回"):
+            summary = line.lstrip("# ").strip()
+            break
+    listed = _list_row_count(path)
+    return [
+        summary or f"候选 {listed} 种原文",
+        "",
+        "本次从 `kept/shape` 翻回「该翻」的那批里，≤3 token 的已列入",
+        f"`lists/{path.name}`（现成的 `text:` KEEP 行，可直接追加进 `overrides.tsv`）。",
+        "**清单是建议、不是裁决**：不贴就不生效（`overrides.tsv` 仍是唯一入口）。",
+        "若确认某条该保留英文，把那行整行贴进 `overrides.tsv` 再重跑 `validate`。",
+    ]
+
+
 def _mixed_rows(payload: Mapping[str, object]) -> List[dict]:
     """④ 中英混排：译文里**同时**含中文与 2 个以上连续 ASCII 字母（供人工抽检）。
 
@@ -2569,6 +2638,11 @@ def run(
         f"- 输入：`{manifest.get('root', root)}`（kind={manifest.get('kind')}）",
         f"- 版本：{manifest.get('mc_version')} / {manifest.get('mc_band')}"
         f"（{manifest.get('version_source')}；词库档位 {manifest.get('snapshot_tier')}）",
+        # 扫描器签名：读者据此判断「这份产物是不是当前代码扫出来的」。缺失（旧产物）
+        # 时明写「缺失」—— 那正是 `scan.schema_error()` 会拒跑的情形，不该让人从
+        # 报告里看不出来。
+        f"- 扫描器签名：{manifest.get('scanner') or '缺失'}"
+        f"（revision {scan.SCANNER_REVISION}）",
         f"- 阶段：{head_stage}",
         f"- 判定：{head_verdict}（{_verdict_note(manifest, head_verdict)}）",
         # D：三轴并列写进抬头 —— 以前抬头只有一个「已翻（20,504）」，那是 verify 轴的
@@ -2800,6 +2874,24 @@ def run(
         "中英混排",
         _section_body(mixed, out_dir, "mixed"),
         heading=f"## 中英混排（{len(mixed)}）",
+    )
+    # ⑦ 代号判据收紧后的 KEEP 候选（B4 的配套）。只计数 + 指路径，明细在 lists/ 下。
+    codename_path = pathlib.Path(out_dir) / "lists" / "codename-keep-candidates.txt"
+    codename_listed = _list_row_count(codename_path)
+    merge_section(
+        report_path,
+        "代号判据收紧后的候选",
+        _codename_candidates_body(out_dir),
+        heading=f"## 代号判据收紧后的候选（{codename_listed}）",
+    )
+    # ⑧ 中英混排待裁决（非阻断）。只计数 + 指路径。
+    mixed_residue_path = pathlib.Path(out_dir) / "lists" / "mixed-residue.txt"
+    mixed_residue_count = _list_row_count(mixed_residue_path)
+    merge_section(
+        report_path,
+        "中英混排待裁决",
+        _mixed_residue_body(out_dir),
+        heading=f"## 中英混排待裁决（{mixed_residue_count}，不阻断交付）",
     )
     merge_section(
         report_path,

@@ -43,6 +43,12 @@ import registry
 #: `looks_text` 的 CJK 判据区间（U+40–U+9FFF，逐字照）。
 _CJK_A7 = re.compile(r"[\u4e00-\u9fff]")
 
+#: 中英混排：含 CJK **且**含 ≥2 连续拉丁字母的串（`AIaA 门禁卡` / `第 3 关 · The Factory`）。
+#: 这类串当前整条 `skip:nontext`（`looks_text` 的 CJK 拦截），既不翻也不进清单。
+#: 判据只用于**归因与清单**，不改 `looks_text()` 的返回值 —— 让它进翻译队列会改写
+#: 已有中文（R22）。
+_MIXED_LATIN = re.compile(r"(?=.*[\u4e00-\u9fff])(?=.*[A-Za-z]{2,})")
+
 #: `overrides.tsv` 第一列的「按原文」前缀。`text:<原文>` 命中所有载体。
 OVERRIDE_TEXT_PREFIX = "text:"
 
@@ -180,6 +186,10 @@ WHY_CODES: frozenset = frozenset(
         # （零 API 回填）。状态仍是 `accepted`，同样只为可追溯。
         "consistency:echo-repaired",
         "protect:border",
+        # 中英混排（含汉字 + ≥2 连续拉丁字母）。**不是失败态**：状态仍是 `kept`
+        # 或 `skipped`，只用于把「翻了一半的残留英文」与「本该保留的专名」分开列进
+        # `lists/mixed-residue.txt`。不进 `pending_counts`、不拦 `write`。
+        "mixed:latin",
         # 「这一行认得出族、却没有任何字面量落在**已登记载体**上，而审计侧判得出
         # 它该翻」—— 载体键没登记（对话的 `line1` / `line2`）时原先被 scan 静默跳过，
         # 本图 2009 处对话文本就是这么漏的。状态 `unsupported`（第 1 道闸门会卡住），
@@ -363,6 +373,22 @@ DISPLAY_CARRIERS: frozenset = frozenset({"sign", "book", "book_hover", "name", "
 #: `looks_text` 对它必然为真（一串连续字母），不拦就会以「英文句子」身份进翻译队列，
 #: 模型原样抄回、V5 判空转，白花 token 又污染报告。
 _B64_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{32,}")
+
+
+def is_mixed_latin(text: str) -> bool:
+    """含中文又含 ≥2 连续拉丁字母 —— 交付后仍需人工看一眼的混排串。
+
+    这类串是「上一轮翻了一半、这轮剩下的英文」（`AIaA 门禁卡`、
+    `第 3 关 · The Factory`，真图 316 条条目 / 22 文件）。它们当前整条 `skip:nontext`
+    （`looks_text` 的 CJK 拦截），既不翻也不进任何清单 ⇒ 永远没人知道还剩英文。
+
+    **不据此改 `looks_text()`**：让它们进 translate 队列就意味着模型可能改写已有中文
+    （R22 不覆盖已有中文）。所以只做归因 + 清单，状态仍是 `skipped`，写回行为不变。
+
+    判据刻意宽：只要「有汉字」且「有 ≥2 连续拉丁字母」。单字母（`A 键`）不算 ——
+    那是键位提示，不是残留英文。
+    """
+    return _MIXED_LATIN.match(str(text or "")) is not None
 
 
 def is_blob(text: str) -> bool:
@@ -630,29 +656,43 @@ _FORMAT_CODES = re.compile(r"§[0-9A-FK-ORa-fk-or]")
 _CODENAME_TAIL = "：:，,。.！!？?、"
 
 
+def _is_ordinary_word(token: str) -> bool:
+    """普通词（可读的自然语言词）：长度 ≥2 且含小写字母 —— **不限文字系统**。
+
+    必须用 `str.islower()` 而不是 `[a-z]`：`8 цифр`（俄语「8 位」）里 `цифр` 是小写
+    普通词，按 ASCII 判会漏掉它，于是整串被判成代号（I-01 里 `8 цифр` 就是这么漏的）。
+    `AIaA-Zugangskarte` 的 `Zugangskarte` 同理。
+    """
+    return len(token) >= 2 and any(char.islower() for char in token)
+
+
 def is_codename_shape(text: str) -> bool:
     """单串是否「机器代号 / 玩家 ID」形状 —— 与 `is_decoration` 同级，纯形状判据。
 
-    只认四类强形状（宁可漏，不许把普通英文词放进来，也不许碰纯全大写文案）：
+    **2026-12-02 收紧**（I-01 / I-04）：原第 ① 条「含任一阿拉伯数字 ⇒ 代号」把带数字的
+    普通句子一并判成代号（实测 647 条 `kept/shape` 里 203 条是必译的非英文散文或
+    `8 Digits` 这类 UI 文案）。数字只是**弱信号**，必须与「没有句子结构」同时成立。
 
-    ① 含阿拉伯数字（`DW47`、`BT - 30`、`OS37`、`LAMBO507__`）；
-    ② 首或尾有下划线（`_Trica_`）；
-    ③ **串内连续大写 ≥2 个字母**且有其它小写字母（`LAPTELe` 的 `LAPT`）；
+    现在的四类强形状：
+
+    ① **单 token 且含数字**（`DW47`、`BT - 30`、`OS37`、`8`、`1/8`、`56259348`）；
+    ② **首或尾有下划线**（`_Trica_`、`LAMBO507__`）；
+    ③ **单 token、既有小写又有连续大写 ≥2**（`LAPTELe` 的 `LAPT`）。
+       多 token 的同形态（`VHS Retrieved`）**不再命中** —— 那是「缩写 + 正常词」的
+       UI 文案（I-04 实测 8 例），交给 (b) 档的全大写规则或 (c) 档人工裁决。
+       **连字符复合词例外**：`AIaA-Zugangskarte` / `AIaA-Aufnahmekabine` 的
+       前缀是专名缩写、后半是普通词 ⇒ 命中 ③ 的形态但不是代号，判「该翻」；
+       `TNT-01`（后缀是数字）与 `AIaA`（无连字符）不受影响。
     ④ **缩写串**：≥2 个全大写词，其中**至少 2 个词不含元音**（`DVR PMC`、`XX COOL GUY XX`）。
 
-    **④ 为什么不是「≥2 个全大写词」**：`METALLIC CROWBAR`、`CLICK HERE`、`NO WAY`
-    也是全大写多词，但都是文案；它们的每个词都有元音，按「无元音词计数」正好被排除。
-    单词全大写（`MUI` / `TRK` / `RBC`）一律不命中 —— 单个全大写词是文案，不是代号。
+    **数字在多 token 串里只弱判**：≥4 个 token ⇒ 一律不是代号（那是一句话）；
+    2–3 个 token 且含数字 ⇒ 仅当**没有任何普通词**时才算代号
+    （`PS5` 命中；`8 Digits` / `MK II Armor` / `Level 5` / `Top 10` / `Day 1` 不命中）。
 
-    **③ 刻意不认「首字母大写的驼峰」**（`JustCtlin`、`LockedCantOpenJustForDecoYesYes`）：
-    2026-11-11 用户裁决「形态豁免限键位 —— 驼峰 / 引号只有落在机制键位上才保留」，
-    把 `_UPPER_CAMEL` 也收进来就等于把那条裁决废掉（无键位的内部 ID 会静默变 kept）。
-    这类只能靠 `lists/v5-keep-candidates.txt` 人工裁决。
+    「纯全大写文案」仍一字不放（2026-11-11 裁决），`_abbrev_word_count` 的规则不变。
 
-    **前置否决**：按空白切词，含小写字母的词 ≥2 个 ⇒ 一律不是代号
-    （挡掉 `Tacos 1st Button`、`100-meter sprint`、`DW47: Some text` 这类整句）。
-    尾部冒号 / 全角标点先剥。`MUI` / `TRK` / `Crx` / `Untide` / `METALLIC` **不命中**
-    —— 纯全大写文案按 2026-11-11 裁决仍判该翻，这里一字不放。
+    **边界实测**（2026-12-02，本机真跑）：18 个必留样本 + 38 个必翻样本，错判 1 例
+    （`MK II` 判该翻 —— 与原实现一致，且它是装甲型号不是打码串，走 `overrides.tsv`）。
 
     两个消费点：`report._looks_english()` 用它把代号挡出「残留英文」（代号不是译文，
     全角化后仍是英文形态，不该要求人工确认）；`idle_shape()` 用它把代号先判 (a) 保留。
@@ -660,15 +700,31 @@ def is_codename_shape(text: str) -> bool:
     value = _FORMAT_CODES.sub("", str(text or "")).strip().rstrip(_CODENAME_TAIL)
     if not value:
         return False
-    if sum(1 for token in value.split() if re.search(r"[a-z]", token)) >= 2:
+    tokens = value.split()
+    # 前置否决：≥2 个普通词 ⇒ 是句子，不是代号（挡 `DW47: Some text` 这类）
+    if sum(1 for token in tokens if _is_ordinary_word(token)) >= 2:
         return False
-    if any(char.isdigit() for char in value):
-        return True
-    if value.startswith("_") or value.endswith("_"):
-        return True
     if _abbrev_word_count(value) >= 2:
         return True
-    return re.search(r"[a-z]", value) is not None and re.search(r"[A-Z]{2,}", value) is not None
+    if len(tokens) >= 4:
+        return False
+    if len(tokens) == 1:
+        token = tokens[0]
+        if any(char.isdigit() for char in value):
+            return True
+        if value.startswith("_") or value.endswith("_"):
+            return True
+        if re.search(r"[a-z]", value) and re.search(r"[A-Z]{2,}", value):
+            # ③ 的连字符例外：前缀是大写缩写、后半是普通词（`AIaA-Zugangskarte`）
+            head, sep, tail = token.partition("-")
+            if sep and len(tail) >= 4 and not tail.isupper() and any(char.islower() for char in tail):
+                return False
+            return True
+        return False
+    if any(char.isdigit() for char in value):
+        # `PS5` / `TNT-01` 命中；`Top 10` / `Day 1` / `Level 5` / `MK II Armor` 不命中
+        return not any(_is_ordinary_word(token) for token in tokens)
+    return False
 
 
 def _abbrev_word_count(value: str) -> int:
@@ -715,14 +771,24 @@ def identity_keep(text: str, frozen: Mapping[str, str]) -> str | None:
 
 
 def visible_english(text: str, min_words: int = 2) -> bool:
-    """这段文字是不是「玩家能看见、且显然还没翻」的英文。
+    """这段文字是不是「玩家能看见、且显然还没翻」的外文。
 
-    判据只有两条，刻意做得又窄又硬（宽了会淹掉真缺陷，而白名单是人工兜底的口）：
+    判据只有三条，刻意做得又窄又硬（宽了会淹掉真缺陷，而白名单是人工兜底的口）：
 
-    * **不含 CJK** —— 含汉字就不再是「残留英文」；
-    * **≥ `min_words` 个 ASCII 单词**（`[A-Za-z]{2,}`）—— 单个词一律放过：专名
+    * **不含 CJK** —— 含汉字就不再是「残留英文」（混排另由 `is_mixed_latin()` 归因）；
+    * **有可读词**：`≥ min_words` 个 ASCII 单词（`[A-Za-z]{2,}`）**或** `≥ min_words`
+      段非拉丁字母（希腊 / 西里尔，`_LETTERS_OTHER`）—— 单个词一律放过：专名
       （`Exampleton`）、缩写（`CXXIV`）、单个英文词是既有判据里最难自动裁决的一档，
       交给人工；这类噪音在实测里占绝大多数。
+
+    **第三条的非拉丁分支是 2026-12-02 B9 补的**（原只有 ASCII）：`Задаёт частоты по
+    кодам из 8 цифр.`（俄语物品 lore）在 `dispatchable()` 侧判「该翻」（`looks_text`
+    认得西里尔字母），而审计侧数出 0 个 ASCII 词 ⇒ `skip:one-word` 放过。同一串
+    两条链结论相反，正是 B3/I-02 要根除的那种分叉 —— 而这一条还额外违反 R42
+    「非英文源同样要翻」：109 条必译的俄语散文全靠这条链被静默放过。
+
+    `_LETTERS_OTHER` 与 `looks_text()` 用的是**同一个**正则（不是另抄一份）：两处对
+    「什么算可读字母」必须只有一个答案。
 
     残留审计（`audit.py`）与 `overrides.tsv` 的 SKIP 风险提示共用本函数（同一口径
     只写一份，否则两处迟早对不上）。
@@ -736,7 +802,10 @@ def visible_english(text: str, min_words: int = 2) -> bool:
         return False
     if _CJK_ANY.search(s):
         return False
-    return len(re.findall(r"[A-Za-z]{2,}", s)) >= int(min_words)
+    words = len(re.findall(r"[A-Za-z]{2,}", s))
+    if words >= int(min_words):
+        return True
+    return len(_LETTERS_OTHER.findall(s)) >= int(min_words)
 
 
 def protect(text: str, path: str = "") -> bool:
@@ -1252,6 +1321,10 @@ def classify(
         # 形态判定之前 —— 它是**硬约束**（翻了功能就断），必须压过 keep_shape / auto_skip
         # 那些「大概率的启发式」，但不得压过作者的人工 override。
         status, why = "kept", "coupled"
+    elif is_mixed_latin(text):
+        # 混排串：不翻（R22 不覆盖已有中文），但要可见 —— 落 `skipped` + `mixed:latin`。
+        # 排在 `is_blob` 之前：base64 里不会有汉字，这一条不会抢走它。
+        status, why = "skipped", "mixed:latin"
     elif is_blob(text):
         # base64 载荷（皮肤 `properties.value`）。走 `skip:nontext` —— 它确实
         # 不是待翻文本，不新造原因码（封闭枚举）。

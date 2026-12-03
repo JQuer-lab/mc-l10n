@@ -24,10 +24,17 @@
 判据链全部复用既有函数（不另立第二套口径）：
 
     looks_text → auto_skip → keep_shape → protect → is_decoration → is_fixed_slot
-    → classify.visible_english（≥2 个 ASCII 单词且不含 CJK）
+    → classify.visible_english（≥1 个 ASCII 单词且不含 CJK）
 
-最后一条是唯一的**新增**门限，刻意又窄又硬：单个英文词（`Exampleton` / `CXXIV`）
-放给人工 —— 那是最难自动裁决的一档，宽判据只会把它淹成噪音。
+文本抽取这一层同理：`command_texts()` 是 `cmdkit.scan_line()` 的薄封装 —— **不许**
+在此模块内另写第二套命令字面量抽取逻辑。要改「收哪些」，改 `registry` 的键表
+（那是唯一权威）。2026-12-02 之前本模块自己写了一套括号栈扫描器，与提取侧各判一套，
+实测同一行 `summon minecraft:block_display …`：提取侧一个都不收、审计侧报 80+ 个
+（`fixed` / `textures` / base64 值）。两份实现必然分叉，已删。
+
+`visible_english` 的档位是 1（不是 2）：R41 明令不得因「≥N 个 ASCII 单词」把两词 /
+单词 UI 文案漏出清单。原先的 2 让单单词一律 `skip:one-word`，而 `dispatchable()`
+没有这道门 ⇒ 审计侧永远报不出单单词漏翻。
 """
 
 from __future__ import annotations
@@ -112,12 +119,9 @@ NOOP_STATUS = "written_noop"
 #: 名字里带下标的末段（`messages[0]` → `messages`）。
 _INDEX_TAIL = re.compile(r"(?:\[\d+\])+$")
 
-#: 选择器 `@e[tag="x y"]` 里的引号串不是玩家可见文本，先整段抹掉再取引号串。
-_SELECTOR = re.compile(r"@[A-Za-z_]+\[[^\]]*\]")
-
-#: 机器标识类的键：值必须与命令/实体逐一对应，翻了这个命令就断（实测实证：
-#: `summon … {Tags:["Grégoire"]}` 会被当成「漏扫」）。只收**确定不能翻**的几个，
-#: 不做「像不像标识符」的猜测 —— 猜错会遮住真漏翻。
+#: 机器标识类的键。**已不参与 `command_texts()` 判定**（2026-12-02 起该函数只是
+#: `cmdkit.scan_line()` 的薄封装，收哪些键由 `registry` 的键表决定），仅作文档留存 ——
+#: 删它要连带改 `_IDENTIFIER` 附近的注释引用，不值得动。
 TECH_KEYS = frozenset(
     {
         "Tags", "tag", "Team", "team", "id", "uuid", "UUID", "Objective", "criteria", "trigger",
@@ -145,12 +149,6 @@ _MACRO = re.compile(r"\$\([^)]*\)")
 #: 结构）—— 变量展开后是资源 ID 的一段，永远不会成为玩家要读的一句话。
 #: 与纯占位同一处置（`skip:macro`）；带空格的 `"Hello $(name)"` 不命中，照旧报。
 _MACRO_TEMPLATE = re.compile(r"[A-Za-z0-9_.\-]+[:/][A-Za-z0-9_./\-]*")
-
-#: 方括号 UI 标签的整体形状（`[Next]` / `[ Rounds ]` / `[CLICK HERE]`）。这类文本
-#: 在 scan 侧本来就会进队列（`dispatchable()` 没有 `visible_english` 那道门），审计侧
-#: 却按默认 `min_words=2` 把单个英文词一律放过 ⇒ 同一个串两条链结论相反。只对**这一种
-#: 形状**把门槛降到 1 个词，其它文本仍要求 ≥2 个（单英文专名 / 缩写照旧交人工）。
-_BRACKET_LABEL = re.compile(r"\[[^\[\]]{1,40}\]")
 
 
 class AuditError(Exception):
@@ -234,6 +232,17 @@ def judge(text: str, path: str = "") -> str | None:
     `display` 由路径自己判（`is_display_path`），不设形参 —— 判据只取决于路径，
     多一个参数就多一处传错 / 忘传，而 `classify.dispatchable()` 走的是 `is_display_slot()`。
     两条链必须同结论，否则同一条在 scan 与审计侧会得出相反答案。
+
+    **与 `dispatchable()` 的对账由 `cases_classify.case_chain_parity_scan_vs_audit`
+    机械保证** —— 改判据必须两侧同时改，那条用例会立刻变红（已反向验证：把词数门
+    改回 2 就能抓出 `HUNT` / `Level 5` / `8 Digits`）。
+
+    **本函数看不到的两档由 status 兜**（不是缺陷，是签名决定的）：
+    `scope:vanilla` / `scoreboard:unreferenced` 要全图上下文（官方词库快照 /
+    `setdisplay` 引用并集），`judge(text, path)` 拿不到；机器代号档（`shape` /
+    `shape:id`）按设计不由 `judge()` 判，`classify()` 判 `kept` 后由审计的 `Index`
+    归 D 桶。实测本图 5251 + 41 + 142 条全属这几类，见
+    `case_chain_parity_context_bound_statuses`。
     """
     s = str(text or "").strip()
     if not s:
@@ -252,9 +261,15 @@ def judge(text: str, path: str = "") -> str | None:
         # `$tellraw` 会对宏行解析内层，这类值在提取侧由宏护栏整条剔掉，审计侧必须
         # 同结论 —— 否则闸门 1 挂着一条换机也修不掉的 `unsupported`）。
         return "skip:macro"
+    if classify.is_mixed_latin(s):
+        # 与 `classify()` 同一判据：混排串不是「该翻」，但也不是「干净」——
+        # 它进 `lists/mixed-residue.txt`，不进 A/B 桶（否则残留永远不为 0）。
+        # 排在 `is_blob` / `looks_text` 之前：`looks_text` 的 CJK 拦截会把它判成
+        # `skip:looks-text`，那样就分不出「本来就该留的专名」与「翻了一半的残留英文」。
+        return "mixed:latin"
     if classify.is_blob(s):
-        # base64 载荷（盔甲架皮肤 `properties.value`）。`command_texts()` 会把
-        # `value` 一并收进来，不拦就成 A 漏扫假缺陷。与 `dispatchable()` 同判据。
+        # base64 载荷（盔甲架皮肤 `properties.value`）。收的是 `value` 这个键下的串，
+        # 不拦就成 A 漏扫假缺陷。与 `dispatchable()` 同判据。
         return "skip:nontext"
     if not classify.looks_text(s, is_display_path(path)):
         return "skip:looks-text"
@@ -281,9 +296,11 @@ def judge(text: str, path: str = "") -> str | None:
     if cmdkit.is_translate_only_component(s):
         # 纯 `translate` 组件与 scan 侧同结论（可见文本由语言文件决定）。
         return registry.EXEMPT_KEYS["translate"]["why"]
-    if not classify.visible_english(
-        s, 1 if _BRACKET_LABEL.fullmatch(s) else 2
-    ):
+    if not classify.visible_english(s, 1):
+        # R41：不得因「≥N 个 ASCII 单词」把两词 / 单词 UI 文案漏出清单。
+        # 原来这里是 `2`（方括号标签特例降到 1），于是单单词一律 `skip:one-word`，
+        # 而 `dispatchable()` 没有这道门 ⇒ 审计侧永远报不出单单词漏翻（I-02）。
+        # 与 `report.RESIDUAL_MIN_WORDS = 1` 同档，两处口径只剩一份。
         return "skip:one-word"
     return None
 
@@ -291,32 +308,6 @@ def judge(text: str, path: str = "") -> str | None:
 # --------------------------------------------------------------------------
 # 引号串（`.mcfunction` / `Command` 的最薄扫描，不重建）
 # --------------------------------------------------------------------------
-
-
-def _read_quoted(text: str, index: int) -> Tuple[str, int]:
-    """从 `index`（引号本身）读出一段引号串，返回 `(内容, 下一个下标)`。
-
-    解码走 `cmdkit.unescape()` —— 与提取/重建层**同一套**（`\\\\ \\" \\' \\n \\r \\t`），
-    未知转义（`\\uE063`）原样保留。原先这里把 `\\X` 一律压成 `X`，于是
-
-    * `"\\uE063 \\uE062"` 被读成 `"uE063 uE062"`：既不是源里的字面量（对不上条目，
-      恒判 A 漏扫），又是一串「长得像英文」的东西（1055 处假缺陷里它占 210 处）；
-    * `\\"` 被读成裸 `"`，后续解析的引号配对整体错位，一条 tellraw 能被切成
-      `'The new'` / `'function adds the'` 这类碎片（实测 253 条 `other` 多半是这么来的）。
-
-    这两件事都属「审计侧解码与提取侧不一致」，不是判据问题 —— 判据再调也修不掉。
-    """
-    quote = text[index]
-    cursor = index + 1
-    while cursor < len(text):
-        char = text[cursor]
-        if char == "\\" and cursor + 1 < len(text):
-            cursor += 2
-            continue
-        if char == quote:
-            return cmdkit.unescape(text[index + 1 : cursor]), cursor + 1
-        cursor += 1
-    return cmdkit.unescape(text[index + 1 :]), cursor  # 未闭合：吃到行尾（行级体检另有专职判据）
 
 
 def component_texts(text: str) -> List[str] | None:
@@ -343,79 +334,27 @@ def component_texts(text: str) -> List[str] | None:
 
 
 def command_texts(line: str, _depth: int = 0) -> List[str]:
-    """一行命令里的可见文本（SNBT / JSON 结构里的**值**，不含键名与机器标识）。
+    """一行命令里的可见文本 —— **直接复用提取侧唯一实现** `cmdkit.scan_line()`。
 
-    为什么不能「把引号串照单全收」：`{"text":"Oxidizing chamber"}` 里 `"text"` 也是
-    引号串（键名）、`@e[tag="Secret Base"]` 里的引号串是**选择器参数**、
-    `{Tags:["Grégoire"]}` 里的引号串是实体标签。所以这里按括号栈走一遍，并记住
-    **引入每个容器的键**（SNBT 的键不带引号，必须按裸词 + 冒号识别）：
+    **2026-12-02 重写**（I-02 根因）：本函数原先自己写了一套括号栈扫描器，与
+    `cmdkit.scan_line()` 各判一套「哪个键的值算文本」。两份实现必然分叉，实测同一行
+    `summon minecraft:block_display …`：提取侧返回空表，本函数返回 80+ 个串
+    （`fixed` / `textures` / `minecraft:brown_terracotta` / base64 皮肤值）。于是
+    审计报出一批「扫描阶段根本没收、也不该收」的假缺陷，而真漏扫被词数门挡掉。
 
-    * `{` 下「引号串 + 冒号」是键名 ⇒ 跳过，记成下一个值的键；
-    * 键 ∈ `translate` / `LastOutput`或 `TECH_KEYS`（机器标识）⇒ 值跳过；
-    * 键 ∈ `registry.CMD_CARRIER_KEYS`（`Command` / `command` / `CommandBlockOutput`）
-      ⇒ 值是**一条命令**，递归取它自己的可见文本（整串当文本会把
-      `trigger story_next add 1` / `tellraw @s {…}` 误报成英文残留）；
-    * 其余引号串是候选文本；组件 JSON 取内层 `text`。
+    现在只剩一份实现：`scan_line()` 收什么，本函数就报什么；它不收，本函数也不报。
+    两条链**结构上不可能再分叉** —— 这是 `case_chain_parity_scan_vs_audit`（B9）
+    能机械对账的前提。
+
+    `_depth` 保留为兼容位（`cmdkit` 自己管递归深度 `CMD_NEST_DEPTH`），不再使用。
     """
-    body = _SELECTOR.sub(" ", str(line or ""))
+    try:
+        scan = cmdkit.scan_line(str(line or ""), keep_all=True)
+    except Exception:  # pragma: no cover - `scan_line` 是纯函数，不该抛
+        return []
     out: List[str] = []
-    stack: List[str] = []
-    keys: List[str | None] = []  # 与 `stack` 平行：引入该容器的键名
-    pending: str | None = None
-    index = 0
-    length = len(body)
-    while index < length:
-        char = body[index]
-        if char in "[{":
-            stack.append(char)
-            keys.append(pending)
-            pending = None
-            index += 1
-            continue
-        if char in "]}":
-            if stack:
-                stack.pop()
-                keys.pop()
-            index += 1
-            continue
-        if char in "\"'":
-            content, end = _read_quoted(body, index)
-            probe = end
-            while probe < length and body[probe] in " \t":
-                probe += 1
-            if stack and stack[-1] == "{" and probe < length and body[probe] == ":":
-                pending = content.strip()
-            else:
-                # 值的「持有键」：在 `{…}` 里是紧邻的那个键名（`pending`），
-                # 在 `[…]` 里是引入这个数组的键（`keys[-1]`）。
-                holder = pending if (stack and stack[-1] == "{") else (keys[-1] if keys else None)
-                if holder == "LastOutput":
-                    pass  # 命令输出快照，工具从不 patch —— 翻它等于伪造输出
-                elif holder in registry.CMD_CARRIER_KEYS and _depth < 2:
-                    # 深度上限 2：`Command` 里套 `click_event.command` 已经是极端写法，
-                    # 再深只会是自引用式垃圾，不追。
-                    out.extend(command_texts(content, _depth + 1))
-                elif holder != "translate" and holder not in TECH_KEYS:
-                    _append_text(out, content)
-                pending = None
-            index = end
-            continue
-        # 裸词：SNBT 的键名（`Tags:` / `text:`）以及裸值（`stone` / `@p`）
-        start = index
-        while index < length and body[index] not in " \t\r\n,{}[]:=()":
-            index += 1
-        word = body[start:index]
-        probe = index
-        while probe < length and body[probe] in " \t":
-            probe += 1
-        if word and probe < length and body[probe] == ":":
-            pending = word
-            index = probe + 1
-            continue
-        if word:
-            pending = None
-            continue
-        index += 1  # 落单的分隔符（`,` / `:` / `(` …）
+    for literal in scan.get("literals") or []:
+        _append_text(out, str(literal.get("text") or ""))
     return out
 
 
