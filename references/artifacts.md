@@ -8,7 +8,7 @@
 | 文件 | 语义 | 谁写 | 能不能删 |
 | --- | --- | --- | --- |
 | `entries.json` | 条目表：定位、原文、译文、状态的唯一真相源 | `scan` 建、各阶段改状态 | 不能（Agent 不得直接读写，见 `SKILL.md`） |
-| `manifest.json` | 阶段状态、覆盖闸门、版本溯源、解析失败登记 | 各阶段 | 不能（删了等于丢阶段链） |
+| `manifest.json` | 阶段状态、覆盖闸门、版本溯源、解析失败登记；`scoreboard` 键记 objective 显示名的可见性对账（四键：`referenced` 被 `DisplaySlots` / `setdisplay` 引用、`listed` 全图出现过 `objectives list`、`titled` 作者起了人话标题、`unreferenced_displays` 三条证据都没采到） | 各阶段 | 不能（删了等于丢阶段链） |
 | `stats.json` | 各阶段计数合并视图 | 各阶段替换自己那段 | 派生，可删 |
 | `glossary.candidates.tsv` | 专名候选表（旁路文件） | `scan` | 派生，可删 |
 | `glossary.candidates.filtered.tsv` | 被自动剔掉的普通名词（词 / 次数 / 原因 / 示例）；`reason = rare:<句数>` 表示只出现 1–2 句的低频候选 | `scan` | 派生，可删 |
@@ -22,7 +22,7 @@
 | `lists/decisions.tsv` | **待裁决统一清单**：`unsupported` / `idle_pending` / `rejected` 逐条一行，9 列（`uid` / `status` / `why` / 来源 / 位置 / `slot` / 原文 / 译文 / `建议`）；`todo` / `translate_failed` 只在表头计数。原文与译文按 `\n\r\t\\` 两字符转义、一行一条；每轮重写（含空表） | `validate` | 派生，可删 |
 | `lists/override-candidates.tsv` | 术语表装不下的多行原文（`why=V5` 且含换行 / Tab）：`text:<转义原文>\tKEEP\t<转义原文>`，与 `overrides.tsv` 逐字节同形，整段追加即生效；单行原文不进这张表（走 glossary 的 identity 行） | `validate` | 派生，可删 |
 | `lists/residual-audit.txt` | 残留审计逐**片段**明细（报告内联按 `(桶, 文件, 行)` 聚合、行尾 `×N`）；白名单就是照着这份抄 | `verify` | 派生，可删 |
-| `lists/audit_allow.txt` | 残留审计白名单（每行 `路径\|原文`），唯一降噪口 | 人写 | **不能删** |
+| `lists/audit_allow.txt` | 残留审计白名单（每行 `source_file\|field_path\|原文`），唯一降噪口 | 人写 | **不能删** |
 | `lists/rejects-<rule>.txt` | 某条规则拒收超过 200 条时的外置明细（如 `rejects-v4.txt`），与报告内联行逐字节相同 | `validate` | 派生，可删 |
 | `lists/agent-batches.jsonl` | 派工清单（仅 agent 后端） | `translate` | 派生（每次整文件重写；api 路线启动时也清） |
 | `lists/agent-plan.json` | 派工计划（仅 agent 后端）：批数 / 每批体量 / 耗时估算 / 建议后端 / 每批绝对回填路径 | `translate` | 派生（每次重写，无待译组即删） |
@@ -43,7 +43,7 @@
 
 残留审计例外：内联按 `(桶, 文件, 行)` 聚合（同一行的多个文本片段合成一条、行尾 `×N`），
 外置 `lists/residual-audit.txt` 仍逐**片段**列出且不截断 —— 它是照着抄进白名单的输入，
-聚合或截断都会把 `路径|原文` 抄错。
+聚合或截断都会把 `source_file|field_path|原文` 抄错。
 
 ## 清单开头的作用域注释
 
@@ -53,9 +53,19 @@
 
 ## 白名单 `lists/audit_allow.txt` 的写法
 
+每行**固定三段**：`source_file|field_path|原文`，两个路径都必须写。
+
+- **为什么必须三段**：只写一个路径时无法确定「哪个文件的哪一行」——写 `line[1]`
+  会跨文件放行所有同名列，写某个 `source_file` 会放行它下面所有片段。实测一条
+  `line[1]|…` 能同时放行三个不同文件里的 `line[1]`，白名单就成了「放行一整片」的口子。
+- **旧两段行（`路径|原文`）不再生效**，且会计入报告的「N 行旧格式不生效」提示 ——
+  不会静默失效，但也不会被放行。
 - 「原文」可写**完整原文**，也可写**前缀**（≥32 字符即生效，命中同前缀的长串）：
   报告内联按 120 字符截断排版，外置清单 `lists/residual-audit.txt` 给全文，抄哪一份都对。
 - 短串（<32 字符）仍按精确命中，防「一行 8 字符前缀放行一整片」。
+- 原文里可以含 `|`（`a|b` 形态的告示牌文字）—— 解析按「前两段是路径、第三段起全是原文」，
+  不会被切断。
+- 抄写来源：`lists/residual-audit.txt` 每行已给出 `source_file` 与 `field_path`，加一列原文即可。
 - 文件带 UTF-8 BOM 也能读。
 
 ## `fingerprint.json` 与 `stats.json` 的两个容易搞混的点

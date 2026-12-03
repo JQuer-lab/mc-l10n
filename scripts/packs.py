@@ -64,14 +64,30 @@ class LangError(Exception):
 #: 数据包 JSON 的白名单判定整片落空）。
 PACK_ROOTS = ("assets/", "shaders/", "data/", "pack.mcmeta")
 
+#: 世界内目录包多出的一层容器：`<容器>/<包名>/` 之后才是真正的包内路径。
+#: zip 形态的 rel 是 `<归档>::<条目>`，条目名本身不带这层 ⇒ 只对目录形态生效。
+_WORLD_PACK_ROOTS = ("datapacks/", "resourcepacks/")
+
 
 def strip_pack_prefix(name: str) -> str:
-    """剥掉 zip 内条目的唯一顶层目录前缀（MUST）。
+    """剥掉「容器 + 包名」两级前缀，得到包内路径（MUST）。
 
-    只在**剥完之后确实是包内路径**（以 `PACK_ROOTS` 之一开头）时才剥一层：
+    两种形态都要剥，否则包内文件全部静默跳过：
+    * 世界内目录包 `datapacks/<包名>/data/...`、`resourcepacks/<包名>/assets/...`；
+    * zip 内条目 `mypack/assets/...`（唯一顶层目录前缀）。
+
+    只在**剥完之后确实是包内路径**（以 `PACK_ROOTS` 之一开头）时才剥：
     `assets/...` / `data/...` / `shaders/...` 本身就在根级，不能把首段当顶层前缀。
     """
     normalized = name.replace("\\", "/").lstrip("/")
+    for root in _WORLD_PACK_ROOTS:
+        if not normalized.startswith(root):
+            continue
+        head, separator, tail = normalized[len(root):].partition("/")
+        # 不是「包名/包内路径」形态（如 `datapacks/readme.txt`）⇒ 不动
+        if separator and head and tail.startswith(PACK_ROOTS):
+            return tail
+        break
     if normalized.startswith(PACK_ROOTS):
         return normalized
     head, separator, rest = normalized.partition("/")

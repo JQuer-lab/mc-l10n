@@ -46,14 +46,11 @@ _CJK_A7 = re.compile(r"[\u4e00-\u9fff]")
 #: 中英混排：含 CJK **且**含 ≥2 连续拉丁字母的串（`AIaA 门禁卡` / `第 3 关 · The Factory`）。
 #: 这类串当前整条 `skip:nontext`（`looks_text` 的 CJK 拦截），既不翻也不进清单。
 #: 判据只用于**归因与清单**，不改 `looks_text()` 的返回值 —— 让它进翻译队列会改写
-#: 已有中文（R22）。
+#: 已有中文（工具不改写既有中文）。
 _MIXED_LATIN = re.compile(r"(?=.*[\u4e00-\u9fff])(?=.*[A-Za-z]{2,})")
 
 #: `overrides.tsv` 第一列的「按原文」前缀。`text:<原文>` 命中所有载体。
 OVERRIDE_TEXT_PREFIX = "text:"
-
-#: `auto_skip` 的标识符形状。
-_IDENT = r"^(?:[a-z][a-z0-9_]*|[A-Z]?[a-z][A-Za-z0-9_]*[A-Z][A-Za-z0-9_]*)$"
 
 #: `keep_shape`：西文人名缩写与网址。
 #: 末词必须**含小写字母**。真姓氏有大小写（`Blacklite` / `Scrivener` / `Tolkien`），
@@ -91,6 +88,17 @@ _LETTERS2 = re.compile(r"[A-Za-z]{2,}")
 #: 计划给的正则 `^[A-Z]\.(?:[A-Z]\.)+$` 只覆盖带尾点的 `R.I.P.`，实测两例都无尾点，
 #: 这里放宽成 `\.?` 结尾。
 _DOTTED_ABBR = re.compile(r"[A-Z](?:\.[A-Z])+\.?")
+
+#: 小写连字符复合词（`co-workers` / `sign-in` / `one-way` / `up-to-date`）。
+#: 只含 `[a-z-]`、至少两段，**首段允许单字母**（`e-mail` / `x-ray` / `u-turn`
+#: 是日常英文词，把首段也卡到 ≥2 字母会漏掉它们），后续段要求 ≥2 字母
+#: （`a-b` 两端都是单字母 ⇒ 不命中，那是标识符式的占位而非词）。
+#: 标识符不会长这样（`my_ident` 是下划线、`minecraft:stone` 带冒号、`v1-2` 含数字、
+#: `T-shirt` 首字母大写 ⇒ 都不命中）。
+#: 判据的作用是把这类英文词从 `_IDENT_LIKE` 的「含连字符 ⇒ 标识符」里捞出来：
+#: 告示牌上写 `co-workers` 是玩家直接读到的英文（实测 `Dream_World_First_Contact`
+#: 的告示牌第 3 行），漏了就是整片复合词系统性地不翻。
+_HYPHEN_WORD = re.compile(r"[a-z]+(?:-[a-z]{2,})+")
 
 #: 单 token 相对路径（`file/Gorify_FREE_1.21.11.zip`、`data/fkgm/...mcfunction`）。
 #: 玩家**不读文件名**：实测 `click_event.command` 里 `/datapack disable "file/xxx.zip"` 的
@@ -212,7 +220,6 @@ WHY_CODES: frozenset = frozenset(
         "protect:ident",
         "debug:head-id",
         "debug:camera-entity",
-        "debug:objective-ident",
         # `LastOutput` 键位（明列不得翻）。与 `scope:level-dat` / `scope:vanilla`
         # 同属「键位豁免」，故沿用 `scope:` 前缀，状态为 `skipped`。
         "scope:lastoutput",
@@ -353,6 +360,12 @@ def looks_text(text: str, display: bool = False) -> bool:
     # 中间的 `-` / `:` / `.` 照旧算标识符特征。
     probe = s.rstrip(".-_:")
     if _IDENT_LIKE.fullmatch(probe):
+        # 小写连字符复合词先放行：`co-workers` / `sign-in` 是英文词，不是标识符。
+        # 放在标识符特征的拦截**之前** —— 否则「含连字符 ⇒ 标识符」会整片吃掉它们。
+        # 只有「全小写 + 每段 ≥2 字母 + 无数字/下划线/冒号/斜杠」的形态才走到这里，
+        # `my_ident` / `minecraft:stone` / `a-b` / `T-shirt` 一概不受影响。
+        if _HYPHEN_WORD.fullmatch(probe):
+            return True
         # 只放宽「短词」这一条：显示位上的 `to` / `of` / `in` 是正文。标识符的
         # 其它特征（数字 / 点 / 下划线 / 连字符 / 斜杠 / 冒号）**照旧**拦 —— 放宽它们
         # 会让告示牌上的 `my_ident` / `minecraft:villager` 一起进翻译队列，白花 token。
@@ -383,7 +396,7 @@ def is_mixed_latin(text: str) -> bool:
     （`looks_text` 的 CJK 拦截），既不翻也不进任何清单 ⇒ 永远没人知道还剩英文。
 
     **不据此改 `looks_text()`**：让它们进 translate 队列就意味着模型可能改写已有中文
-    （R22 不覆盖已有中文）。所以只做归因 + 清单，状态仍是 `skipped`，写回行为不变。
+    （工具不改写已有中文）。所以只做归因 + 清单，状态仍是 `skipped`，写回行为不变。
 
     判据刻意宽：只要「有汉字」且「有 ≥2 连续拉丁字母」。单字母（`A 键`）不算 ——
     那是键位提示，不是残留英文。
@@ -472,15 +485,22 @@ def is_display_slot(entry: Mapping[str, object]) -> bool:
 
 
 def auto_skip(text: str, path: str) -> str | None:
-    """`auto_skip`：四条 100% 确定的形状，返回原因码。"""
+    """`auto_skip`：四条 100% 确定的形状，返回原因码。
+
+    **不含 objective 显示名的「像标识符 ⇒ 不翻」**：那条判据曾以「值长得像 ID」
+    推「玩家看不见」，因果是错的 —— `DisplaySlots` 指向它、`setdisplay` 引用它、
+    或全图出现过 `objectives list` 时，玩家屏幕上就是这串字（实测 `wait` /
+    `Death_Count` / `animationtimer` 三条都是值等于内部名却在显示）。可见性归
+    `scan._scoreboard_summary()` 用那三条权威证据判，`auto_skip()` 只认文本形状，
+    没有图级上下文，不能替它下结论；形状确实是 ID 的会由 `dispatchable()` 的
+    `looks_text` 与 `keep_shape` 正常处置，不需要这里再拦一道。
+    """
     s = (text or "").strip()
     p = path or ""
     if s.startswith("Custom Head ID:"):
         return "debug:head-id"
     if s in ("Camera", "Globe") and ("custom_name" in p or "Command" in p):
         return "debug:camera-entity"
-    if p.endswith("DisplayName") and "Objectives" in p and re.fullmatch(_IDENT, s):
-        return "debug:objective-ident"
     # ④ 成书页里的命令。两条判据必须**同时**成立，缺一条都会误杀：
     # 1. 只看文本形状不够 —— 告示牌上写 `/spawn` 是给玩家看的提示，那条必须翻，
     #    所以还要钉住「路径是成书页」；
@@ -655,12 +675,25 @@ _FORMAT_CODES = re.compile(r"§[0-9A-FK-ORa-fk-or]")
 #: 代号 / 玩家 ID 尾部常带的标点（中文全角冒号也在内）——判形状前先剥掉。
 _CODENAME_TAIL = "：:，,。.！!？?、"
 
+#: 连串的感叹 / 问号（`!!!!11!!!1!` / `!!!!!!!!!!!`）：玩家打字式的强调，不是代号。
+#: 单个标点不算（`DVR PMC!` 仍按代号处理）—— 只有连串才是「这是文案」的信号。
+#: 实测三条真实告示牌都含连串：`DONT DO IT!!!!11!!!1!` / `TO YOU'RE SOLE!!!1!`
+#: / `AROURNGG!!!!!!!!!!!1!`。`_CODENAME_TAIL` 只剥**尾部**，句中那截原样参与判断，
+#: 于是 `_abbrev_word_count` 拿到 `!!!!11!!!1!` 这种含 `!` 的「词」⇒ 算 0 ⇒ 落到
+#: 「单 token 且含数字」档被判代号。
+_PUNCT_NOISE = re.compile(r"[!?！？]{2,}")
+
+#: 纯数值 + 百分号（`100%` / `87.5％`）：数值不是待翻文本，也不是「含数字的机器串」。
+#: 判它不算代号时为的是让它走 `looks_text` 的既有判据（数字 ⇒ 非文本），归因落到
+#: 「本来就不该翻」，而不是「看起来像代号」—— 后者会让人误以为要人工裁决。
+_PERCENT_VALUE = re.compile(r"\d+(?:\.\d+)?\s*[%％]")
+
 
 def _is_ordinary_word(token: str) -> bool:
     """普通词（可读的自然语言词）：长度 ≥2 且含小写字母 —— **不限文字系统**。
 
     必须用 `str.islower()` 而不是 `[a-z]`：`8 цифр`（俄语「8 位」）里 `цифр` 是小写
-    普通词，按 ASCII 判会漏掉它，于是整串被判成代号（I-01 里 `8 цифр` 就是这么漏的）。
+    普通词，按 ASCII 判会漏掉它，于是整串被判成代号（`8 цифр` 就是这么漏的）。
     `AIaA-Zugangskarte` 的 `Zugangskarte` 同理。
     """
     return len(token) >= 2 and any(char.islower() for char in token)
@@ -669,7 +702,7 @@ def _is_ordinary_word(token: str) -> bool:
 def is_codename_shape(text: str) -> bool:
     """单串是否「机器代号 / 玩家 ID」形状 —— 与 `is_decoration` 同级，纯形状判据。
 
-    **2026-12-02 收紧**（I-01 / I-04）：原第 ① 条「含任一阿拉伯数字 ⇒ 代号」把带数字的
+    **2026-12-02 收紧**：原第 ① 条「含任一阿拉伯数字 ⇒ 代号」把带数字的
     普通句子一并判成代号（实测 647 条 `kept/shape` 里 203 条是必译的非英文散文或
     `8 Digits` 这类 UI 文案）。数字只是**弱信号**，必须与「没有句子结构」同时成立。
 
@@ -679,7 +712,7 @@ def is_codename_shape(text: str) -> bool:
     ② **首或尾有下划线**（`_Trica_`、`LAMBO507__`）；
     ③ **单 token、既有小写又有连续大写 ≥2**（`LAPTELe` 的 `LAPT`）。
        多 token 的同形态（`VHS Retrieved`）**不再命中** —— 那是「缩写 + 正常词」的
-       UI 文案（I-04 实测 8 例），交给 (b) 档的全大写规则或 (c) 档人工裁决。
+       UI 文案（实测 8 例），交给 (b) 档的全大写规则或 (c) 档人工裁决。
        **连字符复合词例外**：`AIaA-Zugangskarte` / `AIaA-Aufnahmekabine` 的
        前缀是专名缩写、后半是普通词 ⇒ 命中 ③ 的形态但不是代号，判「该翻」；
        `TNT-01`（后缀是数字）与 `AIaA`（无连字符）不受影响。
@@ -697,8 +730,18 @@ def is_codename_shape(text: str) -> bool:
     两个消费点：`report._looks_english()` 用它把代号挡出「残留英文」（代号不是译文，
     全角化后仍是英文形态，不该要求人工确认）；`idle_shape()` 用它把代号先判 (a) 保留。
     """
-    value = _FORMAT_CODES.sub("", str(text or "")).strip().rstrip(_CODENAME_TAIL)
+    value = _FORMAT_CODES.sub("", str(text or "")).strip()
+    if _PERCENT_VALUE.fullmatch(value):
+        # `100%` / `87.5％`：纯数值。仍归「本来不该翻」，但归因要说清是数值不是机器串。
+        return True
+    value = value.rstrip(_CODENAME_TAIL)
     if not value:
+        return False
+    if _PUNCT_NOISE.search(value):
+        # 连串感叹 / 问号 ⇒ 玩家手打的口号或强调（`DONT DO IT!!!!11!!!1!`）。
+        # 这是**文案**形状，不是代号 —— 必须排在下面的 token 形态判据之前，
+        # 否则句中那截 `!!!!11!!!1!` 会让 `_abbrev_word_count` 算 0、
+        # 落进「单 token 且含数字 ⇒ 代号」档。
         return False
     tokens = value.split()
     # 前置否决：≥2 个普通词 ⇒ 是句子，不是代号（挡 `DW47: Some text` 这类）
@@ -781,10 +824,10 @@ def visible_english(text: str, min_words: int = 2) -> bool:
       （`Exampleton`）、缩写（`CXXIV`）、单个英文词是既有判据里最难自动裁决的一档，
       交给人工；这类噪音在实测里占绝大多数。
 
-    **第三条的非拉丁分支是 2026-12-02 B9 补的**（原只有 ASCII）：`Задаёт частоты по
+    **第三条的非拉丁分支是 2026-12-02 补的**（原只有 ASCII）：`Задаёт частоты по
     кодам из 8 цифр.`（俄语物品 lore）在 `dispatchable()` 侧判「该翻」（`looks_text`
     认得西里尔字母），而审计侧数出 0 个 ASCII 词 ⇒ `skip:one-word` 放过。同一串
-    两条链结论相反，正是 B3/I-02 要根除的那种分叉 —— 而这一条还额外违反 R42
+    两条链结论相反，正是「两条链各判一套」要根除的那种分叉 —— 而这一条还额外违反「非英文源同样要翻」
     「非英文源同样要翻」：109 条必译的俄语散文全靠这条链被静默放过。
 
     `_LETTERS_OTHER` 与 `looks_text()` 用的是**同一个**正则（不是另抄一份）：两处对
@@ -1322,7 +1365,7 @@ def classify(
         # 那些「大概率的启发式」，但不得压过作者的人工 override。
         status, why = "kept", "coupled"
     elif is_mixed_latin(text):
-        # 混排串：不翻（R22 不覆盖已有中文），但要可见 —— 落 `skipped` + `mixed:latin`。
+        # 混排串：不翻（工具不改写已有中文），但要可见 —— 落 `skipped` + `mixed:latin`。
         # 排在 `is_blob` 之前：base64 里不会有汉字，这一条不会抢走它。
         status, why = "skipped", "mixed:latin"
     elif is_blob(text):

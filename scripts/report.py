@@ -214,7 +214,8 @@ def _payload_text(raw: str) -> str:
 
 #: 「本来就该留英文」的 `why` 前缀。命中任一即不进残留段。
 #:
-#: * `shape` / `shape:id`：键位是内部 ID（`CustomName` 与 `Name` 逐字相同等）；
+#: * `shape` / `shape:id`：键位是内部 ID（`shape:id` 现在只剩 Team 显示名这类
+#:   「没有权威可见性字段」的位置 —— objective 的显示名改由 `scoreboard:` 那档判）；
 #: * `coupled`：被选择器按名引用，翻了红石 / 交易 / `clear` 会全落空；
 #: * `override:KEEP` / `glossary:keep`：人工判了「保持英文」（人工决定不得被报告当成缺陷）；
 #: * `protect:`：边框 / 标识符等保护集；
@@ -863,6 +864,7 @@ def _audit_body(
     counts: Mapping[str, int],
     lang: Mapping[str, int],
     out_dir: pathlib.Path,
+    allow_legacy: int = 0,
 ) -> List[str]:
     """`report.md` 的「残留审计」段正文（四桶 + 明细 + 白名单用法）。
 
@@ -895,9 +897,22 @@ def _audit_body(
         f"A + B 共 **{int(counts.get('A', 0)) + int(counts.get('B', 0))} 处**，"
         f"落在 **{int(counts.get('lines', 0))} 行**（同一行的多个组件碎片算多处）。",
         "",
-        "白名单写法：`lists/audit_allow.txt` 每行 `路径|原文`（`路径` 可写 `source_file` 或 "
-        "`field_path`；`#` 开头为注释）。写了才不计数 —— 这是唯一降噪口，别改判据。",
+        "白名单写法：`lists/audit_allow.txt` 每行 `source_file|field_path|原文`（三段，"
+        "两个路径都要写；`#` 开头为注释）。只写一个路径的两段行**不生效** —— "
+        "单写 `line[1]` 会跨文件放行同名列，所以路径必须精确到文件。"
+        "原文本可写完整值，也可写 ≥32 字符的前缀（长载荷从报告里抄不全）。"
+        "写了才不计数 —— 这是唯一降噪口，别改判据。",
         "",
+        *(
+            [
+                f"**注意**：`lists/audit_allow.txt` 里有 {allow_legacy} 行是旧两段格式，"
+                "本版**不生效**（只写一个路径无法确定是哪个文件哪一行）。"
+                "请补上 `source_file` 与 `field_path` 两列，格式 `source_file|field_path|原文`。",
+                "",
+            ]
+            if allow_legacy
+            else []
+        ),
         "已知边界：`.mcfunction` 只扫**引号串**（组件 JSON 取内层 `text`）。裸位置参数"
         "（`say Hello` / `title @p title Victory`）不在本审计范围内，那类漏扫由 `entries` "
         "侧的提取路径负责（见「四族引号位置参数」那条已知缺陷）。",
@@ -1050,12 +1065,39 @@ def _fixed_rows(payload: Mapping[str, object]) -> List[dict]:
 
 
 def _by_design_rows(payload: Mapping[str, object]) -> List[dict]:
-    """② 「本来不该翻」：`kept` / `skipped` 且原文非空 —— 属**正确结果**。"""
+    """② 「本来不该翻」：`kept` / `skipped` 且原文非空 —— 属**正确结果**。
+
+    **不含** `scoreboard:` 那档：它只是「判据没找到引用」的**推断**，不是机制上
+    确定不可翻，混在这里会让读者以为已核实（见 `_inferred_invisible_rows()`）。
+    """
     return [
         entry
         for entry in payload["entries"]  # type: ignore[index]
         if str(entry.get("status") or "") in ("kept", "skipped")
         and str(entry.get("original") or "")
+        and not _is_inferred_invisible(entry)
+    ]
+
+
+def _is_inferred_invisible(entry: Mapping[str, object]) -> bool:
+    """该条是否属「推断不可见」—— 只靠 `scoreboard:` 那档结论，没有机制保证。"""
+    return str(entry.get("why") or "").startswith("scoreboard:")
+
+
+def _inferred_invisible_rows(payload: Mapping[str, object]) -> List[dict]:
+    """②b 「推断不可见」：`scoreboard:unreferenced` 那批 —— 与「本来不该翻」分列。
+
+    为什么单列：`protect:ident` / `shape` / `coupled` 是**机制上确定**不可翻（标识符
+    形态、选择器按名引用），而这批只是「全图没采到引用它的证据」。判据一旦漏采
+    （宏行、未登记的命令族、存档字段位置变了），结论就是错的 —— 混在正确结果里，
+    读者无法分辨哪些能放心、哪些要复核。
+    """
+    return [
+        entry
+        for entry in payload["entries"]  # type: ignore[index]
+        if str(entry.get("status") or "") in ("kept", "skipped")
+        and str(entry.get("original") or "")
+        and _is_inferred_invisible(entry)
     ]
 
 
@@ -1088,7 +1130,7 @@ def _mixed_residue_body(out_dir: pathlib.Path) -> List[str]:
     return [
         f"共 {total} 条（{distinct} 个文件）已列 `lists/{path.name}`。",
         "",
-        "这类串含**既有中文**：工具按 R22 不改写，所以它们整条 `skipped`。",
+        "这类串含**既有中文**：工具不改写既有中文，所以它们整条 `skipped`。",
         "每行分开列「中文段 / 拉丁段」，人扫一眼即可判断「`AIaA` 是专名、不必动」。",
         "若确认某条的拉丁段该译：**人工改源文件后重跑 scan** —— 不要让工具去改它。",
         "",
@@ -1100,7 +1142,7 @@ def _codename_candidates_body(out_dir: pathlib.Path) -> List[str]:
     """⑦ 代号判据收紧后的候选：**只计数 + 指路径**，不内联全量。
 
     数据源是 `validate` 落盘的 `lists/codename-keep-candidates.txt`（本段不自己重算 ——
-    重算就是第二套判据，那正是 B3 根除的毛病）。文件首行的 `# 翻回 N 条 · 其中 ≤3 token
+    重算就是第二套判据，那正是「两条链各判一套」的毛病）。文件首行的 `# 翻回 N 条 · 其中 ≤3 token
     的 M 种原文进候选` 是 `validate` 写的真实数字，这里原样读出来。
 
     文件不存在（没跑过 `validate`）⇒ 整段写「无」，不编数字。
@@ -2414,11 +2456,14 @@ def run(
         audit_result = audit.audit(root, payload, out_dir)
     except audit.AuditError as exc:
         audit_result = {"rows": [], "counts": {"A": 0, "B": 0, "C": 0, "D": 0, "residual": 0, "lines": 0},
-                        "lang": {"files": 0, "keys": 0, "missing": 0, "same": 0}}
+                        "lang": {"files": 0, "keys": 0, "missing": 0, "same": 0},
+                        "allow_legacy": 0}
         messages.append(f"残留审计未跑（{exc}）；本项按 0 条计")
     audit_rows = list(audit_result["rows"])
     audit_counts = dict(audit_result["counts"])
     audit_lang = dict(audit_result["lang"])
+    # 旧两段格式的白名单行数：不生效但必须报出来（否则「写了没生效」无人知晓）。
+    audit_allow_legacy = int(audit_result.get("allow_legacy") or 0)
 
     counts = {
         "translated": len(done),
@@ -2476,6 +2521,14 @@ def run(
     counts["book_overflow"] = sum(int(row["overflow"]) for row in book_rows)
     failures = _failure_counts(payload)
     by_design = _by_design_rows(payload)
+    # 「推断不可见」单列：从 by_design 里按 `scoreboard:` 抽出（两者互斥，见分段函数）。
+    inferred_invisible = _inferred_invisible_rows(payload)
+    # `objectives list` 出现过 ⇒ 全部显示名按可见处理。「推断不可见」为 0 不是核实结果，
+    # 是判据整体失效时的保守选择 —— 报告必须说清，否则读者会误读。
+    _board = manifest.get("scoreboard") if isinstance(manifest, Mapping) else None
+    scoreboard_listed_note = bool(
+        (_board or {}).get("listed") if isinstance(_board, Mapping) else False
+    )
     fixed = _fixed_rows(payload)
     mixed = _mixed_rows(payload)
     # 非英文源（照翻）条数 —— 只是报告口径，不新增状态、不进任何闸门。
@@ -2483,13 +2536,6 @@ def run(
         1
         for entry in payload["entries"]  # type: ignore[index]
         if classify.is_non_english_source(str(entry.get("original") or ""))
-    )
-    # 没被 setdisplay / objectives list 引用到的 objective 显示名（不翻）。
-    # 只报数，不新增状态、不进闸门 —— 结论已落在 `why` 上，这里只是让它可见。
-    scoreboard_unreferenced = sum(
-        1
-        for entry in payload["entries"]  # type: ignore[index]
-        if str(entry.get("why") or "") == "scoreboard:unreferenced"
     )
     # 被归一化重写过的条目（`why = consistency:normalized`，状态仍 accepted）。
     # 只报数：改写发生在 validate、write 成功后会清 `why`，所以这一行是「本轮改写过」。
@@ -2791,13 +2837,10 @@ def run(
         "### 本来不该翻（正确结果）",
         "",
         f"共 {len(by_design)} 条：`kept` / `skipped`，按保护规则本就该留英文。",
+        "（未引用的 objective 显示名不在此列 —— 那批是**推断**，见下一小节。）",
         "",
         f"非英文源（西里尔 / 希腊 / 假名 / 谚文）条目 {non_english_source} 条："
         "**照翻**，只把数字判据放宽成「个数不得减少」（时刻形态改写不算不守恒）。",
-        "",
-        f"未被引用的 objective 显示名 {scoreboard_unreferenced} 条：全图既没有 "
-        "`scoreboard objectives setdisplay` 指向它、也没有 `objectives list` 会打印它 ⇒ "
-        "玩家看不到，**不翻**。",
         "",
         f"归一化重写 {normalized_entries} 条：同一原文在全图出现了多种译法，"
         "已统一到 uid 最小的那条（`why = consistency:normalized`，状态仍 accepted，"
@@ -2808,6 +2851,44 @@ def run(
         "",
     ]
     still_body.extend(_section_body(by_design, out_dir, "by-design"))
+    # 「推断不可见」必须**紧跟**在「本来不该翻」之后：两段读起来是「确定的」与
+    # 「推断的」对照，中间插别的段会让读者以为它们同属一类结论。
+    if inferred_invisible:
+        still_body.extend(
+            [
+                "",
+                f"### 推断不可见（未核实）（{len(inferred_invisible)}）",
+                "",
+                "这批**没有**玩家侧的确认，只是判据推断「没被任何显示槽 / 命令引用」：",
+                "`scoreboard:unreferenced` —— 全图既没有 `DisplaySlots` 指向它、也没有 "
+                "`setdisplay` / `objectives list` 会打印它。",
+                "",
+                "与上一段的区别：上一段（`protect:ident` / `shape` / `coupled`）是"
+                "**机制上确定**不可翻；这一段是**推断**，判据一旦漏采证据（宏行、"
+                "未登记命令族、存档字段位置变了）就会把它们判错。",
+                "",
+                "复核方式：看 `manifest.json` 的 `scoreboard.referenced` / `scoreboard.listed` "
+                "两键，或直接在游戏里执行 `scoreboard objectives list`。",
+                "",
+                "**作者起了人话标题的（`DisplayName != Name`）不在这一段** —— 起标题本身"
+                "就是「这条要上屏给人看」的证据，已按可见处理。这一段剩下的都是值等于"
+                "内部名、且全图没采到任何引用证据的纯标识符。",
+                "",
+            ]
+        )
+        still_body.extend(_section_body(inferred_invisible, out_dir, "inferred-invisible"))
+    if scoreboard_listed_note:
+        # `objectives list` 一出现就全图放行 —— 这是**判据整体失效**的保守选择，
+        # 不是「核实过都可见」。不写清楚，读者会把「本档 0 条」误读成「本图没有不可见的显示名」。
+        still_body.extend(
+            [
+                "",
+                "**注意**：本图出现过 `scoreboard objectives list`，按「宁可多翻」取全图放行 —— "
+                "全部 objective 显示名都按可见处理（「推断不可见」一档因此为 0）。"
+                "这是判据整体失效时的保守选择，**不是**核实结果。",
+                "",
+            ]
+        )
     # 两类「人工判过 / 机器判过」的结论单列出来 —— 以前它们混在几千条 by-design
     # 里，想复核「谁定的保持英文」「哪些名字因为被选择器引用而不翻」只能翻 `entries.json`。
     if keep_override:
@@ -2842,7 +2923,7 @@ def run(
     merge_section(
         report_path,
         "残留审计",
-        _audit_body(audit_rows, audit_counts, audit_lang, out_dir),
+        _audit_body(audit_rows, audit_counts, audit_lang, out_dir, audit_allow_legacy),
         heading=(
             f"## 残留审计（A 漏扫 {counts['audit_missing']} / B 漏写 {counts['audit_unwritten']}"
             f" / C 白名单 {counts['audit_allowed']} / D 已裁决 {counts['audit_decided']}"
@@ -2875,7 +2956,7 @@ def run(
         _section_body(mixed, out_dir, "mixed"),
         heading=f"## 中英混排（{len(mixed)}）",
     )
-    # ⑦ 代号判据收紧后的 KEEP 候选（B4 的配套）。只计数 + 指路径，明细在 lists/ 下。
+    # ⑦ 代号判据收紧后的 KEEP 候选。只计数 + 指路径，明细在 lists/ 下。
     codename_path = pathlib.Path(out_dir) / "lists" / "codename-keep-candidates.txt"
     codename_listed = _list_row_count(codename_path)
     merge_section(

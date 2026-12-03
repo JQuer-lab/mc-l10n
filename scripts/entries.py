@@ -666,7 +666,7 @@ def align_key(entry: Mapping[str, object], key_str: str | None = None) -> str:
     """搬运对齐键：`canon([source_file, stable_key_str])`。
 
     **不含 `ref`**：`ref` 是 `original` 的副本，写回后源里已是译文 ⇒ 新条目 `ref` 也是
-    译文 ⇒ 带上它对齐必然全 missed（I-07）。身份只由 `source_file` + `stable_key` 决定，
+    译文 ⇒ 带上它对齐必然全 missed。身份只由 `source_file` + `stable_key` 决定，
     后者的行骨架哈希与字面量取值无关（`cmdkit.skeleton()` 把内容换成哨兵）。
     实测 16763 条真图产物：`(source_file, stable_key)` 零撞键；模拟「写回后重扫」
     对齐命中 16763/16763（含 `ref` 时为 0/16763）。
@@ -1121,7 +1121,7 @@ REJECT_SCOPE_GROUP = "group"
 
 #: `lists/` 下各份派生清单的**作用域**（写进文件首行的 `# scope: …`）。
 #:
-#: 现场（I-05 / I-09）：`done` / `by-design` / `override-keep` /
+#: 现场：`done` / `by-design` / `override-keep` /
 #: `v5-keep-candidates` / `idle-pending` 五份清单各记一部分，同一原文在不同文件里
 #: 形态还不一样。读的人必须先摸清「这份是条目级还是组级、是判决还是待办」才能交叉
 #: 比对 —— 而文件名从来不说。作用域写进文件首行，不靠文件名猜；`decisions.tsv` 是
@@ -1137,6 +1137,7 @@ LIST_SCOPES = {
     "v5-keep-candidates": "条目级 · 疑似署名（按原文分组，可贴进 glossary.tsv）",
     "done": "条目级 · 译文与源内现值逐条相等",
     "by-design": "条目级 · 保留英文是正确结果（kept / skipped）",
+    "inferred-invisible": "条目级 · 推断不可见（未核实，仅 `scoreboard:unreferenced`）",
     "override-keep": "条目级 · 人工 KEEP",
     "done-groups": "组级 · 每个已完成组一行",
 }
@@ -1539,7 +1540,7 @@ def carry(old_payload: Mapping[str, object], new_payload: dict) -> dict:
             entry["why"] = None
             # 盘上锚点必须跟着译文一起搬：重扫后源里躺的是**上一版译文**，
             # `apply.ref_current()` 的第三条接受分支全靠它。不搬 ⇒ `--only` 改译
-            # 在「写回 → 重扫」之后永久失效（I-08/I-09 的共同根因）。
+            # 在「写回 → 重扫」之后永久失效（搬锚点要解决的就是这件事）。
             # 只在真搬了译文时搬：独立 `kept` 条目的锚点无意义（它从没被写进源）。
             anchor = old.get("written_value")
             if isinstance(anchor, str) and anchor:

@@ -172,7 +172,7 @@ class Literal:
     #: 物理序号不受内容影响（只随引号单元增减），是**跨写回稳定**的定位键。
     #: `slot` 语义保持不变（`stable_key` / `uid` 不漂）。
     lex: int = 0
-    #: 本字面量属于**哪个外层载体字面量**（B8 嵌套命令下钻）。
+    #: 本字面量属于**哪个外层载体字面量**（嵌套命令下钻）。
     #:
     #: `{Command:"give @a …[fallback:\"8 Digits\"]"}` 里 `8 Digits` 是外层 `Command`
     #: 值的**内层文本**：它的 `start` / `end` 是**内层命令串自己的**下标，不是整行的。
@@ -664,7 +664,7 @@ def looks_like_prose(text: str) -> bool:
 # 嵌套命令串：`data … {Command:"<整条命令>"}` 里的可见文本
 # --------------------------------------------------------------------------
 
-#: 命令串下钻的深度上限。B3 之后 `audit.command_texts()` 已改为复用 `scan_line()`，
+#: 命令串下钻的深度上限。`audit.command_texts()` 已改为复用 `scan_line()`，
 #: 所以「同源」由结构保证，深度只在本模块维护一份。
 CMD_NEST_DEPTH = 2
 
@@ -916,9 +916,9 @@ def _collect_storage_bare(family: str, text: str, region: int, tokens: List[Lite
 
 
 def _expand_nested(text: str, outer: Sequence[Literal]) -> List[Literal]:
-    """对「载体键的值是一条命令」的字面量做**一层下钻**，收出内层可见文本（B8）。
+    """对「载体键的值是一条命令」的字面量做**一层下钻**，收出内层可见文本。
 
-    I-06 的现场：`data merge block … {Command:"/give @a cyan_dye[custom_name=
+    现场：`data merge block … {Command:"/give @a cyan_dye[custom_name=
     {translate:"ftt.item.digits8",fallback:"8 Digits",…}]"}` 里 `Command` 的值是
     **另一条命令**，串内还有 SNBT（`fallback:"8 Digits"`）。`_scan_literals()` 遇到
     `\\"` 就跳过两个字符，于是把整串当一个字面量收下、**不递归进串内的引号** ——
@@ -987,7 +987,7 @@ def _collect(
       全部前移、写回串位），只把它的 `collected` 置 `False` —— `scan_line()` 的
       `literals` 与 `tokens` 都据此过滤，两侧同序。
 
-    这就是 B2「slot 会漂、lex 不漂」的同一条分工。
+    这就是「slot 会漂、lex 不漂」的同一条分工。
     """
     tokens = _collect_raw(text, family, mode, region, keep_all=keep_all)
     if not is_macro_line(text):
@@ -1326,8 +1326,8 @@ def loose_texts(line: str, skip_holders: Iterable[str] = ()) -> List[str]:
     前者漏的正是后者多出来的，这就是「绊线」的全部作用：**发现**提取层漏了东西，
     再交给 `judge()` 判该不该翻。它不参与建条目、不参与重建、不改任何既有输出。
 
-    为什么必须有这一份（2026-12-02 B3 之后）：`detect._note_unregistered()` 原先拿
-    `audit.command_texts()` 当「独立第二意见」，而 B3 把那个函数改成了 `scan_line()`
+    为什么必须有这一份：`detect._note_unregistered()` 原先拿
+    `audit.command_texts()` 当「独立第二意见」，而那个函数已被改成 `scan_line()`
     的薄封装 —— 同源之后绊线永远看不见「提取层没收」的东西，`carrier:unregistered`
     这条路径就彻底失效了（`case_b5_unregistered_carrier_is_unsupported` 当场变红）。
     所以「宽松看一遍原文」这件事必须由提取层自己提供，且**不能**与严格路径共用判据。
@@ -1524,7 +1524,7 @@ def rebuild_line_tokens(line: str, new_by_lex: Mapping[int, str]) -> str:
 def _rebuild_inner(
     inner: str, new_by_lex: Mapping[int, str], tokens: Sequence[Literal], outer_lex: int
 ) -> str:
-    """在内层命令串**自己的下标**里重建（B8 的配套）。
+    """在内层命令串**自己的下标**里重建（嵌套下钻的配套）。
 
     内层字面量的 `start` / `end` 相对于内层串，所以这里对 `inner` 独立跑一遍重建 ——
     不能复用整行那份 `tokens` 的下标。`lex` 映射按 `nest_of == outer_lex` 过滤后

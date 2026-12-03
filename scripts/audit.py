@@ -9,7 +9,7 @@
 
 * **A 漏扫** —— 源里有可见英文，`entries.json` 里根本没有对应条目（真缺陷）；
 * **B 漏写** —— 有译文（`accepted` / `translated`）但源里没写进去；
-* **C 白名单** —— `lists/audit_allow.txt` 人工放行（`路径|原文` 每行一条），只列不计；
+* **C 白名单** —— `lists/audit_allow.txt` 人工放行（`source_file|field_path|原文` 每行一条），只列不计；
 * **D 已裁决** —— 有条目且 `status ∈ {kept, skipped, version_exempt, unsupported}`：
   规则或人工已判「不该翻」（专名耦合 / 原版闸门 / 无载体），列出来供复核、不计入；
 * **E 未写成** —— 已建档但这轮没写成：`todo` / `idle_pending` / `rejected` /
@@ -32,7 +32,7 @@
 实测同一行 `summon minecraft:block_display …`：提取侧一个都不收、审计侧报 80+ 个
 （`fixed` / `textures` / base64 值）。两份实现必然分叉，已删。
 
-`visible_english` 的档位是 1（不是 2）：R41 明令不得因「≥N 个 ASCII 单词」把两词 /
+`visible_english` 的档位是 1（不是 2）：不得因「≥N 个 ASCII 单词」把两词 /
 单词 UI 文案漏出清单。原先的 2 让单单词一律 `skip:one-word`，而 `dispatchable()`
 没有这道门 ⇒ 审计侧永远报不出单单词漏翻。
 """
@@ -84,7 +84,7 @@ _NAME_HINTS = frozenset(
     {"display", "text_display", "item", "inventory", "Items", "components", "banners"}
 )
 
-#: 人工白名单文件名（`<path>|<原文>`，每行一条；`#` 开头为注释）。
+#: 人工白名单文件名（`<source_file>|<field_path>|<原文>`，每行一条；`#` 开头为注释）。
 ALLOW_NAME = "audit_allow.txt"
 
 #: A / B 两个桶计入 `audit_residual`；`decided` 是已裁决状态（不计入）。
@@ -257,8 +257,8 @@ def judge(text: str, path: str = "") -> str | None:
         # 宏在**运行期**展开成玩家名之类，逐图不同，翻它既翻不出也写不回。
         return "skip:macro"
     if _MACRO.search(s) and _MACRO_TEMPLATE.fullmatch(_MACRO.sub("", s).strip()):
-        # `minecraft:item/custom/$(model)`：变量只是资源位置 / 文件名的一段（B12 后
-        # `$tellraw` 会对宏行解析内层，这类值在提取侧由宏护栏整条剔掉，审计侧必须
+        # `minecraft:item/custom/$(model)`：变量只是资源位置 / 文件名的一段（`$tellraw`
+        # 会对宏行解析内层之后，这类值在提取侧由宏护栏整条剔掉，审计侧必须
         # 同结论 —— 否则闸门 1 挂着一条换机也修不掉的 `unsupported`）。
         return "skip:macro"
     if classify.is_mixed_latin(s):
@@ -297,9 +297,9 @@ def judge(text: str, path: str = "") -> str | None:
         # 纯 `translate` 组件与 scan 侧同结论（可见文本由语言文件决定）。
         return registry.EXEMPT_KEYS["translate"]["why"]
     if not classify.visible_english(s, 1):
-        # R41：不得因「≥N 个 ASCII 单词」把两词 / 单词 UI 文案漏出清单。
+        # 不得因「≥N 个 ASCII 单词」把两词 / 单词 UI 文案漏出清单。
         # 原来这里是 `2`（方括号标签特例降到 1），于是单单词一律 `skip:one-word`，
-        # 而 `dispatchable()` 没有这道门 ⇒ 审计侧永远报不出单单词漏翻（I-02）。
+        # 而 `dispatchable()` 没有这道门 ⇒ 审计侧永远报不出单单词漏翻。
         # 与 `report.RESIDUAL_MIN_WORDS = 1` 同档，两处口径只剩一份。
         return "skip:one-word"
     return None
@@ -336,14 +336,14 @@ def component_texts(text: str) -> List[str] | None:
 def command_texts(line: str, _depth: int = 0) -> List[str]:
     """一行命令里的可见文本 —— **直接复用提取侧唯一实现** `cmdkit.scan_line()`。
 
-    **2026-12-02 重写**（I-02 根因）：本函数原先自己写了一套括号栈扫描器，与
+    **2026-12-02 重写**（修的是「两条链各判一套」）：本函数原先自己写了一套括号栈扫描器，与
     `cmdkit.scan_line()` 各判一套「哪个键的值算文本」。两份实现必然分叉，实测同一行
     `summon minecraft:block_display …`：提取侧返回空表，本函数返回 80+ 个串
     （`fixed` / `textures` / `minecraft:brown_terracotta` / base64 皮肤值）。于是
     审计报出一批「扫描阶段根本没收、也不该收」的假缺陷，而真漏扫被词数门挡掉。
 
     现在只剩一份实现：`scan_line()` 收什么，本函数就报什么；它不收，本函数也不报。
-    两条链**结构上不可能再分叉** —— 这是 `case_chain_parity_scan_vs_audit`（B9）
+    两条链**结构上不可能再分叉** —— 这是 `case_chain_parity_scan_vs_audit`
     能机械对账的前提。
 
     `_depth` 保留为兼容位（`cmdkit` 自己管递归深度 `CMD_NEST_DEPTH`），不再使用。
@@ -659,44 +659,63 @@ def _override_kept_single_word(
 # --------------------------------------------------------------------------
 
 
-def load_allow(out_dir: pathlib.Path | str | None) -> set:
-    """读 `lists/audit_allow.txt`：`路径|原文`，返回 `{(路径, 原文)}`。"""
+def load_allow(out_dir: pathlib.Path | str | None) -> Tuple[set, int]:
+    """读 `lists/audit_allow.txt`：`source_file|field_path|原文` 三段，返回 `(集合, 旧格式行数)`。
+
+    **三段是必须的**：只写一个路径时（旧两段格式），`_allowed()` 只能拿它跟
+    `source_file` / `field_path` 两边比 —— 写 `line[1]` 会**跨文件**放行所有同 `line[1]`，
+    写某个 `source_file` 会放行它下面所有片段。实测三个不同 `source_file` 的 `line[1]`
+    全被一条白名单命中，白名单成了「放行一整片」的口子。
+
+    两段行（旧格式）**不再生效**，但计数返回给调用方 —— 静默失效是最坏的结果：
+    人以为写进去了、报告也不说，残留凭空多出来一批。
+    """
     if out_dir is None:
-        return set()
+        return set(), 0
     path = pathlib.Path(out_dir) / "lists" / ALLOW_NAME
     if not path.is_file():
-        return set()
+        return set(), 0
     allowed: set = set()
+    legacy = 0
     try:
         #: 人工维护的清单多半带 BOM；按 `utf-8` 读会让每行路径都带 `\ufeff`，
         # `_allowed()` 精确比对永远失配 —— 白名单写了等于没写。
         lines = path.read_text(encoding="utf-8-sig").splitlines()
     except OSError:
-        return set()
+        return set(), 0
     for line in lines:
         row = line.strip()
         if not row or row.startswith("#"):
             continue
-        if "|" not in row:
+        parts = row.split("|")
+        if len(parts) < 3:
+            legacy += 1
             continue
-        where, text = row.split("|", 1)
-        allowed.add((where.strip(), text.strip()))
-    return allowed
+        # `"|".join(parts[2:])` 不能换成 `split("|", 2)` 后直接取 parts[2] 以外的写法：
+        # 原文里可能含 `|`（`a|b` 形态的告示牌文字），切少了会截断整串。
+        where_file = parts[0].strip()
+        where_path = parts[1].strip()
+        text = "|".join(parts[2:]).strip()
+        if not text:
+            continue
+        allowed.add((where_file, where_path, text))
+    return allowed, legacy
 
 
 def _allowed(allowed: set, hit: Mapping[str, object]) -> bool:
-    """白名单命中：路径必须对上，原文要求**完全相同**或**是命中串的前缀**。
+    """白名单命中：`(source_file, field_path)` 必须**同时**对上，再比原文。
 
-    前缀那一档是：报告内联与 `lists/residual-audit.txt` 都按 120 字符截断，
-    684 字符的 base64 从报告里抄永远拼不全，白名单于是「写了也不生效」。允许抄前
-    40 字即可放行；下限 32 是防「写个 `[` 就放行一片」。
+    原文要求**完全相同**或**是命中串的前缀**。前缀那一档是：报告内联与
+    `lists/residual-audit.txt` 都按 120 字符截断，684 字符的 base64 从报告里抄永远
+    拼不全，白名单于是「写了也不生效」。允许抄前 40 字即可放行；下限 32 是防
+    「写个 `[` 就放行一片」。
     """
     if not allowed:
         return False
     text = str(hit.get("text") or "").strip()
-    places = (str(hit.get("source_file") or ""), str(hit.get("field_path") or ""))
-    for where, allowed_text in allowed:
-        if where not in places:
+    where = (str(hit.get("source_file") or ""), str(hit.get("field_path") or ""))
+    for where_file, where_path, allowed_text in allowed:
+        if (where_file, where_path) != where:
             continue
         if allowed_text == text:
             return True
@@ -770,7 +789,7 @@ def audit(root: str, payload: Mapping[str, object], out_dir: pathlib.Path | str 
     except sources.SourcesError as exc:
         raise AuditError(str(exc)) from exc
     index = Index(payload)
-    allowed = load_allow(out_dir)
+    allowed, allow_legacy = load_allow(out_dir)
     # 每次入口都重设，避免上一次审计的名单残留（`out_dir` 换了图也不会串）。
     set_unreferenced_displays(load_unreferenced(out_dir))
     counts = {"A": 0, "B": 0, "C": 0, "D": 0, "E": 0}
@@ -819,7 +838,14 @@ def audit(root: str, payload: Mapping[str, object], out_dir: pathlib.Path | str 
             if row.get("bucket") in ("A", "B")
         }
     )
-    return {"rows": rows, "counts": counts, "lang": lang_summary(source_list)}
+    return {
+        "rows": rows,
+        "counts": counts,
+        "lang": lang_summary(source_list),
+        # 旧两段格式的白名单行数：**不进 `counts`**（那里的键集合被用例与报告钉住），
+        # 单列一个字段让报告能说「这 N 行不生效」。静默失效是最坏结果。
+        "allow_legacy": allow_legacy,
+    }
 
 
 def group_rows(rows: Sequence[Mapping[str, object]]) -> List[dict]:
@@ -829,7 +855,7 @@ def group_rows(rows: Sequence[Mapping[str, object]]) -> List[dict]:
     落在 1761 行，504 行有多个片段）。报告里逐个片段列一遍，人看到的是「同一行刷了
     三遍」，反而看不出「这一行有 3 个地方要处理」。外置清单
     （`lists/residual-audit.txt`）仍按片段**逐条**列出 —— 它的用途是照着抄进白名单，
-    聚合会把 `路径|原文` 抄错。
+    聚合会把 `source_file|field_path|原文` 抄错。
     """
     grouped: Dict[tuple, dict] = {}
     order: List[tuple] = []

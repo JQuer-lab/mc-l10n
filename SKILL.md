@@ -298,7 +298,7 @@ leet、驼峰内数字）降为 warn 并记进报告；**坐标三元组、`#编
   glossary.candidates.tsv   专名候选表（旁路）；.filtered.tsv = 被剔掉的普通名词
   overrides.tsv             人工「不翻」决定（三列）
   structural.tsv            本图专用命令族声明（人写，一行一个首词；首次 scan 前建才生效）
-  lists/audit_allow.txt     残留审计白名单（每行 `路径|原文`）
+  lists/audit_allow.txt     残留审计白名单（每行 `source_file|field_path|原文`）
   lists/idle-pending.tsv    待人工裁决（V5 的 c 档）
   lists/decisions.tsv       待裁决统一清单：unsupported / idle_pending / rejected 逐条 + 建议列
   lists/override-candidates.tsv  术语表装不下的多行原文：`text:` KEEP 行，可直接追加进 overrides.tsv
@@ -364,8 +364,9 @@ metfunction
 `verify` 末尾还有一道**残留审计**（`lists/residual-audit.txt`）：它不复用 `entries.json`
 的提取结果，而是独立再读一遍源文件，报出「有可见英文、但条目表里没有」的整段漏扫。
 判为「该翻」的直接算作不达标；确实不该翻的（专名、缩写、人名）写进 `lists/audit_allow.txt`
-人工放行 —— 这是唯一降噪口，可写完整原文，也可写**前缀**（≥32 字符生效）；写法细节见
-`references/artifacts.md`。
+人工放行 —— 这是唯一降噪口，每行必须写**三列** `source_file|field_path|原文`（只写路径
+会连累同路径在其他文件里的同名文本），第三列可写完整原文、也可写**前缀**（≥32 字符生效）；
+写法细节见 `references/artifacts.md`。
 
 五个桶只有 **A 漏扫**（源里有、条目表里根本没有）与 **B 漏写**（有译文却始终没落盘）
 计入不达标；**C 白名单**与 **D 已裁决**（`kept` / `skipped` / 原版闸门 / 人工 KEEP）
@@ -493,6 +494,10 @@ A 桶里不会出现 `#minecraft:is_fire` / 假玩家名 `#cb_ok` 这类**整串
   （那是 `manifest.schema`）—— 加了新载体键、改了提取判据，旧产物的条目数就不对了，
   在旧覆盖面上继续跑等于少翻一批还不自知。提示里会点名「重跑 scan 不会丢已翻内容」
   （重扫按 `source_file + stable_key` 搬运旧译文）。
+- **数据包 JSON 与资源包语言文件都按「包内路径」识别，不区分容器形态**：目录形式
+  （`datapacks/<名字>/data/…`、`resourcepacks/<名字>/assets/…`）与 zip 形式
+  （`datapacks/<名字>.zip`、`resources.zip`）覆盖范围一致。**但 `assets/**/*.json` 一律
+  不按可译文本收** —— 那里的 `subtitle` 是翻译键而不是字面量，按字面量改写会毁掉指向。
 - 资源包只补中文缺失的键，不覆盖已有的 `zh_cn`，也不删除任何现有键。**唯一例外**：该值与
   `en_us` 源值逐字相同时必须覆盖 —— 那只是上次「新建模板」留下的英文副本。
 - **`uid` 会把「容器内第几格」算进去**（`Items[0]` / `extra[2]` 都算数），否则同一容器里

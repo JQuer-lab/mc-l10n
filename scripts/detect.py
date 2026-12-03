@@ -170,8 +170,11 @@ _ARRAY_INDEX = re.compile(r"\[(\d+)\]")
 #: `scoreboard.dat` 里「一条记录 compound」的父路径。
 #: 只看路径，不依赖 source rel —— `data/minecraft/scoreboard.dat` 走的是 `dat` 形态，
 #: `walk()` 的 path 从 `data.Teams[i]` 起算，两条族都落在这里。
-#: 实测某图的 `data` 下没有 `DisplaySlots`，所以这些 `DisplayName` 一个都不会显示给玩家，
-#: 值也与同项的 `Name` 相同 ——  护栏会把它们判 `kept / shape:id`，属预期。
+#:
+#: 注意：`DisplaySlots` 只表示「哪个 objective 正显示在哪个槽」，它**不决定**显示名会被
+#: 谁打印 —— `objectives list` / `players get` 照样会打出没进槽位的显示名。可见性有三条
+#: **互相独立**的证据：`DisplaySlots` 字段、`setdisplay` 命令、`objectives list` 命令，
+#: 缺任何一条都会漏一批（见 `_OBJ_SETDISPLAY` / `_OBJ_LISTED` / `_DISPLAY_SLOTS_PATH`）。
 _AUX_PARENT = re.compile(r"(?:^|\.)data\.(?:Teams|Objectives)\[\d+\]$")
 
 #: 纯形态判据 —— snake_case 小写标识符（`killmonster` / `milk_bucket`）。
@@ -181,6 +184,11 @@ _AUX_IDENT = re.compile(r"^[a-z][a-z0-9_]*$")
 #: `Objectives[i]` 的父路径（**不含** Teams —— 队伍显示名的可见性另有
 #: 口径，本条只处理 objective 显示名）。
 _OBJECTIVE_PARENT = re.compile(r"(?:^|\.)data\.Objectives\[\d+\]$")
+
+#: `scoreboard.dat` 的权威可见性字段 `data.DisplaySlots`：`<槽位名> → objective 内部名`。
+#: 官方语义就是「当前正显示在界面上的记分板」，比「命令里有没有 `setdisplay`」可靠 ——
+#: 后者只记录**改**的那一刻，存档里持久化的是这个字段。
+_DISPLAY_SLOTS_PATH = re.compile(r"(?:^|\.)data\.DisplaySlots$")
 
 #: `scoreboard objectives setdisplay <slot> [<objective>]` —— 被引用的
 #: objective，其显示名玩家真的看得到（侧边栏 / 玩家列表 / 名牌下方）。命令可能嵌在
@@ -193,6 +201,25 @@ _OBJ_SETDISPLAY = re.compile(
 #: 只要全图出现过一次就把所有显示名当「可见」处理（保守方向：宁可多翻）。
 _OBJ_LISTED = re.compile(r"(?:^|\s)scoreboard\s+objectives\s+list(?:\s|$)")
 
+
+def _is_scoreboard_source(rel: str) -> bool:
+    """该 source rel 是否是记分板持久化文件（`data/minecraft/scoreboard.dat`）。"""
+    return (rel or "").replace("\\", "/").endswith("scoreboard.dat")
+
+
+def _strip_command_prefix(line: str) -> str:
+    """剥掉命令前缀：前导空白 → 一个 `/` → 一个 `$`（宏行）。
+
+    `.mcfunction` 里 `/scoreboard …` 与 `$scoreboard …` 都合法，而 `_OBJ_SETDISPLAY`
+    的前缀是 `(?:^|\\s)scoreboard` —— `/` 与 `$` 占住了那个位置，不剥就整批漏采。
+    只剥一层 `$`：`$$(cmd)` 这种整条由运行期决定的命令，内层仍是宏，采到也没有意义。
+    """
+    text = (line or "").lstrip()
+    if text.startswith("/"):
+        text = text[1:].lstrip()
+    if text.startswith("$"):
+        text = text[1:].lstrip()
+    return text
 
 
 #: 语言文件的 `loc.carrier`：这六个载体都不含语言文件，`packs.py` 自己就是重建器，
@@ -387,19 +414,35 @@ def _sibling_string(siblings: Mapping[str, nbt.Tag] | None, key: str) -> str | N
 
 
 def _aux_id_status(
-    siblings: Mapping[str, nbt.Tag] | None, name: str, value: str
+    siblings: Mapping[str, nbt.Tag] | None,
+    name: str,
+    value: str,
+    visibility_judged: bool = False,
 ) -> Tuple[str, str | None]:
-    """护栏：`DisplayName` 与内部 `Name` 逐字相同 ⇒ `kept / shape:id`。
+    """`DisplayName` 的初判；`visibility_judged=True` 时一律交 `scan` 定 status。
 
-    依据是**身份**而不是形态：实测某图 14 条 `DisplayName` 的值都等于同项 `Name`，
-    说明作者没给人话标题，翻了也没人看见（该图 `data` 下无 `DisplaySlots`）。
-    不能用全局「全大写 + 下划线 ⇒ ID」的正则 —— 那会把玩家可见的
-    `EXAMPLE_TITLE` 一起保护成英文，正是要翻的真英文之一。
+    **Teams 档**（`visibility_judged=False`）：`DisplayName` 与内部 `Name` 逐字相同
+    ⇒ `kept / shape:id`。依据是**身份**而不是形态 —— 队伍显示名没有权威可见性字段，
+    值相同只能说明作者没另起标题。不能用全局「全大写 + 下划线 ⇒ ID」的正则，那会把
+    玩家可见的 `EXAMPLE_TITLE` 一起保护成英文，正是要翻的真英文之一。
 
-    第二档纯形态判据只覆盖「拿不到 `Name`」的场合（snake_case 小写标识符）；
-    只要能拿到 `Name` 且两者不同，就说明作者给了人话标题 ⇒ 照常 `todo`。
+    **Objectives 档**（`visibility_judged=True`）：**不看值是否等于内部名**。值相同
+    只说明作者没起标题，不说明它不在屏幕上 —— `DisplaySlots` 指向它、`setdisplay`
+    引用它、或全图出现过 `objectives list`，玩家就真能看到（实测 `Hertz` 的 `wait`、
+    `Sonicraft` 的 `animationtimer`、`Parkour Travel` 的 `Death_Count` 都是这种）。
+    可见性由 `scan` 用那三条权威证据判，本函数不预判，一律 `todo`。
+
+    反过来「值**不等于**内部名」是作者起了人话标题 —— 这是**可见**的强证据：标题
+    就是写给人看的，作者没有理由给一个永远不上屏的 objective 起标题。此时同样返回
+    `todo`，但 `scan` 那一层不会再把它算进「推断不可见」名单（判据在 `objective_displays`
+    的 `titled` 字段上，见 `_emit` 处的收集分支）。
+
+    第二档纯形态判据（snake_case 小写标识符）只覆盖「拿不到 `Name`」的场合。
     """
     if name != "DisplayName":
+        return "todo", None
+    if visibility_judged:
+        # objective：可见性归 `scan._scoreboard_summary()`，这里不给结论。
         return "todo", None
     internal = _sibling_string(siblings, "Name")
     if internal is not None:
@@ -817,9 +860,11 @@ class _Context:
         #: 本文件里被选择器按名引用的实体名（`@e[name=…]` / `nbt={CustomName:…}`）。
         #: `scan` 把全图各文件的结果并成一份，交给 `classify` 判 `kept / coupled`。
         self.coupled_names: set = set()
-        #: 全图命令里被 `scoreboard objectives setdisplay` 引用的 objective
-        #: 内部名。只有被引用的 objective，其 `DisplayName` 才会显示给玩家；没被引用的
-        #: 那批翻了也没人看见（实测 15 条里 14 条属此类），scan 据此判 `skipped`。
+        #: 全图可静态判定的「让 objective 显示名变成玩家可见」的证据：`setdisplay` 命令、
+        #: 宏行内层、以及 `scoreboard.dat` 的 `DisplaySlots` 字段（最权威 —— 它记的是
+        #: 存档里**当前正在显示**的槽位）。只有被引用的 objective，其 `DisplayName`
+        #: 才会显示给玩家。注意它不覆盖 `objectives list` / `players get` 打印的那一批，
+        #: 那一批由 `objectives_listed` / 「推断不可见」口径处理。
         self.objective_refs: set = set()
         #: 全图出现过 `scoreboard objectives list` ⇒ 所有显示名都会被打印。
         self.objectives_listed: bool = False
@@ -880,12 +925,19 @@ class _Context:
         NBT 的 `Command`）；采集也与「这行有没有产出字面」无关 —— 必须在早退之前。
         只看 `setdisplay` 的两个位置参数：`<slot>` 后面**没有** objective 名表示清除
         该槽的显示，不是引用。`objectives list` 单独一档：它会把全部显示名打印出来。
+
+        匹配前先剥命令前缀（前导空白 / 一个 `/` / 一个 `$`）：只改正则不够 ——
+        `/scoreboard …` 与宏行 `$scoreboard …` 在 `.mcfunction` 里都合法，而正则的
+        前缀是 `(?:^|\\s)scoreboard`，`/` 与 `$` 恰好占住了那个位置。
+        宏变量 `$(obj)` 是运行期值，指向谁静态不可知 ⇒ 不采（按「未引用」处理，
+        方向保守：多翻）。
         """
-        if _OBJ_LISTED.search(line):
+        probe = _strip_command_prefix(line)
+        if _OBJ_LISTED.search(probe):
             self.objectives_listed = True
-        for match in _OBJ_SETDISPLAY.finditer(line):
+        for match in _OBJ_SETDISPLAY.finditer(probe):
             name = (match.group(2) or "").strip().strip("\"'")
-            if name:
+            if name and "$(" not in name:
                 self.objective_refs.add(name)
 
     # -- 条目 ---------------------------------------------------------------
@@ -1137,6 +1189,21 @@ class _Context:
             self._handle_scope(name, child, path, chunk, block_pos)
             return
 
+        if (
+            name == "DisplaySlots"
+            and child.type_id == nbt.TAG_COMPOUND
+            and _is_scoreboard_source(self.source_rel)
+            and _DISPLAY_SLOTS_PATH.search(path)
+        ):
+            # `DisplaySlots`：槽位 → objective **内部名**，官方语义是「正显示在界面上」。
+            # 这是可见性的权威证据，必须进 `objective_refs`；槽位名与内部名都不翻、
+            # 不建条目（后者是 ID）。必须排在下面所有分支之前：`DisplaySlots` 的子串
+            # 一旦被通用字符串分支吃掉，这条证据就永远采不到。
+            for _slot, target in child.value:
+                if target.type_id == nbt.TAG_STRING and str(target.value):
+                    self.objective_refs.add(str(target.value))
+            return
+
         if name in SIGN_KEYS and child.type_id == nbt.TAG_COMPOUND:
             # `messages` 由 sign extractor 展开为 4 槽，不再按键名递归
             self._build_face(name, child, path, chunk, block_pos)
@@ -1157,7 +1224,14 @@ class _Context:
                 # `scoreboard.dat` 的辅助文本键（`Teams[]` / `Objectives[]` 的
                 # `DisplayName` 等）。必须排在既有链**之前** —— `DisplayName` 不在
                 # `NAME_KEYS` / `TEXT_KEYS` 里，走不到下面任何一条分支（现状 0 条）。
-                status, why = _aux_id_status(siblings, name, value)
+                # objective 的显示名算一次，两个地方都用 —— 不许算第二遍，两处结论
+                # 一旦分叉，`objective_displays` 里记的 status 就和条目本身的 status 打架。
+                is_objective = name == "DisplayName" and bool(
+                    _OBJECTIVE_PARENT.search(path.rsplit(".", 1)[0] if "." in path else "")
+                )
+                status, why = _aux_id_status(
+                    siblings, name, value, visibility_judged=is_objective
+                )
                 entry = self._emit_simple(
                     value,
                     path,
@@ -1168,11 +1242,10 @@ class _Context:
                     status=status,
                     why=why,
                 )
-                if name == "DisplayName" and _OBJECTIVE_PARENT.search(
-                    path.rsplit(".", 1)[0] if "." in path else ""
-                ):
-                    # objective 显示名要能被「有没有被 setdisplay 引用」这条判据认出来，
-                    # 所以把它的内部名一起带上去 —— 引用写在命令里，命中的是内部名。
+                if is_objective:
+                    # objective 显示名要能被「有没有被 setdisplay / DisplaySlots
+                    # 引用」这条判据认出来，所以把它的内部名一起带上去 ——
+                    # 引用写在命令里，命中的是内部名。
                     internal = _sibling_string(siblings, "Name")
                     if internal:
                         self.objective_displays.append(
@@ -1182,6 +1255,11 @@ class _Context:
                                 "field_path": path,
                                 "uid": str(entry.get("uid") or ""),
                                 "status": status,
+                                # 作者起了人话标题（值与内部名不同）⇒ 这张 objective
+                                # 是**给人看的**，Scan 侧不许再按「没人引用」判它不可见。
+                                # 判据放在这里而不是 `_aux_id_status()`：那里只决定
+                                # status，而「可见」与「该翻」在本工具里是两件事。
+                                "titled": internal != value,
                             }
                         )
             elif entity_kind == TEXT_DISPLAY_KIND and name in TEXT_KEYS and value:
@@ -1910,7 +1988,7 @@ class _Context:
     def _note_unregistered(self, line: str, lineno: int, first: str) -> None:
         """`recognized` 且 0 条已收字面量：把「有可见文本却没载体」的行记成 `unsupported`。
 
-        **绊线不能复用审计侧抽取**（2026-12-02 B3 改法）：`audit.command_texts()` 现在是
+        **绊线不能复用审计侧抽取**：`audit.command_texts()` 现在是
         `cmdkit.scan_line()` 的薄封装，拿它当「独立第二意见」等于让同一份实现自己证明
         自己 —— 提取层没收的，绊线也必然看不见。
 
@@ -1937,10 +2015,10 @@ class _Context:
             text
             for text in cmdkit.loose_texts(line, skip_holders=audit.TECH_KEYS)
             # 绊线只认**句子**（≥2 个 ASCII 词）。为什么不直接用 `judge()` 一档到底：
-            # `judge()` 的词数门是 1（R41 要求，审计清单不得漏单单词 UI 文案），拿它当
+            # `judge()` 的词数门是 1（审计清单不得漏单单词 UI 文案），拿它当
             # 绊线会把机器标识的单单词值全判成漏扫 —— 实测本图 447 行全是假缺陷。
             # 绊线要发现的是「整句可见英文没建条目」，那一档必然 ≥2 词；
-            # 单单词该不该翻交审计清单（R41）与人工，不在这里卡闸门。
+            # 单单词该不该翻交审计清单与人工，不在这里卡闸门。
             if classify.visible_english(text, 2) and audit.judge(text, path) is None
         ]
         if not hits:

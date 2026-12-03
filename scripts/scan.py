@@ -74,16 +74,26 @@ GATE_UNSET = "unset"
 #: 计算方式见 `scanner_signature()`。它与 `MANIFEST_SCHEMA` 分工不同：
 #: * `MANIFEST_SCHEMA` —— manifest **字段结构**变了（读不懂旧文件）；
 #: * `SCANNER_KEY` —— **覆盖范围**变了（文件读得懂，但扫出来的条目数不一样）。
-#: 2026-12-02 之前只有前者，于是「B5 加 `line1`/`line2` 键」这类改动完全没有痕迹，
-#: 旧产物比新代码少 2529 条却照样被当成有效产物继续跑（I-05）。
+#: 2026-12-02 之前只有前者，于是「新增 `line1`/`line2` 两个键」这类改动完全没有痕迹，
+#: 旧产物比新代码少 2529 条却照样被当成有效产物继续跑。
 SCANNER_NAME = "mc-l10n-scan"
 #: 手工版本号：判据/提取逻辑改了、但 `registry.serialize()` 没变时，**必须手工加一**。
 #: 改了 `detect` / `classify` / `cmdkit` 里任何「收不收 / 收哪些键」的逻辑都要加。
 #:
-#: 2026-12-02 审计修复期间一次性设为 4，覆盖 B3（判据链同源）/ B4（代号收紧）/
-#: B6（混排归因）/ B8（嵌套命令下钻）四批改动 —— 逐批 +1 只会得到一串假版本号
+#: 2026-12-02 审计修复期间一次性设为 4，覆盖判据链同源 / 代号收紧 / 混排归因 /
+#: 嵌套命令下钻四批改动 —— 逐批 +1 只会得到一串假版本号
 #: （中间态产物本就不该被认），一个覆盖全部改动的终值才是可核对的。
-SCANNER_REVISION = 4
+#:
+#: 2026-12-03 审计修复：5 = 包内路径识别多剥「容器 + 包名」两级（世界内目录包
+#: 的 JSON 与语言文件从此才收得到）；6 = 可见性读官方字段 `DisplaySlots`；
+#: 7 = 可见性判据认前导 `/` 与 `$` 宏行（同一行采到的引用变多 ⇒ status 会变）；
+#: 8 = `DisplayName == Name` 不再等于不可见（objective 档改由可见性证据判，Teams 不动）；
+#: 9 = 小写连字符复合词判文本（`co-workers` 不再当标识符）+ 连串标点不判代号
+#: （`DONT DO IT!!!!11!!!1!` 不再当机器串）；
+#: 10 = 作者起了人话标题的 objective（`DisplayName != Name`）算可见，不再进「推断
+#: 不可见」名单（实测两张图 139 条带标题的全被这条误判成不用翻）。
+#: 六者都改了判据结果 ⇒ 旧产物必须重扫。
+SCANNER_REVISION = 10
 
 
 def scanner_signature() -> str:
@@ -91,7 +101,7 @@ def scanner_signature() -> str:
 
     三项合起来覆盖「扫出什么」的全部决定因素：
     * `registry.serialize()` —— 载体键表（`INLINE_TEXT_KEYS` / `ARRAY_TEXT_KEYS` /
-      `CMD_CARRIER_KEYS` / `ROUTES` 等）。B5 那类改动直接改它 ⇒ 签名自动变；
+      `CMD_CARRIER_KEYS` / `ROUTES` 等）。新增载体键那类改动直接改它 ⇒ 签名自动变；
     * `SCANNER_REVISION` —— 纯逻辑改动（判据顺序、抽取出入口）；
     * `SCANNER_NAME` —— 防串用。
     """
@@ -391,18 +401,32 @@ def _scoreboard_summary(
 ) -> dict:
     """`manifest.scoreboard` —— objective 显示名的可见性对账。
 
-    * `referenced`：全图被 `scoreboard objectives setdisplay` 引用的 objective 内部名；
+    * `referenced`：全图能静态判定的「objective 正在显示」证据里的 objective 内部名 ——
+      来源是 `scoreboard.dat` 的 `DisplaySlots` 字段（权威、记的是当前槽位）、
+      `scoreboard objectives setdisplay` 命令（含宏行内层），两者取并集；
     * `listed`：全图是否出现过 `scoreboard objectives list` —— 它会把**全部** objective
       的显示名打进聊天栏，所以只要出现一次，所有显示名都算可见（保守方向：宁可多翻）；
-    * `unreferenced_displays`：既没被引用、也没被 `list` 打印的显示名条目（带 `uid` 与
-      `field_path`）。只列 scan 阶段仍是 `todo` 的 —— `DisplayName == Name` 那批已被
-      判 `kept / shape:id`，不需要这条判据再救一次。
+    * `titled`：作者**起了人话标题**（`DisplayName != Name`）的 objective 内部名。标题
+      是写给人看的，作者不会给一个永远不上屏的 objective 起标题 —— 这本身就是可见证据，
+      故这批不进下一档，哪怕全图都没采到引用它们的命令；
+    * `unreferenced_displays`：既没被引用、也没被 `list` 打印、作者也没起标题的显示名
+      条目（带 `uid` 与 `field_path`）。收的是 `detect` 初判仍是 `todo` 的那批 ——
+      objective 显示名在 `detect` 阶段一律不按「值是否等于内部名」下结论（那是错的因果），
+      可见性就在这一层定。
 
     `entries.json` 里不新增字段：可见性判据的结论只落在 `status` / `why` 上，清单本身
     是**审计侧**与报告要用的对账信息，故只进 `manifest`。
     """
     referenced = sorted({str(name) for name in refs if str(name)})
     ref_set = set(referenced)
+    titled = sorted(
+        {
+            str(item.get("objective") or "")
+            for item in displays
+            if item.get("titled") and str(item.get("objective") or "")
+        }
+    )
+    titled_set = set(titled)
     unreferenced = [
         {
             "objective": str(item.get("objective") or ""),
@@ -415,10 +439,12 @@ def _scoreboard_summary(
         and str(item.get("field_path") or "")
         and not listed
         and str(item.get("objective") or "") not in ref_set
+        and str(item.get("objective") or "") not in titled_set
     ]
     return {
         "referenced": referenced,
         "listed": bool(listed),
+        "titled": titled,
         "unreferenced_displays": unreferenced,
     }
 
@@ -448,8 +474,8 @@ def _scan_sources(
     同样必须：书在区块里，语言文件在资源包里，两边的键名要在 `manifest` 这一层才对得上。
 
     `objective_refs` / `objectives_listed` / `objective_displays`同理：
-    `DisplayName` 在 `scoreboard.dat` 里，`setdisplay` 引用可能写在 `.mcfunction` 或
-    某个区块的命令方块里 —— 只有全图并集才能判出「哪些显示名根本没人引用」。
+    `DisplayName` 与 `DisplaySlots` 都在 `scoreboard.dat` 里，`setdisplay` 引用可能写在
+    `.mcfunction` 或某个区块的命令方块里 —— 只有全图并集才能判出「哪些显示名根本没人引用」。
     """
     payload = entries.new_payload()
     census: Dict[str, int] = {}
@@ -1280,7 +1306,7 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
     extra_counts["dedup_primary_groups"] = dedup_summary["primary_groups"]
     extra_counts["dedup_alias_groups"] = dedup_summary["alias_groups"]
     extra_counts["dedup_saved_chars"] = dedup_summary["saved_chars"]
-    # 中英混排条目数（B6）。状态是 `skipped`、`why = mixed:latin` —— 它不是状态名，
+    # 中英混排条目数。状态是 `skipped`、`why = mixed:latin` —— 它不是状态名，
     # 所以只能走 `extra`（`stats.COUNT_KEYS` 是冻结集合）。报告 ⑧ 段与
     # `lists/mixed-residue.txt` 的行数都用这个数对账。
     extra_counts["mixed_latin"] = sum(

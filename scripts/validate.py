@@ -795,7 +795,7 @@ def _write_decisions(
 ) -> Tuple[pathlib.Path, int]:
     """写 `lists/decisions.tsv`：**所有需要人工给一个决定的条目**，一行一条。
 
-    I-05 的现场：为了判断 604 条该翻还是该保留，先后读了 `rejects.json` /
+    现场：为了判断 604 条该翻还是该保留，先后读了 `rejects.json` /
     `idle-pending.tsv` / `v5-keep-candidates.txt` / `rejects-v5.txt` / `override-keep.txt`，
     再用六个临时脚本交叉比对 —— 五份清单各记一部分，没有任何一份能直接回答
     「这 604 条分别是什么、该不该翻」。
@@ -885,7 +885,7 @@ def _write_override_candidates(
 ) -> Tuple[pathlib.Path, int]:
     """写 `lists/override-candidates.tsv`：术语表装不下的 V5 原文，直接可贴进 overrides.tsv。
 
-    I-11 的现场：`v5-keep-candidates.txt` 的数据行是 glossary 的严格两列 identity 行，
+    现场：`v5-keep-candidates.txt` 的数据行是 glossary 的严格两列 identity 行，
     含换行 / Tab 的原文根本写不进去（`_write_v5_keep_candidates()` 直接跳过）——
     实测 604 条里 210 条因此只能另写 35 行 `text:` override 才生效，而候选表看起来
     像「已经处理过」。
@@ -927,14 +927,14 @@ def _write_codename_candidates(
 ) -> Tuple[pathlib.Path, int, int]:
     """写 `lists/codename-keep-candidates.txt`：**现成的 `text:` KEEP 行**。
 
-    B4 把 `is_codename_shape()` 的「含数字 ⇒ 代号」收紧之后，实测 203 条从
+    `is_codename_shape()` 的「含数字 ⇒ 代号」收紧之后，实测 203 条从
     `kept/shape` 翻回「该翻」。其中确有作者有意打码的（`XX COOL GUY XX` 这类整串保留），
-    但它们 B4 之后仍命中代号判据 ⇒ 不会翻回。真正需要人扫一眼的是「B4 判该翻、但可能
+    但它们收紧之后仍命中代号判据 ⇒ 不会翻回。真正需要人扫一眼的是「收紧后判该翻、但可能
     真该保留」的那批 —— 本文件就是那份候选。
 
     选材（三条全部成立）：
-    * `status == "kept"` 且 `why == "shape"`（B4 之前的代号档）；
-    * `classify.is_codename_shape()` **现在为假**（即 B4 把它翻回了「该翻」）；
+    * `status == "kept"` 且 `why == "shape"`（收紧之前的代号档）；
+    * `classify.is_codename_shape()` **现在为假**（即收紧后把它翻回了「该翻」）；
     * 原文**不含空格** 或 **≤3 个 token**（长句子不可能是打码串，不必进候选）。
 
     每行渲染成 `text:<escape_override(原文)>\\tKEEP\\t<escape_override(原文)>` ——
@@ -953,7 +953,7 @@ def _write_codename_candidates(
         if str(entry.get("why") or "") != "shape":
             continue
         if classify.is_codename_shape(str(entry.get("original") or "")):
-            continue  # B4 之后仍是代号 ⇒ 没翻回，不必进候选
+            continue  # 收紧后仍是代号 ⇒ 没翻回，不必进候选
         flipped.append(entry)
 
     counts: Dict[str, int] = {}
@@ -967,7 +967,7 @@ def _write_codename_candidates(
 
     lines = [
         *entries.scope_header("codename-keep-candidates"),
-        "# B4 收紧了「含数字 ⇒ 代号」，下列原文从 `kept/shape` 翻回「该翻」。",
+        "# 代号判据收紧后，下列原文从 `kept/shape` 翻回「该翻」。",
         "# 若确认某条**作者有意打码、该保留英文**，把那行整行追加进 overrides.tsv 再重跑",
         "# validate（`cat lists/codename-keep-candidates.txt >> overrides.tsv` 会连注释",
         "# 一起带上 —— 注释行合法，`load_overrides()` 会跳过）。",
@@ -989,12 +989,12 @@ def _write_mixed_residue(
 ) -> Tuple[pathlib.Path, int]:
     """写 `lists/mixed-residue.txt`：**中英混排待裁决**（不阻断交付）。
 
-    I-03 的现场：`looks_text()` 的 CJK 拦截让「含一个汉字」的串一律判 `skip:nontext`
+    现场：`looks_text()` 的 CJK 拦截让「含一个汉字」的串一律判 `skip:nontext`
     ⇒ 「上一轮翻了一半、这轮剩下的英文」（`AIaA 门禁卡`、`第 3 关 · The Factory`）
     既不翻、也不进任何清单。真图 316 条条目 / 22 文件。
 
     **不改 `looks_text()`**：改了会让它们进 translate 队列，模型可能改写已有中文
-    （触碰 R22）。按 2026-12-02 裁决走非阻断清单 —— 状态仍是 `skipped`，写回行为不变。
+    （触碰「不改写既有中文」）。按 2026-12-02 裁决走非阻断清单 —— 状态仍是 `skipped`，写回行为不变。
 
     每行分开列中文段与拉丁段：人扫一眼就能看出「`AIaA` 是专名、不必动」。
     这份文件**不是待办**：不进 `pending_counts`、不拦 `write`。
@@ -1013,7 +1013,7 @@ def _write_mixed_residue(
     )
     lines = [
         *entries.scope_header("mixed-residue"),
-        "# 这类串含已有中文 + 剩余拉丁字母。工具按 R22 **不改写**已有中文，所以不翻；",
+        "# 这类串含已有中文 + 剩余拉丁字母。工具**不改写**已有中文，所以不翻；",
         "# 列出来只为人看一眼：「AIaA」这类是专名、应当保留；真该译的拉丁段得上游改。",
         "# 若确认某条的拉丁段该译：人工改源文件后重跑 scan（不要让工具去改它）。",
         "# 不阻断交付：本文件不进 pending_counts、不拦 write。",
@@ -2104,7 +2104,7 @@ def run(
             f"V5 疑似署名 {v5_groups} 种原文，可直接用身份行裁决"
             f"（见 lists/{v5_candidates.name}）"
         )
-    # 术语表装不下的那些（含换行 / Tab）另出一份 `text:` 行 —— I-11 的出口。
+    # 术语表装不下的那些（含换行 / Tab）另出一份 `text:` 行 —— 这是它们的专属出口。
     override_candidates, override_groups = _write_override_candidates(
         out_dir, [*idle_pending, *rejected]
     )
@@ -2119,7 +2119,7 @@ def run(
         messages.append(
             f"待裁决 {decided} 条已汇总（含建议列，见 lists/{decisions_path.name}）"
         )
-    # B4 收紧了代号判据 ⇒ 从 `kept/shape` 翻回的那批里，可能有一批是该保留的。
+    # 代号判据收紧后 ⇒ 从 `kept/shape` 翻回的那批里，可能有一批是该保留的。
     # 产现成 `text:` KEEP 行，人扫一眼即可裁决（不自动写进 overrides.tsv）。
     codename_path, codename_flipped, codename_listed = _write_codename_candidates(
         out_dir, payload
@@ -2129,7 +2129,7 @@ def run(
             f"代号判据收紧后从 kept/shape 翻回 {codename_flipped} 条；"
             f"其中 {codename_listed} 种原文已列 KEEP 候选（见 lists/{codename_path.name}）"
         )
-    # 中英混排待裁决（非阻断）：含已有中文 + 剩余拉丁字母。不翻（R22），只列出来。
+    # 中英混排待裁决（非阻断）：含已有中文 + 剩余拉丁字母。不改写既有中文，只列出来。
     mixed_path, mixed_count = _write_mixed_residue(out_dir, payload)
     if mixed_count:
         messages.append(
