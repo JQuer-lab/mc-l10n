@@ -2861,7 +2861,8 @@ def run(
                 "",
                 "这批**没有**玩家侧的确认，只是判据推断「没被任何显示槽 / 命令引用」：",
                 "`scoreboard:unreferenced` —— 全图既没有 `DisplaySlots` 指向它、也没有 "
-                "`setdisplay` / `objectives list` 会打印它。",
+                "`setdisplay` / `objectives list` / `players get` / `players list <目标>` "
+                "会打印它。",
                 "",
                 "与上一段的区别：上一段（`protect:ident` / `shape` / `coupled`）是"
                 "**机制上确定**不可翻；这一段是**推断**，判据一旦漏采证据（宏行、"
@@ -2883,7 +2884,8 @@ def run(
         still_body.extend(
             [
                 "",
-                "**注意**：本图出现过 `scoreboard objectives list`，按「宁可多翻」取全图放行 —— "
+                "**注意**：本图出现过会逐个打印全部显示名的命令（`scoreboard objectives list` "
+                "或带参数的 `scoreboard players list`），按「宁可多翻」取全图放行 —— "
                 "全部 objective 显示名都按可见处理（「推断不可见」一档因此为 0）。"
                 "这是判据整体失效时的保守选择，**不是**核实结果。",
                 "",

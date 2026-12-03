@@ -201,6 +201,25 @@ _OBJ_SETDISPLAY = re.compile(
 #: 只要全图出现过一次就把所有显示名当「可见」处理（保守方向：宁可多翻）。
 _OBJ_LISTED = re.compile(r"(?:^|\s)scoreboard\s+objectives\s+list(?:\s|$)")
 
+#: `scoreboard players list [<target>]` —— **带参数**时才逐条列出该 score holder 在每个
+#: objective 上的分数，每行都要打 objective 的**显示名**；不带参数只列「有哪些 score
+#: holder」，一个显示名都不打。两者只差一个参数，故必须分开判：按整体放行会把
+#: 「不带参数」的常见写法也算成全图可见。
+_PLAYERS_LISTED = re.compile(r"(?:^|\s)scoreboard\s+players\s+list\s+(\S+)")
+
+#: `scoreboard players get <target> <objective>` —— 成功时回显「<显示名>: <分数>」。
+#: 第二个位置参数才是 objective，第一个是 score holder（可能是选择器 / 名字 / `*`）。
+#:
+#: 只采**第二个**参数：采第一个会把玩家名当成 objective 名塞进引用名单。
+#: 绝大多数调用被 `execute store result … run` 包住而不回显，但判据只能按「命令存在」
+#: 判 —— 区分包不包 `store` 需要数据流分析，成本高且不可靠。
+#:
+#: 参数按 `\S+` 取，与 `_OBJ_SETDISPLAY` 同口径：objective 内部名含空格（需引号包裹）
+#: 时会截到第一段，那个名字匹配不上任何 objective ⇒ 只是少判一条引用，方向保守（多翻）。
+_PLAYERS_GET = re.compile(
+    r"(?:^|\s)scoreboard\s+players\s+get\s+\S+\s+(\S+)"
+)
+
 
 def _is_scoreboard_source(rel: str) -> bool:
     """该 source rel 是否是记分板持久化文件（`data/minecraft/scoreboard.dat`）。"""
@@ -923,8 +942,19 @@ class _Context:
 
         与 `_collect_coupled()` 同型，两个命令来源都必须走这里（`.mcfunction` 文本行与
         NBT 的 `Command`）；采集也与「这行有没有产出字面」无关 —— 必须在早退之前。
-        只看 `setdisplay` 的两个位置参数：`<slot>` 后面**没有** objective 名表示清除
-        该槽的显示，不是引用。`objectives list` 单独一档：它会把全部显示名打印出来。
+
+        四条命令各判各的：
+
+        * `objectives setdisplay <槽> [<目标>]` —— `<槽>` 后面**没有**目标名表示清除该槽，
+          不是引用；
+        * `objectives list`（无参数，就这一种写法）—— 把**全部**显示名打印出来，故置
+          全图放行标志；
+        * `players list <目标>` —— 逐条列出该 score holder 在各 objective 上的分数，
+          每行打显示名；
+        * `players get <目标> <objective>` —— 成功时回显「<显示名>: <分数>」。
+
+        `players list` **不带参数**时只列「有哪些 score holder」，一个显示名都不打，因此
+        不能与 `objectives list` 同档处理 —— 那会把最常见的写法也算成全图放行。
 
         匹配前先剥命令前缀（前导空白 / 一个 `/` / 一个 `$`）：只改正则不够 ——
         `/scoreboard …` 与宏行 `$scoreboard …` 在 `.mcfunction` 里都合法，而正则的
@@ -933,12 +963,18 @@ class _Context:
         方向保守：多翻）。
         """
         probe = _strip_command_prefix(line)
-        if _OBJ_LISTED.search(probe):
+        if _OBJ_LISTED.search(probe) or _PLAYERS_LISTED.search(probe):
             self.objectives_listed = True
-        for match in _OBJ_SETDISPLAY.finditer(probe):
-            name = (match.group(2) or "").strip().strip("\"'")
-            if name and "$(" not in name:
-                self.objective_refs.add(name)
+        patterns = (
+            # (正则, 目标名在第几个捕获组)
+            (_OBJ_SETDISPLAY, 2),
+            (_PLAYERS_GET, 1),
+        )
+        for pattern, group in patterns:
+            for match in pattern.finditer(probe):
+                name = (match.group(group) or "").strip().strip("\"'")
+                if name and "$(" not in name:
+                    self.objective_refs.add(name)
 
     # -- 条目 ---------------------------------------------------------------
     def _unique_item_slot(self, fingerprint: str, slot: int) -> int:

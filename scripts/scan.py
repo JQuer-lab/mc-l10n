@@ -91,9 +91,10 @@ SCANNER_NAME = "mc-l10n-scan"
 #: 9 = 小写连字符复合词判文本（`co-workers` 不再当标识符）+ 连串标点不判代号
 #: （`DONT DO IT!!!!11!!!1!` 不再当机器串）；
 #: 10 = 作者起了人话标题的 objective（`DisplayName != Name`）算可见，不再进「推断
-#: 不可见」名单（实测两张图 139 条带标题的全被这条误判成不用翻）。
-#: 六者都改了判据结果 ⇒ 旧产物必须重扫。
-SCANNER_REVISION = 10
+#: 不可见」名单（实测两张图 139 条带标题的全被这条误判成不用翻）；
+#: 11 = 可见性判据补采 `players get` / `players list <目标>` 两条命令的回显路径。
+#: 十者都改了判据结果 ⇒ 旧产物必须重扫。
+SCANNER_REVISION = 11
 
 
 def scanner_signature() -> str:
@@ -403,9 +404,12 @@ def _scoreboard_summary(
 
     * `referenced`：全图能静态判定的「objective 正在显示」证据里的 objective 内部名 ——
       来源是 `scoreboard.dat` 的 `DisplaySlots` 字段（权威、记的是当前槽位）、
-      `scoreboard objectives setdisplay` 命令（含宏行内层），两者取并集；
-    * `listed`：全图是否出现过 `scoreboard objectives list` —— 它会把**全部** objective
-      的显示名打进聊天栏，所以只要出现一次，所有显示名都算可见（保守方向：宁可多翻）；
+      `scoreboard objectives setdisplay` 命令、`scoreboard players get` 命令（含宏行
+      内层），取并集；
+    * `listed`：全图是否出现过**会逐个打印显示名**的命令 —— `scoreboard objectives list`
+      或带参数的 `scoreboard players list <目标>`。后者不带参数时只列有哪些 score
+      holder、一个显示名都不打，故不算。只要出现一次，所有显示名都算可见（保守方向：
+      宁可多翻）；
     * `titled`：作者**起了人话标题**（`DisplayName != Name`）的 objective 内部名。标题
       是写给人看的，作者不会给一个永远不上屏的 objective 起标题 —— 这本身就是可见证据，
       故这批不进下一档，哪怕全图都没采到引用它们的命令；

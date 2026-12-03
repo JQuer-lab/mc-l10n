@@ -8,7 +8,7 @@
 | 文件 | 语义 | 谁写 | 能不能删 |
 | --- | --- | --- | --- |
 | `entries.json` | 条目表：定位、原文、译文、状态的唯一真相源 | `scan` 建、各阶段改状态 | 不能（Agent 不得直接读写，见 `SKILL.md`） |
-| `manifest.json` | 阶段状态、覆盖闸门、版本溯源、解析失败登记；`scoreboard` 键记 objective 显示名的可见性对账（四键：`referenced` 被 `DisplaySlots` / `setdisplay` 引用、`listed` 全图出现过 `objectives list`、`titled` 作者起了人话标题、`unreferenced_displays` 三条证据都没采到） | 各阶段 | 不能（删了等于丢阶段链） |
+| `manifest.json` | 阶段状态、覆盖闸门、版本溯源、解析失败登记；`scoreboard` 键记 objective 显示名的可见性对账（四键：`referenced` 被 `DisplaySlots` / `setdisplay` / `players get` 引用、`listed` 全图出现过 `objectives list` 或带参数的 `players list`、`titled` 作者起了人话标题、`unreferenced_displays` 四条证据都没采到） | 各阶段 | 不能（删了等于丢阶段链） |
 | `stats.json` | 各阶段计数合并视图 | 各阶段替换自己那段 | 派生，可删 |
 | `glossary.candidates.tsv` | 专名候选表（旁路文件） | `scan` | 派生，可删 |
 | `glossary.candidates.filtered.tsv` | 被自动剔掉的普通名词（词 / 次数 / 原因 / 示例）；`reason = rare:<句数>` 表示只出现 1–2 句的低频候选 | `scan` | 派生，可删 |
