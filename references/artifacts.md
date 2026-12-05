@@ -8,7 +8,7 @@
 | 文件 | 语义 | 谁写 | 能不能删 |
 | --- | --- | --- | --- |
 | `entries.json` | 条目表：定位、原文、译文、状态的唯一真相源 | `scan` 建、各阶段改状态 | 不能（Agent 不得直接读写，见 `SKILL.md`） |
-| `manifest.json` | 阶段状态、覆盖闸门、版本溯源、解析失败登记；`scoreboard` 键记 objective 显示名的可见性对账（四键：`referenced` 被 `DisplaySlots` / `setdisplay` / `players get` 引用、`listed` 全图出现过 `objectives list` 或带参数的 `players list`、`titled` 作者起了人话标题、`unreferenced_displays` 四条证据都没采到） | 各阶段 | 不能（删了等于丢阶段链） |
+| `manifest.json` | 阶段状态、覆盖闸门、版本溯源、解析失败登记；`scoreboard` 键记 objective 显示名的可见性对账（四键：`referenced` 被 `DisplaySlots` / `setdisplay` / `players get` 引用、`listed` 全图出现过 `objectives list` 或带参数的 `players list`、`titled` 作者起了人话标题、`unreferenced_displays` 四条证据都没采到）；`backend` 键记本次实际走的后端（`chosen`：`agent` / `api`，`ran_at`：落账时刻，后续阶段只读不改） | 各阶段 | 不能（删了等于丢阶段链） |
 | `stats.json` | 各阶段计数合并视图 | 各阶段替换自己那段 | 派生，可删 |
 | `glossary.candidates.tsv` | 专名候选表（旁路文件） | `scan` | 派生，可删 |
 | `glossary.candidates.filtered.tsv` | 被自动剔掉的普通名词（词 / 次数 / 原因 / 示例）；`reason = rare:<句数>` 表示只出现 1–2 句的低频候选 | `scan` | 派生，可删 |
@@ -18,6 +18,7 @@
 | `rejects.json` | 条目级与组级拒收记录（`uid` 恒为数组，`scope` 区分 entry / group） | `validate` | 派生，可删 |
 | `report.md` | 面向人工阅读的验收报告与各类清单 | `verify` | 派生，可删 |
 | `replay.txt` | 未完成组清单：一行一个 uid（可直接抄进 `run --only`） | `validate` / `verify` | 派生，可删 |
+| `lists/keep-candidates.tsv` | **保留项裁决表**：`原文` / `次数` / `原因` / `示例` / `裁决` 五列（`#` 注释行照计行号）。`裁决` 只认空 / `保留` / `照翻`；`原因` 五种：`署名语境` / `罗马数字` / `格式串` / `命令` / `候选表剔出`。`scan` 只追加新原文、已有行与裁决逐字保留（人工结论不被重扫抹掉）；`保留` 在**下一次 `scan`** 生效为 `kept / keep:candidate`（与 `overrides.tsv` 同机） | `scan` 建、人填 | **不能删**（人工裁决） |
 | `lists/idle-pending.tsv` | 待人工裁决（V5 的 c 档）按原文分组：原文 / 条数 / 载体 / 示例路径 | `validate` | 派生，可删 |
 | `lists/decisions.tsv` | **待裁决统一清单**：`unsupported` / `idle_pending` / `rejected` 逐条一行，9 列（`uid` / `status` / `why` / 来源 / 位置 / `slot` / 原文 / 译文 / `建议`）；`todo` / `translate_failed` 只在表头计数。原文与译文按 `\n\r\t\\` 两字符转义、一行一条；每轮重写（含空表） | `validate` | 派生，可删 |
 | `lists/override-candidates.tsv` | 术语表装不下的多行原文（`why=V5` 且含换行 / Tab）：`text:<转义原文>\tKEEP\t<转义原文>`，与 `overrides.tsv` 逐字节同形，整段追加即生效；单行原文不进这张表（走 glossary 的 identity 行） | `validate` | 派生，可删 |
@@ -25,11 +26,15 @@
 | `lists/audit_allow.txt` | 残留审计白名单（每行 `source_file\|field_path\|原文`），唯一降噪口 | 人写 | **不能删** |
 | `lists/rejects-<rule>.txt` | 某条规则拒收超过 200 条时的外置明细（如 `rejects-v4.txt`），与报告内联行逐字节相同 | `validate` | 派生，可删 |
 | `lists/agent-batches.jsonl` | 派工清单（仅 agent 后端） | `translate` | 派生（每次整文件重写；api 路线启动时也清） |
-| `lists/agent-plan.json` | 派工计划（仅 agent 后端）：批数 / 每批体量 / 耗时估算 / 建议后端 / 每批绝对回填路径 | `translate` | 派生（每次重写，无待译组即删） |
+| `lists/agent-plan.json` | 派工计划（仅 agent 后端）：`dispatch[]` 本轮新批（含绝对回填路径）/ `inflight[]` 在途批（上一轮派出、回填未出现）/ `last_batch` 批号水位 / `plan_epoch` / 批数 / 每批体量 / 耗时估算 / 建议后端 | `translate` | 派生（每次重写，无待译组即删；**`last_batch` 另有 `.last_batch` 小文件兜底**） |
 | `lists/agent-waiting.tsv` | 待译组（仅 agent 后端）：`group_id` / 缺失 uid（逗号分隔）/ 原文首 40 字；「缺失」与 `_agent_ready()` 同源，每轮整文件重写（无待译组时只留表头） | `translate` | 派生，可删 |
 | `lists/agent-system.txt` | 派工用系统提示（仅 agent 后端），原样 `system`、不转义 | `translate` | 派生（同上） |
 | `lists/agent-translations.jsonl` | 译文修正层（仅 agent 后端），`uid` / `translation`，追加写；同一 uid 优先于派工文件 | **人 / 主 Agent 写**（子代理写自己那批） | **不能删**（是输入不是产出） |
-| `lists/agent-dispatch/batch-<n>.md` | 指派文件（仅 agent 后端）：模板 + 本批条目，整份交给子代理；路径列在清单 meta 的 `dispatch_files` | `translate` | 派生（每次导出重写，批次归零即删） |
+| `lists/agent-dispatch/batch-<n>.md` | 指派文件（仅 agent 后端）：模板 + 本批条目，整份交给子代理；路径列在清单 meta 的 `dispatch_files`；批号**单调分配、永不复用**，页首印「第 n 批（本轮 k / N）」 | `translate` | 派生（**没有回填文件的单不动**＝在途；已回填的移入 `archive/`） |
+| `lists/agent-dispatch/archive/<时间戳>/batch-<n>.md` | 已回填的旧指派文件（留底：可查「这批是哪个模板 / 术语快照派出去的」） | `translate` | 可清（清之前确认对应 `*.translated.jsonl` 仍在） |
+| `lists/agent-dispatch/.last_batch` | 批号水位（一行整数）。**别手改、别删**：删了批号会回退，与遗留的 `batch-<n>.translated.jsonl` 撞号 | `translate` | 派生的记账件，删了会撞号（见左） |
+| `lists/agent-ignored.tsv` | 回填里**没被采用**的行：`批` / `n` / 给出的 uid / 期望 uid / 原因（`n 与 uid 不属于同一条原文` / `缺 n` / `重复 uid` / `该 uid 不在本批派工单里`）。每轮重写，**无行即删** | `translate` | 诊断件，可删（但它在就是有行被丢，先看再重发） |
+| `lists/status.tsv` | **只读现状**：`uid` / `status` / `why` / 原文首 80 字，只列非终态（`todo` / `translate_failed` / `rejected` / `capacity_rejected` / `ref_mismatch` / `syntax_bad` / `unsupported` / `idle_pending`）与 `why=keep:candidate`；**不含 `source_file` / `field_path`、不含译文** —— 它回答「还剩什么没落定」，不回答「在哪」。**空槽（`todo` + `face:empty-slot`）不逐条列**（实测一张图 2913 条空槽、真待办 0 条，逐条列等于用噪声填满清单），条数在末尾一行 `# 另有 N 条空槽（D34 刻意清空，不待办）` 报出。`translate` / `validate` 各写一次，每轮整文件重写 | `translate` / `validate` | 派生，可删（**不能当条目表改**：改了下一轮就被覆盖） |
 | `lists/agent-dispatch/batch-<n>.translated.jsonl` | 逐批回填口（仅 agent 后端），`uid` / `translation`，一个子代理只写自己那份 | **子代理写** | **不能删**（是输入） |
 | `cache.sqlite` | 按组缓存 + 「原文→译文」缓存（排查 / 复盘现场，**不无差别清空**）；`grp` 按提示词版本只留最近 2 代（当前 + 上一版，供对照），更早的才清；`orig` 键不含版本、写时覆盖，不清 | `translate` | 派生，可删（删了只是重翻） |
 | `fingerprint.json` | 存档指纹：读过的源文件各自的大小 / mtime | `scan` | 派生（见下） |

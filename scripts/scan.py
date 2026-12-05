@@ -581,6 +581,7 @@ def _classify_all(
     coupled_names: Sequence[str] = (),
     target_maps: Mapping[str, Mapping[str, str]] | None = None,
     objective_unreferenced: Sequence[str] = (),
+    keep_decisions: Mapping[str, str] | None = None,
 ) -> None:
     """对 `status == "todo"` 的条目调 `classify`；终态条目一律不改写。
 
@@ -590,10 +591,13 @@ def _classify_all(
     已有**不同**的非空译文 ⇒ 直接 `skipped / target:exists`，不调 `classify`、不送翻。
     `objective_unreferenced`是「没有被 `setdisplay` / `objectives list`
     引用到的 objective 显示名条目 uid」—— 这些名字玩家看不到，翻了也没人看。
+    `keep_decisions`是 `lists/keep-candidates.tsv` 里已填的裁决（键已归一），
+    命中「保留」的整串原文直接判 `kept / keep:candidate`。
     """
     stable_keys = payload["stable_keys"]
     names = set(coupled_names)
     maps = target_maps or {}
+    decisions = dict(keep_decisions or {})
     unreferenced = {str(uid) for uid in objective_unreferenced}
     for entry in payload["entries"]:
         if entry.get("status") != "todo":
@@ -620,6 +624,7 @@ def _classify_all(
             "stable_key": key_str or None,
             "vanilla": vanilla,
             "coupled_names": names,
+            "keep_decisions": decisions,
         }
         if entry.get("why") == "face:empty-slot":
             status, why = classify.classify_face_empty_slot(entry, context)
@@ -858,6 +863,59 @@ def _book_translate_summary(
         "keys": len(keys),
         "uncovered": sorted(key for key in keys if key not in lang_keys),
     }
+
+
+def _keep_candidate_rows(
+    payload: Mapping[str, object], dropped: Sequence[Mapping[str, object]]
+) -> List[dict]:
+    """把**待派工**条目里「疑似该保留」的原文聚成清单行，供 `lists/keep-candidates.tsv`。
+
+    只收 `status == "todo"`：`kept` / `skipped` 的条目本来就不到派工，把它们也收进来
+    只会让清单淹掉（实测一张图 647 条 `kept/shape`）。判据全部来自
+    `classify.keep_candidate_reason()`，本函数只做**聚合**（按原文计数、留一个示例路径），
+    不改任何条目状态。
+
+    `dropped` 是 `glossary.candidates.filtered.tsv` 那批被剔掉的候选：其中因「小写形式
+    在语料里出现过」被剔、但自身不是全小写的（`C418` ← 资源 ID 里的 `c418`）同样是
+    署名嫌疑，交给人工一并裁决。
+    """
+    dropped_terms = {
+        str(row.get("term") or "")
+        for row in dropped
+        if str(row.get("reason") or "") == "lowercase"
+    }
+    grouped: Dict[str, dict] = {}
+    for entry in payload["entries"]:  # type: ignore[index]
+        if str(entry.get("status") or "") != "todo":
+            continue
+        original = str(entry.get("original") or "")
+        if not original.strip():
+            continue
+        reason = classify.keep_candidate_reason(
+            original,
+            str(entry.get("field_path") or ""),
+            str((entry.get("loc") or {}).get("type") or "")
+            if isinstance(entry.get("loc"), Mapping)
+            else "",
+            dropped_terms,
+        )
+        if not reason:
+            continue
+        record = grouped.get(original)
+        if record is None:
+            grouped[original] = {
+                "original": original,
+                "count": 1,
+                "reason": reason,
+                "example": str(entry.get("field_path") or ""),
+            }
+        else:
+            record["count"] += 1
+            # 同一原文可能落在多处（书页 + NBT）：示例取首个，原因取首个命中的那条 ——
+            # 归因只用于人工分流，不值得为「多因并存」再造一种写法。
+    return sorted(
+        grouped.values(), key=lambda row: (-int(row["count"]), str(row["original"]))
+    )
 
 
 def _protect_rules(payload: Mapping[str, object]) -> List[str]:
@@ -1179,6 +1237,11 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     overrides = classify.load_overrides(out_dir / "overrides.tsv")
+    # 候选表裁决「保留」在**建条目时**就生效（与 `overrides.tsv` 同一时机）：
+    # 候选表在上一轮 `scan` 产出、人工填完裁决后重扫，本轮的这批文本直接落终态，
+    # 不再进派工。裁决文件不存在 ⇒ 空表，本行为空操作。
+    keep_table = out_dir / "lists" / "keep-candidates.tsv"
+    keep_decisions = classify.normalize_keep_decisions(glossary.keep_decisions(keep_table))
     scoreboard = _scoreboard_summary(objective_refs, objectives_listed, objective_displays)
     # 目标语言里已有的非空译文由 scan 阶段就跳过（不等到 write）。
     # 没被 setdisplay / objectives list 引用到的 objective 显示名也在这里跳过。
@@ -1189,6 +1252,7 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
         coupled,
         _target_lang_maps(source_list),
         [str(row["uid"]) for row in scoreboard["unreferenced_displays"]],
+        keep_decisions,
     )
     carried = _carry_previous(out_dir, payload, messages)
     collisions = _apply_group_collisions(payload, scan_failures)
@@ -1247,6 +1311,21 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
             f"专名候选表：剩 {len(kept_candidates)} 行；"
             + "、".join(parts)
             + "，明细见 glossary.candidates.filtered.tsv"
+        )
+
+    # 保留项候选：署名 / 品牌 / 罗马数字 / 纯格式串在**派工之前**露面。
+    # 这批文本本就该留在英文，但扫描链把它们判 `todo` 送进派工，模型照常译、
+    # 译回原文，最后在 `validate` 集中变成 V5 空转 —— 一次派工 + 一轮裁决 +
+    # 两轮闸门往返全是可省的。本步只产清单、不改任何条目状态；裁决生效在
+    # 「填了裁决后再扫一遍」这一步（与 overrides.tsv 同位置、同时机）。
+    keep_added, keep_total, keep_undecided = glossary.merge_keep_candidates(
+        out_dir / "lists" / "keep-candidates.tsv",
+        _keep_candidate_rows(payload, dropped_candidates),
+    )
+    if keep_total:
+        messages.append(
+            f"保留项候选：{keep_total} 条（本轮新增 {keep_added}，未裁决 {keep_undecided}）"
+            "，见 lists/keep-candidates.tsv（裁决填「保留」或「照翻」后重跑 scan）"
         )
 
     counts = _counts_of(payload)

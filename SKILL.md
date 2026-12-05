@@ -64,7 +64,7 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 | 命令                | 作用                                              |
 | ----------------- | --------------------------------------------- |
 | `scan <路径>`       | 只读盘点，建 `entries.json` / `manifest.json` / census、专名候选表与存档指纹 |
-| `check`           | 翻译前覆盖闸门：**先查存档指纹**，再是缺口清单、登记表自检、重建往返（每个源文件批量重建、判定仍逐组）、术语表冻结 |
+| `check`           | 翻译前覆盖闸门：**先查存档指纹**，再是缺口清单、登记表自检、重建往返（每个源文件批量重建、判定仍逐组）、术语表冻结、保留项裁决已填且已生效 |
 | `translate`       | 默认 `--backend agent`：把待译内容导出成派工单（不联网、不要密钥）；`--backend api` 联网批量回填 |
 | `validate`        | 逐条校验译文（分段完整、占位符残留、显示宽度、术语与数字）                   |
 | `write`           | 事务写回，动第一个文件前先复查存档指纹；还有未到终态的条目时**默认拒绝**（`--allow-pending` 放行）；`--dry-run` 算到写盘前一步，一个字节不落盘 |
@@ -90,6 +90,9 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
   等于把补翻通道关死。非终态指 `todo` / `translate_failed` / `rejected` / `idle_pending` /
   `ref_mismatch` / `syntax_bad` / `capacity_rejected`；正常收尾是补翻或写 `overrides.tsv`
   后重跑 `validate`，让它们都落到终态，而不是加这个开关。
+  **空槽（`face:empty-slot`，原文空串）不算阻断**：它们一个字都写不了，拦住不产生任何保护，
+  只会逼人加这个开关把真阻断一起放出去。正常收尾**不需要** `--allow-pending`；摘要里会单列
+  「N 条空槽无文本、不阻断」。这个开关只在真有**带字**的待翻条目时用。
 - `verify --export-unsupported`：导出「结构认得出、但没有写回能力」的 `unsupported.tsv`，
   供补登记表。**只有 `verify` 读它**。
 - `run --only <uid>`（可重复）：只重放指定条目，自动扩展到同组全部槽位；只挂在 `run` 上。
@@ -139,7 +142,9 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
    `translation` 可为 `null`，表示该槽刻意留空。
 3. 再跑一次 `translate`（默认 agent）—— 齐了的组回填、仍不齐的重新导出清单，然后照常
    `validate` → `write` → `verify`（被 `validate` 判拒的见下段）。
-   全部批次返回后**再跑这一次**，不要每批之间重导（会重排批号）。
+   重跑**不会**让已在手里的派工单失效：批号单调往后编、没回填的单原地保留
+   （列进 `agent-plan.json` 的 `inflight[]`），只派 `dispatch[]` 里的；`inflight[]`
+   里的等它回来。所以中途重导是安全的，把整批跑完再统一回填仍然是首选。
 
 **改译文写总清单**：`lists/agent-translations.jsonl` 是修正层 —— 同一个 uid 只要它里面有，
 就以它为准；派工文件只补它没有的 uid。`validate` 打回要改译文时，把新行追加到这里，
@@ -152,24 +157,42 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 `lists/agent-dispatch/batch-<n>.translated.jsonl`（绝对路径已印在文里）。下一次 `translate`
 会把总清单与目录内全部 `*.translated.jsonl` 合并读入（同一 uid **总清单优先**）。
 
+- **批号是单调的**：`agent-plan.json` 的 `first_batch` / `last_batch` 是**全局**批号，
+  重导不会重排；页首另有「本轮第 k / N 批」供报进度用。派工时说清是哪一批。
+- **只派 `dispatch[]` 里的批**：`inflight[]` 是上一轮派出去、回填文件还没出现的批
+  （给的是绝对路径）—— 它们**等回来**，不要重发。重导后 `translate` 的摘要会印
+  「另有 N 批在途（第 … 批）」。
+- 已回填的旧派工单移进 `lists/agent-dispatch/archive/<时间戳>/` 留底；**没有回填文件的
+  单一律原地不动**（那是唯一能证明「谁还没交」的凭据，删了就无从判断）。
+- **回填行必须带 `n`**（派工条目第一条字段，本批内连续编号）：`n` 与 `uid` 必须属于
+  同一条原文。抄错 `n` 或串了 uid ⇒ 该行**不会被写到任何槽**，只记进
+  `lists/agent-ignored.tsv`（批 / n / 给出的 uid / 期望 uid / 原因）。整批都不带 `n` 的
+  旧格式仍按 uid 照收；同批混用（部分行有 `n`）按严格模式处理，缺 `n` 的行也忽略。
+- **`lists/agent-ignored.tsv` 在，就说明有行没被采用**：先看清单、按里面的批号重发那一批，
+  别在「清单还在」的假象里继续等。
+
 **派工必须显式，进度必须由主 Agent 报**（用户看不到子代理的对话与内部进度）：
 
 - **用 Agent 工具显式派子代理**，prompt = 指派文件全文（不改写、不摘要）+ 回填绝对路径；
   不要只在自己的计划里写「派发子代理」，也不要自己代翻。
-- **子代理必须具名，且全程用同一个名字**：派工时传 `name`（如 `l10n-translator`，**不带批号**
-  —— 它要连着跑完全部批次）。具名后主 Agent 用这个名字汇报与通信；不取名等于用户无法在
-  界面上分辨这是哪条流水线。
-- **必须前台运行，禁用后台模式**：不要传 `run_in_background`。用户要在侧边窗口**实时看到**
-  子代理的工作过程；后台跑等于把过程藏起来。
-- **同一时刻只允许一个具名子代理**：默认由**同一个成员**顺序跑完全部批次 —— 每批返回后
-  你在自己的回复里报一行进度，再发下一批。禁止并行、禁止再往下分派。
-  **不得一批新建一个成员**：换人等于把上一批的上下文全部丢掉重建，
-  而批与批之间并没有隔离需求。
-  （将来若开并行，只放宽成员数，单批契约不变。）
-- 每批返回后**在主 Agent 自己的回复里**报一行进度，例如
-  `第 2/4 批（l10n-translator）完成：96 组 / 340 条；剩余 2 批`（数字取自 `agent-plan.json` 与该批回填行数）。
-  只报「已派发」「已开始」不合格 —— 用户看不到子代理内部，只看得到这一行。
-- 全部批次返回后再跑一次 `translate` 回填；不要每批之间重导（会重排批号）。
+- **一次一批、串行**：上一批的 `batch-<n>.translated.jsonl` 没出现在磁盘上，**不得**发下一批；
+  不并行、不同一条消息里发两个 `Agent`。派工时传 `name`（如 `l10n-translator`，**不带批号**）
+  与 `resume`（续跑时用上一批返回的 `agent_id`），让上下文接得上。
+- **卡片与成员是两回事**（框架事实，别据此改口径）：一次 `Agent` 调用 = 一个新 task =
+  界面上**一张独立卡片**；用 `name` + `resume` 续跑，成员身份与上下文是同一个，卡片仍会
+  再开一张。看到「每批一张卡」不代表并行、也不代表换人 —— 判据是**调用是否串行**与
+  **`agent_id` 是否同一个**，不是卡片数。
+- **同名后缀不是新成员**：同时存在同名成员时框架自动加 `-2` / `-3`（`l10n-translator-2`），
+  那是避让、不是换人，**不得**据后缀改汇报口径或另起一条流水线。
+- **不得向已结束的成员发消息**：成员结束后再发消息不会有任何回填，还会收到重复的完成通知。
+  要续跑就用 `resume` 重新派，或按 `agent-plan.json` 的 `inflight[]` 判断谁还没交。
+- **前台运行**：不要传 `run_in_background`。用户要在侧边窗口看到子代理的工作过程，
+  后台跑等于把过程藏起来。
+- 每批返回后**在主 Agent 自己的回复里**报一行，格式固定：
+  `第 k/N 批（<成员名>）完成：G 组 / I 条；剩余 N-k 批`。
+  数字取自 `agent-plan.json` 与本批回填行数；只报「已派发」「已开始」不合格。
+- 全部批次返回后再跑一次 `translate` 回填。中途重导**不会**作废在途单（批号单调 +
+  `inflight[]`），但仍建议整轮跑完再回填，少一次对账。
 
 三条差异：**不冒烟**、**不自动重出**（超宽不重发，直接交 `validate` 的 V3 终判）、
 **不要密钥**；agent 译文**不进 `cache.sqlite`**。清单字段全表、`long_lines` 读法、
@@ -185,7 +208,10 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 **任何 Agent（子代理与主 Agent）都不得直接读写 `entries.json`**：要翻什么，一律由
 `translate`（默认 agent）扫进派工清单；要查进度，看 `translate` / `validate` 摘要、
 `lists/agent-plan.json`、`lists/agent-waiting.tsv`（待译组 / 缺哪个 uid / 原文首 40 字，
-一行一组，**每轮重写**）或 `rejects.json`（小文件，只列被拒的那几条）。`replay.txt`（一行一个 uid）也是给 `run --only`
+一行一组，**每轮重写**）、`lists/status.tsv`（当前还剩哪些没落定：`uid` / `status` /
+`why` / 原文首 80 字，同样每轮重写，**没有定位字段、不带译文**，空槽只在末尾一行 `#`
+注释里报条数）或 `rejects.json`（小文件，
+只列被拒的那几条）。`replay.txt`（一行一个 uid）也是给 `run --only`
 用的，不是条目表。
 
 `rejects.json` 只回答「为什么被拒」，**不是待办单**（按阶段整体替换、旧行会残留、组级行
@@ -259,6 +285,15 @@ leet、驼峰内数字）降为 warn 并记进报告；**坐标三元组、`#编
    选 agent ⇒ 按批派。
 4. **禁止**在 `recommend=api` 时静默直接派 —— 那等于把「单图 ≤20 分钟」的承诺作废。
 
+**`--backend api` 的第一跑会被拦一次，这是正常的**：入口先按内存里的待译量现算一份
+`lists/agent-plan.json`（不派工、不发请求、不碰状态机），打印待译组 / 条目数与两条路线
+的粘贴命令，然后**退出码 2**。看过数字、确认要走 api，**再跑一次同样的命令**才真发请求。
+拦的判据是「计划比 `entries.json` / 术语表新」，所以改过条目（重置、补翻、`--retry-failed`）
+之后的第一跑又会拦一次 —— 体量变了，旧估算必然不准，重算一次是应该的。
+api 轮结束时若有 `translate_failed`，摘要只给一条下一步：同一命令加 `--retry-failed` 原地补发；
+补不齐再交主 Agent 手工补（**不建议换路线派工**：那要重导重排，为几条失败不值当）。
+本次实际走的后端记在 `manifest.backend`（`chosen` / `ran_at`），后续阶段只读不改。
+
 **收尾检查点（第二个请示点）**：上面四步只管「首翻派工」。`validate` 之后还有一段真正的
 长尾 —— 逐条看拒收、补 `overrides.tsv`、重翻、再验收。它一旦过阈值，`validate` 的收尾摘要
 与 `report.md` 的验收段都会印一句 `收尾闭环：N 条待人工裁决 ⇒ … ≈ M 分钟（估算）`：
@@ -299,18 +334,26 @@ leet、驼峰内数字）降为 warn 并记进报告；**坐标三元组、`#编
   overrides.tsv             人工「不翻」决定（三列）
   structural.tsv            本图专用命令族声明（人写，一行一个首词；首次 scan 前建才生效）
   lists/audit_allow.txt     残留审计白名单（每行 `source_file|field_path|原文`）
+  lists/keep-candidates.tsv 保留项裁决（署名 / 罗马数字 / 格式串 / 命令）：整串要不要译
   lists/idle-pending.tsv    待人工裁决（V5 的 c 档）
   lists/decisions.tsv       待裁决统一清单：unsupported / idle_pending / rejected 逐条 + 建议列
   lists/override-candidates.tsv  术语表装不下的多行原文：`text:` KEEP 行，可直接追加进 overrides.tsv
   lists/v5-keep-candidates.txt  V5 疑似署名 / 代号：数据行可直接贴进 glossary.tsv
   lists/alias-unlanded.txt  同键别名本轮没抄到译文的槽（保持 todo，非失败）
   lists/agent-batches.jsonl 派工清单（仅 agent 后端）
-  lists/agent-plan.json    派工计划（仅 agent 后端）：批数 / 每批体量 / 耗时估算 / 建议后端
+  lists/agent-plan.json    派工计划（仅 agent 后端）：dispatch[] 本轮新批 / inflight[] 在途批 / last_batch 批号水位
   lists/agent-waiting.tsv  待译组（仅 agent 后端）：group_id / 缺失 uid / 原文首 40 字
   lists/agent-system.txt    派工用系统提示（仅 agent 后端）
   lists/agent-translations.jsonl  译文修正层（仅 agent 后端，追加写；同 uid 优先于派工文件）
   lists/agent-dispatch/batch-<n>.md  指派文件（仅 agent 后端）：模板 + 本批条目，整份交给子代理
   lists/agent-dispatch/batch-<n>.translated.jsonl  子代理的回填口（仅 agent 后端）
+  lists/agent-dispatch/archive/<时间戳>/  已回填的旧指派文件（留底，可清）
+  lists/agent-dispatch/.last_batch    批号水位（一行整数；删了会撞号，别手改）
+  lists/agent-ignored.tsv   回填里没被采用的行（批 / n / 给出的 uid / 期望 uid / 原因）；
+                            它在就说明有人抄错了，先看它再重发；无行即不存在
+  lists/status.tsv          只读现状（每轮重写）：uid / status / why / 原文首 80 字，
+                            只列非终态与待裁决，**不含定位字段**（别拿它当条目表改）；
+                            空槽不逐条列，条数在末尾一行 `#` 注释里
   rejects.json              拒收记录（`uid` 恒为数组，`scope` 区分 entry / group）
   replay.txt                未完成组：一行一个 uid
   其余派生（不要手改）：entries.json / manifest.json / stats.json /
@@ -323,8 +366,9 @@ leet、驼峰内数字）降为 warn 并记进报告；**坐标三元组、`#编
 `translate_failed` 只在表头计数（待补翻，清单见 `replay.txt`）。原文里的换行 / Tab 按
 `\n` / `\t` 两字符写，一行一条，不会把 TSV 撑断。
 
-**真正不能删的只有五件**：`glossary.tsv`、`overrides.tsv`、`structural.tsv`、
-`lists/audit_allow.txt`、`lists/agent-translations.jsonl`（它是输入不是产出）—— 外加
+**真正不能删的只有六件**：`glossary.tsv`、`overrides.tsv`、`structural.tsv`、
+`lists/keep-candidates.tsv`（人工填的`裁决`）、`lists/audit_allow.txt`、
+`lists/agent-translations.jsonl`（它是输入不是产出）—— 外加
 `lists/agent-dispatch/*.translated.jsonl`（同样是写进去的译文）。其余全是派生，删了下次跑到相应阶段会重建；
 `agent-batches` / `agent-plan` / `agent-system` / `agent-dispatch/*.md` 每次整文件重写，
 没有待译组时一并删除；**`translate --backend api` 启动时也会先清掉它们**（清单还在就
@@ -391,6 +435,10 @@ A 桶里不会出现 `#minecraft:is_fire` / 假玩家名 `#cb_ok` 这类**整串
 
 `run` 只有六阶段全部通过才返回 0；带 `--only` 的重放按「本次重放集合」判定，
 其它组仍存在的待处理项会单列成清单，不影响本次重放的判定结果。
+
+**写回不需要为了空槽加开关**：四槽全空的告示牌面停在 `todo / face:empty-slot` 是正常的
+（它们没有原文、也可能是同面长译文的续行槽位），`write` 会把它们单列成「N 条空槽无文本、
+不阻断」，照常写回。
 
 ## 人工收尾
 
@@ -467,6 +515,37 @@ A 桶里不会出现 `#minecraft:is_fire` / 假玩家名 `#cb_ok` 这类**整串
 「只加注释」同样会让 `glossary_hash` 变、要求重跑 `check` —— 哈希按文件原始字节算、
 不剥注释，这样「表动过」与「键变了」永远一致。
 
+## 保留项裁决（`lists/keep-candidates.tsv`）
+
+`scan` 会顺手把「疑似该保留」的文本列成一张表，**派工之前**就要裁决。它解决的是
+「本来就该是英文的串被派出去翻，模型照常译、译回原文，最后在 `validate` 集中变成空转」
+这条来回：一次派工 + 一轮裁决 + 两轮闸门，全是可省的。
+
+```
+./.mc-l10n/<图名>_<hash>/lists/keep-candidates.tsv
+# scope: 条目级 · 裁决（署名 / 品牌 / 罗马数字 / 纯格式串：整串要不要译）
+原文<TAB>次数<TAB>原因<TAB>示例<TAB>裁决
+Kristoffer Zetterstrand	40	署名语境	lang:painting.minecraft.alban.author
+```
+
+- **`裁决` 只允许三个值**：空（未裁决）、`保留`、`照翻`。其它取值 `check` 第 8 道报错并给行号。
+- **判据只看形状与键位，不看语义**，`原因` 五种：`署名语境`（书作者 / 画作作者 / 曲目键位，
+  或 `Music by X` / `艺人 - 曲目` 形态）、`罗马数字`（`II`～`IX`、`IIII`）、`格式串`（含
+  `%s` 之类占位符且剥掉后不足 2 个可读词）、`命令`（`/tick freeze` 这类）、`候选表剔出`
+  （被当普通名词剔掉、但自身有大小写的项）。
+- **分工**：`glossary.tsv` 管「这一串怎么译」，`overrides.tsv` 管「这一条载体不译」，
+  本表管「**这串原文整串要不要译**」—— 判据是整串等值（剥 `§` 码后逐字比），不命中句子里的子串。
+- **生效点在 `scan`**：填完`保留`后**必须重跑 `scan`** 才会落成 `kept`（与 `overrides.tsv`
+  同一时机）。填了不重扫，第 8 道会拦住并提示「尚未生效」，不会带着它派工。
+- **闸门**：还有会被派工的候选没裁决 ⇒ `check` 第 8 道 blocked。已被别的判据定局
+  （`kept/shape`、术语表 identity、override）的候选不需要裁决，闸门会单列一条提示。
+- **只增不删**：重扫只追加新出现的原文，已有行与已有裁决逐字保留（人工结论不该被重扫抹掉）。
+  改判就把该行`裁决`改成 `照翻` 再重扫 —— 不需要删行。
+- 判错了的后果只落在「本来能翻的没翻」：`report.md` 的「仍英文分类」里有
+  **人工裁决保留（keep:candidate）** 一节，逐条列出来供复核。
+
+改这张表后的跑法是 **`scan` → `check` → 往下走**（不是 `validate → check`，也不是光跑 `check`）。
+
 其余几条（手改 `entries.json` 的四元组写法、`manual:credit` 只给创作者墙、区域编号三种
 写法要在术语表钉死）**只适用于用户亲手改产物，agent 不得照做** —— 尤其 `entries.json`，
 见上面的禁令。细节见 `references/troubleshooting.md`。
@@ -511,6 +590,10 @@ A 桶里不会出现 `#minecraft:is_fire` / 假玩家名 `#cb_ok` 这类**整串
   目录名 `<图名_hash>` 由 `manifest.json` 里记的 `root`（原存档路径）算出来。所以「把
   `.mc-l10n/<图名_hash>` 拷一份到别处当沙盒试跑」不成立 —— 父目录若正好是另一张图的产物根
   （典型：工作区根），写操作会落到**原图的产物目录**上，把它重写一遍。
+- **产物目录（`.mc-l10n/<图名_hash>`）不要手工改名、移动，也不要做 `.prev` / `.bak` 备份**：
+  路径写进了 `manifest.root` 与 `agent-plan.json`，改名之后 `check` 找的是旧路径、派工单里
+  记的是旧目录，两边对不上时报错不会指出「你改过名」。要留底就**复制**到工作区别处，
+  别在原地留副本 —— 同一个产物根下的两个目录会被当成「多个图目录」，每次都要 `--map`。
   要试跑就这样摆：副本放独立根下并**保持目录名不变**，`--work <新根>/<图名_hash>`，此时
   产物根 `<新根>`、产物目录正好是副本自身，`manifest.root` 仍指原存档（只读）。
 - 一次性交付：验收目标是「该翻未翻 = 0」，不是「没有无法识别的结构」；真有漏网时只补
@@ -538,5 +621,6 @@ A 桶里不会出现 `#minecraft:is_fire` / 假玩家名 `#cb_ok` 这类**整串
 | `references/agent-backend.md` | 走 agent 后端时：计划与清单字段全表、派工文件、摘要口径 |
 | `references/artifacts.md` | 判断「这个文件能不能删 / 能不能手改」、白名单怎么写 |
 | `references/troubleshooting.md` | 被判据拦住要弄清为什么（词库退档、候选过滤、`clear` 谓词、光影包） |
+| `README.md`（skill 根，**不在** `references/`） | 面向**安装者**：安装步骤、版本要求、许可、常见问题。**执行期不要读** —— 它讲「怎么装」，不讲「怎么跑」，里面的操作顺序与本文冲突时以本文为准 |
 
-这四份**不要一次全读**：按上表的触发条件读对应那一份。
+这几份**不要一次全读**：按上表的触发条件读对应那一份。

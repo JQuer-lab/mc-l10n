@@ -1135,12 +1135,83 @@ LIST_SCOPES = {
     "mixed-residue": "条目级 · 中英混排待裁决（不阻断交付）",
     "idle-pending": "条目级 · 待裁决（按原文分组）",
     "v5-keep-candidates": "条目级 · 疑似署名（按原文分组，可贴进 glossary.tsv）",
+    "keep-candidates": "条目级 · 裁决（署名 / 品牌 / 罗马数字 / 纯格式串：整串要不要译）",
     "done": "条目级 · 译文与源内现值逐条相等",
     "by-design": "条目级 · 保留英文是正确结果（kept / skipped）",
     "inferred-invisible": "条目级 · 推断不可见（未核实，仅 `scoreboard:unreferenced`）",
     "override-keep": "条目级 · 人工 KEEP",
+    "keep-decided": "条目级 · 候选表裁决「保留」（整串不译）",
     "done-groups": "组级 · 每个已完成组一行",
+    "status": "条目级 · 诊断（只列非终态 / 空转待裁决 / 人工裁决保留；不含定位字段）",
 }
+
+#: `lists/status.tsv` 收录的状态（只读诊断面，12-05 I-22 / R65）。
+#:
+#: 为什么是**子集**：主 Agent 要回答「这一条现在什么状况」，以前只能开
+#: `entries.json`（实测 160 MB+）—— 而那是明令禁止的。全表导出等于换个地方违反禁令，
+#: 所以只留「还可能动」的那些：终态（`written` / `accepted` / `skipped` / `kept` 等）
+#: 一句话就能说完，不需要逐条列。
+STATUS_LIST_STATES: tuple = (
+    "todo",
+    "translate_failed",
+    "rejected",
+    "capacity_rejected",
+    "ref_mismatch",
+    "syntax_bad",
+    "unsupported",
+    "idle_pending",
+)
+
+#: 诊断清单路径（`translate` / `validate` 每轮重写）。
+STATUS_FILE = "lists/status.tsv"
+
+
+def write_status(out_dir: pathlib.Path, payload: Mapping[str, object]) -> int:
+    """写 `lists/status.tsv`（只读诊断面），返回行数。
+
+    一行一条：`uid` / `status` / `why` / 原文首 80 字。**不含 `source_file` /
+    `field_path`**（R65：子集清单不带定位字段）—— 这里回答的是「这条现在什么状况」，
+    不是「它在哪」。
+
+    收录三类：① `STATUS_LIST_STATES` 里的非终态；② 一切「还要人动手」的裁决态
+    （`idle_pending` 已在 ① 里）；③ 人工裁决保留（`why == keep:candidate`，它们的
+    实际效果是「整串不译」，需要能被查到，否则看起来像漏翻）。
+
+    **空槽不逐条列**（`todo` + `why == face:empty-slot`）：D34 里那是「四槽全空的告示牌面，
+    本来就没字」，不是待办。实测一张图 8794 条里空槽 2913 条、真待办 0 条 —— 逐条列出来
+    等于把 2913 行噪声摆在「还剩什么没落定」的位置上，读者只会以为欠着一大批。
+    它们的条数改在末尾用一行 `#` 注释报出（`#` 行读取方本来就跳），数据不丢也不吵。
+
+    每轮重写（`translate` / `validate` 各写一次）：留着上一轮的会让人以为现在还那样。
+    """
+    rows: List[str] = []
+    empty_slots = 0
+    for entry in payload.get("entries") or []:  # type: ignore[union-attr]
+        if not isinstance(entry, Mapping):
+            continue
+        status = str(entry.get("status") or "")
+        why = str(entry.get("why") or "")
+        if status not in STATUS_LIST_STATES and why != "keep:candidate":
+            continue
+        # 与 `apply._is_empty_slot()` 的前两条同判据（这里不查 `translation`：
+        # 带了 `[null]` 凭据的空槽已不是 `todo`，落不到这个分支）。
+        if status == "todo" and why == "face:empty-slot":
+            empty_slots += 1
+            continue
+        original = str(entry.get("original") or "")
+        original = original.replace("\t", " ").replace("\r", " ").replace("\n", " ")[:80]
+        rows.append(
+            f"{entry.get('uid')}\t{status}\t{why or '-'}\t{original or '-'}"
+        )
+    path = pathlib.Path(out_dir) / "lists" / "status.tsv"
+    lines = scope_header("status") + [
+        "uid\tstatus\twhy\t原文首 80 字"
+    ] + rows
+    if empty_slots:
+        lines.append(f"# 另有 {empty_slots} 条空槽（D34 刻意清空，不待办）")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return len(rows)
 
 
 def scope_header(slug: str) -> List[str]:
@@ -1518,9 +1589,12 @@ def carry(old_payload: Mapping[str, object], new_payload: dict) -> dict:
             stats["missed"] += 1
             continue
         # 人工裁决优先：新侧刚由 `scan` 按 `overrides.tsv` 判成保留态 —— 不许旧译文翻案。
-        if entry.get("status") in ("kept", "skipped") and str(
-            entry.get("why") or ""
-        ).startswith("override:"):
+        # `keep:candidate` 同理（候选表裁决也是人工结论），否则「先派工、后填保留」会被
+        # 旧译文顶掉。
+        if entry.get("status") in ("kept", "skipped") and (
+            str(entry.get("why") or "").startswith("override:")
+            or str(entry.get("why") or "") == "keep:candidate"
+        ):
             stats["carried_override"] += 1
             stats["carried_manual"] += 1  # 旧键兼容（语义同上）
             continue
@@ -1551,6 +1625,11 @@ def carry(old_payload: Mapping[str, object], new_payload: dict) -> dict:
             stats["carried_translation"] += 1
             continue
         if old.get("status") in ("kept", "skipped"):
+            if str(old.get("why") or "") == "keep:candidate":
+                # 候选表裁决**每轮重扫都会重算**（表是唯一来源），所以旧侧那条「保留」
+                # 不是可搬运的人工决定：人工把裁决改成「照翻」后重扫，必须真的撤回，
+                # 否则「改回来」这条路是死的。新条目的状态就是本轮 scan 的结论，不动它。
+                continue
             entry["status"] = old["status"]
             entry["why"] = old.get("why")
             if str(old.get("why") or "").startswith("override:"):

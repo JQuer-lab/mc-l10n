@@ -26,6 +26,7 @@ import sys
 from typing import List, Sequence
 
 import apply
+import agentplan
 import check as check_mod
 import config as config_mod
 import dedup as dedup_mod
@@ -166,7 +167,8 @@ def build_parser() -> argparse.ArgumentParser:
                 default="agent",
                 help=(
                     "默认 agent：读写本地清单，不调 API、不要密钥；"
-                    "api = 联网提速（需要密钥，体量超预算时才用）"
+                    "api = 联网提速（需要密钥，体量超预算时才用）。"
+                    "api 的**第一跑只出估算**（退出码 2、不发请求），看过数字再跑一次才执行"
                 ),
             )
         if name == "validate":
@@ -201,6 +203,17 @@ def _is_map_dir(path: pathlib.Path) -> bool:
     return (path / "entries.json").is_file() and (path / "manifest.json").is_file()
 
 
+#: 正在执行的子命令名（`main()` 分发前写入）。只用于拼「下一步可粘贴的命令」。
+#: 不从 `sys.argv` 读：`main(argv)` 被程序化调用时（测试、脚本封装）`sys.argv[1]`
+#: 是宿主进程的第一个参数，拼出来的命令会指错子命令 —— 那比不给命令更坏。
+_CURRENT_COMMAND = "check"
+
+
+def _current_command() -> str:
+    """当前子命令名 —— 只用于拼「下一步可粘贴的命令」。"""
+    return _CURRENT_COMMAND
+
+
 def _resolve_map_dir(work: str, explicit: str | None) -> pathlib.Path:
     """按产物目录结构解析出唯一单图目录：显式位置参数 > `--work` 自身 > 产物根下唯一子目录。"""
     base = pathlib.Path(work)
@@ -219,7 +232,13 @@ def _resolve_map_dir(work: str, explicit: str | None) -> pathlib.Path:
         raise CliError(f"产物根 {work} 下没有 <图名_hash> 目录，请先跑 scan")
     if len(subs) > 1:
         names = " / ".join(item.name for item in subs)
-        raise CliError(f"存在多个图目录，请显式指定其一：{names}")
+        # 交接文案：列出候选之外再给一条**能直接粘**的命令 —— 只报名字等于让人
+        # 回去自己拼路径（多图目录名里还带 hash，手抄必错）。
+        raise CliError(
+            f"存在多个图目录，请显式指定其一：{names}。下一步："
+            f'`mc-l10n {_current_command()} --work "{work}" --map "{subs[0].name}"`'
+            f"（把 --map 换成要处理的那一个）"
+        )
     return subs[0]
 
 
@@ -327,7 +346,7 @@ def _run_verify(args: argparse.Namespace) -> int:
 
 
 def _run_check(args: argparse.Namespace) -> int:
-    """`check` 的真实实现：七道闸门 + 缺口清单。"""
+    """`check` 的真实实现：八道闸门 + 缺口清单。"""
     try:
         root, work = _stage_work(args)
         result = check_mod.run(root, work=work)
@@ -411,6 +430,26 @@ def _run_translate(args: argparse.Namespace) -> int:
     """
     try:
         root, work = _stage_work(args)
+        backend = getattr(args, "backend", "agent")
+        if backend == "api":
+            # 预算前置（RC12）：api 是花钱 / 计量的路线，先让「这一轮体量多大、
+            # 值不值得联网」摆在眼前，再决定要不要跑。本轮只算不发请求。
+            pre = translate_mod.preflight_plan(root, work)
+            if pre["fresh"]:
+                print(
+                    f"translate --backend api 尚未开始：本轮待译组 {pre['groups']}"
+                    f" / 条目 {pre['items']}（估算与建议见 {translate_mod.AGENT_PLAN_FILE}）"
+                )
+                print(f"  {agentplan.summary_line(pre['plan'])}")
+                print(
+                    f"agent 路线（不联网、不计量）："
+                    f'`mc-l10n translate --work "{work}"`'
+                )
+                print(
+                    f"api 路线（联网、计量）：再跑一次 "
+                    f'`mc-l10n translate --work "{work}" --backend api` 即按此体量执行'
+                )
+                return EXIT_USAGE
         result = translate_mod.run(
             root,
             work=work,
@@ -418,7 +457,7 @@ def _run_translate(args: argparse.Namespace) -> int:
             # `attempts=`（本批真实请求数）与 `workers=`（当前并发），`run` 编排同样打开。
             progress=True,
             retry_failed=bool(getattr(args, "retry_failed", False)),
-            backend=getattr(args, "backend", "agent"),
+            backend=backend,
         )
     except (CliError, apply.ApplyError) as exc:
         print(f"translate 失败: {exc}", file=sys.stderr)
@@ -460,6 +499,15 @@ def _run_translate(args: argparse.Namespace) -> int:
         f" / 重出 {counts['re_emit']} / 缺组 {counts.get('missing_groups', 0)}"
         f" → {result['out_dir']}"
     )
+    failed = int(counts.get("translate_failed") or 0)
+    if failed:
+        # 失败条目的下一步只有一条：原地补发。**不提供「转 agent 派工」的建议** ——
+        # 那条路要重新导出、重新排批，为几条失败不值当，也容易把「补发」误读成
+        # 「换路线重来」（R66：路线由体量决定，不由失败次数决定）。
+        print(
+            f"下一步：`mc-l10n translate --work \"{work}\" --retry-failed` 补发这 {failed} 条"
+            "（只重发失败条目，不动已翻的）；补不齐再把清单交主 Agent 手工补"
+        )
     return EXIT_OK if result["ok"] else EXIT_GATE_FAILED
 
 
@@ -808,6 +856,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command not in COMMANDS:
         parser.print_usage(sys.stderr)
         return EXIT_USAGE
+    global _CURRENT_COMMAND
+    _CURRENT_COMMAND = args.command  # 错误文案据此拼出可粘贴的下一步
     if args.command == "scan":
         return _run_scan(args)
     if args.command == "check":

@@ -24,6 +24,7 @@ import math
 import pathlib
 import re
 import time
+import unicodedata
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import apply
@@ -417,25 +418,46 @@ def _v4(entry: Mapping[str, object], frozen: Mapping[str, str]) -> List[dict]:
     return problems
 
 
+#: 空转比较前的归一：剥 `§` 格式码 → NFKC（全角转半角）→ 去首尾空白 → 去尾部标点。
+#: 只用于**判「有没有实质改写」**，不改任何写回值。
+_IDLE_TAIL = "：:，,。.！!？?、"
+
+
+def _idle_key(text: str) -> str:
+    """空转判定用的归一键（`GG！` 与 `GG !`、`ID #%s` 与 `Id #%s` 同键）。"""
+    value = str(text or "")
+    value = re.sub(r"§[0-9A-FK-ORa-fk-or]", "", value)
+    value = unicodedata.normalize("NFKC", value)
+    # 先剥尾部标点、再剥一次空白：`GG !` 与 `GG！` 归一后都是 `GG`
+    # （NFKC 把全角 `！` 变成半角，`GG !` 的标点前还留着一个空格）。
+    return value.strip().rstrip(_IDLE_TAIL).strip().casefold()
+
+
 def _v5(entry: Mapping[str, object]) -> List[dict]:
-    """空转 —— `translation[0] == original` 且 `idle_shape` 判 (b)(c)。
+    """空转 —— 译文与原文**实质相同**（逐字相同，或只差大小写 / 全半角 / 尾部标点）。
 
     为什么需要这一条：`V1`–`V4` 全都只看「译文自身合不合法」，一条原样抄回来的英文
     在 V1–V4 四条下**全部通过**（长度不变、占位符干净、宽度够、术语和数字都「守恒」）。
     实测 2,717 条空转就是这么被计成「已翻」的。
 
-    为什么只判 (b)(c)：`idle_shape` 的 (a) 档是**合法保留**（内部 ID / `LastOutput` /
+    **为什么不能只比逐字相等**：`GG ! → GG！`（标点全角化）、`Id #%s → ID #%s`（改大小写）
+    这两类「译文」在旧判据下一路放行 —— 玩家看到的还是英文，只在 `verify` 的残留栏目
+    露馅，然后被逐条裁决成「保留英文」或反复改译。归一后相等即视为没翻。
+
+    **为什么只判 (b)(c)**：`idle_shape` 的 (a) 档是**合法保留**（内部 ID / `LastOutput` /
     符号 / 品牌缩写）—— 那些条目在 `classify` 阶段就已经是 `kept`，根本到不了本阶段；
     万一到了（老产物、人工改状态），此处也**不得**报 V5，否则会误杀 800 条引号 ID 与
-    129 条驼峰。判据只有 `classify.idle_shape()` 一份。
+    129 条驼峰。判据只有 `classify.idle_shape()` 一份 —— 归一化不得绕过它，
+    所以 `DVR PMC → DVR PMC！` 这类（(a) 代号档）仍放行。
 
     返回的 problem 上带 `tier`：`reject`（(b) 该翻未翻 ⇒ `rejected`）/ `idle_pending`
     （(c) 拿不准 ⇒ 待人工裁决）。`tier` 只在本模块内部流转，不写进 `rejects.json`（schema）。
     """
     original = str(entry.get("original") or "")
     head = _head(entry)
-    if not original or head is None or head != original:
+    if not original or head is None or _idle_key(head) != _idle_key(original):
         return []
+    exact = head == original
     loc = entry.get("loc")
     loc_type = str(loc.get("type") or "") if isinstance(loc, Mapping) else ""
     verdict, _why = classify.idle_shape(original, str(entry.get("field_path") or ""), loc_type)
@@ -444,7 +466,11 @@ def _v5(entry: Mapping[str, object]) -> List[dict]:
     return [
         {
             "rule": "V5",
-            "reason": "译文与原文逐字相同（空转）",
+            "reason": (
+                "译文与原文逐字相同（空转）"
+                if exact
+                else "译文与原文仅大小写 / 标点不同（空转）"
+            ),
             "tier": verdict,
         }
     ]
@@ -1962,9 +1988,12 @@ def run(
             "manifest.glossary_hash 缺失：术语表尚未冻结，请先跑 check（第 3 条）"
         )
     if recorded != current:
+        # 交接文案（RC14）：报错必须能直接粘一条命令走下一步。只写「请重跑 check」，
+        # 执行者还得自己回去拼 `--work` 与图名 —— 那就是第二次猜。
         raise ValidateError(
             "术语表在 check 之后被改动（第 3 条）："
-            f"记录 {str(recorded)[:12]}…，当前 {current[:12]}…；请重跑 check"
+            f"记录 {str(recorded)[:12]}…，当前 {current[:12]}…。下一步："
+            f"`mc-l10n check --work \"{work}\"`（重新冻结术语表）→ 再跑 validate"
         )
     try:
         frozen = glossary.load_frozen(glossary_path)
@@ -2219,6 +2248,14 @@ def run(
     # 本阶段的正常产出（写进 `rejects.json` 供人工补表），不代表阶段没跑完，所以照常 push。
     scan.record_stage(manifest, STAGE_VALIDATED, produced=True)
     scan.write_manifest(out_dir / "manifest.json", manifest)
+
+    # 只读诊断面（RC10）：与 `translate` 同一份清单、同一个口径，每轮重写。
+    try:
+        status_rows = entries.write_status(out_dir, payload)
+    except OSError as exc:
+        messages.append(f"诊断清单写入失败（{exc.__class__.__name__}），不影响本轮结果")
+    else:
+        messages.append(f"诊断清单：{status_rows} 条 → {entries.STATUS_FILE}")
 
     if rejected:
         # 这一句数的是**条目**，直方图也必须按条目的 `why` 算

@@ -2126,6 +2126,54 @@ def pending_counts(payload: Mapping[str, object]) -> Dict[str, int]:
     return {name: tally[name] for name in PENDING_STATUSES if tally.get(name)}
 
 
+#: 空槽的 `why`（四槽全空的告示牌面，原文空串）。
+_EMPTY_SLOT_WHY = "face:empty-slot"
+
+
+def _is_empty_slot(entry: Mapping[str, object]) -> bool:
+    """这条是不是「没有字节可写」的空槽：`todo` + `face:empty-slot` + 无译文。
+
+    三个条件缺一不可：`face:empty-slot` 只是来源标签，**写成 `translated` 的空槽
+    （`[null]` 凭据）已经是待写回的输入了**，那时它不算「无字可写」。
+    """
+    if str(entry.get("status") or "") != "todo":
+        return False
+    if str(entry.get("why") or "") != _EMPTY_SLOT_WHY:
+        return False
+    translation = entry.get("translation")
+    if translation is None:
+        return True
+    if isinstance(translation, list):
+        return all(str(part or "") == "" for part in translation)
+    return str(translation) == ""
+
+
+def blocking_counts(payload: Mapping[str, object]) -> Dict[str, int]:
+    """**真正拦住写回**的计数 —— 在 `pending_counts()` 的基础上去掉无字空槽。
+
+    空槽（四槽全空的告示牌面）永远停在 `todo`：它没有原文可翻，`classify_face_empty_slot()`
+    恒给 `("todo", "face:empty-slot")`。但空槽**必须保留非终态** —— 它是同一面长译文的
+    溢出承接槽（续行写进空槽是允许的），判成 `kept` 就永久关掉这部分容量。
+
+    所以问题不在状态，而在「阻断」这一步：空槽一个字都写不了，拦住它不产生任何保护，
+    只会逼人加 `--allow-pending` —— 那个开关一加，**真阻断的条目也一起放出去了**。
+    这里把空槽从阻断里剔掉，`pending_counts()` 保留原口径（报告与 `stats` 照旧分账）。
+    """
+    tally: Dict[str, int] = {}
+    for entry in payload["entries"]:  # type: ignore[index]
+        if _is_empty_slot(entry):
+            continue
+        status = str(entry.get("status") or "")
+        if status in PENDING_STATUSES:
+            tally[status] = tally.get(status, 0) + 1
+    return {name: tally[name] for name in PENDING_STATUSES if tally.get(name)}
+
+
+def empty_slot_counts(payload: Mapping[str, object]) -> int:
+    """无字可写的空槽条数（不阻断写回，但要在报告与摘要里印出来）。"""
+    return sum(1 for entry in payload["entries"] if _is_empty_slot(entry))  # type: ignore[index]
+
+
 def _refused_counts() -> dict:
     """整轮拒绝时的计数：**全零**，键集合与正常返回完全一致。
 
@@ -2261,11 +2309,16 @@ def run(
 
     # **未到终态就不写回**（第二道前置，见 `run()` 的 docstring）。放在指纹之后：
     # 「存档已变」是更根本的前提，两个都不满足时先说那一个。
-    pending = pending_counts(payload)
+    #
+    # 阻断口径用 `blocking_counts()`：无字空槽不算阻断（它们一个字都写不了，
+    # 拦住不产生任何保护，只会逼人用 `--allow-pending` 把真阻断一起放出去）。
+    pending = blocking_counts(payload)
+    idle_slots = empty_slot_counts(payload)
     if pending and not allow_pending:
         detail = "、".join(f"{name} {count}" for name, count in pending.items())
+        extra = f"；另有 {idle_slots} 条空槽无文本、不阻断" if idle_slots else ""
         raise ApplyError(
-            f"仍有 {sum(pending.values())} 条未到终态（{detail}），拒绝写回："
+            f"仍有 {sum(pending.values())} 条未到终态（{detail}）{extra}，拒绝写回："
             "写回后闸门 4 需要重扫才能复核，这些条目将无法补翻。"
             "请先补翻（`translate`）/ 写 `overrides.tsv` 后重跑 `validate`；"
             "确实要先写回请加 `--allow-pending`"
@@ -2274,6 +2327,12 @@ def run(
         messages.append(
             f"`--allow-pending`：{sum(pending.values())} 条未到终态照常写回"
             f"（{'、'.join(f'{name} {count}' for name, count in pending.items())}）"
+            "—— 本开关只应在真有带字待翻条目时使用"
+        )
+    if idle_slots:
+        messages.append(
+            f"{idle_slots} 条空槽无文本（原文空串），不阻断写回；"
+            "它们仍是同一面的续行槽位，保持 todo 不改判"
         )
 
     #: `conf == "low"` 不写回（保持 `accepted` 等人工确认），口径统一取

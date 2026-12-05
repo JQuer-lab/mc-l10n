@@ -1694,9 +1694,13 @@ def _idle_body(payload: Mapping[str, object], tiers: Mapping[str, object],
                out_dir: pathlib.Path) -> List[str]:
     """D：`report.md` 的「零字节变更」独立段（明细走这一段，不再混进「已翻」）。"""
     body: List[str] = [
-        "判据：译文与原文**等价**（`translation[0] == original`，或原文为空白而译文为"
+        "判据：译文与原文**逐字节等价**（`translation[0] == original`，或原文为空白而译文为"
         "`null`/空串 —— 空槽清空）⇒ 源文件零字节变更，`status = written_noop`。"
         "**它们不是「已翻」**：一条也没产生新字符。",
+        "",
+        "**边界**：只差大小写 / 全半角 / 尾部标点的改写**不算**零字节变更（字节确实变了），"
+        "但它也没翻 —— `validate` 按 V5 空转拒收（`rejects.json`）。两处口径因此不会打架："
+        "本段只列真正零字节的条目，那批改写在拒收一侧。",
         "",
         f"| 形状分档（`classify.idle_shape`） | 条数 | 处置 |",
         "| --- | --- | --- |",
@@ -2318,7 +2322,13 @@ def merge_section(
                 end = index
                 break
         lines[start:end] = block + [""]
-    target.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
+    try:
+        target.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
+    except OSError as exc:
+        # 段名进错误信息：报告有二十来段，只说「写文件失败」等于让人从头翻。
+        raise apply.ApplyError(
+            f"写报告段「{title}」失败：{target.name}（{exc.__class__.__name__}）"
+        ) from exc
 
 
 def write_header(path: pathlib.Path, header: Sequence[str]) -> None:
@@ -2334,6 +2344,48 @@ def write_header(path: pathlib.Path, header: Sequence[str]) -> None:
         body.extend(tail)
     target.write_text("\n".join(body).rstrip("\n") + "\n", encoding="utf-8")
 
+
+def _counts_provenance(out_dir: pathlib.Path) -> str:
+    """抬头「计数来源」：最近跑过的阶段段名 + 该段 `ran_at`。
+
+    为什么要有这一行：正文里的每个数都来自 `stats.json` 的某个阶段段，而报告是
+    **增量合并**的（上一轮的段还在）。不写来源时，「阶段 `validated` 却报全量达标」
+    这种错配只能靠人猜是谁写的。数据时间同列，是因为 `stats` 段只在跑过时才更新 ——
+    读到的可能是几小时前那一轮。
+    """
+    groups = stats.read_payload(out_dir)
+    latest = ""
+    ran_at = ""
+    for phase in stats.PHASES:
+        group = groups.get(phase) or {}
+        value = str(group.get(stats.RAN_AT_KEY) or "")
+        if value and value >= ran_at:  # ISO 时间串可直接比较
+            ran_at = value
+            latest = phase
+    if not latest:
+        return "- 计数来源：`stats.json` 尚无任何阶段段（本轮为手工调用或被裁剪的产物）"
+    return f"- 计数来源：`stats.json` 的 `{latest}` 段 / 数据时间 `{ran_at}`"
+
+
+def _write_chain_gap(counts: Mapping[str, object], out_dir: pathlib.Path) -> str:
+    """「阶段链未到 `write`」时的抬头说明（空串 = 无缺口）。
+
+    判据：已翻 `translated > 0`，但 `stats.json` 里**没有** `write` 段的收尾时刻
+    （写回阶段没跑完整，或者只跑了 `--dry-run`）。这时报告里的「已翻」只是 validate
+    轴的数字，用它下「达标」结论等于把两段范围混用（R37）。
+    """
+    groups = stats.read_payload(out_dir)
+    write_group = groups.get("write") or {}
+    if not isinstance(write_group, Mapping):
+        write_group = {}
+    if int(counts.get("translated") or 0) <= 0:
+        return ""
+    if write_group.get(stats.RAN_AT_KEY):
+        return ""
+    return (
+        "- **阶段链未到 write**：`stats.json` 里没有完整的 `write` 段，本报告**不作达标结论**"
+        "（已翻数字来自 validate 轴；先跑 `write` 与 `verify`，或看 `lists/status.tsv` 现状）"
+    )
 
 def _timing_body(out_dir: pathlib.Path) -> List[str]:
     """「阶段耗时」段正文（只读 `stats.json`；一段 `elapsed` 都没有时返回空表 → 省略）。
@@ -2557,6 +2609,15 @@ def run(
         entry
         for entry in payload["entries"]  # type: ignore[index]
         if str(entry.get("why") or "") in classify.KEEP_WHY_CODES
+        and str(entry.get("why") or "") != "keep:candidate"
+    ]
+    # 派工前候选表裁决「保留」的那批，单独成段 —— 它是**唯一可审计面**：
+    # 裁决填错（把该译的 UI 文案判成保留）时，人能在这里看见，而不是被静默计入
+    # 「本来不该翻」的正确结果里。
+    keep_decided = [
+        entry
+        for entry in payload["entries"]  # type: ignore[index]
+        if str(entry.get("why") or "") == "keep:candidate"
     ]
     coupled_rows = [
         entry
@@ -2672,6 +2733,18 @@ def run(
     # 达标过一次就永远停在 `verified`，于是「先达标、后出现拒收」的第二轮抬头照样印
     # `pass`，正文却写「不通过」—— 报告第一行又说了一次假话。
     round_ok = full_ok if replay is None else bool(replay_ok)
+    # 一致性前置（R37 / RC11）：已翻 > 0 但阶段链没走到 `write` ⇒ **不得**判达标。
+    # 这不是新栏目，是判定本身：数字来自 validate 轴，用它下结论就是混用范围。
+    chain_gap_note = _write_chain_gap(counts, out_dir)
+    if chain_gap_note:
+        round_ok = False
+        full_ok = False
+        # 判据翻转必须有 CLI 侧的理由行：只把报告抬头改一个字，操作者看到
+        # 「不通过」却不知道是哪一段缺了，会当成误判去翻报告。
+        messages.append(
+            "阶段链未到 write（`stats.json` 缺 `write` 段）：本轮不作达标结论；"
+            "先跑 `write` 再跑 `verify`"
+        )
     # true / false **都写**：只写 true 的话上一轮的 true 会残留，等于没修。
     manifest[VERIFY_OK_KEY] = bool(round_ok)
 
@@ -2691,6 +2764,11 @@ def run(
         f"（revision {scan.SCANNER_REVISION}）",
         f"- 阶段：{head_stage}",
         f"- 判定：{head_verdict}（{_verdict_note(manifest, head_verdict)}）",
+        _counts_provenance(out_dir),
+    ]
+    if chain_gap_note:
+        lines.append(chain_gap_note)
+    lines.extend([
         # D：三轴并列写进抬头 —— 以前抬头只有一个「已翻（20,504）」，那是 verify 轴的
         # 观测值（含空转），被当成覆盖率读就会虚高一大截。三行都在，且各自注明轴名。
         "- 写回口径（**三轴并列，不得互相顶替**）：",
@@ -2708,7 +2786,7 @@ def run(
         f" + 已派发未翻 {counts['still_english']:,}；"
         f"`todo_with_text` {counts['todo_with_text']:,} 里另有 `conf=low`"
         f" {counts['low_conf']:,} 条按低置信口径单列待人工，不计入本门）",
-    ]
+    ])
 
     table: List[str] = [
         "| 项 | 数量 |",
@@ -2783,7 +2861,20 @@ def run(
     )
 
     # `report.md` 只合并自己这几段：`check` / `validate` 写的段原样保留
-    report_path = out_dir / "report.md"
+    # **报告事务化**（12-05 I-18）：所有段先在 `report.md.tmp` 上合并，全部成功才原子替换。
+    # 段构造中途抛错时旧 `report.md` 一个字节都不动 —— 以前是边算边整文件覆盖，
+    # 断在中间就留下一份「前半新、后半旧」的报告，而它看上去是完整的。
+    report_final = out_dir / "report.md"
+    report_path = out_dir / "report.md.tmp"
+    try:
+        if report_final.is_file():
+            report_path.write_bytes(report_final.read_bytes())
+        else:
+            report_path.write_text("", encoding="utf-8")
+    except OSError as exc:
+        raise apply.ApplyError(
+            f"准备报告临时文件失败：{report_path.name}（{exc.__class__.__name__}）"
+        ) from exc
     write_header(report_path, lines)
     # 摘要段**置顶**（`first=True`）。跑完一轮 `run` 之后 `report.md` 里先后有
     # `check` 的闸门段与 `verify` 的十几段明细，最先要看的是这张计数表与达标结论 ——
@@ -2847,7 +2938,8 @@ def run(
         "不拒收）。多义短词（`Set` / `Ready` 等）按语境保留各自译法。",
         "",
         f"空槽 todo（`face:empty-slot`）{empty_slots} 条：四槽全空的告示牌面，本来就没有"
-        "原文可翻 —— 它们计入 `todo` 但**不属于**「该翻未翻」，验收门不计它们。",
+        "原文可翻 —— 它们计入 `todo` 但**不属于**「该翻未翻」，验收门不计它们，"
+        "**也不阻断写回**（无字节可写；仍作为同一面的续行槽位保留，不改判 `kept`）。",
         "",
     ]
     still_body.extend(_section_body(by_design, out_dir, "by-design"))
@@ -2900,6 +2992,21 @@ def run(
              "这是**人工决定**，下面列出以便复核（改判就改对应输入文件后重跑 validate）：", ""]
         )
         still_body.extend(_section_body(keep_override, out_dir, "override-keep"))
+    if keep_decided:
+        still_body.extend(
+            [
+                "",
+                f"### 人工裁决保留（keep:candidate）（{len(keep_decided)}）",
+                "",
+                "派工前在 `lists/keep-candidates.tsv` 里填「保留」的整串文本（署名 / 品牌 / "
+                "罗马数字 / 纯格式串 / 命令）。它们按**整串等值**保留原文，不走术语表。",
+                "",
+                "这一段是**唯一可审计面**：裁决填错（把本该译的 UI 文案判成保留）时，"
+                "这里能看见；改判就在同一张表里改成「照翻」后重跑 scan。",
+                "",
+            ]
+        )
+        still_body.extend(_section_body(keep_decided, out_dir, "keep-decided"))
     if coupled_rows:
         still_body.extend(
             ["", f"### 选择器耦合 coupled（{len(coupled_rows)}）", "",
@@ -3132,6 +3239,16 @@ def run(
         cleared_body,
         heading=f"## 原文被清空告警（{len(cleared)}）",
     )
+
+    # 全部段合并完 ⇒ 一次原子替换（`os.replace` 同分区是原子的）。到这里为止
+    # 出任何异常，旧的 `report.md` 都没被动过，临时文件留给下次覆盖。
+    try:
+        os.replace(report_path, report_final)
+    except OSError as exc:
+        raise apply.ApplyError(
+            f"替换 {report_final.name} 失败（{exc.__class__.__name__}）："
+            "旧报告保持原样，临时文件见 report.md.tmp"
+        ) from exc
 
     if export_unsupported:
         exported = _export_unsupported(out_dir, payload)

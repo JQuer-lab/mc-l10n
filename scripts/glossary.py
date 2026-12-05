@@ -22,6 +22,8 @@ import re
 from collections import Counter
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+import entries
+
 #: 候选正则。原文给的是 `{0,2}`（最多 3 个词），放宽到 `{0,4}`（最多 5 个词）。
 #:
 #: 为什么要放宽：`You obtained the Ancient Silver Long Sword.` 里的剑名是 4 个词，
@@ -562,6 +564,118 @@ def write_filtered(path: str | pathlib.Path, rows: Sequence[Mapping[str, object]
 
 
 # --------------------------------------------------------------------------
+# 保留项裁决表（lists/keep-candidates.tsv）
+# --------------------------------------------------------------------------
+
+#: `裁决` 列的两个合法取值；空 = 未裁决（`check` 会因此拦截）。
+#: 分工说清：`glossary.tsv` 管「这一串该怎么译」，本表管「这整串要不要译」。
+KEEP_DECISIONS: Tuple[str, ...] = ("保留", "照翻")
+
+#: 本表的列序（首行 `# scope:` 之后直接是数据，不另写表头 —— 与其余清单一致）。
+KEEP_COLUMNS: Tuple[str, ...] = ("原文", "次数", "原因", "示例", "裁决")
+
+
+def _clean_cell(value: object) -> str:
+    """单元格不能含制表符 / 换行（TSV 会断行断列）。"""
+    return str(value or "").replace("\t", " ").replace("\n", " ").replace("\r", " ")
+
+
+def load_keep_candidates(path: str | pathlib.Path) -> List[dict]:
+    """读 `lists/keep-candidates.tsv`：不存在 ⇒ 空清单（不报错）。
+
+    容错与其余清单同口径：`#` 起头是注释（含首行作用域），列数不足按空补齐，列数超出
+    的整行跳过（多半是手改坏了）；**读时不修文件**。
+    """
+    target = pathlib.Path(path)
+    if not target.is_file():
+        return []
+    text = target.read_text(encoding="utf-8")
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    rows: List[dict] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        columns = line.split("\t")
+        if len(columns) < 4:
+            continue
+        columns += [""] * (len(KEEP_COLUMNS) - len(columns))
+        rows.append(
+            {
+                "原文": columns[0],
+                "次数": columns[1],
+                "原因": columns[2],
+                "示例": columns[3],
+                "裁决": columns[4] if len(columns) > 4 else "",
+                # 物理行号（注释行照计）：报错要能直接定位到「第几行没填」
+                "行": lineno,
+            }
+        )
+    return rows
+
+
+def keep_decisions(path: str | pathlib.Path) -> Dict[str, str]:
+    """读出已填的裁决：`{原文: 裁决}`，只收 `保留` / `照翻`。
+
+    未填（空）与写错（越界）都不进结果 —— 前者由闸门拦，后者由 `check` 报错，
+    这里静默跳过是为了让「读裁决」这一步永远不抛异常。
+    """
+    return {
+        str(row["原文"]): str(row["裁决"])
+        for row in load_keep_candidates(path)
+        if str(row["裁决"]) in KEEP_DECISIONS
+    }
+
+
+def merge_keep_candidates(
+    path: str | pathlib.Path, rows: Sequence[Mapping[str, object]]
+) -> Tuple[int, int, int]:
+    """把本轮候选并进 `lists/keep-candidates.tsv`，返回 `(新增, 总数, 未裁决)`。
+
+    **合并语义**（这份文件承载人工裁决，不能被重扫抹掉）：
+
+    * 文件不存在 ⇒ 新建，全部本轮候选按 `裁决` 空写入；
+    * 已存在 ⇒ 旧行（含已填裁决、原次数、原示例）**逐字保留**，只把本轮新出现的原文
+      追加在后面、`裁决` 留空；
+    * 旧行即使本轮不再出现也**不删** —— 「上一轮判过保留」是人的结论，不该因为一次
+      重扫就消失。
+
+    因此本流程**只增不删**：要撤销某条裁决，把 `裁决` 改回空或改成另一取值即可。
+    """
+    target = pathlib.Path(path)
+    existing = load_keep_candidates(target)
+    seen = {str(row["原文"]) for row in existing}
+    merged: List[dict] = list(existing)
+    added = 0
+    for row in rows:
+        text = _clean_cell(row.get("original"))
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        merged.append(
+            {
+                "原文": text,
+                "次数": str(int(row.get("count") or 0)),
+                "原因": _clean_cell(row.get("reason")),
+                "示例": _clean_cell(row.get("example")),
+                "裁决": "",
+            }
+        )
+        added += 1
+    undecided = sum(1 for row in merged if str(row["裁决"]) not in KEEP_DECISIONS)
+    if not added:
+        # 没有新候选 ⇒ 一个字节都不动：既不改既有裁决，也不为「本轮零候选」造空文件
+        # （空文件会让 `check` 多一道无意义的闸门，也让「有没有候选」失去信号）。
+        return 0, len(existing), undecided
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lines: List[str] = list(entries.scope_header("keep-candidates"))
+    for row in merged:
+        lines.append("\t".join([_clean_cell(row.get(key)) for key in KEEP_COLUMNS]))
+    target.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    return added, len(merged), undecided
+
+
+# --------------------------------------------------------------------------
 # 冻结术语表（check 之后只读）
 # --------------------------------------------------------------------------
 
@@ -606,6 +720,32 @@ def load_frozen(path: str | pathlib.Path) -> Dict[str, str]:
             raise GlossaryError(f"glossary.tsv 第 {lineno} 行重复登记专名 {source!r}")
         frozen[source] = translated
     return frozen
+
+
+def load_frozen_lines(path: str | pathlib.Path) -> Dict[str, int]:
+    """`{原文: 物理行号}` —— 只给报错定位用（「与第 7 行的术语表条目冲突」）。
+
+    单独一份而不是让 `load_frozen()` 返回复合结构：术语表的**读法**（两列、去注释、
+    重复登记报错）只该有一份实现，这里只复用它的解析结果与行号，不改任何判据。
+    文件不存在 / 空表 ⇒ 空字典（冲突检测在缺表时没有可报的对象）。
+    """
+    target = pathlib.Path(path)
+    if not target.is_file():
+        return {}
+    text = target.read_text(encoding="utf-8")
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    lines: Dict[str, int] = {}
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        columns = line.split("\t")
+        if len(columns) != 2:
+            continue
+        source = columns[0].strip()
+        if source and source not in lines:
+            lines[source] = lineno
+    return lines
 
 
 def load_candidates(path: str | pathlib.Path) -> List[dict]:

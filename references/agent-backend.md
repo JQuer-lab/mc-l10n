@@ -19,11 +19,22 @@
     "recommend": "api", "reason": "over_hard_budget", "api_ready": true,
     "tuning": {"target_chars": 8000, "max_batches": 4, "max_batches_cap": 6}
   },
-  "dispatch": [{"batch": 1, "md": "lists/agent-dispatch/batch-1.md",
-                "target": "E:/…/lists/agent-dispatch/batch-1.translated.jsonl",
+  "plan_epoch": "2026-12-05 11:20:31",
+  "last_batch": 6,
+  "inflight": [{"batch": 4, "md": "E:/…/lists/agent-dispatch/batch-4.md",
+                "target": "E:/…/lists/agent-dispatch/batch-4.translated.jsonl"}],
+  "dispatch": [{"batch": 7, "md": "lists/agent-dispatch/batch-7.md",
+                "target": "E:/…/lists/agent-dispatch/batch-7.translated.jsonl",
                 "groups": 35, "items": 137, "chars": 7000, "minutes": 3.6}]
 }
 ```
+
+- `dispatch[]` 只列**本轮新分配**的批；`inflight[]` 是上一轮派出去、同号
+  `*.translated.jsonl` 还没出现的批（**绝对路径**）—— 等它回来，别重发。
+- `last_batch` 是批号水位，下一轮从 `max(last_batch, 目录里最大批号) + 1` 起编；
+  同号永不用于不同内容（2026-12-05 I-14：重导重排批号会让在途成员写错槽）。
+  水位另有 `lists/agent-dispatch/.last_batch` 兜底 —— 无待译组时计划文件会删，
+  水位不能跟着丢。
 
 - `batches` 是**实际装箱**结果（可能大于 `planned_batches`：贪心装箱且同一 `group_id`
   的两片不能同批）；`over_cap` 在 `batches > max_batches_cap` 时为真。
@@ -71,17 +82,35 @@
 ## 什么时候删除 / 重写
 
 清单只在**候选为空**时删除并提示「派工清单已删除（无待译组）」，`agent-system.txt` 与
-`agent-dispatch/*.md` 同时删；还有待译组就整文件重写。
+`agent-plan.json` 同时删；还有待译组就整文件重写。
+
+**指派文件不跟着删、也不整目录重写**：派新单之前先做一次 housekeeping ——
+
+- 同号 `batch-<n>.translated.jsonl` 存在 ⇒ 这批已经回来了，把 `batch-<n>.md` 移进
+  `lists/agent-dispatch/archive/<时间戳>/`（留底可查，不占批号）；
+- 不存在 ⇒ **在途**：一个字节都不动，只把批号与绝对路径记进 `inflight[]`。
+
+理由是一条实测事故（12-05 I-14）：三个成员在跑，主 Agent 回填了第一批就重导，旧实现
+按剩余组重切批、清空目录重写，批数从 6 变 3，`batch-4.md` / `batch-5.md` 消失，
+两个在途成员按旧指令去读，读到的是别的组、或者干脆读不到。
 
 ## 指派文件 `lists/agent-dispatch/batch-<n>.md`
 
-每批一份，由 `translate` 写、**整份**交给当前这个具名子代理（同一成员顺序处理，
-**不换人**）：
+每批一份，由 `translate` 写、**整份**交给当前这个具名子代理：
+
+**卡片与成员的关系**（框架事实，12-05 I-15 / I-17）：一次 `Agent` 调用登记一个 task，
+界面上就是**一张独立卡片**；用同一个 `name` + `resume` 续跑，成员身份与上下文是同一个，
+但卡片会再开一张。所以「每批一张卡」是展示层的结果，既不等于并行、也不等于换人；
+真正的判据是**调用是否串行**与**`agent_id` 是否同一个**。同名冲突时框架加 `-2` / `-3`
+后缀（避让），那不是新成员。成员**结束后**再发消息不会有回填，还会收到重复完成通知 ——
+要续跑就 `resume` 重新派。
 
 - 文首是模板（角色 / 本批数量 / 体量 / 耗时估算 / 禁令 / 回填路径 / 行格式）。模板住在
   `translate.py` 的 `_DISPATCH_TEMPLATE`，与 `SYSTEM_PROMPT` 同受 `PROMPT_VERSION` 管，
-  **`SKILL.md` 不抄**。头一行固定是
-  `本批 X 组 / Y 条 / Z 字符 ｜ 估 ~m 分钟`：主 Agent 复述进度、判断要不要中途问用户都靠它。
+  **`SKILL.md` 不抄**。首行固定是 `# mc-l10n 派工 · 第 n 批（本轮 k / N）`（n 是全局
+  单调批号、k/N 是本轮次序），第二行固定是
+  `本批 X 组 / Y 条 / Z 字符 ｜ 估 ~m 分钟 ｜ 术语快照 <hash12> ｜ 提示词版本`：主 Agent
+  复述进度、判断要不要中途问用户都靠这两行。
 - 「翻译规则」一节**原样内嵌**系统提示（含术语表），子代理不必再读 `agent-system.txt`。
 - 「条目」一节是**组头一行 + 一条一行**（不再整组 `indent=2`）：组头带 `group_id` /
   `slots` / `face_text` / `line_budget` / `hints`，随后 `"items":[`、逐条紧凑 JSON、
@@ -93,6 +122,10 @@
 - 回填口写成**绝对路径**（`<产物目录>/lists/agent-dispatch/batch-<n>.translated.jsonl`）：
   子代理的工作目录不一定是产物目录，相对路径要它自己猜基准，猜错就是「文件写在别处、
   下一轮全判没翻」。
+- **每条带 `n`（本批内跨组连续，1 起）**，写在 `uid` 前面。回填行照抄 `n` 与 `uid`，
+  两者必须属于同一条原文；工具先按 `n` 定位、再核 `uid`，对不上就整行记进
+  `lists/agent-ignored.tsv` 而**不落槽**（12-05 I-16：错位会让 `in the Nether` 拿到
+  「做关卡」的译文）。整批都不带 `n` 的旧格式仍按 uid 收；同批混用按严格模式处理。
 - 一次 `translate` 会把**总清单 + 目录内全部 `*.translated.jsonl`** 合并读入：先按文件名读
   目录内全部 `*.translated.jsonl`，最后读总清单，**同一 uid 总清单优先**（它是主 Agent 的
   修正层），坏行报错带文件名。
@@ -115,3 +148,22 @@
 `候选组` 是本轮参与判定的组数，`已回填` 是本次校验通过并回填的条数，`待译组` 是
 「组内还有 uid 没译文」的组数。**「导出批」不为 0 就说明还没翻完** —— 退出码 0
 只表示这一轮本身没失败，不表示全图翻完了。
+
+## 术语快照不一致时的处置
+
+派工单页首与 `lists/agent-system.txt` 页首都印 `术语快照 <glossary_hash 前 12 位> ·
+提示词 vN`，`agent-plan.json` 记完整哈希。下一轮 `translate` 若发现「派工时的快照 ≠
+当前 `manifest.glossary_hash`」：
+
+1. 同号的 `batch-<n>.translated.jsonl` 一律**弃用**（改后缀 `.stale` 留档，不删），
+   同号派工单移进 `archive/<时间戳>/`（它的回填口已废，留着只会被算成在途）；
+2. 按新术语表**重新导出**（批号继续往后编），摘要在最前面写明两边的哈希；
+3. `lists/agent-ignored.tsv` 里每一份弃用文件留一行 `术语快照已变（派工 …），整份弃用`。
+
+为什么不在 `translate` 里直接报错：恢复动作本身就是「重跑 `check` → 再跑 `translate`
+重新导出」，报错会把这条恢复路堵死（重跑必然再报）。弃用的代价是多派一轮，换掉的是
+「同一个词两种译名、事后无从判定」。
+
+**残余风险（记录在案）**：仍在工作的成员若在这轮之后才写回原文件名，那份旧术语译文会被
+下一轮正常读取（此时无法再凭哈希区分）。发现同一术语两种译名时，按
+`lists/agent-ignored.tsv` 与 `lists/agent-dispatch/*.translated.jsonl.stale` 追查。

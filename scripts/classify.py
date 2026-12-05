@@ -34,7 +34,7 @@ import base64
 import binascii
 import pathlib
 import re
-from typing import Dict, List, Mapping, Tuple
+from typing import Dict, Iterable, List, Mapping, Tuple
 
 import cmdkit
 import entries
@@ -206,6 +206,11 @@ WHY_CODES: frozenset = frozenset(
         "carrier:macro-line",
         "override:KEEP",
         "override:SKIP",
+        # `lists/keep-candidates.tsv` 里人工填了「保留」的原文（整串等值）。
+        # 它与 `override:KEEP` 同属**人工决定的保留**，但入口不同：overrides 按
+        # 定位键 / 原文逐轮手工登记，本码来自派工前的候选表裁决 ——
+        # 分开记才能回答「这张图有多少条是候选表里保下来的」。
+        "keep:candidate",
         # 术语表登记了 `Term⇥Term`（人工决定保留原文）且条目整串就是该术语。
         # 状态 `kept`，不计已翻，不是失败态。
         "glossary:keep",
@@ -257,7 +262,11 @@ WHY_CODES: frozenset = frozenset(
 ) | {record["why"] for record in registry.EXEMPT_KEYS.values()}
 
 #: 人工「保持英文」的两种归因：显式 `overrides.tsv` 行、术语表 identity 行。
-KEEP_WHY_CODES: frozenset = frozenset({"override:KEEP", "glossary:keep"})
+#: 再加上派工前的候选表裁决（`keep:candidate`）—— 三者都是**人的结论**，
+#: 报告侧要能把它们与「机器判的形状保留」分开列。
+KEEP_WHY_CODES: frozenset = frozenset(
+    {"override:KEEP", "glossary:keep", "keep:candidate"}
+)
 
 #: 失败态 / 跳过态 / 保护态**不得**留空 `why`（`unsupported` 不在此列：
 #: `WHY_CODES` 未给该状态发码，其理由由 `unsupported` 清单本身承载）。
@@ -669,6 +678,109 @@ def keep_shape(text: str) -> bool:
     return re.fullmatch(_BARE_DOMAIN, s) is not None
 
 
+# --------------------------------------------------------------------------
+# 保留项候选（派工前的裁决入口）
+# --------------------------------------------------------------------------
+
+#: 四条归因的封闭取值（`keep_candidate_reason()` 的唯一出口）。
+#: 只用来在清单里分档，**不是**判定结果 —— 清单里每一行都等人工填「保留 / 照翻」。
+KEEP_CAND_FORMAT = "格式串"
+KEEP_CAND_ROMAN = "罗马数字"
+KEEP_CAND_CREDIT = "署名语境"
+KEEP_CAND_DROPPED = "候选表剔出"
+KEEP_CAND_COMMAND = "命令"
+
+#: 占位符：`%s` / `%1$s` / `%d` / `%.2f`，以及派工单里用来护住占位符的
+#: `__MC_KEEP_n__`（人工在术语表里照抄那个形态是取不到原文的，所以要能认出来）。
+_PLACEHOLDER = re.compile(r"__MC_KEEP_\d+__|%\d*\$?[-+ #0]*\d*(?:\.\d+)?[sdfiuxX]")
+
+#: 蛇形标识符（`build_time` / `data_value`）：`关键帧` 式的模板前缀，不是一个「词」。
+#: 数可读词之前先摘掉它，否则 `build_time = %s` 会被算成 2 个词而漏判格式串。
+_SNAKE_IDENT = re.compile(r"[A-Za-z0-9]*_[A-Za-z0-9_]*")
+
+#: 规范罗马数字（`II`～`IX`、`XIV`…）与非规范的重复写法（`IIII`，钟面 / 关卡编号常见）。
+#: 不用「字符集全落在 IVXLCDM 里」这种宽判据：`CIVIL` / `DVD` / `dim` 都会中。
+_ROMAN_CANON = re.compile(
+    r"M{0,4}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})"
+)
+_ROMAN_REPEAT = re.compile(r"([IVXLCDM])\1{1,5}")
+
+#: 「署名语境」的**键位**判据：书作者、画作作者、曲目。只看键名分段，不看语义 ——
+#: 认的是「这个字段装的就是署名」这条载体事实。分段边界是 `.` `:` `[` `]`，
+#: 所以 `connect.authorizing` / `gui.friends.error.unauthorized` 不会被 `author` 误吞。
+#: `music` 分段的键位就是曲目名本身（`lang:music.game.minecraft` 的值是
+#: `C418 - Minecraft`），因此与 `music_disc` 并列。
+_CREDIT_SEGMENT = re.compile(
+    r"(?:^|[.:\[\]])(?:"
+    r"author|authors|artist|artists|painter|painters|composer|composers|byauthor"
+    r"|music|musics|music_disc[0-9_]*|record[0-9_]*"
+    r")(?=$|[.:\[\]])",
+    re.IGNORECASE,
+)
+
+#: 「署名语境」的**文本**判据：`Music by X` 与 `艺人 - 曲目` 两形态。
+#: 这一档刻意做窄（两侧都以字母起头、不含数字），否则 `BT - 30` 这类型号串也会进来。
+_CREDIT_TEXT = re.compile(r"^\s*(?:music|soundtrack|composed)\s+by\s+\S.*$", re.IGNORECASE)
+_CREDIT_DASH = re.compile(
+    r"^[A-Za-z][A-Za-z.'& ]{1,40}\s+-\s+[A-Za-z][A-Za-z0-9.'& ]{0,60}$"
+)
+
+
+def keep_candidate_reason(
+    text: str,
+    path: str = "",
+    loc_type: str = "",
+    dropped_terms: Iterable[str] = (),
+) -> str | None:
+    """这条原文是不是「疑似该保留」的候选 —— 进 `lists/keep-candidates.tsv` 等人工裁决。
+
+    为什么要有这个入口：署名 / 品牌 / 罗马数字 / 纯格式串（`%s`）本来就该保留英文，
+    但扫描链把它们判 `todo` 送进派工，模型照常「译」成原文抄回，最后在 `validate`
+    集中变成 V5 空转 —— 一次派工 + 一轮裁决 + 两轮闸门往返，全是可省的。
+
+    四条判据**全部确定性**（不看语义、不调模型），任一命中即返回归因：
+
+    * `格式串`：含占位符，且剥掉占位符后剩余的可读词不足 2 个（`%s` / `Id #%s` /
+      `build_time = %s`）。带成句文本的模板（`Press %s to jump`）不命中 —— 那是要译的。
+    * `罗马数字`：整串是规范罗马数字或同位重复写法（`II` / `iv` / `IIII`）。
+      用规范式而不是「字符集判据」：后者会把 `CIVIL` / `DVD` 一起收进来。
+    * `署名语境`：`field_path` 落在书作者 / 画作作者 / 曲目键位上，或整串是
+      `Music by X` / `Artist - Track` 形态。**只看键名与形状，不看语义**。
+    * `候选表剔出`：整串等于 `glossary.candidates.filtered.tsv` 里因 `lowercase`
+      被剔的项，且该串自身不是全小写（`C418` 因资源 ID 里出现 `c418` 被剔，
+      但它显然不是普通名词）。
+
+    返回值只用于分档；**是否真的保留是人写的裁决**（见批 2 的 `keep:candidate`）。
+    本函数不改任何条目状态，也不参与任何闸门。
+    """
+    value = _FORMAT_CODES.sub("", str(text or "")).strip()
+    if not value:
+        return None
+    if _PLACEHOLDER.search(value):
+        rest = _SNAKE_IDENT.sub(" ", _PLACEHOLDER.sub(" ", value))
+        if len(_ASCII_WORD.findall(rest)) < 2:
+            return KEEP_CAND_FORMAT
+    if _COMMAND_PAGE.match(value):
+        # 命令文本（`/tick freeze` / `//set`）：翻成中文就把命令废了。
+        # 书页里的命令由 `auto_skip()` 判 `skip:command`；告示牌 / 标签上的同名文本
+        # 走不到那里（那条判据限书页），于是照常派工、照常译回原文 —— 本档把它提前收住。
+        return KEEP_CAND_COMMAND
+    upper = value.upper()
+    if 2 <= len(upper) <= 6 and (
+        _ROMAN_CANON.fullmatch(upper) or _ROMAN_REPEAT.fullmatch(upper)
+    ):
+        return KEEP_CAND_ROMAN
+    if (
+        _CREDIT_SEGMENT.search(str(path or ""))
+        or _CREDIT_TEXT.match(value)
+        or _CREDIT_DASH.fullmatch(value)
+    ):
+        return KEEP_CAND_CREDIT
+    if dropped_terms and value in dropped_terms and value != value.lower():
+        return KEEP_CAND_DROPPED
+    return None
+
+
 #: 格式码（`§a` / `§l` / `§r`）。只用于「整串是否等于术语」的比较，不改写任何入口数据。
 _FORMAT_CODES = re.compile(r"§[0-9A-FK-ORa-fk-or]")
 
@@ -697,6 +809,40 @@ def _is_ordinary_word(token: str) -> bool:
     `AIaA-Zugangskarte` 的 `Zugangskarte` 同理。
     """
     return len(token) >= 2 and any(char.islower() for char in token)
+
+
+#: 枚举序号前缀（`1.` / `2)` / `IV.` / `III)`）：成书目录、关卡列表、说明书步骤的写法。
+#: 它把「序号 + 全大写标题」拼成一个「含数字、又没有普通词」的串，于是命中了下面
+#: 「2–3 个 token 且含数字 ⇒ 没有普通词才算代号」那一档 —— 实测 `1. JUMP` / `2. COLLECT`
+#: / `3. FIND` 三页关卡标题就这样被当成了机器代号，`kept` 之后验收门一声不响。
+_ENUM_PREFIX = re.compile(r"^\s*(?:\d{1,3}[.)]|[IVX]{1,4}[.)])\s+")
+
+#: 「全大写标题」：只有大写字母、空格、`'` `&` `-`，且**含元音**（≥3 字母才判）。
+#: 含元音是它与打码串的分水岭 —— `DVR PMC` / `XX COOL GUY XX` 这类「不含元音的全大写词」
+#: 仍按代号处理，`JUMP` / `COLLECT` / `THE END` 则是可读标题。
+_UPPER_TITLE = re.compile(r"[A-Z][A-Z'&\- ]*")
+
+
+def _is_numbered_title(value: str) -> bool:
+    """`枚举序号 + 全大写标题` 的结构特征（`1. JUMP` / `IV. THE END` / `12) BOSS FIGHT`）。
+
+    只在**后面跟着可读的全大写标题**时才认：`1. DVR` / `3. XX COOL GUY XX` 这类
+    「序号 + 打码串」不算，它仍要按代号判 —— 剥掉前缀就放行会把真代号一起放过。
+
+    「可读」的第二道门槛是 `_abbrev_word_count(rest) < 2`：全大写 + 含元音不足以把
+    `XX COOL GUY XX` 与 `THE END` 分开（前者也有元音），而「≥2 个不含元音的全大写词」
+    恰好就是打码串的形状信号 —— 与代号判据第 ④ 条同一把尺，不另立标准。
+    """
+    match = _ENUM_PREFIX.match(value)
+    if match is None:
+        return False
+    rest = value[match.end():].strip()
+    return (
+        len(rest) >= 3
+        and _UPPER_TITLE.fullmatch(rest) is not None
+        and re.search(r"[AEIOU]", rest) is not None
+        and _abbrev_word_count(rest) < 2
+    )
 
 
 def is_codename_shape(text: str) -> bool:
@@ -737,6 +883,11 @@ def is_codename_shape(text: str) -> bool:
     value = value.rstrip(_CODENAME_TAIL)
     if not value:
         return False
+    # 「枚举序号 + 全大写标题」是**标题**的结构特征，不是代号（`1. JUMP` / `IV. THE END`）。
+    # 放在 token 形态判据之前：这类串的全部信号就是「含数字 + 没有普通词」，而那两条
+    # 判据本身不能动 —— 「全大写词不算普通词」是既有裁决（放宽会放过 `DVR PMC` 这类打码串）。
+    if _is_numbered_title(value):
+        return False
     if _PUNCT_NOISE.search(value):
         # 连串感叹 / 问号 ⇒ 玩家手打的口号或强调（`DONT DO IT!!!!11!!!1!`）。
         # 这是**文案**形状，不是代号 —— 必须排在下面的 token 形态判据之前，
@@ -748,6 +899,12 @@ def is_codename_shape(text: str) -> bool:
     if sum(1 for token in tokens if _is_ordinary_word(token)) >= 2:
         return False
     if _abbrev_word_count(value) >= 2:
+        return True
+    # 序号前缀参与「含数字」信号，但**不参与 token 计数与缩写词计数** —— 否则
+    # `3. XX COOL GUY XX` 会被 `3.` 顶成 5 个 token、落进下面的「≥4 token ⇒ 是句子」，
+    # 而它剥掉序号后就是 `XX COOL GUY XX`（第 ④ 条打码串）。这里只把前缀当分隔符。
+    _enum = _ENUM_PREFIX.match(value)
+    if _enum is not None and _abbrev_word_count(value[_enum.end():].strip()) >= 2:
         return True
     if len(tokens) >= 4:
         return False
@@ -788,6 +945,31 @@ def _abbrev_word_count(value: str) -> int:
         for token in tokens
         if len(token) >= 2 and re.fullmatch(r"[A-Z]+", token) and not re.search(r"[AEIOU]", token)
     )
+
+
+#: 候选表裁决的两个取值（与 `glossary.KEEP_DECISIONS` 同源，这里只用来比字符串）。
+KEEP_DECIDED = "保留"
+
+
+def normalize_keep_decisions(mapping: Mapping[str, str]) -> Dict[str, str]:
+    """把 `lists/keep-candidates.tsv` 的裁决归一成 `{剥 § 码的原文: 裁决}`。
+
+    归一口径与 `identity_keep()` 逐字一致（剥 `§` 格式码 + 去首尾空白），
+    因为两者做的是同一件事：「这**整串**要不要保留」。键不归一的话，
+    原文带 `§a` 前缀的条目永远命中不了 —— 而人工在清单里看到的就是带码的原文。
+    """
+    return {
+        _FORMAT_CODES.sub("", str(text)).strip(): str(decision)
+        for text, decision in (mapping or {}).items()
+    }
+
+
+def keep_decided(text: str, decisions: Mapping[str, str]) -> bool:
+    """这条原文是否被候选表裁决成「保留」（整串等值，不做子串命中）。"""
+    if not decisions:
+        return False
+    value = _FORMAT_CODES.sub("", str(text or "")).strip()
+    return decisions.get(value) == KEEP_DECIDED
 
 
 def identity_keep(text: str, frozen: Mapping[str, str]) -> str | None:
@@ -1319,6 +1501,8 @@ def classify(
     * `scope_exempt`：该条是否属 `scope_exempt`（`level.dat` 范围外字段）
     * `vanilla`：官方词库（`snapshot.Snapshot`）；给定时对资源包语言键执行原版闸门
     * `path`：`auto_skip` 用的路径串（缺省取 `entry.field_path`）
+    * `keep_decisions`：`lists/keep-candidates.tsv` 里已填的裁决（`{原文: 保留/照翻}`，
+      键须先过 `normalize_keep_decisions()`）；命中「保留」⇒ `kept / keep:candidate`
     """
     context = dict(ctx or {})
     path = context.get("path")
@@ -1343,6 +1527,11 @@ def classify(
         status, why = (
             ("kept", "override:KEEP") if override["flag"] == "KEEP" else ("skipped", "override:SKIP")
         )
+    elif keep_decided(text, context.get("keep_decisions") or {}):
+        # 候选表裁决「保留」。排在 override 之后：`overrides.tsv` 是更晚、更精确的人工
+        # 决定，两者冲突时以后手为准。排在一切形状判据之前：这条是人的结论，
+        # 不该再被启发式覆盖。
+        status, why = "kept", "keep:candidate"
     elif protect(text, str(path)):
         status, why = "kept", "protect:ident"
     elif context.get("scope_exempt"):

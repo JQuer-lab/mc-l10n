@@ -1,4 +1,4 @@
-"""`check` 阶段：七道闸门（翻译前覆盖闸门）+ 第 0 道（存档指纹漂移）。
+"""`check` 阶段：八道闸门（翻译前覆盖闸门）+ 第 0 道（存档指纹漂移）。
 
 **第 0 道先跑、先报**：存档在 `scan` 之后有没有被改过（事故经过见 `fingerprint.py`
 模块头）。把根因用一句话摆在最前面，后面成片的条目级 `ref 不符` 才读得成「后果」
@@ -10,7 +10,7 @@
 * 一致 ⇒ **静默**（没有消息就是好消息）；
 * 有差异 ⇒ `_fail` 一段竖排清单（最多 5 个文件，超出「另有 N 个」），**不列条目 uid**。
 
-七道闸门**全部跑完再汇总**（不第一道失败就 return），缺口清单一一次给全：
+八道闸门**全部跑完再汇总**（不第一道失败就 return），缺口清单一一次给全：
 
 1. `unsupported` 清单为空；
 2. `census` 无表外前缀；
@@ -87,7 +87,7 @@ class CheckError(Exception):
 
 
 # --------------------------------------------------------------------------
-# 七道闸门的公共结构
+# 八道闸门的公共结构
 # --------------------------------------------------------------------------
 
 
@@ -491,7 +491,8 @@ def _gate_glossary(out_dir: pathlib.Path, bucket: dict, empty_input: bool) -> st
         _fail(
             bucket,
             f"缺少冻结术语表 {path}：候选表见 {candidates_path}；"
-            f"把候选表里的专名定稿后写进 {path.name}（至少 1 条），再重跑 check",
+            f"把候选表里的专名定稿后写进 {path.name}（至少 1 条），再重跑 check。"
+            f"下一步：`mc-l10n check --work \"{out_dir.parent}\"`",
         )
         return digest
     try:
@@ -522,7 +523,8 @@ def _gate_glossary(out_dir: pathlib.Path, bucket: dict, empty_input: bool) -> st
                 f"建议先冻结前 {suggest} 条（候选表前 {suggest} 行，按出现次数降序）"
                 "打通流程，后续再补；"
                 "0 字节表等于「没建表」——空表照跑会让 V4 术语校验与跨条目一致性"
-                "全部静默失效。请给候选表定稿后写进 glossary.tsv 再重跑 check",
+                "全部静默失效。请给候选表定稿后写进 glossary.tsv 再重跑 check。"
+                f"下一步：`mc-l10n check --work \"{out_dir.parent}\"`",
             )
             return digest
         _note(
@@ -779,6 +781,10 @@ def _gate_overrides(
                 refused_rows += 1
     digest_note = f"overrides_hash = {digest[:12]}…（{len(overrides)} 行）"
     _note(bucket, digest_note)
+    # 术语表与 overrides 对同一条原文给出相反结论 ⇒ 报错并给两边行号。
+    # 放在通过/失败判定之前：这是「两份人工决定打架」，不是某一行写坏了。
+    for conflict in _glossary_override_conflicts(out_dir, overrides, payload):
+        _fail(bucket, conflict)
     if reopenable_rows:
         _note(
             bucket,
@@ -805,7 +811,6 @@ def _gate_overrides(
 
 #: SKIP 但仍然「像没翻」的条目清单（人工复核用）。
 OVERRIDES_RISKY_NAME = "overrides-risky.txt"
-
 
 def _write_risky_overrides(out_dir: pathlib.Path, rows: Sequence[str]) -> pathlib.Path:
     """把 SKIP 风险明细写进 `out_dir/lists/overrides-risky.txt`（与报告外置同一目录）。"""
@@ -847,8 +852,131 @@ def _gate_fingerprint(root: str, out_dir: pathlib.Path) -> dict:
     return bucket
 
 
+def _gate_keep_candidates(
+    out_dir: pathlib.Path, payload: Mapping[str, object], bucket: dict
+) -> None:
+    """第 8 道：`lists/keep-candidates.tsv` 的裁决已填且已生效。
+
+    这张表是「整串要不要译」的裁决入口，缺了它，署名 / 品牌 / 罗马数字 / 纯格式串
+    会照常进派工、照常被「译」回原文，最后在 `validate` 集中爆成 V5 —— 事后一轮
+    裁决加两轮闸门往返。所以它必须在**派工前**拦住：
+
+    | 情形 | 判定 |
+    | --- | --- |
+    | 无该文件（无候选 / 小图） | pass（不生成空文件，也不拦） |
+    | 有 `裁决` 为空的行 | **fail** —— 未裁决就派工 |
+    | `裁决` 取值越界 | **fail** —— 带行号，只认「保留」/「照翻」 |
+    | `裁决=保留` 但条目仍是 `todo` | **fail** —— 裁决还没生效（`scan` 是唯一生效点） |
+
+    第三条特别重要：裁决只在 `scan` 建条目时生效，填完不重扫的话，`translate` 照样
+    把这几条派出去 —— 表面「填过了」，实际一个字都没落到条目上。
+    """
+    path = out_dir / "lists" / "keep-candidates.tsv"
+    rows = glossary.load_keep_candidates(path)
+    if not rows:
+        _note(bucket, f"无保留项候选表（{path.name}）：本图没有疑似保留的文本")
+        return
+    # 只有**还会被派工**的候选才必须裁决：同一原文若已被别的判据定了局
+    # （`kept/shape`、术语表 identity、override…），它根本进不了派工，
+    # 逼人给它填裁决只会制造无意义的往返。
+    dispatchable_texts = {
+        str(entry.get("original") or "")
+        for entry in payload["entries"]  # type: ignore[index]
+        if str(entry.get("status") or "") == "todo"
+    }
+    active = [row for row in rows if str(row["原文"]) in dispatchable_texts]
+    dormant = len(rows) - len(active)
+    if dormant:
+        _note(bucket, f"{dormant} 条候选已被其他判据定论（不进派工），无需裁决")
+    invalid = [row for row in active if str(row["裁决"]) and str(row["裁决"]) not in glossary.KEEP_DECISIONS]
+    for row in invalid[:10]:
+        _fail(
+            bucket,
+            f"第 {row['行']} 行`裁决`取值越界：{row['裁决']!r}（只认 "
+            + " / ".join(f"`{value}`" for value in glossary.KEEP_DECISIONS)
+            + f"）；原文 {str(row['原文'])[:40]!r}",
+        )
+    pending = [row for row in active if not str(row["裁决"])]
+    if pending:
+        preview = "、".join(f"{str(row['原文'])[:30]}" for row in pending[:5])
+        more = f" 等 {len(pending)} 条" if len(pending) > 5 else ""
+        _fail(
+            bucket,
+            f"疑似保留 {len(pending)} 条未裁决（署名 / 品牌 / 罗马数字 / 纯格式串）："
+            f"{preview}{more}；在 {path} 的`裁决`列填「保留」或「照翻」后重跑 scan，再 check",
+        )
+        return
+    # 裁决已填：核对「保留」是否真的落到条目上（唯一生效点是 scan）
+    kept_texts = {
+        str(entry.get("original") or "")
+        for entry in payload["entries"]  # type: ignore[index]
+        if str(entry.get("why") or "") == "keep:candidate"
+    }
+    wanted = [row for row in rows if str(row["裁决"]) == "保留"]
+    # 只核对**还会被派工**的那批：休眠候选（已被 shape / identity 定局）本来就不该
+    # 出现 `keep:candidate`，拿它报「未生效」是假错。
+    unapplied = [row for row in active if str(row["裁决"]) == "保留" and str(row["原文"]) not in kept_texts]
+    if unapplied:
+        preview = "、".join(f"{str(row['原文'])[:30]}" for row in unapplied[:5])
+        more = f" 等 {len(unapplied)} 条" if len(unapplied) > 5 else ""
+        _fail(
+            bucket,
+            f"{len(unapplied)} 条裁决「保留」尚未生效：{preview}{more}；"
+            f"裁决在 scan 建条目时生效，填完要重跑 scan（{out_dir}）再 check",
+        )
+        return
+    _note(
+        bucket,
+        f"保留项裁决 {len(rows)} 条：保留 {len(wanted)} 条 / 照翻 "
+        f"{sum(1 for row in rows if str(row['裁决']) == '照翻')} 条",
+    )
+
+
+def _glossary_override_conflicts(
+    out_dir: pathlib.Path, overrides: Mapping[str, dict], payload: Mapping[str, object]
+) -> List[str]:
+    """术语表「要译」与 `overrides.tsv`「不译」对同一条原文给出相反结论的行。
+
+    为什么必须报：这两处都是人工决定，谁后生效完全取决于代码里的判定顺序。实测
+    同一条原文先被术语表定译、后被写进 `overrides.tsv` 的 KEEP 行，两边都不报错，
+    于是译文一会儿有、一会儿没有，人只能靠回忆判断「到底哪个算数」。
+
+    只报**指向不同结果**的情形：术语表说「译成中文」而 overrides 说 KEEP / SKIP。
+    两边都指「玩家看英文」的（identity 行 + KEEP）不算冲突 —— 那是同一决定写了两处。
+    """
+    try:
+        frozen = glossary.load_frozen(out_dir / "glossary.tsv")
+    except (glossary.GlossaryError, OSError):
+        return []
+    if not frozen:
+        return []
+    lines = glossary.load_frozen_lines(out_dir / "glossary.tsv")
+    reverse = _reverse_stable_keys(payload)
+    by_uid = {str(entry.get("uid")): entry for entry in payload["entries"]}  # type: ignore[index]
+    found: List[str] = []
+    for key, record in overrides.items():
+        flag = str(record.get("flag") or "")
+        if flag not in ("KEEP", "SKIP"):
+            continue
+        if record.get("kind") == "text":
+            original = str(record.get("text") or "")
+        else:
+            uid = reverse.get(key)
+            if uid is None:
+                continue
+            original = str((by_uid.get(uid) or {}).get("original") or "")
+        translated = frozen.get(original)
+        if translated is None or translated == original:
+            continue
+        found.append(
+            f"原文 {original[:40]!r}：术语表第 {lines.get(original, '?')} 行定为「{translated}」，"
+            f"overrides 第 {record.get('line')} 行却是 {flag}（两者指向相反结果）"
+        )
+    return found
+
+
 def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
-    """跑完第 0 道 + 七道闸门并汇总（**纯只读**，不落盘）；返回 `checks` / `gaps` / `gate`。
+    """跑完第 0 道 + 八道闸门并汇总（**纯只读**，不落盘）；返回 `checks` / `gaps` / `gate`。
 
     **前置：源仍为原文。** 第 4 道以「组内全槽取 `original` 再写回 ⇒ 源逐字节不变」为
     判据，靠 `ref` 与当前源比对完成；`write` 之后源已是译文，本道必然报
@@ -976,6 +1104,11 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
             )
     checks.append(bucket)
 
+    # 8. 保留项候选表：裁决已填 + 已生效（排在术语表之后：两处都是「该不该翻」的人工入口）
+    bucket = _check(8, "keep_candidates", "保留项候选已裁决且已生效")
+    _gate_keep_candidates(out_dir, payload, bucket)
+    checks.append(bucket)
+
     gaps = [bucket for bucket in checks if not bucket["ok"]]
     return {
         "gate": GATE_BLOCKED if gaps else GATE_PASS,
@@ -994,6 +1127,9 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
             "glossary_hash": glossary_hash,
             "overrides_hash": overrides_hash,
             "registry_hash": registry.registry_hash(),
+            # 候选表裁决也是「闸门结论能否复用」的失效条件：只改这张表、别的都不动时，
+            # 第 8 道必须重跑，否则「填了裁决但没重扫」的条目会从复用的闸门底下溜过。
+            "keep_candidates_hash": keep_candidates_hash(out_dir),
         },
         "broken_groups": broken,
     }
@@ -1004,7 +1140,23 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
 # --------------------------------------------------------------------------
 
 #: 闸门结论凭据的 schema（格式一变就必须整体失效，不许「旧格式当新格式读」）。
-GATE_STAMP_SCHEMA = 1
+#: 2 起多记 `keep_candidates_hash`：裁决表改了而凭据还能复用，等于让「填了但不重扫」
+#: 的那批条目直接从复用的闸门底下溜过去。
+GATE_STAMP_SCHEMA = 2
+
+
+def keep_candidates_hash(out_dir: str | pathlib.Path) -> str:
+    """`lists/keep-candidates.tsv` 的内容哈希（不存在按空字节串哈希）。
+
+    与 `overrides_hash()` 同一作用：它是「闸门结论还能不能复用」的失效开关 ——
+    只改裁决表、别的都不动时，必须让复用的闸门凭据立刻作废，否则第 8 道被跳过。
+    """
+    path = pathlib.Path(out_dir) / "lists" / "keep-candidates.tsv"
+    try:
+        raw = path.read_bytes() if path.is_file() else b""
+    except OSError:
+        raw = b""
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _gate_entries_stat(out_dir: pathlib.Path) -> dict:
@@ -1020,12 +1172,12 @@ def _gate_entries_stat(out_dir: pathlib.Path) -> dict:
 def gate_stamp(root: str, out_dir: pathlib.Path, result: Mapping[str, object]) -> dict:
     """把本次闸门结论连同**失效条件**一起记下来。
 
-    为什么必须记「凭什么还能用」：`translate` 每轮开头重跑七道闸门，其中第 4 道要对
+    为什么必须记「凭什么还能用」：`translate` 每轮开头重跑八道闸门，其中第 4 道要对
     每个组调 `apply.plan_file` 做重建往返 —— 实测 5,675 组，这是每轮最贵的一块固定
     开销，而它在「输入与产物都没变」时给出的结论必然相同。
 
     凭据里**只放判据，不放路径**（同一条路子）：`entries.json` 的
-    `(size, mtime_ns)`、存档指纹 digest、三个哈希、schema 号。任何一项变了，
+    `(size, mtime_ns)`、存档指纹 digest、四个哈希、schema 号。任何一项变了，
     `gate_stamp_reusable()` 立刻判「不可复用」并退回全量闸门。
     """
     recorded = fingerprint.load(out_dir) or {}
@@ -1040,6 +1192,7 @@ def gate_stamp(root: str, out_dir: pathlib.Path, result: Mapping[str, object]) -
         "glossary_hash": str(hashes.get("glossary_hash") or ""),  # type: ignore[union-attr]
         "overrides_hash": str(hashes.get("overrides_hash") or ""),  # type: ignore[union-attr]
         "registry_hash": str(hashes.get("registry_hash") or ""),  # type: ignore[union-attr]
+        "keep_candidates_hash": str(hashes.get("keep_candidates_hash") or ""),  # type: ignore[union-attr]
     }
 
 
@@ -1058,7 +1211,7 @@ def gate_stamp_reusable(
     """`manifest.gate_stamp` 还能不能用；返回 `(可复用, 原因)`。
 
     判定顺序按「查得越便宜越靠前」排：schema → 上次结论 → `entries.json` 的 stat →
-    存档指纹 → 三个哈希。**任何一项读不到就当不可复用**（宁可多跑一遍闸门）。
+    存档指纹 → 四个哈希。**任何一项读不到就当不可复用**（宁可多跑一遍闸门）。
     """
     stamp = manifest.get("gate_stamp")
     if not isinstance(stamp, Mapping):
@@ -1077,6 +1230,7 @@ def gate_stamp_reusable(
             "glossary_hash": glossary.frozen_hash(out_dir / "glossary.tsv"),
             "overrides_hash": overrides_hash(out_dir),
             "registry_hash": registry.registry_hash(),
+            "keep_candidates_hash": keep_candidates_hash(out_dir),
         }
     except (glossary.GlossaryError, OSError) as exc:
         return False, f"哈希读不到（{exc}）"
@@ -1084,8 +1238,8 @@ def gate_stamp_reusable(
         name for name, value in current.items() if str(stamp.get(name) or "") != value
     ]
     if drifted:
-        return False, f"三哈希已变（{', '.join(sorted(drifted))}）"
-    return True, "闸门结论可复用（entries.json / 存档指纹 / 三哈希均未变）"
+        return False, f"四哈希已变（{', '.join(sorted(drifted))}）"
+    return True, "闸门结论可复用（entries.json / 存档指纹 / 四哈希均未变）"
 
 
 def refresh_gate_stamp(
@@ -1112,6 +1266,9 @@ def refresh_gate_stamp(
         "glossary_hash": str(manifest.get("glossary_hash") or ""),
         "overrides_hash": str(manifest.get("overrides_hash") or ""),
         "registry_hash": str(manifest.get("registry_hash") or ""),
+        # 失效条件，按**现场**重签（不是结论，不重判）：重签发生在闸门刚跑过的同一轮，
+        # 此刻的裁决表就是被校验过的那一份。
+        "keep_candidates_hash": keep_candidates_hash(out_dir),
     }
 
 
@@ -1160,7 +1317,7 @@ def _gap_body(result: Mapping[str, object], out_dir: pathlib.Path | None = None)
         if result["empty_input"]:
             body.append("")
             body.append(
-                "无可译文本（空输入）：第 0 道 + 七道闸门照常执行，`empty_input = true`。"
+                "无可译文本（空输入）：第 0 道 + 八道闸门照常执行，`empty_input = true`。"
             )
         return body
     body.append(f"闸门 **blocked**：{len(result['gaps'])} / {len(result['checks'])} 道不通过。")
@@ -1210,7 +1367,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     # `stage` 改成派生量 —— 只有「闸门 pass」这一种 `ok` 才 push `checked`
     #（blocked 的 check 没跑完，阶段链停在上一阶段，报告抬头会如实写出来）。
     scan.record_stage(manifest, STAGE_CHECKED, produced=result["gate"] == GATE_PASS)
-    # 闸门结论与其失效条件一起落盘（下一轮 `translate` 据此省掉 1–7 道）。
+    # 闸门结论与其失效条件一起落盘（下一轮 `translate` 据此省掉 1–8 道）。
     manifest["gate_stamp"] = gate_stamp(root, out_dir, result)
     scan.write_manifest(out_dir / "manifest.json", manifest)
 
