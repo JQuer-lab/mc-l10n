@@ -864,6 +864,14 @@ class _Context:
         self.mc_band = mc_band
         self.level_dat = level_dat
         self.payload: dict = entries.new_payload()
+        #: `group_id` → 整行命令（= 旧 `Entry.original_component`）。
+        #: **不再逐条存进 `Entry`**：同一行命令被组内每个字面量各存一份，实测占单图
+        #: 58% 体积；按组去重后仅 0.72 MB。落盘时由 `entries.save()` 写成
+        #: `containers.json`，读回时 `entries.load()` 挂回每个 `Entry`
+        #: 的 `original_component` —— 上层读点（`apply._lex_map` /
+        #: `scan._is_runtime_override_command` / `validate._is_clear_predicate`）
+        #: 看到的内存形态与旧版逐字节一致。
+        self.containers: Dict[str, str] = {}
         self.faces: List[dict] = []
         self.face_links: List[Tuple[dict, List[dict]]] = []
         #: 四槽全空、未建条目的面数（`scan` 记进 `stats.scan.skipped_empty_faces`）。
@@ -1077,10 +1085,12 @@ class _Context:
             "block_pos": list(block_pos) if block_pos is not None else None,
             "field_path": field_path,
             "loc": dict(loc) if loc is not None else None,
-            "ref": original,
-            "original": original,
+            #: 整行命令**在内存里仍挂在条目上**（与 `containers` 同一个对象引用，
+            #: 不额外占内存）—— 这样 `apply` / `validate` / `scan` / `report` 的读点
+            #: 一行不改。落盘时 `entries.save()` 只写 `containers.json` 那一份，
+            #: 条目本身不再序列化它。
             "original_component": original_component,
-            "parts": [original],
+            "original": original,
             "hints": self._hints_of(
                 width, width_px, fingerprint, self.current_item, extra=hints_extra
             ),
@@ -1112,6 +1122,11 @@ class _Context:
         entry = entries.new_entry(
             **{**provisional, "uid": uid, "group_id": resolved_group}
         )
+        # 整行命令按**组**记一次（不再挂进 `Entry`）。同一组内多次 `emit` 时
+        # 以第一次写入的为准 —— 实测 `group_id` 与整行命令严格 1:1（1,718 组零冲突），
+        # 后写不会覆盖出不同内容，`setdefault` 只是把这个不变量写死在代码里。
+        if original_component:
+            self.containers.setdefault(str(resolved_group), str(original_component))
         entries.append(self.payload, entry, pattern_key=pattern_key, hit_no=hit_no)
         return entry
 
@@ -1120,6 +1135,9 @@ class _Context:
         return {
             "entries": self.payload["entries"],
             "stable_keys": self.payload["stable_keys"],
+            # 整行命令按组去重后的映射，由 `scan` 汇集进 `payload["containers"]`
+            # 并随 `entries.save()` 落成 `containers.json`。
+            "containers": dict(self.containers),
             "faces": self.faces,
             "census": dict(sorted(self.census.items())),
             "scan_failures": self.scan_failures,

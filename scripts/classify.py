@@ -1494,7 +1494,9 @@ def _lookup_override(
         if record.get("ref") != str(entry.get("original") or ""):
             return None
         return record
-    if record.get("ref") != entry.get("ref"):
+    # `ref` 在 schema 3 已不再落盘（实测 29,630/29,630 条恒等于 `original`），
+    # 第三列自校验的比对对象改成 `original` —— 与旧值逐字节相同。
+    if record.get("ref") != str(entry.get("original") or ""):
         return None
     return record
 

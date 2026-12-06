@@ -213,16 +213,18 @@ def _v1(entry: Mapping[str, object], face: bool, covered: bool = False) -> List[
     `covered=True` 由 `check()` 透传：本条已被同容器相邻槽覆盖（`_null_slot_covered()` 判过），非 face 组也允许 `translation[0] is None`。
     """
     original = str(entry.get("original") or "")
-    parts = entry.get("parts")
     translation = entry.get("translation")
     problems: List[dict] = []
 
-    if not isinstance(parts, list) or len(parts) != 1:
-        problems.append({"rule": "V1", "reason": "parts 长度必须恒为 1（逐行建模）"})
+    #: schema 3 起 `parts` 不再落盘（恒等于 `[original]`，逐行建模下长度恒为 1）。
+    #: 原判据「`parts` 必须是长度 1 的数组」等价于「`original` 必须是字符串」，
+    #: 换成后者，判定结果逐条不变。
+    if not isinstance(entry.get("original"), str):
+        problems.append({"rule": "V1", "reason": "original 必须是字符串（逐行建模）"})
         return problems
     if not isinstance(translation, list) or len(translation) != 1:
         problems.append(
-            {"rule": "V1", "reason": "translation 必须是长度 1 的数组（len == len(parts)）"}
+            {"rule": "V1", "reason": "translation 必须是长度 1 的数组（逐行建模）"}
         )
         return problems
 

@@ -554,6 +554,11 @@ def _scan_sources(
         for entry in result["entries"]:
             payload["entries"].append(entry)
         payload["stable_keys"].update(result["stable_keys"])
+        # 整行命令按 `group_id` 汇集（`detect` 已按组去重）。跨文件合并：`group_id`
+        # 由 `source_file` 参与计算，不同文件不会撞同一组，`update` 是安全的。
+        containers = payload.setdefault("containers", {})
+        for group_id, line in (result.get("containers") or {}).items():
+            containers.setdefault(str(group_id), str(line))
         for word, count in result["census"].items():
             census[word] = census.get(word, 0) + int(count)
         scan_failures.extend(result["scan_failures"])
@@ -774,13 +779,23 @@ RUNTIME_OVERRIDE_KEY_PAIRS: Sequence[Sequence[str]] = (
 )
 
 
-def _is_runtime_override_command(entry: Mapping[str, object]) -> bool:
-    """该条目是不是「运行时会用英文重写牌面/成书」的命令侧条目。"""
+def _is_runtime_override_command(
+    entry: Mapping[str, object], containers: Mapping[str, str] | None = None
+) -> bool:
+    """该条目是不是「运行时会用英文重写牌面/成书」的命令侧条目。
+
+    `containers` 是 `{group_id: 整行命令}`；缺省时回落条目的 `original_component`
+    （内存形态里 `load()` 会把它挂回去）。两者取到的值相同 —— 传 `containers` 只是
+    避免为了这一条判据去按住整份 `entries.json`。
+    """
     loc = entry.get("loc")
     if not (isinstance(loc, Mapping) and str(loc.get("type") or "") in RUNTIME_OVERRIDE_LOC_TYPES):
         return False
-    # `original_component` 是整条命令；缺失时回落 `original`（合成夹具/旧产物容错）
-    command_text = str(entry.get("original_component") or "") or str(entry.get("original") or "")
+    command_text = ""
+    if containers:
+        command_text = str(containers.get(str(entry.get("group_id") or "")) or "")
+    if not command_text:
+        command_text = str(entry.get("original_component") or "") or str(entry.get("original") or "")
     return any(
         all(key in command_text for key in pair) for pair in RUNTIME_OVERRIDE_KEY_PAIRS
     )

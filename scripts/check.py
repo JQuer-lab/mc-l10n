@@ -717,11 +717,13 @@ def _gate_overrides(
         if entry is None:
             _fail(bucket, f"第 {lineno} 行反查到 uid {uid} 但 entries.json 里没有该条目")
             continue
-        if record.get("ref") != entry.get("ref"):
+        # `ref` 在 schema 3 已不再落盘（恒等于 `original`，实测 29,630/29,630 条全等），
+        # 第三列自校验的比对对象改成条目 `original` —— 与旧 `entry["ref"]` 逐字节相同。
+        if record.get("ref") != str(entry.get("original") or ""):
             _fail(
                 bucket,
                 f"第 {lineno} 行的 ref 与条目 {uid} 不一致（文件 {record.get('ref')!r} / "
-                f"条目 {entry.get('ref')!r}）；建议先重跑 scan 再按新 ref 重写该行",
+                f"条目 {str(entry.get('original') or '')!r}）；建议先重跑 scan 再按新 ref 重写该行",
             )
             continue
         # SKIP 命中即静默吞掉，`Key Card` 这种还含可见英文的条目就这样

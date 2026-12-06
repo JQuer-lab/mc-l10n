@@ -1819,17 +1819,18 @@ def _orig_store(
 ) -> None:
     """整组校验通过、落 `translated` 时把**单条**译文写进 `orig` 表。
 
-    只收 `parts` 长度 1 的条目（`parts` 恒为 1，这里是显式守卫），`None` 的
-    空槽不写 —— 空槽不是「译文」，写进去会让下一轮把空槽误填成有字。
+    只收「有原文」的条目（`parts` 在 schema 3 已不再落盘，它恒等于 `[original]`，
+    守卫改成直接看 `original`），`None` 的空槽不写 —— 空槽不是「译文」，
+    写进去会让下一轮把空槽误填成有字。
     """
     now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
     rows: List[Tuple[object, ...]] = []
     for member in group_entries:
-        if len(member.get("parts") or []) != 1:
-            continue
         original = str(member.get("original") or "")
+        if not original:
+            continue
         text = landed.get(str(member.get("uid")))
-        if not original or not isinstance(text, str) or not text:
+        if not isinstance(text, str) or not text:
             continue
         rows.append(
             (
@@ -1883,7 +1884,6 @@ def _fill_from_orig(
         if row.get("status") == STATUS_TODO
         and _is_all_null(row.get("translation"))
         and str(row.get("original") or "")
-        and len(row.get("parts") or []) == 1
     }
     if not pending_uids:
         return 0, 0
@@ -4036,8 +4036,10 @@ def _restore_group(
     for entry in group["entries"]:  # type: ignore[index]
         uid = str(entry["uid"])
         raw = texts.get(uid)
-        if len(entry.get("parts") or []) != 1:  # type: ignore[union-attr]
-            return None, WHY_SHAPE, f"uid={uid} 的 parts 不是 1 段"
+        if not isinstance(entry.get("original"), str):
+            # schema 3 不再落 `parts`（它恒等于 `[original]`）：形状守卫改看 `original`
+            # 是否为单段字符串 —— 与原判据等价（逐行建模，`parts` 恒长 1）。
+            return None, WHY_SHAPE, f"uid={uid} 的 original 不是单段字符串"
         if raw is None:
             restored[uid] = None  # 刻意清空，原样保留
             continue
@@ -5721,23 +5723,26 @@ def run(
         primary_sorted = sorted(
             primary["entries"], key=lambda member: int(member.get("slot") or 0)  # type: ignore[index,union-attr]
         )
-        # 按 `parts` 分桶：同键组之间 slot 数值不保证相同（见本函数开头），
+        # 按原文分桶：同键组之间 slot 数值不保证相同（见本函数开头），
         # 但**同一槽的原文序列**一定相同 —— 那就是对齐键。桶内保持 slot 升序。
-        donors: Dict[Tuple[str, ...], List[Mapping[str, object]]] = {}
+        # schema 3 不再落 `parts`（恒等于 `[original]`），这里直接用 `original`；
+        # 逐行建模下两者等价，桶键从「长度 1 的元组」变成裸串，一一对应不变。
+        donors: Dict[str, List[Mapping[str, object]]] = {}
         for member in primary_sorted:
-            donors.setdefault(tuple(member.get("parts") or []), []).append(member)  # type: ignore[arg-type]
+            donors.setdefault(str(member.get("original") or ""), []).append(member)
         landed = 0
         for alias in group_list:
             alias_sorted = sorted(
                 alias["entries"], key=lambda member: int(member.get("slot") or 0)  # type: ignore[index,union-attr]
             )
-            # 游标**每个别名组各一份**：同 `parts` 的多个槽（同一容器里重复的原文）
+            # 游标**每个别名组各一份**：同原文的多个槽（同一容器里重复的原文）
             # 按出现顺序依次取 donor；换一个别名组要从头开始 —— 每个别名组都对应
             # 完整的一组译文，游标跨组共享会让第二组起全部落空（实测 698 组别名）。
             cursor = {key: 0 for key in donors}
             for member in alias_sorted:
-                bucket = donors.get(tuple(member.get("parts") or [])) or []  # type: ignore[arg-type]
-                index = cursor.get(tuple(member.get("parts") or []), 0)  # type: ignore[arg-type]
+                bucket_key = str(member.get("original") or "")
+                bucket = donors.get(bucket_key) or []
+                index = cursor.get(bucket_key, 0)  # type: ignore[arg-type]
                 if index >= len(bucket):
                     # 本轮没人为这一槽翻过（primary 组比别名组短 / 该槽还没回填）⇒ 保持 todo。
                     # 以前这里整组跳过：一条都抄不到，别名永远 `todo`，还得人工补一轮。
@@ -5761,7 +5766,7 @@ def run(
                         }
                     )
                     continue
-                cursor[tuple(member.get("parts") or [])] = index + 1  # type: ignore[index]
+                cursor[bucket_key] = index + 1
                 _land_entry(member, texts[donor_uid])  # type: ignore[arg-type]
                 counts["translated"] += 1
                 landed += 1

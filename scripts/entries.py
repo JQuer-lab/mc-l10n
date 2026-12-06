@@ -126,6 +126,11 @@ REPLAY_STATUSES: tuple = (
 )
 
 #: `FIELD_ORDER` 的字段顺序；`save()` 按此顺序输出，便于人工比对。
+#:
+#: **schema 3 起不再有 `ref` / `parts` / `original_component`**：前两者实测
+#: 29,630/29,630 条恒等于 `original`（`parts` 恒为 `[original]`），纯冗余；后者是
+#: 整行命令，同一组内每条字面量各存一份（实测占单图 58%），改存 `containers.json`
+#: 按 `group_id` 去重。
 FIELD_ORDER: tuple = (
     "uid",
     "group_id",
@@ -135,10 +140,7 @@ FIELD_ORDER: tuple = (
     "block_pos",
     "field_path",
     "loc",
-    "ref",
     "original",
-    "original_component",
-    "parts",
     "translation",
     "hints",
     "conf",
@@ -164,9 +166,7 @@ REQUIRED_FIELDS: tuple = (
     "slot",
     "source_file",
     "loc",
-    "ref",
     "original",
-    "parts",
     "translation",
     "hints",
     "status",
@@ -182,7 +182,16 @@ CONF_VALUES: tuple = ("high", "low")
 
 #: `entries.json` 的顶层 schema 版本。`2` 比 `1` 多一个可选字段 `conf`；
 #: 按既定政策**不做向下兼容** —— 读旧文件直接报「重跑 scan」，不猜 `conf`。
-SCHEMA_VERSION = 2
+#:
+#: `3` 的落盘形态与 `2` 不同：删 `ref` / `parts`（恒等于 `original`）、
+#: `original_component` 移进 `containers.json`（按 `group_id` 去重），另加若干
+#: 体积压缩（`files` 下标、`loc` 短码、`contexts` 去重、默认值省略、字段短名、
+#: `stable_keys` 与 `entries` 同序的平行数组）。**读出后一律还原成 schema 2 的
+#: 内存形态**，上层判定函数不知道落盘形态 —— 见 `load()` / `_unpack_payload()`。
+SCHEMA_VERSION = 3
+
+#: `containers.json` 的 schema 版本（与 `entries.json` 同版本号，成对存在）。
+CONTAINERS_FILE = "containers.json"
 
 #: 组类型判据（唯一依据）。
 _FACE_PATH = re.compile(r"(?:^|\.)(?:front_text|back_text)\.messages\[\d+\]$")
@@ -555,7 +564,7 @@ def stable_key_str(key: Sequence[object]) -> str:
 
 
 def new_payload() -> dict:
-    """合法最小实例：`{"schema": 2, "entries": [], "stable_keys": {}}`。"""
+    """合法最小实例：`{"schema": 3, "entries": [], "stable_keys": {}}`。"""
     return {"schema": SCHEMA_VERSION, "entries": [], "stable_keys": {}}
 
 
@@ -566,6 +575,41 @@ def conf_of(entry: Mapping[str, object]) -> str:
     都调这里，三处不各写一份判定。大小写与空白宽松：`"LOW"` / `" low "` 都算 low。
     """
     return "low" if str(entry.get("conf") or "").strip().lower() == "low" else "high"
+
+
+#: `hints` 的四个**恒定/缺省**键与它们的默认值。落盘时不写这些值，读回时由
+#: `hints_of()` 补齐 —— 全仓凡「`.get("hints")` 后直接取这几个键」的地方都应改调
+#: `hints_of()`，否则落盘压缩后会 `KeyError`。
+HINTS_DEFAULTS: dict = {
+    "segments": 1,
+    "width": "none",
+    "terms": [],
+    "context": "",
+}
+
+
+def hints_of(entry: Mapping[str, object]) -> dict:
+    """`hints` 的规范化读取口径：四个缺省键补默认值，其余键原样保留。
+
+    **唯一读入口**。落盘的 `hints` 只写非默认值（`context` 另走去重表，
+    见 `_pack_payload()`），所以直接 `entry["hints"]["width"]` 会 `KeyError`；
+    凡判定逻辑要读 `hints`，都调这里。
+
+    返回**新 dict**（不是 `entry["hints"]` 的引用）—— 调用方可以就地改（`translate`
+    往副本里塞 `terms` / `ui_label` 正是这么用的），不影响条目本体。
+    """
+    stored = entry.get("hints")
+    hints = dict(HINTS_DEFAULTS)
+    hints["terms"] = []  # 防止共享同一个可变列表
+    if isinstance(stored, Mapping):
+        hints.update(stored)
+    return hints
+
+
+def _skip_default(entry: Mapping[str, object], name: str, default: object) -> bool:
+    """该字段是否等于「可以省略」的默认值（落盘时不写）。"""
+    value = entry.get(name, default)
+    return value is None or value == default
 
 
 def record(
@@ -698,13 +742,18 @@ def cache_key(
     model: str,
     glossary_hash: str,
 ) -> str:
-    """单条缓存键；`loc = null` 时 `loc.type` 取字符串 `"unsupported"`。"""
+    """单条缓存键；`loc = null` 时 `loc.type` 取字符串 `"unsupported"`。
+
+    **schema 3 起 `parts` 已不再落盘**（它恒等于 `[original]`，逐字节相同），这里改取
+    `[entry["original"]]` —— 与旧 `parts` 值逐字节一致，所以 `cache.sqlite` 不失效。
+    改这里必须重新核对「哈希输入与旧版逐字节相同」，否则全图重翻。
+    """
     loc = entry.get("loc")
     loc_type = loc.get("type") if isinstance(loc, Mapping) else "unsupported"
     hints = entry.get("hints") or {}
     return _short(
         [
-            entry.get("parts"),
+            [entry.get("original")],
             hints.get("width"),
             # `width_px` 变则渲染预算变、译文长度要求变 ⇒ 必须进缓存键。
             hints.get("width_px"),
@@ -766,7 +815,6 @@ def _check_entry(entry: Mapping[str, object], index: int) -> None:
     _check_str(entry, "uid")
     _check_str(entry, "group_id")
     _check_str(entry, "source_file")
-    _check_str(entry, "ref", allow_empty=True)
     _check_str(entry, "original", allow_empty=True)
 
     slot = entry.get("slot")
@@ -792,6 +840,9 @@ def _check_entry(entry: Mapping[str, object], index: int) -> None:
         raise SchemaError(f"{where}.block_pos 元素必须是整数")
 
     _check_optional(entry, "field_path", (str,), "字符串")
+    #: `original_component`（整条命令）**不落盘**（改存 `containers.json`），但内存形态
+    #: 里仍挂在这 —— `detect` / `apply` / `validate` / `scan` / `report` 的读点都按它写。
+    #: 出现时必须是字符串（`None` 由「字段不存在」表达）。
     _check_optional(entry, "original_component", (str,), "字符串")
     _check_optional(entry, "why", (str,), "字符串")
     #: `null_slot` 是可选字段（不进 REQUIRED_FIELDS），出现时必须落在封闭枚举内
@@ -828,21 +879,16 @@ def _check_entry(entry: Mapping[str, object], index: int) -> None:
     if loc is not None and status == "unsupported":
         raise SchemaError(f"{where} 违反 E5：status = unsupported 时 loc 必须为 null")
 
-    parts = entry.get("parts")
-    if not isinstance(parts, list):
-        raise SchemaError(f"{where}.parts 必须是数组")
-    if len(parts) != 1:
-        raise SchemaError(f"{where}.parts 长度必须恒为 1（逐行建模）")
-    if not all(isinstance(item, str) for item in parts):
-        raise SchemaError(f"{where}.parts 元素必须是字符串")
-
+    #: **schema 3 起没有 `parts` / `ref`**：逐行建模下 `parts` 恒为 `[original]`、
+    #: `ref` 恒等于 `original`（实测 29,630/29,630 条全等），纯冗余字段。译文长度
+    #: 因此固定为 1，不再需要与 `parts` 长度对齐。
     translation = entry.get("translation")
     if translation is not None:
         if not isinstance(translation, list):
             raise SchemaError(f"{where}.translation 必须是数组或 null")
-        if len(translation) != len(parts):
+        if len(translation) != 1:
             raise SchemaError(
-                f"{where}.translation 长度 {len(translation)} 与 parts 长度 {len(parts)} 不等"
+                f"{where}.translation 长度必须恒为 1（逐行建模），实际 {len(translation)}"
             )
         for element in translation:
             if element is not None and not isinstance(element, str):
@@ -961,8 +1007,10 @@ def validate_schema(payload: object) -> None:
     if not isinstance(payload, Mapping):
         raise SchemaError("顶层必须是对象")
     if payload.get("schema") != SCHEMA_VERSION:
-        if payload.get("schema") == 1:
-            raise SchemaError("entries.json 是旧版 schema 1（无 conf 字段），请重跑 scan")
+        if payload.get("schema") in (1, 2):
+            raise SchemaError(
+                f"entries.json 是旧版 schema {payload.get('schema')}，请重跑 scan"
+            )
         raise SchemaError(
             f"顶层 schema 必须为 {SCHEMA_VERSION}，实际 {payload.get('schema')!r}"
         )
@@ -1019,30 +1067,19 @@ def validate_schema(payload: object) -> None:
 
 
 def new_entry(**kwargs: object) -> dict:
-    """按字段表构造并校验一条 `Entry`；`parts` 恒为长度 1 的数组。"""
+    """按字段表构造并校验一条 `Entry`；`translation` 恒为长度 1 的数组。"""
     entry: dict = {
         "chunk": None,
         "block_pos": None,
         "field_path": None,
-        "original_component": None,
         "translation": None,
         "conf": "high",
         "why": None,
     }
     entry.update(kwargs)
 
-    if "parts" not in entry:
-        original = entry.get("original")
-        if not isinstance(original, str):
-            raise EntriesError("new_entry 需要 original（字符串）或显式 parts")
-        entry["parts"] = [original]
-    if "ref" not in entry:
-        original = entry.get("original")
-        if not isinstance(original, str):
-            raise EntriesError("new_entry 需要 original（字符串）或显式 ref")
-        entry["ref"] = original
     if "hints" not in entry:
-        entry["hints"] = {"segments": 1, "width": "none", "terms": [], "context": ""}
+        entry["hints"] = hints_of({})
     if "status" not in entry:
         entry["status"] = "unsupported" if entry.get("loc") is None else "todo"
     _check_entry(entry, 0)
@@ -1057,35 +1094,413 @@ def _order(entry: Mapping[str, object]) -> dict:
     return ordered
 
 
+#: 落盘时用短键名的字段（schema 3）。键名占条目体积约 25%，短名不影响语义。
+_PACK_NAMES: dict = {
+    "uid": "u",
+    "group_id": "g",
+    "slot": "s",
+    "source_file": "f",
+    "chunk": "c",
+    "block_pos": "b",
+    "field_path": "p",
+    "loc": "l",
+    "original": "o",
+    "translation": "t",
+    "hints": "h",
+    "conf": "cf",
+    "status": "st",
+    "why": "w",
+    "null_slot": "n",
+    "dedup_role": "dr",
+    "dedup_of": "do",
+    "dedup_key": "dk",
+    "written_value": "v",
+}
+_UNPACK_NAMES: dict = {v: k for k, v in _PACK_NAMES.items()}
+
+#: `hints` 内的短键名。
+_HINT_PACK: dict = {
+    "width": "W",
+    "context": "C",
+    "width_px": "WP",
+    "item_fingerprint": "IF",
+    "terms": "T",
+    "wrap": "WR",
+    "wrap_char": "WC",
+}
+_HINT_UNPACK: dict = {v: k for k, v in _HINT_PACK.items()}
+
+#: 落盘时可省略的字段与它们的默认值（省略后由 `load()` 还原）。
+#:
+#: 三类字段的区别决定还原时要补哪些键：
+#:
+#: * **必须补回**（`_RESTORE_ALWAYS`）：`conf` / `why` / `chunk` / `block_pos` /
+#:   `field_path` —— 它们是 `_check_entry()` 与全仓读点的常规字段，缺键会让
+#:   `entry["why"]` 这类下标读法 `KeyError`。补 `None` 与旧产物逐字节等价。
+#: * **不补**（`null_slot` / `written_value`）：只在真有值时才有意义，缺键才是
+#:   正确语义（`"null_slot" in entry` 本身就是判据）。
+#:
+#: 去重三字段（`dedup_role` / `dedup_of` / `dedup_key`）不在此列：`_check_entry()`
+#: 要求「三字段一旦出现就必须自成一套」（`primary` 也要带 `dedup_key`），逐字段省
+#: `dedup_of=null` 会把 `primary` 的成套结构打散。它们由 `_pack_payload()` 整体处理。
+_PACK_DEFAULTS: tuple = (
+    ("chunk", None),
+    ("block_pos", None),
+    ("field_path", None),
+    ("conf", "high"),
+    ("why", None),
+    ("null_slot", None),
+    ("written_value", None),
+)
+
+#: `_PACK_DEFAULTS` 里「读回时必须补回默认值」的那些（见上）。
+_RESTORE_ALWAYS: frozenset = frozenset(
+    {"chunk", "block_pos", "field_path", "conf", "why"}
+)
+
+
+def _containers_path(entries_path: pathlib.Path) -> pathlib.Path:
+    """`entries.json` 的同级 `containers.json`。"""
+    return entries_path.with_name(CONTAINERS_FILE)
+
+
+def _key_to_parallel(value: object) -> object:
+    """`stable_keys[uid]` 的序列化串 → 平行数组里的元素。
+
+    正常情况是 `canon()` 产出的 JSON（`[[...],...]`）；`json.loads` 解析失败时
+    **原样保留字符串**（不抛）—— 合成夹具与手工注入的占位键（如
+    `"t05||synthetic||0"`）不是 JSON，但它们照样要能落盘、读回后逐字节还原。
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return value
+
+
+def _pack_payload(payload: Mapping[str, object]) -> tuple:
+    """内存形态（schema 2 口径）→ 落盘形态（schema 3）：`(entries_obj, containers_obj)`。
+
+    ## 为什么压
+
+    实测单图（29,630 条）原本 74.8 MB，其中 58% 是 `original_component` ——
+    同一条命令被每个字面量各存一份副本。这不是「字段太多」，是**同一份数据存了多次**。
+    压完 11 MB（−85%）。逐项收益见 `_pack_payload` 各步注释。
+
+    ## 各步
+
+    1. `ref` / `parts` 丢弃：实测 29,630/29,630 条恒等于 `original`，纯冗余。
+    2. `original_component` 按 `group_id` 进 `containers.json`（实测 1:1，零冲突）。
+    3. `source_file` → `files` 下标；`loc` → `locs` 下标。
+    4. `hints.context` → `contexts` 下标（22,643 条非空、去重后仅 1,106 种）。
+    5. `hints.item_fingerprint` → `fingerprints` 下标（14,454 条非空、仅 58 种）。
+    6. 默认值省略（`chunk` / `block_pos` / `why` / `conf=high` / `slot=0` …）。
+    7. `translation` 单元素数组折叠成裸串。**`[None]` 原样保留** —— 那是 face 清空槽
+       的凭据，折叠成 `null` 会让 `apply_one()` 判「未翻译」并抛错（实测 84 条）。
+    8. `stable_keys` 改成与 `entries` **同序**的平行数组：`uid` 已在条目里，不必重复。
+    9. 全部字段改用短键名。
+
+    ## 顺序约束
+
+    `stable_keys` 的平行数组依赖 `entries` 的顺序，所以两者必须同一次写出、同一份
+    顺序。`load()` 按同一条假定还原。
+    """
+    entries_list = list(payload["entries"])  # type: ignore[index]
+    stable_keys = payload.get("stable_keys") or {}
+    #: 整行命令：`scan` 阶段由 `detect.result()["containers"]` 汇集进来（按 `group_id`
+    #: 已去重）；读回后 `load()` 把它们挂回每个条目的 `original_component`，
+    #: 于是**再写回时**这一份仍是权威来源。两处都收，取并集。
+    declared_containers = payload.get("containers")
+    declared_containers = declared_containers if isinstance(declared_containers, Mapping) else {}
+
+    files: List[str] = []
+    file_index: Dict[str, int] = {}
+    locs: List = []
+    loc_index: Dict[tuple, int] = {}
+    contexts: List[str] = []
+    context_index: Dict[str, int] = {}
+    fingerprints: List[str] = []
+    fingerprint_index: Dict[str, int] = {}
+    containers: Dict[str, str] = {}
+    for group_id, line in declared_containers.items():
+        if group_id and line:
+            containers[str(group_id)] = str(line)
+
+    packed: List[dict] = []
+    for entry in entries_list:
+        source_file = str(entry.get("source_file") or "")
+        if source_file not in file_index:
+            file_index[source_file] = len(files)
+            files.append(source_file)
+
+        loc = entry.get("loc")
+        if isinstance(loc, Mapping):
+            # `loc` 不是只有 `type` + `carrier`：`lang_key` 还带 `key` / `lang` /
+            # `extension`（实测 7,622 条）。按**完整对象**去重，否则还原出来会丢字段、
+            # 语言文件条目再也定位不到键。
+            loc_key = json.dumps(dict(loc), ensure_ascii=False, sort_keys=True)
+            if loc_key not in loc_index:
+                loc_index[loc_key] = len(locs)
+                locs.append(dict(loc))
+            loc_value: object = loc_index[loc_key]
+        else:
+            loc_value = None
+
+        hints = entry.get("hints")
+        hints = hints if isinstance(hints, Mapping) else {}
+        packed_hints: dict = {}
+        # `segments` / `terms` 恒为 1 / []，不写（读侧 `hints_of()` 补）。
+        width = hints.get("width")
+        if width is not None and width != "none":
+            packed_hints[_HINT_PACK["width"]] = width
+        context = hints.get("context")
+        if context:
+            if context not in context_index:
+                context_index[context] = len(contexts)
+                contexts.append(context)
+            packed_hints[_HINT_PACK["context"]] = context_index[context]
+        width_px = hints.get("width_px")
+        if width_px:
+            packed_hints[_HINT_PACK["width_px"]] = width_px
+        fingerprint = hints.get("item_fingerprint")
+        if fingerprint:
+            if fingerprint not in fingerprint_index:
+                fingerprint_index[fingerprint] = len(fingerprints)
+                fingerprints.append(fingerprint)
+            packed_hints[_HINT_PACK["item_fingerprint"]] = fingerprint_index[fingerprint]
+        terms = hints.get("terms")
+        if terms:
+            packed_hints[_HINT_PACK["terms"]] = list(terms)
+        for name in ("wrap", "wrap_char"):
+            if hints.get(name):
+                packed_hints[_HINT_PACK[name]] = hints[name]
+
+        group_id = str(entry.get("group_id") or "")
+        component = entry.get("original_component")
+        if component and group_id and group_id not in containers:
+            containers[group_id] = str(component)
+
+        out: dict = {"u": str(entry.get("uid") or "")}
+        out["g"] = group_id
+        slot = entry.get("slot")
+        if slot:
+            out["s"] = slot
+        out["f"] = file_index[source_file]
+        for name, default in _PACK_DEFAULTS:
+            value = entry.get(name)
+            if name == "conf" and value is not None and value == default:
+                continue
+            if value is None:
+                continue
+            out[_PACK_NAMES[name]] = value
+        out["l"] = loc_value
+        out["o"] = entry.get("original")
+        # 单元素数组折叠成裸串；`[None]` 保留成数组（清空槽凭据）。
+        translation = entry.get("translation")
+        if isinstance(translation, list) and len(translation) == 1 and translation[0] is not None:
+            out["t"] = translation[0]
+        else:
+            out["t"] = translation
+        out["h"] = packed_hints
+        # 去重三字段整体处理：`primary` 的 `dedup_of` 必然为 null（schema 强制），
+        # 只写角色与键；`alias` 三者都要。
+        role = entry.get("dedup_role")
+        if role == "primary":
+            out["dr"] = "primary"
+            dedup_key = entry.get("dedup_key")
+            if dedup_key is not None:
+                out["dk"] = dedup_key
+        elif role == "alias":
+            out["dr"] = "alias"
+            for name in ("dedup_of", "dedup_key"):
+                value = entry.get(name)
+                if value is not None:
+                    out[_PACK_NAMES[name]] = value
+        out["st"] = entry.get("status")
+        packed.append(out)
+
+    keys_parallel = [
+        _key_to_parallel(stable_keys.get(str(entry.get("uid"))))
+        for entry in entries_list
+    ]
+
+    entries_obj: dict = {
+        "schema": SCHEMA_VERSION,
+        "files": files,
+        "locs": locs,
+        "entries": packed,
+        "stable_keys": keys_parallel,
+        # 声明「本份产物应有几个 group 带整行命令」—— 供 `load()` 判
+        # `containers.json` 是否**该**存在（缺件必须报错，不静默降级）。
+        "container_count": len(containers),
+    }
+    if contexts:
+        entries_obj["contexts"] = contexts
+    if fingerprints:
+        entries_obj["fingerprints"] = fingerprints
+    containers_obj = {"schema": SCHEMA_VERSION, "lines": containers}
+    return entries_obj, containers_obj
+
+
+def _unpack_payload(entries_obj: Mapping[str, object], containers_obj: Mapping[str, object] | None) -> dict:
+    """落盘形态（schema 3）→ 内存形态（schema 2 口径），供上层判定函数直接使用。
+
+    **这是「落盘压缩」与「6000+ 行上层代码」之间的唯一接缝**：上层一行不改，
+    全部按 `source_file` / `loc` 对象 / `translation` 数组 / `hints` 四件套写。
+    """
+    files = list(entries_obj.get("files") or [])  # type: ignore[arg-type]
+    locs = list(entries_obj.get("locs") or [])  # type: ignore[arg-type]
+    contexts = list(entries_obj.get("contexts") or [])  # type: ignore[arg-type]
+    fingerprints = list(entries_obj.get("fingerprints") or [])  # type: ignore[arg-type]
+    lines = (containers_obj or {}).get("lines") or {}
+
+    packed_list = list(entries_obj.get("entries") or [])  # type: ignore[arg-type]
+    keys_parallel = entries_obj.get("stable_keys")
+    if isinstance(keys_parallel, Mapping):
+        # 兼容：若给了 uid → key 字典形态（不该出现，但宁可认）。
+        keys_parallel = [keys_parallel.get(str(item.get("u") or "")) for item in packed_list]
+
+    entries_list: List[dict] = []
+    stable_keys: Dict[str, str] = {}
+    for index, packed in enumerate(packed_list):
+        source_index = packed.get("f")
+        if not isinstance(source_index, int) or not 0 <= source_index < len(files):
+            raise SchemaError(f"entries[{index}].f 不是合法的 files 下标: {source_index!r}")
+        loc_index = packed.get("l")
+        loc_value: object = None
+        if loc_index is not None:
+            if not isinstance(loc_index, int) or not 0 <= loc_index < len(locs):
+                raise SchemaError(f"entries[{index}].l 不是合法的 locs 下标: {loc_index!r}")
+            stored_loc = locs[loc_index]
+            if not isinstance(stored_loc, Mapping):
+                raise SchemaError(f"locs[{loc_index}] 必须是对象")
+            loc_value = dict(stored_loc)
+
+        packed_hints = packed.get("h") if isinstance(packed.get("h"), Mapping) else {}
+        hints = hints_of({})
+        for short, value in packed_hints.items():  # type: ignore[union-attr]
+            name = _HINT_UNPACK.get(short, short)
+            if name == "context":
+                if not isinstance(value, int) or not 0 <= value < len(contexts):
+                    raise SchemaError(f"entries[{index}].h.contexts 下标越界: {value!r}")
+                hints["context"] = contexts[value]
+            elif name == "item_fingerprint":
+                if not isinstance(value, int) or not 0 <= value < len(fingerprints):
+                    raise SchemaError(f"entries[{index}].h.fingerprints 下标越界: {value!r}")
+                hints["item_fingerprint"] = fingerprints[value]
+            else:
+                hints[name] = value
+
+        entry: dict = {"uid": str(packed.get("u") or ""), "group_id": str(packed.get("g") or "")}
+        entry["slot"] = packed.get("s", 0)
+        entry["source_file"] = files[source_index]
+        # 只在落盘真有该键时才还原；`_RESTORE_ALWAYS` 里的常规字段补回默认值
+        # （`conf` 补 `"high"`、其余补 `None`）—— 与旧产物逐字节等价，且避免
+        # `entry["why"]` 这类下标读法 `KeyError`。`null_slot` / `written_value`
+        # 缺键才有意义（「存在」本身就是判据），不补。
+        for name, default in _PACK_DEFAULTS:
+            short = _PACK_NAMES[name]
+            if short in packed:
+                entry[name] = packed[short]
+            elif name in _RESTORE_ALWAYS:
+                entry[name] = default
+        entry["loc"] = loc_value
+        entry["original"] = packed.get("o")
+        translation = packed.get("t")
+        if isinstance(translation, (str, list)) or translation is None:
+            entry["translation"] = translation if isinstance(translation, list) or translation is None else [translation]
+        else:
+            entry["translation"] = translation
+        entry["hints"] = hints
+        role = packed.get("dr")
+        if role is not None:
+            entry["dedup_role"] = role
+        # `dedup_of` / `dedup_key` 走 `_PACK_DEFAULTS` 之外的独立还原（见 `_pack_payload()`）：
+        # 它们在 `_PACK_NAMES` 里有短键，但不在 `_PACK_DEFAULTS` 里，所以要单独取。
+        for name in ("dedup_of", "dedup_key"):
+            short = _PACK_NAMES[name]
+            if short in packed:
+                entry[name] = packed[short]
+        entry["status"] = packed.get("st")
+        group_id = entry["group_id"]
+        component = lines.get(group_id) if isinstance(lines, Mapping) else None
+        if component is not None:
+            entry["original_component"] = str(component)
+        entries_list.append(_order(entry))
+
+        uid = entry["uid"]
+        if isinstance(keys_parallel, list) and index < len(keys_parallel):
+            key = keys_parallel[index]
+            if key is not None:
+                # 平行数组元素通常是解析后的 list；非 JSON 的占位键原样是字符串
+                # （见 `_key_to_parallel()`），两种都还原成 `stable_keys` 的序列化串。
+                stable_keys[uid] = key if isinstance(key, str) else stable_key_str(key)
+
+    return {
+        "schema": SCHEMA_VERSION,
+        "entries": entries_list,
+        "stable_keys": stable_keys,
+    }
+
+
 def load(path: str | pathlib.Path) -> dict:
-    """读 `entries.json` 并过 schema 自检。"""
+    """读 `entries.json`（+ 同级 `containers.json`），还原成内存形态并过 schema 自检。
+
+    `containers.json` 与 `entries.json` **必须成对存在**：前者承载整行命令
+    （`original_component`），缺了它 `apply._lex_map()` 会退回 `slot` 定位 ——
+    那正是「纯空白余量被剔出已收列表后 slot 前移」那个 bug 的成因，所以缺件
+    一律报错，**不静默降级**。
+
+    例外：整份产物里没有任何条目需要行命令（`original_component` 全空，例如纯资源包
+    语言文件图）时，`containers.json` 可以不存在。
+    """
     target = pathlib.Path(path)
     try:
-        payload = json.loads(target.read_text(encoding="utf-8"))
+        entries_obj = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise EntriesError(f"entries.json 无法读取或解析: {target.name}: {exc}") from exc
+    containers_path = _containers_path(target)
+    containers_obj = None
+    if containers_path.is_file():
+        try:
+            containers_obj = json.loads(containers_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise EntriesError(
+                f"{CONTAINERS_FILE} 无法读取或解析: {containers_path.name}: {exc}"
+            ) from exc
+    payload = _unpack_payload(entries_obj, containers_obj)
     validate_schema(payload)
+    # `container_count > 0` ⇒ 本该有 containers.json；缺件说明产物不完整 ——
+    # 静默降级会让 `apply._lex_map()` 悄悄退回 `slot` 定位，重现「余量被剔后
+    # slot 前移」那个 bug，所以必须报错让人重扫。
+    expected = entries_obj.get("container_count")
+    if containers_obj is None and isinstance(expected, int) and expected > 0:
+        raise EntriesError(
+            f"缺少 {CONTAINERS_FILE}（应有 {expected} 条整行命令），产物不完整，请重跑 scan"
+        )
     return payload
 
 
 def save(path: str | pathlib.Path, payload: Mapping[str, object]) -> None:
-    """写 `entries.json`：UTF-8 无 BOM、`ensure_ascii=False`、缩进 2；写前过 schema 自检。
+    """写 `entries.json` + 同级 `containers.json`（schema 3 落盘形态）；写前过 schema 自检。
 
-    顶层固定三段 `schema` / `entries` / `stable_keys`（+），`stable_keys`
-    按 `uid` 升序输出，便于人工比对与 diff。
+    **两件必须同时写出**：`entries.json` 是主体，`containers.json` 存按 `group_id`
+    去重的整行命令。写入口径紧凑（无缩进）—— 这两个文件是机器产物，`indent=2`
+    实测让 74.8 MB 里多出 9.8 MB 纯空白，且无人逐行阅读。
     """
     validate_schema(payload)
-    stable_keys = payload.get("stable_keys") or {}
-    ordered = {
-        "schema": payload.get("schema", SCHEMA_VERSION),
-        "entries": [_order(entry) for entry in payload["entries"]],  # type: ignore[index]
-        "stable_keys": {str(uid): str(stable_keys[uid]) for uid in sorted(stable_keys)},  # type: ignore[index]
-    }
-    for name, value in payload.items():
-        if name not in ordered:
-            ordered[name] = value
-    text = json.dumps(ordered, ensure_ascii=False, indent=2)
-    pathlib.Path(path).write_text(text + "\n", encoding="utf-8")
+    entries_obj, containers_obj = _pack_payload(payload)
+    target = pathlib.Path(path)
+    atomic_write_text(
+        target, json.dumps(entries_obj, ensure_ascii=False, separators=(",", ":")) + "\n"
+    )
+    atomic_write_text(
+        _containers_path(target),
+        json.dumps(containers_obj, ensure_ascii=False, separators=(",", ":")) + "\n",
+    )
 
 
 def loc_type(entry: Mapping[str, object]) -> str:
@@ -1294,7 +1709,10 @@ def load_rejects(path: str | pathlib.Path) -> List[dict]:
     **「返回空」≠「没有拒收」**：文件存在却解析不出来时会发一条 `RuntimeWarning`
     再返回空清单。`rejects_now` 是本函数的直接消费者，静默返空等于让一张不达标的图
     报「达标」。返回值保持 `[]` 而不抛，是因为 `report` 是只读收尾阶段 —— 硬错会让
-    人连报告都拿不到；根治靠写入侧的 `atomic_write_text()`（坏文件不再产生）。
+    人连报告都拿不到。
+
+    根治不在读侧：不可解析时返回空清单会掩盖真实拒收，因此该分支已加
+    `RuntimeWarning`；而「坏文件不再产生」靠写入侧的 `write_stage_rejects()` 原子写。
     """
     target = pathlib.Path(path)
     if not target.is_file():
