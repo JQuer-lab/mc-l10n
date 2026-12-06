@@ -32,11 +32,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
 import re
+import warnings
 from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 
 import layout
+import sources
+
+#: 产物 JSON 的临时文件后缀 —— 复用 `sources.TMP_SUFFIX`，**不另立一套**。
+#: 同一个后缀还有个实际好处：`scan` 的残留清扫按 `*{TMP_SUFFIX}` 通配，
+#: 本模块写一半留下的临时文件也会被一并清掉。
+TEMP_SUFFIX = sources.TMP_SUFFIX
 
 #: 短哈希长度（三处均为 16 位十六进制）。
 HASH_LEN = 16
@@ -1100,10 +1108,39 @@ def read_json_map(path: str | pathlib.Path) -> dict:
     return loaded if isinstance(loaded, dict) else {}
 
 
+def atomic_write_text(target: str | pathlib.Path, text: str) -> None:
+    r"""同目录临时文件 → `fsync` → `os.replace`（与 `apply` 的单文件事务同形态）。
+
+    为什么必须原子：`rejects.json` 是验收门 `rejects_now` 的唯一输入。裸
+    `write_text` 写到一半被中断（Ctrl-C / 断电 / 进程被杀）会留下**截断的坏 JSON**，
+    而 `load_rejects()` 对坏 JSON 返回空清单 ⇒ `rejects_now = 0` ⇒ 一张本来不达标
+    的图变成「达标」，且全程无提示。
+
+    临时文件与目标**同目录**：`os.replace` 只在同一分区内保证原子，跨分区会退化成
+    「复制 + 删除」，窗口期依旧存在。临时名固定（不加随机后缀）—— 同一份产物目录
+    不会被两个进程同时写，固定名反而让残留可被发现。
+    """
+    path = pathlib.Path(target)
+    tmp = path.with_name(path.name + TEMP_SUFFIX)
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def write_json(path: str | pathlib.Path, payload: object) -> None:
-    """产物 JSON 落盘口径：UTF-8 无 BOM、`ensure_ascii=False`、缩进 2、末尾换行。"""
+    """产物 JSON 落盘口径：UTF-8 无 BOM、`ensure_ascii=False`、缩进 2、末尾换行。
+
+    走 `atomic_write_text()`：这些文件都被别的阶段当**输入**读（`rejects.json` /
+    `smoke.json` / `verify.cache.json`），写一半就等于把下游判定换成假值。
+    """
     text = json.dumps(payload, ensure_ascii=False, indent=2)
-    pathlib.Path(path).write_text(text + "\n", encoding="utf-8")
+    atomic_write_text(path, text + "\n")
 
 
 # --------------------------------------------------------------------------
@@ -1253,13 +1290,24 @@ def load_rejects(path: str | pathlib.Path) -> List[dict]:
     读的时候**不修文件**：损坏的旧产物不该挡住本阶段写新行（`stats.json` 同理）。
     返回的每一行都过一遍 `normalize_reject_row()`：老产物（`uid` 是字符串、没有
     `scope`）一读进来就是新形态，消费方不必再判类型；下一次任何阶段写回时顺带洗盘。
+
+    **「返回空」≠「没有拒收」**：文件存在却解析不出来时会发一条 `RuntimeWarning`
+    再返回空清单。`rejects_now` 是本函数的直接消费者，静默返空等于让一张不达标的图
+    报「达标」。返回值保持 `[]` 而不抛，是因为 `report` 是只读收尾阶段 —— 硬错会让
+    人连报告都拿不到；根治靠写入侧的 `atomic_write_text()`（坏文件不再产生）。
     """
     target = pathlib.Path(path)
     if not target.is_file():
         return []
     try:
         loaded = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as exc:
+        warnings.warn(
+            f"{target.name} 无法解析，按空清单处理（这可能掩盖真实拒收，"
+            f"验收门的 rejects_now 会因此偏小）: {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         return []
     if not isinstance(loaded, list):
         return []
@@ -1371,9 +1419,7 @@ def write_stage_rejects(
     clean = [
         {key: value for key, value in item.items() if key != "event"} for item in fresh
     ]
-    target.write_text(
-        json.dumps(kept + clean, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    atomic_write_text(target, json.dumps(kept + clean, ensure_ascii=False, indent=2) + "\n")
     # **另一条通道**留痕（追加，不是重写）。`rejects.json` 的「按阶段替换」语义
     # 一个字都没改（`rejects_now` 依赖它）；这里只负责回答「为什么少了」。
     _append_rejects_history(target, stage_name, fresh, len(existing) - len(kept))

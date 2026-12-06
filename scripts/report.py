@@ -965,8 +965,24 @@ def _audit_body(
     return body
 
 
-#: 全量段要求同时为 0 的五类终态（`version_exempt` 不计，另列清单）。
-FIVE_FAILURES = ("rejected", "translate_failed", "ref_mismatch", "syntax_bad", "capacity_rejected")
+#: **真失败态**：计入两段达标判定（R35 ①②③）。
+#:
+#: `capacity_rejected` **不在此列** —— 它是「结构性无解」的容量类拒收，
+#: 见 `CAPACITY_BLOCKED`。判定点只能用本常量，不得用 `FIVE_FAILURES`。
+GATING_FAILURES = ("rejected", "translate_failed", "ref_mismatch", "syntax_bad")
+
+#: **容量类拒收**：牌子超宽 / 成书拆页超 100 页，结构上无解。
+#:
+#: R35「不可修复项另计」明写：单列「需人工裁剪」清单并如实上报，**不计入 ①②③**，
+#: 也不阻断其余条目的交付结论。所以它不进 `full_ok` / `replay_ok`，
+#: 但报告必须显式写出条数（「不得隐藏」）。
+CAPACITY_BLOCKED = ("capacity_rejected",)
+
+#: 全部需要列出明细的终态 = 真失败态 + 容量类拒收。
+#:
+#: **本常量只用于「列出」与计数**（摘要表 / `stats.json` / 逐类明细段）；
+#: 任何 `ok = ok and value == 0` 的判定都必须用 `GATING_FAILURES`。
+FIVE_FAILURES = GATING_FAILURES + CAPACITY_BLOCKED
 
 #: ③「固定条目」：固定槽的原因码（翻译键 / 运行时查询 / 作者已写好的中文）。
 FIXED_WHY = ("exempt:translate", "exempt:runtime_query", "skip:nontext")
@@ -1260,8 +1276,9 @@ def _failure_body(
     地方；段头 `### rejected（1234）` 里的数字仍是**全量**。
     """
     body: List[str] = [
-        "五类失败态（`rejected` / `translate_failed` / `ref_mismatch` / `syntax_bad` / "
-        "`capacity_rejected`）计入两段达标判定；`unsupported` 只在此列出。",
+        "四类失败态（`rejected` / `translate_failed` / `ref_mismatch` / `syntax_bad`）"
+        "计入两段达标判定；`capacity_rejected` 属容量类拒收，R35 明写**不计入**达标判定"
+        "（另见「需人工裁剪」行），明细在此照列；`unsupported` 只在此列出。",
         "",
     ]
     rows = list(payload["entries"])  # type: ignore[index]
@@ -1444,14 +1461,19 @@ def _active_rejects(
     组级汇总行（`uid` 是 `list[str]`）只要有一个成员还没结论就整行保留 —— 那条
     拒收仍然指向一个待处理的槽。
 
-    `why == MISJUDGE_WHY` 的行**必须留**：`_h1_misjudge_rows()` 靠它出「检查器误判」
-    段，那一条的用途正是「记录曾判错过」，与条目现在的状态无关。
+    `why == MISJUDGE_WHY` 的行**不出现在返回值里**：R35 ③ 明写「`rejects.json` 中
+    属五类失败态的行为空（**行级体检误判的留痕行不算**）」。这类行对应的条目已被
+    `apply` 放行写回（`status = written`），把它算进 `rejects_now` 等于用一条
+    「曾判错过」的记录去拦达标 —— 而 `apply.py` 自己的注释就写着它「不该被当成
+    失败来读」。
+
+    **留痕本身一个字都不丢**：`_h1_misjudge_rows()` 直接读 `load_rejects()`，
+    不经过本函数，报告「检查器误判（已放行）」段照旧列出每一条。
     """
     by_uid = {str(entry.get("uid")): entry for entry in payload["entries"]}  # type: ignore[index]
     active: List[dict] = []
     for row in rows:
         if str(row.get("why") or "") == MISJUDGE_WHY:
-            active.append(dict(row))
             continue
         uids = [str(uid) for uid in (row.get("uid") or [])]
         settled = bool(uids) and all(
@@ -1931,7 +1953,9 @@ def _full_status(
     book_gaps = int(counts.get("book_gaps", 0))
     lines.append(f"- book_gaps = {book_gaps}（逐本完整性：拆页后逐字拼回必须等于译文）")
     ok = ok and book_gaps == 0
-    for name in FIVE_FAILURES:
+    # 判定只用 `GATING_FAILURES`：`capacity_rejected` 属 R35「不可修复项另计」，
+    # 不进达标判定（它另有专行，条数照实上报）。
+    for name in GATING_FAILURES:
         value = int(failures.get(name, 0))
         lines.append(f"- {name} = {value}")
         ok = ok and value == 0
@@ -1991,7 +2015,8 @@ def _replay_status(
         f"- 起始阶段：{replay.get('start')}",
     ]
     ok = True
-    for name in FIVE_FAILURES:
+    # 同全量段：容量类拒收不进重放段判定（R35 豁免条款）。
+    for name in GATING_FAILURES:
         value = sum(1 for entry in inside if str(entry.get("status")) == name)
         lines.append(f"- 集合内 {name} = {value}")
         ok = ok and value == 0
@@ -3109,10 +3134,18 @@ def _counts_block(
     # 还要剔掉「条目已被改判 kept / 已落盘」的过期行，否则人工 KEEP 之后
     # 旧行永远留着，判定永远不达标（`rejects.json` 只在 write/validate 整段替换）。
     all_rejects = entries.load_rejects(out_dir / "rejects.json")
+    # 误判留痕行**单独计**：它们既不是「有效拒收」（R35 ③ 不算），也不是
+    # 「已过期」（过期指条目已改判 kept / 已落盘）。混进 `stale_rejects` 会让
+    # 报告写「另有 N 行已过期 —— 对应条目已改判 kept / 已落盘」，而那 N 行其实
+    # 是「曾判错过」的留痕，说法对不上。
+    misjudge_now = sum(
+        1 for row in all_rejects if str(row.get("why") or "") == MISJUDGE_WHY
+    )
     active_rejects = _active_rejects(all_rejects, payload)
     rejects_now = len(active_rejects)
     counts["rejects_now"] = rejects_now
-    counts["stale_rejects"] = len(all_rejects) - rejects_now
+    counts["misjudge_rejects"] = misjudge_now
+    counts["stale_rejects"] = len(all_rejects) - rejects_now - misjudge_now
 
     return {
         "counts": counts,
@@ -3233,9 +3266,19 @@ def run(
         f"- 当前有效拒收（`rejects.json`）= {rejects_now}"
         f"（非 0 即不达标；另有 {counts['stale_rejects']} 行已过期 ——"
         "对应条目已改判 kept / 已落盘，不计入；"
+        f"{counts['misjudge_rejects']} 行是体检器误判留痕 —— R35 ③ 不算，"
+        "明细见「检查器误判（已放行）」段；"
         "明细见「拒收清单」段，历史见 `lists/rejects-history.jsonl`）"
     )
     full_ok = full_ok and rejects_now == 0
+    # R35「不可修复项另计」：容量类拒收结构上无解 ⇒ **不进** `full_ok`，
+    # 但「清单非空时报告必须显式写出 N 条需人工裁剪，不得隐藏」。
+    # 隐藏的后果很具体：一张有 3 个超宽牌子的图，会和「全部翻完」在报告里长得一样。
+    capacity_blocked = int(failures.get("capacity_rejected", 0))
+    full_body.append(
+        f"- 需人工裁剪 = {capacity_blocked}（容量类拒收：牌子超宽 / 成书拆页超 100 页；"
+        "结构上无解，按 R35 **不计入**达标判定，明细见「失败态清单 · capacity_rejected」段）"
+    )
     # 收尾闭环估算（**告警，不进判定**）：与 `validate` 收尾摘要同一句话、同一份算术。
     # 只在报告里也印一份的理由很实在 —— 终端那一闪而过，人真正回头翻的是这一份。
     finishing_hint = agentplan.finishing_hint(

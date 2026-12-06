@@ -90,6 +90,16 @@
 | `cache.sqlite` | 按组缓存 + 「原文→译文」缓存（排查 / 复盘现场，**不无差别清空**）；`grp` 按提示词版本只留最近 2 代（当前 + 上一版，供对照），更早的才清；`orig` 键不含版本、写时覆盖，不清 | `translate` | 派生，可删（删了只是重翻） |
 | `fingerprint.json` | 存档指纹：读过的源文件各自的大小 / mtime | `scan` | 派生（见下） |
 | `stats.<阶段>.jsonl` | 六个阶段快照：每跑完一次该阶段追加一行（时间戳 + 全量计数） | 各阶段 | 派生，可删 |
+| `lists/mixed-residue.txt` | 组内混排（同组既有拒收又有写回）的逐条明细，报告「组内混排」段的数据源；报告不重算，只读它 | `validate` | 派生，可删 |
+| `lists/codename-keep-candidates.txt` | 疑似打码串候选，每行是可直接贴进 `overrides.tsv` 的 `text:` KEEP 行；报告「疑似打码串」段的数据源 | `validate` | 派生，可删 |
+| `lists/done-groups.txt` | **已完成组**清单（`group_id` + 条目数），供重发时跳过；报告只内联前 20 行 | `translate` | 派生，可删 |
+| `lists/overrides-risky.txt` | `overrides.tsv` 里「看起来该翻却被 KEEP」的风险行（`check` 落盘，只报不改） | `check` | 派生，可删 |
+| `lists/rejects-faces.txt` | `face` 组拒收的逐槽明细（人工兜底时看它，不用再从 `block_pos` 反推是哪一槽） | `validate` | 派生，可删 |
+| `smoke.json` | **冒烟凭据**：记录已通过冒烟的那一组（`SMOKE_SCHEMA` 号 + 组快照），用来跳过重复冒烟；schema 号不符即整体失效 | `translate` | 派生，可删（删了下次重跑一次冒烟） |
+| `verify.cache.json` | 验收缓存：按「文件指纹 + 条目种子」双侧失效；只复用结论，不改任何统计范围 | `verify` | 派生，可删（删了只是下次全量重算） |
+| `lists/rejects-history.jsonl` | **拒收留痕**（追加，不重写）：每条被写下的拒收 + 每次「本阶段清掉 N 条旧行」。回答「上一轮 9 条这轮 0 条是修好了还是被覆盖了」 | `validate` / `write` | 派生，可删（删了只丢历史，不影响任何判定） |
+| `lists/net.jsonl` | 观测日志，一请求一行（追加）。字段集固定且只收标量与计数 —— **不含路径、堆栈、请求体** | `translate` | 派生，可删 |
+| `unsupported.tsv` | `verify --export-unsupported` 导出的补表输入（清单 + 建议），默认不生成 | `verify`（仅带该开关时） | 派生，可删 |
 
 ## `report.md` 的截断规则
 

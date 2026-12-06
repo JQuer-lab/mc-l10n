@@ -2434,8 +2434,9 @@ def _clean_agent_artifacts(out_dir: pathlib.Path) -> None:
 def _read_last_batch(out_dir: pathlib.Path) -> int:
     """批号水位：`max(AGENT_COUNTER_FILE 里的数, agent-plan.json 的 last_batch)`。
 
-    为什么不直接取「目录里最大批号」：归档会被定期清理（见 `AGENT_ARCHIVE_DIR`），
-    清完之后目录里可能一张旧单都不剩，批号就从 1 重新开始 —— 而旧的
+    为什么不直接取「目录里最大批号」：归档目录**可能被人工清理**（`AGENT_ARCHIVE_DIR`
+    没有自动清理逻辑，但人可以随时删），清完之后目录里可能一张旧单都不剩，批号就从 1
+    重新开始 —— 而旧的
     `batch-1.translated.jsonl` 还在（那是输入，永不清），新一轮的 `batch-1.md`
     会立刻被 `_dispatch_housekeeping()` 当成「已回填」归档掉。这与「同一批号
     永不复用于不同内容」直接冲突，所以水位必须落盘、且不跟着计划文件一起删。
