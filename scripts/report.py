@@ -401,7 +401,11 @@ class _VerifyCache:
         self.misses += 1
 
     def save(self) -> None:
-        """落盘；**只留本轮真正看过**的源文件（消失的文件不留残渣）。"""
+        """落盘；**只留本轮真正看过**的源文件（消失的文件不留残渣）。
+
+        紧凑写（无缩进）：这是**纯机器缓存**，没有任何人逐行读它，而 `indent=2` 让
+        实测 1.52 MB 里多出约 0.5 MB 纯空白。读侧是 `json.loads`，两种形态等价。
+        """
         payload = {
             "schema": VERIFY_CACHE_SCHEMA,
             "files": {
@@ -411,8 +415,9 @@ class _VerifyCache:
             },
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        entries.atomic_write_text(
+            self.path,
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n",
         )
 
 
@@ -2072,14 +2077,23 @@ def _clip(text: str, limit: int = LIST_CELL_LIMIT) -> str:
 
 
 def _list_line(entry: Mapping[str, object]) -> str:
-    """外置清单的一行：`uid<TAB>status<TAB>原文→译文<TAB>路径`（字段内制表符换成空格）。"""
+    """外置清单的一行：`uid<TAB>status<TAB>原文→译文<TAB>路径`。
+
+    **原文 / 译文 / 路径一律走 `classify.escape_override()`**（与 `overrides.tsv` /
+    `decisions.tsv` 同一条规则：`\\` `\\n` `\\r` `\\t` 写成两字符）。
+
+    以前这里只把 `\\t` 换成空格、`\\n` 与 `\\r` 原样写进文件 —— 一条含换行的原文会把
+    一行记录撑成多行（实测 Sonicraft 的 `lists/done.txt` 19,798 行里 7,564 行是折断的
+    残行，同一个 uid 最多被写成 62 行）。同一仓库里两套 TSV 写出路径、两种转义口径，
+    正是这个缺陷的根因；现在统一到既有唯一实现，不另写一份。
+    """
     uid = str(entry.get("uid") or "")
     status = str(entry.get("status") or "")
-    original = _clip(str(entry.get("original") or "")).replace("\t", " ")
-    expected = _clip(str(_expected(entry) or "")).replace("\t", " ")
-    where = _clip(
-        f"{entry.get('source_file')} · {entry.get('field_path')}"
-    ).replace("\t", " ")
+    original = classify.escape_override(_clip(str(entry.get("original") or "")))
+    expected = classify.escape_override(_clip(str(_expected(entry) or "")))
+    where = classify.escape_override(
+        _clip(f"{entry.get('source_file')} · {entry.get('field_path')}")
+    )
     return f"{uid}\t{status}\t{original}→{expected}\t{where}"
 
 
@@ -2104,7 +2118,14 @@ def _write_list(
     path = base / f"{slug}.txt"
     line_of: Callable[[object], str] = render if render is not None else _list_line
     body = "\n".join(line_of(entry) for entry in rows)
-    header = entries.scope_header(slug)
+    header = list(entries.scope_header(slug))
+    if render is None:
+        # 只有 `_list_line`（条目级 TSV）才带转义规则。带自定义 `render` 的外置清单
+        # （`gate-*` 的缺口明项等）不是 TSV、不做转义，写这句反而是错的承诺。
+        header.append(
+            "# 转义：原文与译文里的 \\n \\r \\t \\\\ 写成两字符"
+            "（与 overrides.tsv / decisions.tsv 同规则）"
+        )
     text = "\n".join([*header, body]) if body else "\n".join(header)
     path.write_text((text + "\n") if text else "", encoding="utf-8")
     return path
@@ -2131,11 +2152,22 @@ def _section_body(
     实现（口径只该有一份）。
     """
     if not rows:
+        # 本段本轮**一条都没有** ⇒ 上一轮的同名外置文件是陈旧件。不清掉的话，
+        # 「报告说这一段是空的」与「lists/ 里躺着几千行」会同时成立，
+        # 读的人无法判断哪份才是当前。
+        if out_dir is not None and slug:
+            _list_path(pathlib.Path(out_dir), slug).unlink(missing_ok=True)
         return ["无"]
     line_of: Callable[[object], str] = render if render is not None else _entry_line
     body: List[str] = [line_of(entry) for entry in rows[:INLINE_LIMIT]]
     rest = list(rows[INLINE_LIMIT:])
     if not rest:
+        # 本轮该段**全部内联** ⇒ 上一轮的同名外置文件已经是陈旧件，必须删掉。
+        # 只在这一处删是不够的（`_write_list` 根本不会被调用），而 `rows` 全空时
+        # 走的是更上面的 `return ["无"]` —— 两处都要清，否则「这段现在没有明细」
+        # 这件事永远传不到磁盘上。
+        if out_dir is not None and slug:
+            _list_path(pathlib.Path(out_dir), slug).unlink(missing_ok=True)
         return body
     if out_dir is not None and slug:
         # 条目段的外置文件仍是 TSV（`_list_line`：uid/status/原文→译文/路径，可直接
@@ -2179,6 +2211,95 @@ BLOCK_DETAIL_LIMIT = INLINE_LIMIT
 
 #: 段尾那行指引的起始串（它也算 `- ` 开头，但**不是**明细，不能计入块内条数）。
 _POINTER_PREFIX = "- …（其余"
+
+
+#: 本版会写的外置清单 slug（`_section_body` 的 slug + 审计两段 + `entries.LIST_SCOPES`）。
+#:
+#: 用于 `lists/` 的**陈旧件清理**：上一轮跑出来的清单如果这一轮不再产出，它会安静地
+#: 留在目录里，与这一轮的同名/异名文件混在一起。实测 Sonicraft 的 `lists/missing.txt`
+#: （15:46）与 `lists/done.txt`（16:15）并存、16,367 个 uid 重叠，而报告说「已识别未翻 0」
+#: —— 报告指向的清单与报告自己的数字不符。
+#:
+#: **为什么还要并入 `entries.LIST_SCOPES`**：清理的另一条判据是「首行以 `# scope:` 开头」，
+#: 而 scope 头正是 `entries.scope_header()` 按 `LIST_SCOPES` 给的。曾经只列 `_section_body`
+#: 的 slug，于是 `validate` / `translate` 写的那 7 份同样带 scope 头的清单
+#: （`idle-pending` / `inferred-invisible` / `keep-decided` / `codename-keep-candidates` /
+#: `mixed-residue` / `v5-keep-candidates` / `done-groups`）被判成陈旧件删掉 ——
+#: 一次 `verify` 就把 `validate` 刚写出的结论清单抹了，报告正文还指着它们说「见 …」。
+#: `LIST_SCOPES` 的键是「本版仍会产出」的单一来源，并进来才不会两处各列一份而漂移。
+CURRENT_LIST_SLUGS: frozenset = frozenset(
+    {
+        "done",
+        "missing",
+        "still-english",
+        "failed",
+        "by-design",
+        "override-keep",
+        "coupled",
+        "fixed",
+        "mixed",
+        "residual-audit",
+        "residual-manual",
+        "residual-others",
+    }
+    # `LIST_SCOPES` 里有 `.tsv` 形态的键（`decisions` / `override-candidates` /
+    # `keep-candidates` / `status`）：并进来零风险 —— 清理只碰 `.txt`，它们命中不到；
+    # 而 `idle-pending` 这类同名的 `.tsv` + `.txt` 双形态正好被一并护住。
+    | set(entries.LIST_SCOPES)
+)
+
+#: `lists/` 的**首行作用域标记**（`entries.scope_header()` 的第一行）。
+#:
+#: 清理只认「首行以它开头」的 `.txt` —— 这样人写的输入（`lists/keep-candidates.tsv`、
+#: `lists/audit_allow.txt`、`lists/agent-dispatch/*`）即使也在 `lists/` 下也不会被误删。
+SCOPE_MARKER = "# scope:"
+
+
+def _list_path(out_dir: pathlib.Path, slug: str) -> pathlib.Path:
+    """`lists/<slug>.txt` 的规范路径。"""
+    return pathlib.Path(out_dir) / "lists" / f"{slug}.txt"
+
+
+def _drop_stale_lists(out_dir: pathlib.Path, messages: List[str] | None = None) -> List[str]:
+    """删掉 `lists/` 下**本版不再产出**的陈旧清单，返回被删文件名。
+
+    判据三条同时满足才删（保守到只可能漏删、不会误删）：
+
+    1. 在 `lists/` 目录下（不递归进 `agent-dispatch/`）；
+    2. 后缀是 `.txt`（`.tsv` / `.jsonl` 一律不碰）；
+    3. 首行以 `# scope:` 开头 —— 那是
+       `_write_list()` 写出的清单的固定头，人写的输入不带这行。
+
+    只在 `report.run()` 开头调用一次：清理是「本轮要重新产出这批文件」的前置，
+    放在段正文之前，才不会把刚写出来的文件当陈旧件删掉。
+    """
+    directory = pathlib.Path(out_dir) / "lists"
+    if not directory.is_dir():
+        return []
+    dropped: List[str] = []
+    for path in sorted(directory.iterdir()):
+        if not path.is_file() or path.suffix != ".txt":
+            continue
+        if path.stem in CURRENT_LIST_SLUGS:
+            continue
+        try:
+            with open(path, encoding="utf-8") as handle:
+                first = handle.readline().strip()
+        except OSError:
+            continue
+        if not first.startswith(SCOPE_MARKER):
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            continue
+        dropped.append(path.name)
+    if dropped and messages is not None:
+        messages.append(
+            f"清理陈旧外置清单 {len(dropped)} 份（本版不再产出）：{'、'.join(dropped[:6])}"
+            + ("…" if len(dropped) > 6 else "")
+        )
+    return dropped
 
 
 def report_budget(out_dir: str | pathlib.Path) -> dict:
@@ -3192,6 +3313,9 @@ def run(
     started = time.monotonic()
     messages: List[str] = []
     out_dir, payload = scan.open_stage(root, work, apply.ApplyError)
+    # 陈旧外置清单清理：放在**任何段正文写出之前**，否则会把本轮刚写出来的文件
+    # 当陈旧件删掉。判据见 `_drop_stale_lists()`（只删带 `# scope:` 头的 `.txt`）。
+    _drop_stale_lists(out_dir, messages)
     try:
         source_map = {item.rel: item for item in sources.iter_sources(root)}
     except sources.SourcesError as exc:

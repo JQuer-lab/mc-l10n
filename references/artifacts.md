@@ -36,7 +36,9 @@
                             空槽不逐条列，条数在末尾一行 `#` 注释里
   rejects.json              拒收记录（`uid` 恒为数组，`scope` 区分 entry / group）
   replay.txt                未完成组：一行一个 uid
-  其余派生（不要手改）：entries.json / manifest.json / stats.json /
+  entries.json              条目表（schema 3，紧凑 JSON；定位/原文/译文/状态的唯一真相源）
+  containers.json           组→命令整行的对照表（`entries.json` 的配对件，缺一不可）
+  其余派生（不要手改）：manifest.json / stats.json /
     stats.<阶段>.jsonl / fingerprint.json / cache.sqlite / report.md
 ```
 
@@ -46,6 +48,29 @@
 `translate_failed` 只在表头计数（待补翻，清单见 `replay.txt`）。原文里的换行 / Tab 按
 `\n` / `\t` 两字符写，一行一条，不会把 TSV 撑断。
 
+## `lists/<名>.txt` 由谁写、怎么命名
+
+报告的外置通路**按需**生成清单，所以文件名不是一张固定名单，而是
+**报告里那一段的英文名**：
+
+- **`report` 的明细段**：`done` / `missing` / `still-english` / `failed` /
+  `failed-<状态>` / `by-design` / `inferred-invisible` / `override-keep` /
+  `keep-decided` / `coupled` / `fixed` / `mixed` / `residual-manual` /
+  `residual-others` / `residual-audit` / `syntax-bad-<规则>` / `low-conf` /
+  `idle-pending`。名字就是 `_section_body(..., slug)` 的那个 slug。
+- **`validate` / `translate` 的独立清单**：`decisions.tsv`、`override-candidates.tsv`、
+  `idle-pending.tsv`、`v5-keep-candidates.txt`、`codename-keep-candidates.txt`、
+  `mixed-residue.txt`、`rejects-faces.txt`、`alias-unlanded.txt`、
+  `rejects-<规则>.txt`、`done-groups.txt`、`status.tsv`。
+- 首行 `# scope:` 的文案由 `entries.LIST_SCOPES` 一处定义；**有 scope 的 `.txt`
+  就是「本版仍会产出」的**，`report` 清理陈旧件时按它 + `report.CURRENT_LIST_SLUGS`
+  双重判断，不会误删。
+
+清单的落盘时机决定了「文件在不在」：**本轮该段没有超出内联上限时文件不存在**
+（不是空文件）；全内联 / 整段为空时，上一轮的同名文件会被删掉。所有清单都可在下次
+跑到相应阶段时重建，**都能删**。原文与译文里的 `\n` `\r` `\t` `\\` 写成两字符，
+一行一条（与 `overrides.tsv` / `decisions.tsv` 同规则）。
+
 **真正不能删的只有六件**：`glossary.tsv`、`overrides.tsv`、`structural.tsv`、
 `lists/keep-candidates.tsv`（人工填的`裁决`）、`lists/audit_allow.txt`、
 `lists/agent-translations.jsonl`（它是输入不是产出）—— 外加
@@ -53,12 +78,20 @@
 `agent-batches` / `agent-plan` / `agent-system` / `agent-dispatch/*.md` 每次整文件重写，
 没有待译组时一并删除；**`translate --backend api` 启动时也会先清掉它们**（清单还在就
 等于说「还没翻完」，会让人对着已被 api 取代的清单反复派工）。
-逐文件的语义与写入方见 `references/artifacts.md`。
+
+**`entries.json` 与 `containers.json` 是一对**：缺任一件都算产物不完整 ——
+`entries.load()` 见到 `entries.json` 的 `container_count > 0` 却找不到
+`containers.json` 会直接报 `EntriesError`，**不会静默降级**（静默降级会让
+`original_component` 全空，运行时覆盖判定随之失效）。反过来 `containers.json` 单独
+存在时说明它是别的目录的残渣，删掉即可。
+
+下面按文件逐一说明语义与写入方。
 ## 逐文件语义
 
 | 文件 | 语义 | 谁写 | 能不能删 |
 | --- | --- | --- | --- |
-| `entries.json` | 条目表：定位、原文、译文、状态的唯一真相源 | `scan` 建、各阶段改状态 | 不能（Agent 不得直接读写，见 `SKILL.md`） |
+| `entries.json` | 条目表：定位、原文、译文、状态的唯一真相源。schema 3 起**紧凑写**（无缩进），并把「组 → 命令整行」搬到配对的 `containers.json`（同一 `group_id` 只存一份，schema 2 时它是每条目重复一遍的 `original_component`）；`stable_keys` 改同序平行数组；`hints` 只存非默认键。字段全集以 `entries.FIELD_ORDER` 为准 | `scan` 建、各阶段改状态 | 不能（Agent 不得直接读写，见 `SKILL.md`） |
+| `containers.json` | **`entries.json` 的配对件**：`{group_id: 命令整行}`。用于「运行时覆盖 / 命令嵌命令」这类要按整行判断的场合 —— 条目上不再各存一份。两者必须同时存在，缺任一件 `load()` 会报错（不静默降级） | `scan` | 不能（与 `entries.json` 同生命周期） |
 | `manifest.json` | 阶段状态、覆盖闸门、版本溯源、解析失败登记；`scoreboard` 键记 objective 显示名的可见性对账（四键：`referenced` 被 `DisplaySlots` / `setdisplay` / `players get` 引用、`listed` 全图出现过 `objectives list` 或带参数的 `players list`、`titled` 作者起了人话标题、`unreferenced_displays` 四条证据都没采到）；`backend` 键记本次实际走的后端（`chosen`：`agent` / `api`，`ran_at`：落账时刻，后续阶段只读不改） | 各阶段 | 不能（删了等于丢阶段链） |
 | `stats.json` | 各阶段计数合并视图 | 各阶段替换自己那段 | 派生，可删 |
 | `glossary.candidates.tsv` | 专名候选表（旁路文件） | `scan` | 派生，可删 |

@@ -19,6 +19,8 @@ import json
 import pathlib
 from typing import Dict, List, Mapping
 
+import entries
+
 #: 规定的计数口径键（顺序即输出顺序）。
 #:
 #: 增补 `todo_with_text` / `todo_empty`：紧随 `todo` 之后，
@@ -208,6 +210,10 @@ def read_payload(out_dir: pathlib.Path | str) -> Dict[str, Dict[str, object]]:
 
     只认六个阶段名：文件里若混进别的顶层键（老版本残留、手工编辑），读时丢掉 ——
     `stats.json` 的结构是封闭的，留着会让 `snapshot()` 与报告读到的形状不稳定。
+
+    **`stats.json` 是派生文件**（唯一真相源是 `stats.<阶段>.jsonl` 的末行）：
+    文件缺失或被删时，回落读最近一次快照的 `counts` 段重建 —— 否则「删了 stats.json」
+    会让报告丢掉全部计数。
     """
     path = pathlib.Path(out_dir) / STATS_FILE
     raw: object = None
@@ -216,12 +222,70 @@ def read_payload(out_dir: pathlib.Path | str) -> Dict[str, Dict[str, object]]:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             raw = None
+    if not isinstance(raw, dict):
+        raw = _payload_from_latest_snapshot(out_dir)
     source = raw if isinstance(raw, dict) else {}
     groups: Dict[str, Dict[str, object]] = {}
     for phase in PHASES:
         group = source.get(phase)
         groups[phase] = dict(group) if isinstance(group, dict) else {}
     return groups
+
+
+def _snapshot_files(out_dir: pathlib.Path) -> list:
+    """`stats.<阶段>.jsonl` 的路径表（按 `PHASES` 顺序）。"""
+    return [pathlib.Path(out_dir) / SNAPSHOT_TEMPLATE.format(phase=phase) for phase in PHASES]
+
+
+def _payload_from_latest_snapshot(out_dir: pathlib.Path | str) -> Dict[str, object]:
+    """从**最新一条**快照记录的 `counts` 重建六阶段结构（`stats.json` 缺失时的回落路径）。
+
+    每行形如 `{"at":…, "phase":"scan", "counts": {六个阶段名 → 计数段}}` ——
+    一行的 `counts` 就是写它那一刻的整份 `stats.json`。所以重建的正确口径是
+    **在所有阶段文件的所有行里挑 `at` 最新的那一行**，整份取走它的 `counts`。
+
+    **不能按 `PHASES` 顺序逐个文件「先到先得」**：`scan` 的末行虽然最旧，但它的
+    `counts` 里也带着（当时为空的）`check`/`translate` 等段，先填进去就把后面
+    `check.jsonl` 末行里的真实数字永久挡住了 —— 实测 `scan` 先跑时 `check` 段
+    会被读成 `{}`，报告里整段计数消失。
+
+    **也不能只取 `counts[phase]`** —— `stats.json` 的语义是「六阶段合并视图」，
+    只拿本阶段会让其他阶段的计数全部丢失。
+    """
+    newest: Dict[str, object] | None = None
+    newest_rank = -1
+    order = {name: idx for idx, name in enumerate(PHASES)}
+    for path in _snapshot_files(pathlib.Path(out_dir)):
+        if not path.is_file():
+            continue
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            counts = record.get("counts")
+            if not isinstance(counts, dict):
+                continue
+            # `at` 是秒级 ISO 定宽串（字典序即时间序）。秒内并列无法靠它分先后，
+            # 用阶段序号兜底 —— 同一次运行里 scan < check < … < verify 是固定顺序，
+            # 序号大的必然是后跑的。取「更大的那行」才能拿到最新视图。
+            at = str(record.get("at") or "")
+            rank = (at, order.get(str(record.get("phase") or ""), -1))
+            if newest is None or rank > newest_rank:
+                newest, newest_rank = counts, rank
+            break
+    if newest is None:
+        return {}
+    return {str(k): dict(v) for k, v in newest.items() if isinstance(v, dict)}
 
 
 def merge(
@@ -248,10 +312,14 @@ def merge(
       （0 是有意义的结论）。
 
     返回整份六阶段 payload，调用方直接交给 `snapshot()`。
+
+    **本函数不落盘**：`stats.json` 的**唯一写入口是 `snapshot()`**。以前这里写一次、
+    `snapshot()` 再把同一份 payload 追加进 jsonl —— 两份内容相同，却有两个真相源，
+    且 `stats.json` 是整份覆盖、非原子（写一半被中断就留下坏 JSON）。现在它只算不写，
+    `snapshot()` 追加 jsonl 后从末行物化 `stats.json`（派生视图，删了能重建）。
     """
     if phase not in PHASES:
         raise StatsError(f"未知阶段名 {phase!r}，合法阶段为 {list(PHASES)}")
-    path = pathlib.Path(out_dir) / STATS_FILE
     groups = read_payload(out_dir)
     group: Dict[str, object] = {
         key: int(value) for key, value in counts.items() if value
@@ -267,28 +335,35 @@ def merge(
         timespec="seconds"
     )
     groups[phase] = group
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(groups, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
     return groups
 
 
 def snapshot(
     out_dir: pathlib.Path | str, phase: str, payload: Mapping[str, Mapping[str, object]]
 ) -> pathlib.Path:
-    """阶段收尾追加一行：`{"at": ISO 时间, "phase": 阶段名, "counts": 全量计数}`。
+    """阶段收尾追加一行：`{"at": ISO 时间, "phase": 阶段名, "counts": 全量计数}`，
+    然后从这一行**物化** `stats.json`（它是派生视图，不是第二个真相源）。
 
-    参数 `payload` 就是该阶段刚写进 `stats.json` 的那份合并结果（六阶段分组），所以一行
-    里既有本阶段的结论，也能看到之前各阶段的数字 —— 比对两轮差异时不必再翻别的文件。
+    参数 `payload` 就是该阶段刚算出的合并结果（六阶段分组），所以一行里既有本阶段的
+    结论，也能看到之前各阶段的数字 —— 比对两轮差异时不必再翻别的文件。
 
     写失败（只读产物目录 / 磁盘满）**不抛异常**：快照是诊断用的旁路产物，不该因为它
-    写不进去就把一个已经跑完的阶段判失败。
+    写不进去就把一个已经跑完的阶段判失败。`stats.json` 的物化同理 —— 它随时能从
+    jsonl 末行重建（见 `read_payload()`）。
+
+    ## 为什么改成「jsonl 唯一真相源」
+
+    以前 `merge()` 写 `stats.json`、`snapshot()` 再追加 jsonl，同一份 payload 存两次；
+    而 `stats.json` 是整份覆盖的裸写，中断就留下坏 JSON。现在只有 jsonl 是真相，
+    `stats.json` 由它物化，删了也能从末行还原。
     """
     target = pathlib.Path(out_dir) / SNAPSHOT_TEMPLATE.format(phase=phase)
     line = json.dumps(
         {
-            "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            # 微秒精度：`read_payload()` 靠这一列挑「最新一条记录」重建 `stats.json`，
+            # 秒级精度下同一秒内的两次阶段收尾无法分先后（实测 `scan` 与 `check`
+            # 常落在同一秒），只能退化成按阶段序号猜 —— 乱序跑就会猜错。
+            "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="microseconds"),
             "phase": phase,
             "counts": {name: dict(group) for name, group in payload.items()},
         },
@@ -301,4 +376,27 @@ def snapshot(
             handle.write(line + "\n")
     except OSError:
         pass
+    else:
+        _materialize(out_dir, payload)
     return target
+
+
+def _materialize(
+    out_dir: pathlib.Path | str, payload: Mapping[str, Mapping[str, object]]
+) -> None:
+    """把 payload 物化成 `stats.json`（派生文件；写失败静默）。
+
+    走 `entries.atomic_write_text()`：这份文件被 `report` / `cli` 当输入读，写一半等于
+    把「各阶段计数」换成假值。紧凑写（无缩进）—— 它也是机器读的中间产物。
+    """
+    path = pathlib.Path(out_dir) / STATS_FILE
+    text = json.dumps(
+        {name: dict(group) for name, group in payload.items()},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        entries.atomic_write_text(path, text + "\n")
+    except OSError:
+        pass

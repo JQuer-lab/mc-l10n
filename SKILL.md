@@ -56,7 +56,7 @@ description: 把 Minecraft Java 版的存档、数据包、资源包、光影包
 
 | 阶段 | 读什么 | 产出 / 交接物 | 停下时先看 |
 | --- | --- | --- | --- |
-| `scan` | 存档 / 包本身（只读） | `entries.json`、`manifest.json`、census、`glossary.candidates.tsv`、`lists/keep-candidates.tsv`、`fingerprint.json` | 候选表；`lists/decisions.tsv` 里的 `unsupported` |
+| `scan` | 存档 / 包本身（只读） | `entries.json` + `containers.json`（一对，缺一不可）、`manifest.json`、census、`glossary.candidates.tsv`、`lists/keep-candidates.tsv`、`fingerprint.json` | 候选表；`lists/decisions.tsv` 里的 `unsupported` |
 | `check` | `entries.json` + 人写的 `glossary.tsv` / `overrides.tsv` / `structural.tsv` | 闸门结论写进 `manifest.gate_stamp`，不产生新条目 | 第 1 / 2 / 4 / 6 / 8 道各自的清单 |
 | `translate` | `entries.json` 里待译的组 | agent：`lists/agent-plan.json` + `lists/agent-dispatch/batch-<n>.md`；api：直接回填译文 | `agent-plan.json` 的 `dispatch[]` / `inflight[]` |
 | `validate` | `entries.json` + 术语表哈希 | 逐条校验结论、`rejects.json`、`lists/idle-pending.tsv`、`lists/status.tsv` | `rejects.json` 与 `lists/decisions.tsv` 的 `建议` 列 |
