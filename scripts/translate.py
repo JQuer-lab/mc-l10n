@@ -71,11 +71,9 @@ _REJECT_STAGE = "translate"
 WHY_SHAPE = "translate:shape"
 WHY_TRUNCATED = "translate:truncated"
 WHY_API = "translate:api"
-#: **兜底码，本实现不主动使用**：熔断只置标记 + 记批次 + `break`，不改判任何组，
-#: 所以零成功批里的组各自保留 shape / truncated / api / placeholder 那条具体原因。
-#: 保留常量是为了「某批零成功、而批内的组连一条具体原因都没有」这种兜底场景：
-#: 真的发生时应当用它落 `why`，不要当死代码删掉。
-WHY_CIRCUIT = "translate:circuit"
+#: 熔断时「某批零成功、且批内组连一条具体原因都没有」的兜底码是 `translate:circuit`
+#: （`classify.WHY_CODES` 已登记）；本实现只置标记 + 记批次 + `break`，从不主动落这个码，
+#: 因此不单独定义常量 —— 真需要时直接写该字符串字面量，并同步登记到 `WHY_CODES`。
 WHY_PLACEHOLDER = "translate:placeholder"
 
 #: 状态。
@@ -106,10 +104,10 @@ MAX_CONCURRENCY_DEGRADATIONS = 2
 #: `entries.json` 落盘节流阈值 —— 满这么多**脏批**，或距上次落盘超过这么多秒。
 #:
 #: 为什么可以节流：`cache.sqlite` 是**每批提交**的（`_cache_store` 里 commit），
-#: 所以哪怕进程被 kill 掉、`entries.json` 落后最多 30 秒，重跑时这些组会全部命中缓存、
+#: 所以哪怕进程被 kill 掉、`entries.json` 落后最多 `SAVE_INTERVAL` 秒（现 60），重跑时这些组会全部命中缓存、
 #: **零 API 成本**，只是白跑一遍本地解析。丢的只是 `status`，不是钱。
 SAVE_EVERY_BATCHES = 10
-SAVE_INTERVAL = 30.0
+SAVE_INTERVAL = 60.0
 
 #: 提示词版本；只用于组成缓存键（`entries.cache_key` 会把它算进去）。
 #: **不与 `config.prompt_version` 强校验**：改配置后旧缓存自然不命中即自动失效。
@@ -2702,9 +2700,7 @@ def preflight_plan(root: str, work: str) -> dict:
     那是主 Agent 正在等的东西，覆盖掉等于把它手上的派工单抹了。
     """
     out_dir = scan.out_dir_for(root, work)
-    entries_path = out_dir / "entries.json"
-    if not entries_path.is_file():
-        raise TranslateError(f"缺少 {entries_path.name}，请先跑 scan")
+    scan.require_entries(out_dir, TranslateError)
     plan_path = out_dir / AGENT_PLAN_FILE
     if _plan_is_current(out_dir):
         return {
@@ -2715,10 +2711,7 @@ def preflight_plan(root: str, work: str) -> dict:
             "groups": 0,
             "items": 0,
         }
-    try:
-        payload = entries.load(entries_path)
-    except entries.EntriesError as exc:
-        raise TranslateError(f"entries.json 不可用: {exc}") from exc
+    payload = scan.load_entries(out_dir, TranslateError)
     cfg = config.load(require_key=False)
     groups = _select_groups(payload, None, agent=True)
     primary, aliases = _split_dedup(groups)
@@ -4813,6 +4806,453 @@ def _land_batch(
     return len(placements)
 
 
+def _stage_entries(
+    root: str,
+    work: str,
+    only: Optional[Sequence[str]],
+    retry_failed: bool,
+    messages: List[str],
+) -> Tuple[pathlib.Path, pathlib.Path, dict, dict]:
+    """第 1 / 1.5 节：打开产物目录，并按需把上一轮的失败条目整组退回 `todo`。
+
+    返回 `(out_dir, entries_path, payload, manifest)`。产物缺件、旧 schema 一律抛
+    `TranslateError`（与 `apply.run` / `check.run` 同一句文案、同一个出口）。
+
+    **`--retry-failed` 放在闸门之前**：闸门第 4 道是「按组重建往返」自检，它按**当前**
+    entries 跑；重置会改 status 与 translation，所以必须先把重置落盘，闸门才检查的是
+    将要发送的那份内容。放在 `glossary_hash` 之前也无害（那个检查只读 glossary.tsv）。
+    复用 `entries.reset_statuses()` ⇒ 与 `--only` 完全同一套重置规则（整组扩展、
+    起始阶段判定、`validate_schema` 自检），不另写一份。
+    """
+    # ---- 1. 产物目录（与 apply.run / check.run 同口径：out_dir_for + entries.json）
+    out_dir = scan.out_dir_for(root, work)
+    entries_path = scan.require_entries(out_dir, TranslateError)
+    #: 旧产物（schema 1）拒跑 —— 阶段链与 `attempts` 在旧结构里不存在。
+    manifest = scan.read_manifest(out_dir)
+    schema_problem = scan.schema_error(manifest)
+    if schema_problem:
+        raise TranslateError(schema_problem)
+    payload = scan.load_entries(out_dir, TranslateError)
+
+    if retry_failed:
+        if only:
+            raise TranslateError(
+                "--retry-failed 与 --only 互斥：前者按状态整批重置失败条目，"
+                "后者按 uid 重放指定条目；要重放指定条目就别带 --retry-failed"
+            )
+        try:
+            reset = entries.reset_statuses(payload, (STATUS_FAILED,))
+        except entries.EntriesError as exc:
+            raise TranslateError(f"重置 translate_failed 失败: {exc}") from exc
+        if reset["uids"]:
+            entries.save(entries_path, payload)
+            dropped = entries.drop_rejects(out_dir / "rejects.json", reset["expanded"])
+            messages.append(f"已重置 {len(reset['uids'])} 条 translate_failed → todo")
+            if dropped:
+                messages.append(f"同时清掉 rejects.json 里属于这些组的旧记录 {dropped} 行")
+        else:
+            messages.append("没有 translate_failed 条目可重置（--retry-failed 为空操作）")
+    return out_dir, entries_path, payload, manifest
+
+
+def _stage_gate(
+    root: str,
+    work: str,
+    out_dir: pathlib.Path,
+    manifest: dict,
+    gate_checked: bool,
+    messages: List[str],
+) -> None:
+    """第 2 节：闸门（纯只读，不改任何文件）；重放路径已由调用方复验。
+
+    **闸门结论复用**。第 4 道（按组重建往返）实测要跑 5,675 组 `plan_file`，
+    而它在「输入 / 产物 / 三哈希都没变」时必然给同一结论 —— 凭据落在
+    `manifest.gate_stamp`，由 `check` 写、这里只读。
+
+    **第 0 道永远跑**：存档指纹是 stat 级比对，挡住的是「半新半旧的存档」，
+    省掉它省不了几毫秒却能把整轮工作作废。所以快路径省的是 1–8 道，不是第 0 道。
+    """
+    if gate_checked:
+        messages.append("重放：闸门与三哈希已由 run 复验，本阶段不重跑 check")
+        return
+    reusable, why = check.gate_stamp_reusable(out_dir, manifest)
+    if reusable:
+        save_state = check.save_state_gate(root, out_dir)
+        if not save_state.get("ok"):
+            reusable = False
+            why = "第 0 道存档指纹不通过（scan 之后存档被改过）"
+    if reusable:
+        # `stderr` 而不是 stdout：这是「本轮省了多少工作」的运行时事实，
+        # 与 `progress` 同一条流（可被 `2>/dev/null` 关掉），不污染 stdout 摘要。
+        print(
+            "闸门结论复用（manifest.gate_stamp）：上次 gate=pass、entries.json 与"
+            "存档指纹均未变，本轮跳过第 1–8 道，第 0 道存档指纹照跑",
+            file=sys.stderr,
+            flush=True,
+        )
+        messages.append(f"闸门结论复用：{why}（第 0 道照跑）")
+    else:
+        messages.append(f"闸门未复用（{why}）：本轮重跑全量 check")
+        try:
+            gated = check.gate(root, work=work)
+        except check.CheckError as exc:
+            raise TranslateError(str(exc)) from exc
+        if gated["gate"] != check.GATE_PASS:
+            raise TranslateError(_gate_error(gated))
+
+
+def _stage_environment(
+    out_dir: pathlib.Path,
+    manifest: Mapping[str, object],
+    agent_mode: bool,
+) -> Tuple[str, pathlib.Path, str, int, dict]:
+    """第 3 / 3.5 / 4 节：术语表哈希 → 术语快照 → 配置。
+
+    返回 `(digest, glossary_path, stale_snapshot, stale_files, cfg)`；`digest` 是术语表的
+    冻结哈希，下面几节（原文表复用、组缓存键、派工单抬头）都要用它，`glossary_path`
+    则被「空表拦截」与派工单复用 —— 路径只算一次，不散在四个地方各拼一遍。
+
+    **配置在最后读**：它是唯一可能因「缺密钥」而终止的一步，排在只读检查之后，
+    就不会出现「密钥没配，却先把术语表报成已变更」这种误导顺序。
+    这里**不校验** `cfg["prompt_version"] == PROMPT_VERSION`：`entries.cache_key()`
+    已经把 `prompt_version` 算进缓存键，配置改成别的版本后旧缓存自然不命中 —— 这正是
+    我们要的「自动失效」。硬报错反而挡住了一次合法配置变更，且保护不了任何东西
+    （不同 `prompt_version` 各占一段缓存，不互相污染）。
+    """
+    # ---- 3. 术语表哈希（冻结后改动即终止）
+    glossary_path = out_dir / "glossary.tsv"
+    if not glossary_path.is_file():
+        raise TranslateError(f"缺少 {glossary_path.name}，请重跑 check")
+    digest = glossary.frozen_hash(glossary_path)
+    if str(manifest.get("glossary_hash") or "") != digest:
+        raise TranslateError("glossary.tsv 已变更，请重跑 check")
+    # ---- 3.5 agent 回填的术语快照（派工后改过术语表 ⇒ 本轮不采用旧回填）
+    stale_snapshot, stale_files = ("", 0)
+    if agent_mode:
+        stale_snapshot, stale_files = _check_agent_snapshot(out_dir, digest)
+
+    # ---- 4. 配置（缺密钥由 config 自己抛，不包装、不回显、不回退其它后端）
+    cfg = config.load(require_key=not agent_mode)
+    # 写回译文时同样要认配置追加与本图声明的 structural 词，与 `scan` 保持同一份识别口径。
+    try:
+        registry.apply_config(cfg, out_dir)
+    except registry.RegistryError as exc:
+        raise TranslateError(str(exc)) from exc
+    return digest, glossary_path, stale_snapshot, stale_files, cfg
+
+
+def _stage_observer(
+    out_dir: pathlib.Path, cfg: Mapping[str, object], agent_mode: bool
+) -> "_Observability":
+    """第 4 节尾：建观测器，api 路线清掉上一轮的 agent 派工件。
+
+    观测器**开班即建**（构造无磁盘动作）。理由是「空转轮次也要留痕」：「无待翻条目」
+    那条早退路径在它下面几十行就 return 了，建晚了那一轮就一条记录都没有 —— 而
+    「这一轮 0 请求」恰恰是需要被记录的结论，不是不需要记录的理由。
+
+    api 路线**过了前三步**（产物 / 闸门 / 术语表哈希）才清 agent 派工件：清早了会在
+    「闸门没过、这一轮根本没跑」的情况下把上一轮可用的派工单删掉。清的理由：清单还在
+    就等于宣布「还没翻完」，人会对着一份已被 api 取代的清单反复派工；译文清单
+    （`agent-translations.jsonl` / `*.translated.jsonl`）**不清**，那是输入。
+    """
+    observe = _Observability(out_dir, cfg)
+    if not agent_mode:
+        _clean_agent_artifacts(out_dir)
+    return observe
+
+
+def _prefill_from_orig(
+    payload: dict,
+    out_dir: pathlib.Path,
+    entries_path: pathlib.Path,
+    only: Optional[Sequence[str]],
+    cfg: Mapping[str, object],
+    digest: str,
+    agent_mode: bool,
+    messages: List[str],
+) -> Tuple["sqlite3.Connection", int, int]:
+    """原文表预填：打开缓存连接，按「原文 + 位宽」把整组命中直接填掉。
+
+    返回 `(connection, orig_filled, orig_groups)`。连接由调用方持有并负责关闭
+    （早退路径上也要关 —— Windows 上不关会删不掉产物目录）。
+
+    **必须在 `_select_groups()` 之前跑**：填完的条目已不是 `todo`，`_candidate_groups()`
+    天然把它们排除；整组都填满的组因此完全不出现在待发集合里 —— 这就是「整组命中不发请求」。
+    """
+    # ----：原文表预填（必须在 `_select_groups()` **之前**）
+    connection = (
+        # agent 后端用 `:memory:`：同一套 DDL 与查询，只是不落盘 —— agent 译文
+        # 一旦进 `cache.sqlite`，日后跑 `--backend api` 会白拿子代理译文，
+        # 两条路线的对比就失去意义。
+        _open_cache(pathlib.Path(":memory:"))
+        if agent_mode
+        else _open_cache(out_dir / CACHE_FILE)
+    )
+    if agent_mode:
+        # 空库必然 0 命中，跳过省一次全表扫描（原文表只服务于 API 侧复用）。
+        orig_filled = orig_groups = 0
+    else:
+        pruned = _cache_prune(connection, cfg)
+        if pruned:
+            messages.append(
+                f"缓存回收：清掉 {pruned} 行更早版本的组缓存"
+                f"（保留最近 {CACHE_KEEP_VERSIONS} 代，当前"
+                f" {str(cfg.get('prompt_version') or PROMPT_VERSION)}）"
+            )
+        # `--only` 同样不查**原文级**缓存：它按「原文 + 位宽」直接回填译文，
+        # 改译时原文一字未变 ⇒ 必然把旧译文填回来，条目随即不再算候选（整轮 0 请求），
+        # 人点名的「改」被静默吃掉。与下面组缓存那条是同一个理由，两处必须同时跳过
+        # —— 少跳一处，「改了没生效」照样会发生。
+        if only:
+            orig_filled = orig_groups = 0
+        else:
+            orig_filled, orig_groups = _fill_from_orig(payload, connection, cfg, digest)
+    if orig_filled:
+        # 立刻落盘：下面「无待翻条目」那条早退路径不写 `entries.json`，不写就等于白填。
+        entries.save(entries_path, payload)
+        messages.append(
+            f"原文表命中：{orig_groups} 组 / {orig_filled} 条按原文+位宽直接复用，"
+            "整组不再发请求"
+        )
+    return connection, orig_filled, orig_groups
+
+
+def _finalize(
+    out_dir: pathlib.Path,
+    payload: dict,
+    counts: dict,
+    messages: List[str],
+    *,
+    backend: str,
+    agent_mode: bool,
+    observe: "_Observability",
+    started: float,
+    only: Optional[Sequence[str]],
+    cfg: Mapping[str, object],
+    translations: Mapping[str, object],
+    rows: Sequence[Tuple[str, str]],
+    outcome: Mapping[str, object],
+) -> dict:
+    """收尾：agent 重导 → 统计 / 诊断 / 拒收 / 报告 / manifest → 本轮摘要 → `round` 行。
+
+    返回 `{"ok", "out_dir", "counts", "messages"}`。
+
+    `outcome` 是**本轮留痕集合**（六个只在收尾时才用到的值，一路传参会把签名撑到 20 个）：
+    `rejects`（本轮新增拒收）、`circuit`（熔断标记）、`circuit_line`（熔断说明，
+    未熔断为 `None`）、
+    `alias_unlanded`（别名没抄到的槽）、`skips`（补漏跳过计数）、
+    `degraded_batches`（退化批数）、`max_groups`（当前组数上限）。
+
+    **顺序不可换**：先落 `stats`（下面读它算耗时），再重签 `gate_stamp`（按**当前**
+    `entries.json` 重签，否则下一轮必因 stat 已变判失效），最后才印摘要 —— 摘要里的
+    数字有一部分就是前面几步刚定下来的。
+    """
+    rejects = outcome["rejects"]
+    circuit = bool(outcome["circuit"])
+    circuit_line = outcome["circuit_line"]
+    alias_unlanded = outcome["alias_unlanded"]
+    skips = outcome["skips"]
+    degraded_batches = int(outcome["degraded_batches"] or 0)
+    max_groups = int(outcome["max_groups"] or 0)
+
+    if agent_mode:
+        # 收尾重导：判据与进场同源（同一支 `_select_groups(agent=True)`），不另立
+        # 第三种「待翻」定义。早退分支与这里都必须导，否则上一轮的清单会变成幽灵。
+        remaining = _select_groups(payload, only, agent=True)
+        # 与进场同一条去重口径：别名组不派工（它们的译文在 primary 落盘时就抄过了；
+        # 没抄成的仍留 `todo`，下一轮重新成为候选 —— 那时 owner 若已 written，
+        # `_split_dedup()` 会把它保留成 primary 自己翻，不会永久漏翻）。
+        remaining_aliases: Dict[str, List[dict]] = {}
+        if remaining:
+            remaining, remaining_aliases = _split_dedup(remaining)
+        counts["agent_waiting_groups"] = len(remaining)
+        waiting_uids = _waiting_uids(remaining, translations)
+        if remaining or not only:  # only 收窄没命中时不删清单（同早退分支的理由）
+            # 待译组清单与派工单同进同退（见 `_write_agent_waiting()`）。
+            _write_agent_waiting(out_dir, remaining, translations)
+            batches, plan_obj = _agent_pack(remaining, cfg)
+            exported = export_agent_batches(
+                batches,
+                out_dir,
+                cfg,
+                rows,
+                plan=plan_obj,
+                alias_counts=_alias_counts(remaining_aliases),
+            )
+            counts["agent_batches"] = exported["batches"]
+            counts["agent_items"] = exported["items"]
+            counts["agent_inflight"] = exported["inflight"]
+            messages.append(
+                f"派工清单已重写：待译组 {len(remaining)} / 批 {counts['agent_batches']}"
+                f" / 条目 {counts['agent_items']}"
+                if counts["agent_batches"]
+                else "派工清单已删除（无待译组）"
+            )
+            if exported["inflight"]:
+                numbers = "、".join(str(no) for no in exported["inflight_batches"])
+                messages.append(
+                    f"另有 {exported['inflight']} 批在途（第 {numbers} 批）：原派工单原地保留，"
+                    "等它回填，不要重发"
+                )
+            messages.append(agentplan.summary_line(plan_obj))
+            if plan_obj.get("recommend") == "api" and remaining:
+                messages.append(
+                    "体量超出 agent 预算：按 SKILL.md 的「批次计划与后端选择」问用户"
+                    "（API 提速 / 继续 agent），不要静默直接派"
+                )
+        else:
+            messages.append("派工清单未动（--only 收窄没命中，全图可能仍有待翻）")
+
+    _write_stats(out_dir, counts, elapsed=time.monotonic() - started)
+    # 只读诊断面（RC10）：主 Agent 要查「某条现在什么状况 / 某条原文在不在」时用它，
+    # 不必去开 160 MB 的 `entries.json`。只收非终态 + 空转 + 人工裁决保留。
+    try:
+        status_rows = entries.write_status(out_dir, payload)
+    except OSError as exc:
+        messages.append(f"诊断清单写入失败（{exc.__class__.__name__}），不影响本轮结果")
+    else:
+        messages.append(f"诊断清单：{status_rows} 条 → {entries.STATUS_FILE}")
+    # **无条件**调用 —— 本次没失败就传空 rows，等于清掉上一轮遗留的 translate 行
+    #（「失败后重试成功也不清旧行」正是无条件写回要修的缺陷之一）。
+    _write_stage_rejects(out_dir / "rejects.json", rejects)
+    # 直接用内存里的 `payload`（就是上面 `_save()` 刚写出去的那一份），不再
+    # `entries.load()` 一遍 —— 实测 163 MB / 20,561 条，末尾多解析一次纯属白烧。
+    # 两段清单是 payload 的纯函数（见 `_report_sections` 文档），读写同一份数据即可。
+    _write_report(out_dir, payload, circuit_line)
+    manifest = entries.read_json_map(out_dir / "manifest.json")
+    if manifest:
+        # 本轮改过 `entries.json`（status / translation），凭据里的失效条件必须按
+        # **当前**产物重签，否则下一轮必因「stat 已变」判失效、复用永远不命中。
+        # 只重签失效条件，闸门结论与三哈希沿用 manifest 里已有的值（不重判）。
+        manifest["gate_stamp"] = check.refresh_gate_stamp(out_dir, manifest)
+        # `stage` 由阶段链派生。真产出 = 本轮确实译出了条目；一条都没译出来
+        #（全缓存命中 / 全失败）不推进阶段链，但仍照常记 `attempts`。
+        scan.record_stage(
+            manifest, STAGE_TRANSLATED, produced=counts["translated"] > 0
+        )
+        manifest["backend"] = _backend_record(backend)
+        scan.write_manifest(out_dir / "manifest.json", manifest)
+
+    #: 同键别名里「本轮没抄到译文」的槽必须可见。每轮重写（含空表），
+    # 否则上一轮的清单会留着，让人以为这一轮还有漏抄。
+    counts["alias_unlanded"] = len(alias_unlanded)
+    _write_alias_unlanded(out_dir, alias_unlanded)
+    if alias_unlanded:
+        messages.append(
+            f"同键别名 {len(alias_unlanded)} 条本轮无对应 primary（保持 todo，"
+            "见 lists/alias-unlanded.txt）"
+        )
+
+    # 补漏：跳过必须可见（不许静默）。
+    if skips.get("component_pages"):
+        messages.append(
+            f"成书组件页跳过行数判据 {skips['component_pages']} 条"
+            "（渲染文本需解析组件，不作行数判定）"
+        )
+
+    # 退化批只在**真发生过**时说出来。它是「模型这一批没吃完」的观测值，
+    # 不是错误：`_repair_missing` 已经把缺的组补回来了，交付质量不受影响。连续出现
+    # 才说明 `max_groups_per_batch` 可以再调小（当前上限一并报出来，方便直接改配置）。
+    if degraded_batches:
+        limit_text = str(max_groups) if max_groups > 0 else "不限"
+        messages.append(
+            f"退化批 {degraded_batches}（返回组数 < 请求一半），当前上限 {limit_text}"
+        )
+
+    if agent_mode:
+        # 不报请求数：agent 轮 `observe.count` 恒 0（sender 没包观测），报出来只会误导。
+        messages.append(
+            f"translate（agent）：候选组 {counts['groups']} / 已回填 {counts['translated']} 条"
+            f" / 待译组 {counts['agent_waiting_groups']}"
+            f" / 缺 {waiting_uids} 条 uid（见 {AGENT_WAITING_FILE}）"
+            f" / 导出批 {counts['agent_batches']} / 覆盖 {counts['agent_duplicate_uids']}（总清单优先）"
+        )
+    else:
+        messages.append(
+            f"translate：组 {counts['groups']} / 请求 {counts['requests']}"
+            f"（待发组 {counts['requested_groups']}） / "
+            f"缓存命中 {counts['cache_hit_groups']} / 译文 {counts['translated']} / "
+            f"失败 {counts['translate_failed']}"
+        )
+    # 正常收尾：先落 `round` 行（含本轮 usage 合计），再返回。
+    observe.close(
+        {
+            "backend": backend,
+            "ok": counts["translate_failed"] == 0
+            and counts["missing_groups"] == 0
+            and not circuit,
+            "groups": counts["groups"],
+            "batches": counts["batches"],
+            "degraded_batches": degraded_batches,
+        }
+    )
+    return {
+        # 缺组仍让退出码非 0（这一轮确实没译完），只是不再污染失败态与 `rejects.json`。
+        "ok": counts["translate_failed"] == 0 and counts["missing_groups"] == 0 and not circuit,
+        "out_dir": str(out_dir),
+        "counts": counts,
+        "messages": messages,
+    }
+
+
+def _batch_thresholds(
+    cfg: Mapping[str, object],
+    groups: Sequence[Mapping[str, object]],
+    agent_mode: bool,
+    glossary_path: pathlib.Path,
+    out_dir: pathlib.Path,
+    connection: "sqlite3.Connection",
+) -> Tuple[int, int, int, List[Tuple[str, str]]]:
+    """切批的三条上限 + 冻结术语表 → `(batch_size, max_chars, max_groups, rows)`。
+
+    `rows` 是 `sorted(frozen.items())`：固定顺序 ⇒ 同 `glossary_hash` 的 system content
+    逐字节一致；它同时是派工单的术语栏来源。
+
+    **空表二次拦截放在这里**（而不是只在 `check` 里）：`check` 第 5 道已经改成
+    「0 行 + 有候选 ⇒ blocked」，但 `run --only` 走 `gate_checked=True` 会**跳过第 5 道**
+    （闸门与三哈希已由 run 复验）—— 那是当前唯一的绕过口，只在 check 拦不够。
+    口径与 check 同源（`glossary.load_candidates`）：候选表为空 ⇒ 本图确实没有专名要冻结，
+    空表是**唯一可能**的表（= 「没跑」），放行；有候选却交空表 ⇒ 等于把「未定稿」伪装成
+    「已冻结」，V4 术语校验与跨条目一致性会全部静默失效。
+
+    拦下来时要**先关连接再抛**：连接开得比原来早（`_prefill_from_orig` 为原文预填而开），
+    不关的话 Windows 上删不掉产物目录。
+    """
+    # ---- 切批阈值（去重与切批都要用，先取出来）
+    batch_size = int(cfg["batch_size"])
+    max_chars = int(cfg["max_chars_per_batch"])
+    # 第三道约束 —— 一批最多几个组（`batch_size` 限条目数，模型按组回包）。
+    max_groups = _max_groups_of(cfg)
+    if agent_mode:
+        # agent 路线没有 `max_tokens`：条目数与字符数上限取消，只控「一口能吃几组」。
+        # 取消后 `_oversized_rows()` 恒假，`plan_batches()` 也不会再切片 —— 切片会把
+        # 一个组拆成几片，子代理那边就没有「一组一译」可言了。
+        batch_size = max_chars = 10**9
+        # 与导出用的是同一份 caps（`_agent_pack`）：这一轮是「已齐的组回填」，
+        # 与派工批次同口径，才不会出现「回填按 96 组切、派工按 60 组切」的错位。
+        max_groups = _agent_pack(groups, cfg)[1]["caps"]["groups"]
+
+    frozen = glossary.load_frozen(glossary_path)
+    if not frozen:
+        try:
+            candidates = glossary.load_candidates(out_dir / "glossary.candidates.tsv")
+        except glossary.GlossaryError as exc:
+            # 候选表不可读 / 非 UTF-8：这是**输入坏了**，不是「本图没有专名」——
+            # 既不能放行（空表照跑 =  违规），也不许把 GlossaryError 原样冒出去
+            # （CLI 只会给 traceback）。统一转成 TranslateError，让人看得懂怎么修。
+            connection.close()  # 早退必须关连接（先开 cache 是为了 `orig` 表的原文预填）
+            raise TranslateError(str(exc)) from exc
+        if candidates:
+            connection.close()
+            raise TranslateError(
+                f"冻结术语表 {glossary_path.name} 是 0 行，但候选表里有 {len(candidates)} 条"
+                f"专名待定稿（{out_dir / 'glossary.candidates.tsv'}）：空表照跑会让术语约束"
+                "静默失效。请给候选表定稿后重跑 check，再翻"
+            )
+    rows = sorted(frozen.items())  # 固定顺序 ⇒ 同 glossary_hash 的 system content 逐字节一致
+    return batch_size, max_chars, max_groups, rows
+
+
 def run(
     root: str,
     work: str = scan.DEFAULT_WORK,
@@ -4863,157 +5303,19 @@ def run(
         # 译文只能有一个来源：注入 transport 又指定 agent，等于两条路线打架。
         raise TranslateError("backend=agent 与注入的 transport 互斥")
 
-    # ---- 1. 产物目录（与 apply.run / check.run 同口径：out_dir_for + entries.json）
-    out_dir = scan.out_dir_for(root, work)
-    entries_path = out_dir / "entries.json"
-    if not entries_path.is_file():
-        raise TranslateError(f"缺少 {entries_path.name}，请先跑 scan")
-    #: 旧产物（schema 1）拒跑 —— 阶段链与 `attempts` 在旧结构里不存在。
-    manifest = scan.read_manifest(out_dir)
-    schema_problem = scan.schema_error(manifest)
-    if schema_problem:
-        raise TranslateError(schema_problem)
-    try:
-        payload = entries.load(entries_path)
-    except entries.EntriesError as exc:
-        raise TranslateError(f"entries.json 不可用: {exc}") from exc
-
-    # ---- 1.5  `--retry-failed`：把上一轮失败的条目整组退回 todo
-    #
-    # 为什么放在闸门之前：闸门第 4 道是「按组重建往返」自检，它按**当前** entries 跑；
-    # 重置会改 status 与 translation，所以必须先把重置落盘，闸门才检查的是将要发送的
-    # 那份内容。放在 `glossary_hash` 之前也无害（那个检查只读 glossary.tsv）。
-    #
-    # 复用 `entries.reset_statuses()` ⇒ 与 `--only` 完全同一套重置规则（整组扩展、
-    # 起始阶段判定、`validate_schema` 自检），不另写一份。
-    if retry_failed:
-        if only:
-            raise TranslateError(
-                "--retry-failed 与 --only 互斥：前者按状态整批重置失败条目，"
-                "后者按 uid 重放指定条目；要重放指定条目就别带 --retry-failed"
-            )
-        try:
-            reset = entries.reset_statuses(payload, (STATUS_FAILED,))
-        except entries.EntriesError as exc:
-            raise TranslateError(f"重置 translate_failed 失败: {exc}") from exc
-        if reset["uids"]:
-            entries.save(entries_path, payload)
-            dropped = entries.drop_rejects(out_dir / "rejects.json", reset["expanded"])
-            messages.append(f"已重置 {len(reset['uids'])} 条 translate_failed → todo")
-            if dropped:
-                messages.append(f"同时清掉 rejects.json 里属于这些组的旧记录 {dropped} 行")
-        else:
-            messages.append("没有 translate_failed 条目可重置（--retry-failed 为空操作）")
-
-    # ---- 2. 闸门（纯只读，不改任何文件）；重放路径已由调用方复验
-    #
-    # **闸门结论复用**。第 4 道（按组重建往返）实测要跑 5,675 组 `plan_file`，
-    # 而它在「输入 / 产物 / 三哈希都没变」时必然给同一结论 —— 凭据落在
-    # `manifest.gate_stamp`，由 `check` 写、这里只读。
-    #
-    # **第 0 道永远跑**：存档指纹是 stat 级比对，挡住的是「半新半旧的存档」，
-    # 省掉它省不了几毫秒却能把整轮工作作废。所以快路径省的是 1–8 道，不是第 0 道。
-    if not gate_checked:
-        reusable, why = check.gate_stamp_reusable(root, out_dir, manifest)
-        if reusable:
-            save_state = check.save_state_gate(root, out_dir)
-            if not save_state.get("ok"):
-                reusable = False
-                why = "第 0 道存档指纹不通过（scan 之后存档被改过）"
-        if reusable:
-            # `stderr` 而不是 stdout：这是「本轮省了多少工作」的运行时事实，
-            # 与 `progress` 同一条流（可被 `2>/dev/null` 关掉），不污染 stdout 摘要。
-            print(
-                "闸门结论复用（manifest.gate_stamp）：上次 gate=pass、entries.json 与"
-                "存档指纹均未变，本轮跳过第 1–8 道，第 0 道存档指纹照跑",
-                file=sys.stderr,
-                flush=True,
-            )
-            messages.append(f"闸门结论复用：{why}（第 0 道照跑）")
-        else:
-            messages.append(f"闸门未复用（{why}）：本轮重跑全量 check")
-            try:
-                gated = check.gate(root, work=work)
-            except check.CheckError as exc:
-                raise TranslateError(str(exc)) from exc
-            if gated["gate"] != check.GATE_PASS:
-                raise TranslateError(_gate_error(gated))
-    else:
-        messages.append("重放：闸门与三哈希已由 run 复验，本阶段不重跑 check")
-
-    # ---- 3. 术语表哈希（冻结后改动即终止）
-    glossary_path = out_dir / "glossary.tsv"
-    if not glossary_path.is_file():
-        raise TranslateError(f"缺少 {glossary_path.name}，请重跑 check")
-    digest = glossary.frozen_hash(glossary_path)
-    if str(manifest.get("glossary_hash") or "") != digest:
-        raise TranslateError("glossary.tsv 已变更，请重跑 check")
-    # ---- 3.5 agent 回填的术语快照（派工后改过术语表 ⇒ 本轮不采用旧回填）
-    stale_snapshot, stale_files = ("", 0)
-    if agent_mode:
-        stale_snapshot, stale_files = _check_agent_snapshot(out_dir, digest)
-
-    # ---- 4. 配置（缺密钥由 config 自己抛，不包装、不回显、不回退其它后端）
-    #
-    # 这里**不校验** `cfg["prompt_version"] == PROMPT_VERSION`：
-    # `entries.cache_key()` 已经把 `prompt_version` 算进缓存键，配置改成别的版本后
-    # 旧缓存自然不命中 —— 这正是我们要的「自动失效」。硬报错反而挡住了一次
-    # 合法配置变更，且保护不了任何东西（不同 `prompt_version` 各占一段缓存，不互相污染）。
-    cfg = config.load(require_key=not agent_mode)
-    # 写回译文时同样要认配置追加与本图声明的 structural 词，与 `scan` 保持同一份识别口径。
-    try:
-        registry.apply_config(cfg, out_dir)
-    except registry.RegistryError as exc:
-        raise TranslateError(str(exc)) from exc
-    # 观测器**开班即建**（构造无磁盘动作）。理由是「空转轮次也要留痕」：
-    # 「无待翻条目」那条早退路径在它下面几十行就 return 了，建晚了那一轮就一条记录
-    # 都没有 —— 而「这一轮 0 请求」恰恰是需要被记录的结论，不是不需要记录的理由。
-    observe = _Observability(out_dir, cfg)
-    if not agent_mode:
-        # api 路线过了前三步（产物 / 闸门 / 术语表哈希）才清 agent 派工件：清早了会在
-        # 「闸门没过、这一轮根本没跑」的情况下把上一轮可用的派工单删掉。
-        # 清的理由：清单还在就等于宣布「还没翻完」，人会对着一份已被 api 取代的清单反复派工；
-        # 译文清单（`agent-translations.jsonl` / `*.translated.jsonl`）**不清**，那是输入。
-        _clean_agent_artifacts(out_dir)
-
-    # ----：原文表预填（必须在 `_select_groups()` **之前**）
-    #
-    # 填完的条目已不是 `todo`，`_candidate_groups()` 天然把它们排除；整组都填满的组
-    # 因此完全不出现在待发集合里 —— 这就是「整组命中不发请求」。
-    connection = (
-        # agent 后端用 `:memory:`：同一套 DDL 与查询，只是不落盘 —— agent 译文
-        # 一旦进 `cache.sqlite`，日后跑 `--backend api` 会白拿子代理译文，
-        # 两条路线的对比就失去意义。
-        _open_cache(pathlib.Path(":memory:"))
-        if agent_mode
-        else _open_cache(out_dir / CACHE_FILE)
+    out_dir, entries_path, payload, manifest = _stage_entries(
+        root, work, only, retry_failed, messages
     )
-    if agent_mode:
-        # 空库必然 0 命中，跳过省一次全表扫描（原文表只服务于 API 侧复用）。
-        orig_filled = orig_groups = 0
-    else:
-        pruned = _cache_prune(connection, cfg)
-        if pruned:
-            messages.append(
-                f"缓存回收：清掉 {pruned} 行更早版本的组缓存"
-                f"（保留最近 {CACHE_KEEP_VERSIONS} 代，当前"
-                f" {str(cfg.get('prompt_version') or PROMPT_VERSION)}）"
-            )
-        # `--only` 同样不查**原文级**缓存：它按「原文 + 位宽」直接回填译文，
-        # 改译时原文一字未变 ⇒ 必然把旧译文填回来，条目随即不再算候选（整轮 0 请求），
-        # 人点名的「改」被静默吃掉。与下面组缓存那条是同一个理由，两处必须同时跳过
-        # —— 少跳一处，「改了没生效」照样会发生。
-        if only:
-            orig_filled = orig_groups = 0
-        else:
-            orig_filled, orig_groups = _fill_from_orig(payload, connection, cfg, digest)
-    if orig_filled:
-        # 立刻落盘：下面「无待翻条目」那条早退路径不写 `entries.json`，不写就等于白填。
-        entries.save(entries_path, payload)
-        messages.append(
-            f"原文表命中：{orig_groups} 组 / {orig_filled} 条按原文+位宽直接复用，"
-            "整组不再发请求"
-        )
+    _stage_gate(root, work, out_dir, manifest, gate_checked, messages)
+    digest, glossary_path, stale_snapshot, stale_files, cfg = _stage_environment(
+        out_dir, manifest, agent_mode
+    )
+    observe = _stage_observer(out_dir, cfg, agent_mode)
+
+
+    connection, orig_filled, orig_groups = _prefill_from_orig(
+        payload, out_dir, entries_path, only, cfg, digest, agent_mode, messages
+    )
 
     # ---- 待翻集合
     #
@@ -5182,47 +5484,9 @@ def run(
         observe.close({"backend": backend, "ok": True})
         return {"ok": True, "out_dir": str(out_dir), "counts": counts, "messages": messages}
 
-    # ---- 切批阈值（去重与切批都要用，先取出来）
-    batch_size = int(cfg["batch_size"])
-    max_chars = int(cfg["max_chars_per_batch"])
-    # 第三道约束 —— 一批最多几个组（`batch_size` 限条目数，模型按组回包）。
-    max_groups = _max_groups_of(cfg)
-    if agent_mode:
-        # agent 路线没有 `max_tokens`：条目数与字符数上限取消，只控「一口能吃几组」。
-        # 取消后 `_oversized_rows()` 恒假，`plan_batches()` 也不会再切片 —— 切片会把
-        # 一个组拆成几片，子代理那边就没有「一组一译」可言了。
-        batch_size = max_chars = 10**9
-        # 与导出用的是同一份 caps（`_agent_pack`）：这一轮是「已齐的组回填」，
-        # 与派工批次同口径，才不会出现「回填按 96 组切、派工按 60 组切」的错位。
-        max_groups = _agent_pack(groups, cfg)[1]["caps"]["groups"]
-
-    frozen = glossary.load_frozen(glossary_path)
-    # ----   二次拦截：空术语表不许照跑 ----
-    #
-    # `check` 第 5 道已经改成「0 行 + 有候选 ⇒ blocked」，但 `run --only` 走
-    # `gate_checked=True` 会**跳过第 5 道**（闸门与三哈希已由 run 复验）——
-    # 那是当前唯一的绕过口，只在 check 拦不够。
-    #
-    # 口径与 check 同源（`glossary.load_candidates`）：候选表为空 ⇒ 本图确实没有专名
-    # 要冻结，空表是**唯一可能**的表（= 「没跑」），放行；有候选却交空表 ⇒ 等于把
-    # 「未定稿」伪装成「已冻结」，V4 术语校验与跨条目一致性会全部静默失效。
-    if not frozen:
-        try:
-            candidates = glossary.load_candidates(out_dir / "glossary.candidates.tsv")
-        except glossary.GlossaryError as exc:
-            # 候选表不可读 / 非 UTF-8：这是**输入坏了**，不是「本图没有专名」——
-            # 既不能放行（空表照跑 =  违规），也不许把 GlossaryError 原样冒出去
-            # （CLI 只会给 traceback）。统一转成 TranslateError，让人看得懂怎么修。
-            connection.close()  # 早退必须关连接（先开 cache 是为了 `orig` 表的原文预填）
-            raise TranslateError(str(exc)) from exc
-        if candidates:
-            connection.close()
-            raise TranslateError(
-                f"冻结术语表 {glossary_path.name} 是 0 行，但候选表里有 {len(candidates)} 条"
-                f"专名待定稿（{out_dir / 'glossary.candidates.tsv'}）：空表照跑会让术语约束"
-                "静默失效。请给候选表定稿后重跑 check，再翻"
-            )
-    rows = sorted(frozen.items())  # 固定顺序 ⇒ 同 glossary_hash 的 system content 逐字节一致
+    batch_size, max_chars, max_groups, rows = _batch_thresholds(
+        cfg, groups, agent_mode, glossary_path, out_dir, connection
+    )
     model = str(cfg["model"])
     prompt_version = str(cfg["prompt_version"])
     timeout = _read_timeout(cfg)
@@ -5840,141 +6104,26 @@ def run(
 
     _save(force=True)  # 末尾强写：`_save()` 的节流不能把最终状态留在内存里
 
-    if agent_mode:
-        # 收尾重导：判据与进场同源（同一支 `_select_groups(agent=True)`），不另立
-        # 第三种「待翻」定义。早退分支与这里都必须导，否则上一轮的清单会变成幽灵。
-        remaining = _select_groups(payload, only, agent=True)
-        # 与进场同一条去重口径：别名组不派工（它们的译文在 primary 落盘时就抄过了；
-        # 没抄成的仍留 `todo`，下一轮重新成为候选 —— 那时 owner 若已 written，
-        # `_split_dedup()` 会把它保留成 primary 自己翻，不会永久漏翻）。
-        remaining_aliases: Dict[str, List[dict]] = {}
-        if remaining:
-            remaining, remaining_aliases = _split_dedup(remaining)
-        counts["agent_waiting_groups"] = len(remaining)
-        waiting_uids = _waiting_uids(remaining, translations)
-        if remaining or not only:  # only 收窄没命中时不删清单（同早退分支的理由）
-            # 待译组清单与派工单同进同退（见 `_write_agent_waiting()`）。
-            _write_agent_waiting(out_dir, remaining, translations)
-            batches, plan_obj = _agent_pack(remaining, cfg)
-            exported = export_agent_batches(
-                batches,
-                out_dir,
-                cfg,
-                rows,
-                plan=plan_obj,
-                alias_counts=_alias_counts(remaining_aliases),
-            )
-            counts["agent_batches"] = exported["batches"]
-            counts["agent_items"] = exported["items"]
-            counts["agent_inflight"] = exported["inflight"]
-            messages.append(
-                f"派工清单已重写：待译组 {len(remaining)} / 批 {counts['agent_batches']}"
-                f" / 条目 {counts['agent_items']}"
-                if counts["agent_batches"]
-                else "派工清单已删除（无待译组）"
-            )
-            if exported["inflight"]:
-                numbers = "、".join(str(no) for no in exported["inflight_batches"])
-                messages.append(
-                    f"另有 {exported['inflight']} 批在途（第 {numbers} 批）：原派工单原地保留，"
-                    "等它回填，不要重发"
-                )
-            messages.append(agentplan.summary_line(plan_obj))
-            if plan_obj.get("recommend") == "api" and remaining:
-                messages.append(
-                    "体量超出 agent 预算：按 SKILL.md 的「批次计划与后端选择」问用户"
-                    "（API 提速 / 继续 agent），不要静默直接派"
-                )
-        else:
-            messages.append("派工清单未动（--only 收窄没命中，全图可能仍有待翻）")
-
-    _write_stats(out_dir, counts, elapsed=time.monotonic() - started)
-    # 只读诊断面（RC10）：主 Agent 要查「某条现在什么状况 / 某条原文在不在」时用它，
-    # 不必去开 160 MB 的 `entries.json`。只收非终态 + 空转 + 人工裁决保留。
-    try:
-        status_rows = entries.write_status(out_dir, payload)
-    except OSError as exc:
-        messages.append(f"诊断清单写入失败（{exc.__class__.__name__}），不影响本轮结果")
-    else:
-        messages.append(f"诊断清单：{status_rows} 条 → {entries.STATUS_FILE}")
-    # **无条件**调用 —— 本次没失败就传空 rows，等于清掉上一轮遗留的 translate 行
-    #（「失败后重试成功也不清旧行」正是无条件写回要修的缺陷之一）。
-    _write_stage_rejects(out_dir / "rejects.json", rejects)
-    # 直接用内存里的 `payload`（就是上面 `_save()` 刚写出去的那一份），不再
-    # `entries.load()` 一遍 —— 实测 163 MB / 20,561 条，末尾多解析一次纯属白烧。
-    # 两段清单是 payload 的纯函数（见 `_report_sections` 文档），读写同一份数据即可。
-    _write_report(out_dir, payload, circuit_line)
-    manifest = entries.read_json_map(out_dir / "manifest.json")
-    if manifest:
-        # 本轮改过 `entries.json`（status / translation），凭据里的失效条件必须按
-        # **当前**产物重签，否则下一轮必因「stat 已变」判失效、复用永远不命中。
-        # 只重签失效条件，闸门结论与三哈希沿用 manifest 里已有的值（不重判）。
-        manifest["gate_stamp"] = check.refresh_gate_stamp(out_dir, manifest)
-        # `stage` 由阶段链派生。真产出 = 本轮确实译出了条目；一条都没译出来
-        #（全缓存命中 / 全失败）不推进阶段链，但仍照常记 `attempts`。
-        scan.record_stage(
-            manifest, STAGE_TRANSLATED, produced=counts["translated"] > 0
-        )
-        manifest["backend"] = _backend_record(backend)
-        scan.write_manifest(out_dir / "manifest.json", manifest)
-
-    #: 同键别名里「本轮没抄到译文」的槽必须可见。每轮重写（含空表），
-    # 否则上一轮的清单会留着，让人以为这一轮还有漏抄。
-    counts["alias_unlanded"] = len(alias_unlanded)
-    _write_alias_unlanded(out_dir, alias_unlanded)
-    if alias_unlanded:
-        messages.append(
-            f"同键别名 {len(alias_unlanded)} 条本轮无对应 primary（保持 todo，"
-            "见 lists/alias-unlanded.txt）"
-        )
-
-    # 补漏：跳过必须可见（不许静默）。
-    if skips.get("component_pages"):
-        messages.append(
-            f"成书组件页跳过行数判据 {skips['component_pages']} 条"
-            "（渲染文本需解析组件，不作行数判定）"
-        )
-
-    # 退化批只在**真发生过**时说出来。它是「模型这一批没吃完」的观测值，
-    # 不是错误：`_repair_missing` 已经把缺的组补回来了，交付质量不受影响。连续出现
-    # 才说明 `max_groups_per_batch` 可以再调小（当前上限一并报出来，方便直接改配置）。
-    if degraded_batches:
-        limit_text = str(max_groups) if max_groups > 0 else "不限"
-        messages.append(
-            f"退化批 {degraded_batches}（返回组数 < 请求一半），当前上限 {limit_text}"
-        )
-
-    if agent_mode:
-        # 不报请求数：agent 轮 `observe.count` 恒 0（sender 没包观测），报出来只会误导。
-        messages.append(
-            f"translate（agent）：候选组 {counts['groups']} / 已回填 {counts['translated']} 条"
-            f" / 待译组 {counts['agent_waiting_groups']}"
-            f" / 缺 {waiting_uids} 条 uid（见 {AGENT_WAITING_FILE}）"
-            f" / 导出批 {counts['agent_batches']} / 覆盖 {counts['agent_duplicate_uids']}（总清单优先）"
-        )
-    else:
-        messages.append(
-            f"translate：组 {counts['groups']} / 请求 {counts['requests']}"
-            f"（待发组 {counts['requested_groups']}） / "
-            f"缓存命中 {counts['cache_hit_groups']} / 译文 {counts['translated']} / "
-            f"失败 {counts['translate_failed']}"
-        )
-    # 正常收尾：先落 `round` 行（含本轮 usage 合计），再返回。
-    observe.close(
-        {
-            "backend": backend,
-            "ok": counts["translate_failed"] == 0
-            and counts["missing_groups"] == 0
-            and not circuit,
-            "groups": counts["groups"],
-            "batches": counts["batches"],
+    return _finalize(
+        out_dir,
+        payload,
+        counts,
+        messages,
+        backend=backend,
+        agent_mode=agent_mode,
+        observe=observe,
+        started=started,
+        only=only,
+        cfg=cfg,
+        translations=translations,
+        rows=rows,
+        outcome={
+            "rejects": rejects,
+            "circuit": circuit,
+            "circuit_line": circuit_line,
+            "alias_unlanded": alias_unlanded,
+            "skips": skips,
             "degraded_batches": degraded_batches,
-        }
+            "max_groups": max_groups,
+        },
     )
-    return {
-        # 缺组仍让退出码非 0（这一轮确实没译完），只是不再污染失败态与 `rejects.json`。
-        "ok": counts["translate_failed"] == 0 and counts["missing_groups"] == 0 and not circuit,
-        "out_dir": str(out_dir),
-        "counts": counts,
-        "messages": messages,
-    }

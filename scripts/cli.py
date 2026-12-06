@@ -515,9 +515,6 @@ def _run_translate(args: argparse.Namespace) -> int:
 # `run` 编排
 # --------------------------------------------------------------------------
 
-#: `--only` 重放**跳过 `scan`**（不重扫、不重建 `entries.json`）。
-REPLAY_SKIP_STAGE = "scan"
-
 
 class _Stop(Exception):
     """`run` 里某阶段判据不过 ⇒ 停止并给出固定修复命令（不向上抛给 `main`）。"""

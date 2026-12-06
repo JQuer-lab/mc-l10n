@@ -170,6 +170,47 @@ def out_dir_for(root: str, work: str = DEFAULT_WORK) -> pathlib.Path:
     return pathlib.Path(work) / f"{name}_{digest}"
 
 
+#: 六个阶段共用的前置：产物目录 → `entries.json` 存在 → 读回。
+#:
+#: 为什么拆成三段、而不是一个 `open_stage()` 包办：六处的**插入顺序不同** —— `apply`
+#: 的配置追加在「存在」之后、「读回」之前；`check` 的配置追加夹在存在性与读回之间；
+#: `translate` 的 agent 计划要在读回**之前**早退（省掉一次 163 MB 解析）；`apply` /
+#: `translate` / `validate` 还要在读回之前过旧产物 schema 闸门。合成一个函数必然改变
+#: 出错文案的先后（R52 口径：这是行为变化），所以这里只统一「文案一份、异常包装一份」，
+#: 由调用方按各自顺序拼。
+def require_entries(
+    out_dir: pathlib.Path, error: type[Exception] = entries.EntriesError
+) -> pathlib.Path:
+    """`entries.json` 必须存在（缺失文案只有这一份）；返回其路径。
+
+    `error` 由调用方给：`cli` 按命令分发异常类型，各阶段必须抛自己的类型。
+    """
+    path = out_dir / "entries.json"
+    if not path.is_file():
+        raise error(f"缺少 {path.name}，请先跑 scan")
+    return path
+
+
+def load_entries(
+    out_dir: pathlib.Path, error: type[Exception] = entries.EntriesError
+) -> Dict[str, object]:
+    """读 `entries.json`，把 `EntriesError` 换成调用方阶段的异常类型。"""
+    path = out_dir / "entries.json"
+    try:
+        return entries.load(path)
+    except entries.EntriesError as exc:
+        raise error(f"entries.json 不可用: {exc}") from exc
+
+
+def open_stage(
+    root: str, work: str = DEFAULT_WORK, error: type[Exception] = entries.EntriesError
+) -> Tuple[pathlib.Path, Dict[str, object]]:
+    """三段无中间插入时一次成型（`report` 用）；有插入顺序要求的调用方用上面两个半段。"""
+    out_dir = out_dir_for(root, work)
+    require_entries(out_dir, error)
+    return out_dir, load_entries(out_dir, error)
+
+
 # --------------------------------------------------------------------------
 # 版本判定（三级链）
 # --------------------------------------------------------------------------

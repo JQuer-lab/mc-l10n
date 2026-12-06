@@ -33,9 +33,6 @@ from typing import Dict, Iterator, List, Mapping, Tuple
 import layout
 import nbt
 
-#: 成书 / 书与笔的页列表键名（新旧两版都是 `pages`）。
-PAGE_PATH = "pages"
-
 #: 一本成书的页数硬上限。26.3 客户端 `WrittenBookContent` 的 `pages` 编解码上限是
 #: 100 条（`Codec.list(...)` 的 `size(0, 100)`），超了整本书读不出来 ⇒ 宁可拒收
 #: 整组、也不写出一个客户端解析不了的存档。
@@ -58,7 +55,6 @@ _LECTERN_MARKERS: Tuple[Tuple[str, str], ...] = (
     ("Lectern.Book", "Lectern.Page"),
     ("Book", "Page"),
 )
-_PAGE_FIELD = "Page"
 
 _TRANSLATE = "translate"
 _EXTRA = "extra"
@@ -184,16 +180,12 @@ def _label(prefix: str, name: str) -> str:
 def _unwrap_filterable(tag: nbt.Tag) -> Tuple[str, nbt.Tag] | None:
     """`Filterable<Component>` 包装只解一层，返回 `(包装键名, 内部节点)`；无包装返回 `None`。
 
-    与 `nbt.component_text_tag()` 同口径（`raw` 优先、`filtered` 回退、只解一层），
-    但这里要把**包装键名**带出来，才能给 `text_slots()` 拼出 `raw.text` 这种相对路径。
+    解包判据只有 `nbt.filterable_wrapped()` 一份实现（`raw` 优先、`filtered` 回退、
+    只解一层）；这里只做形状适配 —— 本模块要**包装键名**去拼 `raw.text` 这种相对路径，
+    所以「无包装」表示成 `None` 而不是 `(None, 原节点)`。
     """
-    if tag is None or tag.type_id != nbt.TAG_COMPOUND:
-        return None
-    for name in nbt.FILTERABLE_KEYS:
-        child = nbt.compound_get(tag, name)
-        if child is not None and child.type_id in (nbt.TAG_COMPOUND, nbt.TAG_STRING):
-            return name, child
-    return None
+    name, inner = nbt.filterable_wrapped(tag)
+    return None if name is None else (name, inner)
 
 
 def _iter_components(tag: nbt.Tag) -> Iterator[nbt.Tag]:

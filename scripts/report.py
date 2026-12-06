@@ -171,6 +171,10 @@ def _collect_component_text(node: object, out: List[str]) -> None:
     收 `text` / `fallback` 的字符串值，并递归 `extra`（list）；`extra` 元素是 str 直接收、
     是 dict 继续递归。**不收键名** —— 这正是 `{"obfuscated":true,"text":"1234567890"}`
     被误判的根因：键名 `obfuscated` / `true` / `text` 自己就凑满 3 个 ASCII 词。
+
+    **不要与另外三处「组件文本」实现合并**：本处问「屏幕上还有英文吗」（取 `text` /
+    `fallback` / `extra`，后者是真会渲染的字段）；`cmdkit` 问写回可定位性、`audit` 问
+    独立复算、`detect` 问旧档取哪个 `text`。键集不同是设计，合并会把残留判据放宽或收紧。
     """
     if isinstance(node, str):
         out.append(node)
@@ -2430,64 +2434,535 @@ def _timing_body(out_dir: pathlib.Path) -> List[str]:
     return body
 
 
-def run(
-    root: str,
-    work: str = scan.DEFAULT_WORK,
-    replay: Mapping[str, object] | None = None,
-    export_unsupported: bool = False,
-) -> dict:
-    """执行 `verify`；返回 `{"ok", "out_dir", "counts", "messages"}`。
+def _summary_table(
+    counts: Mapping[str, object],
+    axes: Mapping[str, object],
+    tiers: Mapping[str, object],
+    failures: Mapping[str, object],
+    vanilla_rows: Sequence[Mapping[str, object]],
+    scan_failures: Sequence[Mapping[str, object]],
+    file_failed: Mapping[str, object],
+) -> List[str]:
+    """摘要段的计数表（`## 摘要（计数）` 的正文）：只读参数、只产行。
 
-    `replay`：带 `--only` 的重放 `run` 传 `entries.prepare_replay()` 的返回值，
-    此时 `ok` 按**重放集合段**判，全量段仍照常写出、但不作为本次成败依据。
-    `export_unsupported`：把 `unsupported` 清单导出成补表输入（`unsupported.tsv`）。
-
-    输出分类照七类 + `version_exempt` 清单 + 两段组清单（由 `translate` 写）+
-    全图命令体检 + 两段达标状态（全量 / 重放）。
+    **口径**：这张表是「机器可读版本」—— 抬头那几段是给人读的，这里逐键一行，
+    供对账脚本取数。因此**每个数都要带自己的名字**：`verify_axis_written`（状态计数）、
+    `write_axis_written`（字节变更累计）、`write_last_run_written`（最后一次写回的增量）
+    三个口径互不顶替，谁也不许省。
     """
-    started = time.monotonic()
-    messages: List[str] = []
-    out_dir = scan.out_dir_for(root, work)
-    entries_path = out_dir / "entries.json"
-    if not entries_path.is_file():
-        raise apply.ApplyError(f"缺少 {entries_path.name}，请先跑 scan")
-    try:
-        payload = entries.load(entries_path)
-    except entries.EntriesError as exc:
-        raise apply.ApplyError(f"entries.json 不可用: {exc}") from exc
-    try:
-        source_map = {item.rel: item for item in sources.iter_sources(root)}
-    except sources.SourcesError as exc:
-        raise apply.ApplyError(str(exc)) from exc
-
-    manifest_path = out_dir / "manifest.json"
-    manifest: dict = {}
-    if manifest_path.is_file():
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            manifest = {}
-    # 旧产物（schema 1）拒跑 —— 抬头阶段与 verdict 都从阶段链派生。
-    schema_problem = scan.schema_error(manifest)
-    if schema_problem:
-        raise apply.ApplyError(schema_problem)
-
-    reader = apply.Reader(source_map)
-    # 指纹缓存。**判据不变、范围不变**，只省「把没变的文件读回来」这一步。
-    cache = _VerifyCache(out_dir)
-    done, missing, still_english, failed, unverified, residual = _verify_entries(
-        payload, reader, cache
+    table: List[str] = [
+        "| 项 | 数量 |",
+        "| --- | --- |",
+    ]
+    for name in (
+        "entries",
+        "translated",
+        "missing",
+        "still_english",
+        "todo_with_text",
+        "todo_empty",
+        "failed",
+        "version_exempt",
+        "cleared_slots",
+        "unverified",
+        "residual",
+        "low_conf",
+        "book_pages",
+        "book_overflow",
+        "book_translate_pages",
+        "book_uncovered",
+        "book_gaps",
+    ):
+        table.append(f"| {name} | {counts[name]} |")
+    last_run = axes["last_run"]
+    # D：三轴的机器可读版本（抬头是给人看的，这几个是给对账脚本看的）
+    table.append(f"| write_axis_written | {counts['write_axis']} |")
+    table.append(f"| write_axis_noop | {counts['noop']} |")
+    table.append(f"| write_axis_noop_shape | {counts['noop_shape']} |")
+    # 最后一次 `write` 调用的增量（只作旁注；上面的 write_axis_* 才是累计）
+    table.append(
+        f"| write_last_run_written | {last_run['written'] if last_run else '-'} |"
     )
-    cache.save()
-    if cache.hits or cache.misses:
-        messages.append(
-            f"verify 指纹缓存：命中 {cache.hits} 条 / 重算 {cache.misses} 条"
-            f"（`{VERIFY_CACHE}`；统计范围仍是全量 entries.json，缓存只省读取）"
+    table.append(f"| write_last_run_noop | {last_run['noop'] if last_run else '-'} |")
+    table.append(f"| verify_axis_written | {axes['verify']} |")
+    table.append(f"| idle_pending | {counts['idle_pending']} |")
+    table.append(f"| should_translate | {counts['should_translate']} |")
+    # `rejects.json` 里「条目已改判 kept / 已落盘」的过期行（不计入有效拒收）
+    table.append(f"| stale_rejects | {counts['stale_rejects']} |")
+    # 同键别名本轮没抄到译文的槽（0 时不显示，免得空表占位）
+    if counts.get("alias_unlanded"):
+        table.append(f"| alias_unlanded | {counts['alias_unlanded']} |")
+    # 修正层未消化的译文（0 时不显示；非 0 时它解释了「失败态 / 待翻」为何还能救）
+    if counts.get("agent_ready"):
+        table.append(f"| agent_ready | {counts['agent_ready']} |")
+    table.append(f"| noop_idle_kept | {tiers['kept']} |")
+    table.append(f"| noop_idle_reject | {tiers['reject']} |")
+    table.append(f"| noop_idle_pending | {tiers['idle_pending']} |")
+    for name in FIVE_FAILURES:
+        table.append(f"| {name} | {failures[name]} |")
+    # 单列一行，不新增 stats 计数键（进 protected_skipped，计数键不动）
+    table.append(f"| scope:vanilla | {len(vanilla_rows)} |")
+    table.append(f"| scan_failed | {len(scan_failures)} |")
+    table.append(f"| file_failed | {file_failed['count']} |")
+    # 去重后的命中文本个数（明细见「运行时会被英文覆盖」段）
+    table.append(f"| runtime_override | {counts['runtime_override']} |")
+    # 残留审计五桶（机器可读；`audit_residual = A + B`）
+    table.append(f"| audit_missing | {counts['audit_missing']} |")
+    table.append(f"| audit_unwritten | {counts['audit_unwritten']} |")
+    table.append(f"| audit_allowed | {counts['audit_allowed']} |")
+    table.append(f"| audit_decided | {counts['audit_decided']} |")
+    table.append(f"| audit_unsettled | {counts['audit_unsettled']} |")
+    table.append(f"| audit_residual | {counts['audit_residual']} |")
+    return table
+
+
+def _audit_block(
+    root: str,
+    payload: Mapping[str, object],
+    out_dir: pathlib.Path,
+    reader: "apply.Reader",
+) -> Tuple[List[dict], Dict[str, int], Dict[str, int], int, str]:
+    """残留审计（旁路）：跑一遍 `audit.audit()`，读不出来就降级成空结果 + 一句 message。
+
+    返回 `(rows, counts, lang, allow_legacy, message)`；`message` 为空串表示审计跑成功。
+
+    **为什么降级而不抛**：审计是第二条读档路径，只补洞、不是验收判据的唯一来源。
+    源读不出来（IO 抖动、缺件）时若直接抛，一次读盘失败就会把「翻完了」判成
+    「不达标」—— 那正是这条旁路最不该有的行为。降级后各项按 0 条计，另加一句
+    message 让人知道「这次没跑」，而 `counts` 的形状与成功时一致（下游不用分支）。
+    """
+    try:
+        # `reader` 已把全图的 region / chunk 树解析过一遍：审计复用这份内存，
+        # 不再自己 `region.read()` + `nbt.parse()` 把整张图读第二遍。
+        result = audit.audit(root, payload, out_dir, reader=reader)
+    except audit.AuditError as exc:
+        return (
+            [],
+            {"A": 0, "B": 0, "C": 0, "D": 0, "residual": 0, "lines": 0},
+            {"files": 0, "keys": 0, "missing": 0, "same": 0},
+            0,
+            f"残留审计未跑（{exc}）；本项按 0 条计",
         )
-    # 逐本完整性（拆页写回后逐字拼回必须等于译文）。放在 `_verify_entries`
-    # 之后 —— 后者判「每条首块写对了没」，这里判「整本一个字都没丢」，两道互补。
-    book_gaps = _book_completeness(payload, reader)
-    low_conf = _low_conf_rows(payload)
+    rows = list(result["rows"])
+    counts = dict(result["counts"])
+    lang = dict(result["lang"])
+    # 旧两段格式的白名单行数：不生效但必须报出来（否则「写了没生效」无人知晓）。
+    allow_legacy = int(result.get("allow_legacy") or 0)
+    return rows, counts, lang, allow_legacy, ""
+
+
+def _sections(ctx: Mapping[str, object]) -> None:
+    """把本轮全部段合并进 `ctx["report_path"]`（`report.md.tmp`），**不**做原子替换。
+
+    调用方（`run()`）负责 `os.replace()` —— 段构造中途抛错时旧 `report.md` 一个字节
+    都不该动，这条事务语义留在唯一持有两个路径的那一层，读起来才不会割成两半。
+
+    `ctx` 是「本轮已算好的一切」：`lines`（抬头）/ `table`（摘要表）/ `counts` /
+    `payload` / `manifest` / 三轴与各类行集合。键名一律是原来 `run()` 里的局部变量名，
+    所以任何一段要查「这个数从哪来」，按名字回去就能找到它的定义点。
+
+    **段的顺序即交付物的顺序**：摘要置顶、阶段耗时紧随，其后按「已翻 → 零字节 →
+    仍英文分类 → 残留 → 审计 → 低置信 → 固定条目 → 中英混排 → 代号/混排待裁决 →
+    命令结构异常 → 失败态 → 运行时覆盖 → 未改写 → 解析失败 → 失败文件 → 已替换 →
+    原版闸门 → 书本 → 全量达标 → 重放 → 命令体检 → 可视化素材 → 原文被清空告警」。
+    增删段必须在这一条清单里同步，否则下一次读报告找不着段落。
+    """
+    write_header(ctx["report_path"], ctx["lines"])
+    # 摘要段**置顶**（`first=True`）。跑完一轮 `run` 之后 `report.md` 里先后有
+    # `check` 的闸门段与 `verify` 的十几段明细，最先要看的是这张计数表与达标结论 ——
+    # 让它沉在几千行明细之后等于没有。
+    merge_section(ctx["report_path"], "摘要", ctx["table"], heading="## 摘要（计数）", first=True)
+    # 阶段耗时紧贴摘要（慢在哪是这个报告最常被问的第二个问题）。
+    # 旧产物没有 `elapsed` ⇒ 不写这一段（`_timing_body` 返回空表）。
+    timing = _timing_body(ctx["out_dir"])
+    if timing:
+        merge_section(ctx["report_path"], "阶段耗时", timing, heading="## 阶段耗时")
+    for title, rows, slug in (
+        ("已翻", ctx["done"], "done"),
+        # `missing` 与验收门（`should_translate`）**不是同一个集合**：
+        # 前者是「有译文、但与源里现值不符」的明细（翻过却没落到源里），后者是
+        # 「该翻未翻」的验收门。同名会让人以为是同一个数（CLI 一度打 23、报告门是 12）。
+        ("已识别未翻（明细）", ctx["missing"], "missing"),
+        ("仍英文", ctx["still_english"], "still-english"),
+        ("失败态", ctx["failed"], "failed"),
+    ):
+        # D：`已翻` 的段头**必须点明它是什么**。以前就是一个孤立的「已翻（20,561）」，
+        # 读者会当成「翻了多少条」；它其实是「译文在**当前源文件**里逐条比对通过」的条数
+        # —— 与 `stats.verify.written`（状态计数）和 `stats.write.written`（字节变更）
+        # 都不是同一个口径，所以三个数必须各自带名字（三个数必须各自带名字的原因）。
+        heading = (
+            f"## 已翻（源内比对通过，{len(rows)}）"
+            if title == "已翻"
+            else f"## {title}（{len(rows)}）"
+        )
+        merge_section(
+            ctx["report_path"],
+            title,
+            _section_body(rows, ctx["out_dir"], slug),
+            heading=heading,
+        )
+
+    # D / E：零字节变更独立成段（明细走这里；它既不进「已翻」也不算「仍英文」）
+    merge_section(
+        ctx["report_path"],
+        # 段名**不含括号**（`merge_section` 的匹配规则见「书本」段的注释）
+        "零字节变更",
+        _idle_body(ctx["payload"], ctx["tiers"], ctx["out_dir"]),
+        heading=(
+            f"## 零字节变更（译文==原文）（{ctx["tiers"]['noop_total']}）"
+            f"：合法保留 {ctx["tiers"]['kept']} / 该翻未翻 {ctx["tiers"]['reject']}"
+            f" / 待人工 {ctx["tiers"]['idle_pending']}"
+        ),
+        legacy=("空转",),
+    )
+
+    still_body: List[str] = [
+        "### 本来不该翻（正确结果）",
+        "",
+        f"共 {len(ctx["by_design"])} 条：`kept` / `skipped`，按保护规则本就该留英文。",
+        "（未引用的 objective 显示名不在此列 —— 那批是**推断**，见下一小节。）",
+        "",
+        f"非英文源（西里尔 / 希腊 / 假名 / 谚文）条目 {ctx["non_english_source"]} 条："
+        "**照翻**，只把数字判据放宽成「个数不得减少」（时刻形态改写不算不守恒）。",
+        "",
+        f"归一化重写 {ctx["normalized_entries"]} 条：同一原文在全图出现了多种译法，"
+        "已统一到 uid 最小的那条（`why = consistency:normalized`，状态仍 accepted，"
+        "不拒收）。多义短词（`Set` / `Ready` 等）按语境保留各自译法。",
+        "",
+        f"空槽 todo（`face:empty-slot`）{ctx["empty_slots"]} 条：四槽全空的告示牌面，本来就没有"
+        "原文可翻 —— 它们计入 `todo` 但**不属于**「该翻未翻」，验收门不计它们，"
+        "**也不阻断写回**（无字节可写；仍作为同一面的续行槽位保留，不改判 `kept`）。",
+        "",
+    ]
+    still_body.extend(_section_body(ctx["by_design"], ctx["out_dir"], "by-design"))
+    # 「推断不可见」必须**紧跟**在「本来不该翻」之后：两段读起来是「确定的」与
+    # 「推断的」对照，中间插别的段会让读者以为它们同属一类结论。
+    if ctx["inferred_invisible"]:
+        still_body.extend(
+            [
+                "",
+                f"### 推断不可见（未核实）（{len(ctx["inferred_invisible"])}）",
+                "",
+                "这批**没有**玩家侧的确认，只是判据推断「没被任何显示槽 / 命令引用」：",
+                "`scoreboard:unreferenced` —— 全图既没有 `DisplaySlots` 指向它、也没有 "
+                "`setdisplay` / `objectives list` / `players get` / `players list <目标>` "
+                "会打印它。",
+                "",
+                "与上一段的区别：上一段（`protect:ident` / `shape` / `coupled`）是"
+                "**机制上确定**不可翻；这一段是**推断**，判据一旦漏采证据（宏行、"
+                "未登记命令族、存档字段位置变了）就会把它们判错。",
+                "",
+                "复核方式：看 `manifest.json` 的 `scoreboard.referenced` / `scoreboard.listed` "
+                "两键，或直接在游戏里执行 `scoreboard objectives list`。",
+                "",
+                "**作者起了人话标题的（`DisplayName != Name`）不在这一段** —— 起标题本身"
+                "就是「这条要上屏给人看」的证据，已按可见处理。这一段剩下的都是值等于"
+                "内部名、且全图没采到任何引用证据的纯标识符。",
+                "",
+            ]
+        )
+        still_body.extend(_section_body(ctx["inferred_invisible"], ctx["out_dir"], "inferred-invisible"))
+    if ctx["scoreboard_listed_note"]:
+        # `objectives list` 一出现就全图放行 —— 这是**判据整体失效**的保守选择，
+        # 不是「核实过都可见」。不写清楚，读者会把「本档 0 条」误读成「本图没有不可见的显示名」。
+        still_body.extend(
+            [
+                "",
+                "**注意**：本图出现过会逐个打印全部显示名的命令（`scoreboard objectives list` "
+                "或带参数的 `scoreboard players list`），按「宁可多翻」取全图放行 —— "
+                "全部 objective 显示名都按可见处理（「推断不可见」一档因此为 0）。"
+                "这是判据整体失效时的保守选择，**不是**核实结果。",
+                "",
+            ]
+        )
+    # 两类「人工判过 / 机器判过」的结论单列出来 —— 以前它们混在几千条 by-design
+    # 里，想复核「谁定的保持英文」「哪些名字因为被选择器引用而不翻」只能翻 `entries.json`。
+    if ctx["keep_override"]:
+        still_body.extend(
+            ["", f"### 人工保留（override:KEEP / glossary:keep）（{len(ctx["keep_override"])}）", "",
+             "人工判了「保持英文」：`overrides.tsv` 显式行，或术语表里 `Term⇥Term` 的 identity 行。"
+             "这是**人工决定**，下面列出以便复核（改判就改对应输入文件后重跑 validate）：", ""]
+        )
+        still_body.extend(_section_body(ctx["keep_override"], ctx["out_dir"], "override-keep"))
+    if ctx["keep_decided"]:
+        still_body.extend(
+            [
+                "",
+                f"### 人工裁决保留（keep:candidate）（{len(ctx["keep_decided"])}）",
+                "",
+                "派工前在 `lists/keep-candidates.tsv` 里填「保留」的整串文本（署名 / 品牌 / "
+                "罗马数字 / 纯格式串 / 命令）。它们按**整串等值**保留原文，不走术语表。",
+                "",
+                "这一段是**唯一可审计面**：裁决填错（把本该译的 UI 文案判成保留）时，"
+                "这里能看见；改判就在同一张表里改成「照翻」后重跑 scan。",
+                "",
+            ]
+        )
+        still_body.extend(_section_body(ctx["keep_decided"], ctx["out_dir"], "keep-decided"))
+    if ctx["coupled_rows"]:
+        still_body.extend(
+            ["", f"### 选择器耦合 coupled（{len(ctx["coupled_rows"])}）", "",
+             "这些名字被命令选择器按名引用（`@e[name=…]` / `nbt={CustomName:…}`），"
+             "翻了会让红石 / 交易 / `clear` / `kill` 全部落空 ⇒ **保原样**。", ""]
+        )
+        still_body.extend(_section_body(ctx["coupled_rows"], ctx["out_dir"], "coupled"))
+    still_body.extend(["", "### 该翻未翻（交付缺陷）", "", f"共 {len(ctx["still_english"])} 条。", ""])
+    still_body.extend(_section_body(ctx["still_english"], ctx["out_dir"], "still-english"))
+    merge_section(
+        ctx["report_path"], "仍英文分类", still_body, heading=f"## 仍英文分类（{len(ctx["by_design"]) + len(ctx["still_english"])}）"
+    )
+
+    # 残留英文单列一段（不并入「仍英文」—— 后者是没翻，前者是翻了但仍是英文）
+    merge_section(
+        ctx["report_path"],
+        "残留英文（需人工确认）",
+        _residual_body(ctx["residual"], ctx["payload"], ctx["out_dir"]),
+        heading=f"## 残留英文（需人工确认）（{len(ctx["residual"])}）",
+    )
+    # 残留审计单列一段 —— 独立于 `entries` 的第二条读档路径（A 漏扫 / B 漏写 /
+    # C 白名单 / D 已裁决 / E 未写成）。外置明细与内联行由 `audit.row_line()` 同一份渲染保证一致。
+    merge_section(
+        ctx["report_path"],
+        "残留审计",
+        _audit_body(ctx["audit_rows"], ctx["audit_counts"], ctx["audit_lang"], ctx["out_dir"], ctx["audit_allow_legacy"]),
+        heading=(
+            f"## 残留审计（A 漏扫 {ctx["counts"]['audit_missing']} / B 漏写 {ctx["counts"]['audit_unwritten']}"
+            f" / C 白名单 {ctx["counts"]['audit_allowed']} / D 已裁决 {ctx["counts"]['audit_decided']}"
+            f" / E 未写成 {ctx["counts"]['audit_unsettled']}）"
+        ),
+    )
+    #: 低置信单列一段（不派发 / 不写回，等人工确认；与 residual 分账）
+    merge_section(
+        ctx["report_path"],
+        "低置信（未派发，待人工确认）",
+        [
+            '判据：`conf == "low"`。这些条目**不进 `translate` 候选集合、不进 `write` '
+            "写回集合**，因此既不花钱也不改存档；确认无误后人工把 `conf` 改回 `high` "
+            "再 `run --only` 重放。",
+            "",
+        ]
+        + _section_body(ctx["low_conf"], ctx["out_dir"], "low-conf"),
+        heading=f"## 低置信（未派发，待人工确认）（{len(ctx["low_conf"])}）",
+    )
+
+    merge_section(
+        ctx["report_path"],
+        "固定条目",
+        _section_body(ctx["fixed"], ctx["out_dir"], "fixed"),
+        heading=f"## 固定条目（{len(ctx["fixed"])}）",
+    )
+    merge_section(
+        ctx["report_path"],
+        "中英混排",
+        _section_body(ctx["mixed"], ctx["out_dir"], "mixed"),
+        heading=f"## 中英混排（{len(ctx["mixed"])}）",
+    )
+    # ⑦ 代号判据收紧后的 KEEP 候选。只计数 + 指路径，明细在 lists/ 下。
+    codename_path = pathlib.Path(ctx["out_dir"]) / "lists" / "codename-keep-candidates.txt"
+    codename_listed = _list_row_count(codename_path)
+    merge_section(
+        ctx["report_path"],
+        "代号判据收紧后的候选",
+        _codename_candidates_body(ctx["out_dir"]),
+        heading=f"## 代号判据收紧后的候选（{codename_listed}）",
+    )
+    # ⑧ 中英混排待裁决（非阻断）。只计数 + 指路径。
+    mixed_residue_path = pathlib.Path(ctx["out_dir"]) / "lists" / "mixed-residue.txt"
+    mixed_residue_count = _list_row_count(mixed_residue_path)
+    merge_section(
+        ctx["report_path"],
+        "中英混排待裁决",
+        _mixed_residue_body(ctx["out_dir"]),
+        heading=f"## 中英混排待裁决（{mixed_residue_count}，不阻断交付）",
+    )
+    merge_section(
+        ctx["report_path"],
+        "命令结构异常",
+        _syntax_bad_body(ctx["payload"], ctx["out_dir"])
+        + [""]
+        + ["（全图现状另见「全图命令体检」段）"],
+        heading=f"## 命令结构异常（{ctx["failures"]['syntax_bad']}）",
+    )
+    merge_section(
+        ctx["report_path"],
+        "失败态清单",
+        _failure_body(ctx["payload"], ctx["failures"], ctx["out_dir"]),
+        heading=f"## 失败态清单（{sum(ctx["failures"].values())}）",
+    )
+
+    # 命令侧文本会在运行时被英文整面覆盖的告警段（只报不改）
+    merge_section(
+        ctx["report_path"],
+        "运行时会被英文覆盖",
+        _runtime_override_body(ctx["runtime_override_rows"]),
+        heading=f"## 运行时会被英文覆盖（{len(ctx["runtime_override_rows"])} 个去重值）",
+    )
+
+    unchanged: List[str] = []
+    if not ctx["version_exempt"]:
+        unchanged.append("无")
+    else:
+        for item in ctx["version_exempt"]:
+            unchanged.append(
+                f"- `{item.get('source_file')}` chunk {item.get('chunk_index')}"
+                f"（{item.get('reason')}）"
+            )
+    merge_section(
+        ctx["report_path"],
+        "本次未改写",
+        unchanged,
+        heading=f"## 本次未改写（{len(ctx["version_exempt"])}）",
+    )
+
+    merge_section(
+        ctx["report_path"],
+        "解析失败清单",
+        [
+            f"- `{item.get('source_file')}` chunk {item.get('chunk_index')}"
+            f"（{item.get('reason')}）"
+            for item in ctx["scan_failures"]
+        ]
+        or ["无"],
+        heading=f"## 解析失败清单（{len(ctx["scan_failures"])}）",
+    )
+    merge_section(
+        ctx["report_path"],
+        "失败文件清单",
+        (ctx["file_failed"]["rows"] or ["无"]) + ([ctx["file_failed"]["note"]] if ctx["file_failed"]["note"] else []),
+        heading=f"## 失败文件清单（{ctx["file_failed"]['count']}）",
+    )
+    merge_section(
+        ctx["report_path"],
+        "已替换文件清单",
+        ctx["file_failed"]["replaced_rows"],
+        heading=f"## 已替换文件清单（{ctx["file_failed"]['replaced_count']}）",
+    )
+    # 单列一行说明 protected_skipped 里有多少条属原版闸门（不加计数键）
+    merge_section(
+        ctx["report_path"],
+        "原版闸门",
+        [
+            f"scope:vanilla {len(ctx["vanilla_rows"])} 条（不删键、回落官方中文）。",
+            "",
+            "这些语言键的英文值与原版词库同名键逐字节相同、且原版有中文 ⇒ "
+            "`status = skipped`、`why = scope:vanilla`：游戏按键合并回落官方 `zh_cn`，"
+            "玩家看到的是官方中文而非英文，因此**不算「该翻未翻」**。"
+            "原版值被作者改过的键照常翻；原版无中文的键照常翻；"
+            "`.properties` 不套本闸门（边界 ③）。",
+        ],
+        heading=f"## 原版闸门（scope:vanilla，{len(ctx["vanilla_rows"])} 条）",
+    )
+
+    # 书本结论段。两条写回路径分开写清楚 —— `text` 页看「翻了几页 / 拆出几页」，
+    # `translate` 页看「引用了哪些键、哪些在语言文件里查不到」。
+    book_body = _book_audit(ctx["payload"], ctx["manifest"], ctx["book_rows"])
+    book_body.extend(["", "### 逐本完整性（拆页后逐字拼回）", ""])
+    if ctx["book_gaps"]:
+        book_body.append(
+            f"**{len(ctx["book_gaps"])} 处对不上**（「绝不丢字」不成立，全量段因此不达标）："
+        )
+        book_body.extend(f"- {gap}" for gap in ctx["book_gaps"])
+    else:
+        book_body.append(
+            "无：每个已写回的书页按 `book.split_pages()` 拆成 k 页后，"
+            "存档里对应位置 k 页的可见文本拼回去与译文逐字相同。"
+        )
+    merge_section(
+        ctx["report_path"],
+        # 段名必须**不含括号**：`merge_section()` 的匹配规则是
+        # `line == "## <title>"` 或 `line.startswith("## <title>（")`，
+        # 段名里自带 `` 会让匹配串变成 `## 书本（`，永远匹配不上自己写出的
+        # `## 书本（2 本 / 4 页条目）` ⇒ 每跑一次 `report` 就**多一段**旧的书本结论。
+        "书本",
+        book_body,
+        heading=(
+            f"## 书本（{len(ctx["book_rows"])} 本 / {ctx["counts"]['book_pages']} 页条目"
+            + (f" / {len(ctx["book_gaps"])} 处缺口" if ctx["book_gaps"] else "")
+            + "）"
+        ),
+    )
+
+    merge_section(
+        ctx["report_path"],
+        "全量达标状态",
+        ctx["full_body"],
+        heading=f"## 全量达标状态（{'通过' if ctx["full_ok"] else '不通过'}）",
+    )
+    merge_section(
+        ctx["report_path"],
+        "本次重放集合状态",
+        ctx["replay_body"],
+        heading="## 本次重放集合状态（"
+        + ("不适用" if ctx["replay_ok"] is None else ("通过" if ctx["replay_ok"] else "不通过"))
+        + "）",
+    )
+
+    merge_section(
+        ctx["report_path"],
+        "全图命令体检",
+        _e11_body(_command_health(ctx["root"])),
+        heading="## 全图命令体检（只读）",
+    )
+
+    # 可视化文字素材清单（附录）—— 只列路径 + 数量，不建条目、不进流水线。
+    visual_assets = _visual_text_assets(str(ctx["manifest"].get("root") or ctx["root"]))
+    merge_section(
+        ctx["report_path"],
+        "可视化文字素材清单",
+        _visual_body(visual_assets),
+        heading=(
+            "## 可视化文字素材清单（附录，只看路径；"
+            f"PNG {len(visual_assets['png'])} / 字体 {len(visual_assets['font'])}）"
+        ),
+    )
+
+    cleared_body: List[str] = []
+    if not ctx["cleared"]:
+        cleared_body.append("无")
+    else:
+        for entry in ctx["cleared"]:
+            cleared_body.append(
+                f"- group `{entry.get('group_id')}` 原文 {_cell(entry.get('original'), 24)!r}"
+                f"（{entry.get('source_file')}）"
+            )
+    merge_section(
+        ctx["report_path"],
+        "原文被清空告警",
+        cleared_body,
+        heading=f"## 原文被清空告警（{len(ctx["cleared"])}）",
+    )
+
+
+def _counts_block(
+    out_dir: pathlib.Path,
+    payload: Mapping[str, object],
+    manifest: Mapping[str, object],
+    verified: Mapping[str, object],
+    audit_counts: Mapping[str, object],
+) -> Dict[str, object]:
+    """本轮全部计数与各类行集合 —— `run()` 只拿结论，不再自己数。
+
+    `verified` 是 `_verify_entries()` 的六组结论 + `_book_completeness()` /
+    `_low_conf_rows()` 的两项，原样透传；`audit_counts` 是残留审计五桶。
+
+    返回的键名**就是原 `run()` 里的局部变量名**（`counts` / `axes` / `tiers` /
+    `failures` / `by_design` / `keep_override` …），因为它同时充当
+    `_sections()` 的 `ctx`：段要查「这个数从哪来」，按名字回这个函数就能找到
+    定义点。加一个新计数键，两处都不必再动签名。
+
+    这里的每个数都**只算是多少**，不判达标 —— 判定在 `_full_status()` 与
+    `run()` 里那几道门（`should_translate` / `rejects_now` / `audit_residual`），
+    分开的理由是「数」与「判」的权威来源不同：数错了是报告错，判错了是放行坏包。
+    """
+    done = verified["done"]
+    missing = verified["missing"]
+    still_english = verified["still_english"]
+    failed = verified["failed"]
+    unverified = verified["unverified"]
+    residual = verified["residual"]
+    book_gaps = verified["book_gaps"]
+    low_conf = verified["low_conf"]
+
     version_exempt = manifest.get("version_exempt") or []
     cleared = [
         entry
@@ -2500,22 +2975,6 @@ def run(
         and entry["translation"]
         and entry["translation"][0] is None
     ]
-
-    # 残留审计 —— 第二条读档路径（不复用 detect 的条目流水线）。
-    # 只读；源读不出来不算验收失败（降级成空结果 + 一句 message），否则一次 IO 抖动
-    # 就会把「翻完了」判成「不达标」，而审计本身只是补洞用的旁路。
-    try:
-        audit_result = audit.audit(root, payload, out_dir)
-    except audit.AuditError as exc:
-        audit_result = {"rows": [], "counts": {"A": 0, "B": 0, "C": 0, "D": 0, "residual": 0, "lines": 0},
-                        "lang": {"files": 0, "keys": 0, "missing": 0, "same": 0},
-                        "allow_legacy": 0}
-        messages.append(f"残留审计未跑（{exc}）；本项按 0 条计")
-    audit_rows = list(audit_result["rows"])
-    audit_counts = dict(audit_result["counts"])
-    audit_lang = dict(audit_result["lang"])
-    # 旧两段格式的白名单行数：不生效但必须报出来（否则「写了没生效」无人知晓）。
-    audit_allow_legacy = int(audit_result.get("allow_legacy") or 0)
 
     counts = {
         "translated": len(done),
@@ -2655,6 +3114,108 @@ def run(
     counts["rejects_now"] = rejects_now
     counts["stale_rejects"] = len(all_rejects) - rejects_now
 
+    return {
+        "counts": counts,
+        "axes": axes,
+        "tiers": tiers,
+        "book_rows": book_rows,
+        "failures": failures,
+        "by_design": by_design,
+        "inferred_invisible": inferred_invisible,
+        "scoreboard_listed_note": scoreboard_listed_note,
+        "fixed": fixed,
+        "mixed": mixed,
+        "non_english_source": non_english_source,
+        "normalized_entries": normalized_entries,
+        "empty_slots": empty_slots,
+        "keep_override": keep_override,
+        "keep_decided": keep_decided,
+        "coupled_rows": coupled_rows,
+        "vanilla_rows": vanilla_rows,
+        "scan_failures": scan_failures,
+        "file_failed": file_failed,
+        "runtime_override_rows": runtime_override_rows,
+        "cleared": cleared,
+        "version_exempt": version_exempt,
+        "rejects_now": rejects_now,
+    }
+
+
+def run(
+    root: str,
+    work: str = scan.DEFAULT_WORK,
+    replay: Mapping[str, object] | None = None,
+    export_unsupported: bool = False,
+) -> dict:
+    """执行 `verify`；返回 `{"ok", "out_dir", "counts", "messages"}`。
+
+    `replay`：带 `--only` 的重放 `run` 传 `entries.prepare_replay()` 的返回值，
+    此时 `ok` 按**重放集合段**判，全量段仍照常写出、但不作为本次成败依据。
+    `export_unsupported`：把 `unsupported` 清单导出成补表输入（`unsupported.tsv`）。
+
+    输出分类照七类 + `version_exempt` 清单 + 两段组清单（由 `translate` 写）+
+    全图命令体检 + 两段达标状态（全量 / 重放）。
+    """
+    started = time.monotonic()
+    messages: List[str] = []
+    out_dir, payload = scan.open_stage(root, work, apply.ApplyError)
+    try:
+        source_map = {item.rel: item for item in sources.iter_sources(root)}
+    except sources.SourcesError as exc:
+        raise apply.ApplyError(str(exc)) from exc
+
+    manifest_path = out_dir / "manifest.json"
+    manifest: dict = {}
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            manifest = {}
+    # 旧产物（schema 1）拒跑 —— 抬头阶段与 verdict 都从阶段链派生。
+    schema_problem = scan.schema_error(manifest)
+    if schema_problem:
+        raise apply.ApplyError(schema_problem)
+
+    reader = apply.Reader(source_map)
+    # 指纹缓存。**判据不变、范围不变**，只省「把没变的文件读回来」这一步。
+    cache = _VerifyCache(out_dir)
+    done, missing, still_english, failed, unverified, residual = _verify_entries(
+        payload, reader, cache
+    )
+    cache.save()
+    if cache.hits or cache.misses:
+        messages.append(
+            f"verify 指纹缓存：命中 {cache.hits} 条 / 重算 {cache.misses} 条"
+            f"（`{VERIFY_CACHE}`；统计范围仍是全量 entries.json，缓存只省读取）"
+        )
+    # 逐本完整性（拆页写回后逐字拼回必须等于译文）。放在 `_verify_entries`
+    # 之后 —— 后者判「每条首块写对了没」，这里判「整本一个字都没丢」，两道互补。
+    book_gaps = _book_completeness(payload, reader)
+    low_conf = _low_conf_rows(payload)
+    verified: Dict[str, object] = {
+        "done": done,
+        "missing": missing,
+        "still_english": still_english,
+        "failed": failed,
+        "unverified": unverified,
+        "residual": residual,
+        "book_gaps": book_gaps,
+        "low_conf": low_conf,
+    }
+
+    # 残留审计 —— 第二条读档路径（不复用 detect 的条目流水线）。
+    audit_rows, audit_counts, audit_lang, audit_allow_legacy, audit_note = _audit_block(
+        root, payload, out_dir, reader
+    )
+    if audit_note:
+        messages.append(audit_note)
+
+    counts_ctx = _counts_block(out_dir, payload, manifest, verified, audit_counts)
+    counts = counts_ctx["counts"]
+    rejects_now = counts_ctx["rejects_now"]
+    # 抬头与摘要表要的三轴 / 空转分层 / 五类失败态，同样出自 `counts_ctx`。
+    axes, tiers, failures = counts_ctx["axes"], counts_ctx["tiers"], counts_ctx["failures"]
+
     full_ok, full_body = _full_status(counts, failures, not payload["entries"])
     # 独立验收门接进全量段（「该翻未翻」= 0 才算达标）。
     # `_full_status()` 的最后一行是「判定：…」，先把这行取出来，等下面的新判据
@@ -2788,70 +3349,15 @@ def run(
         f" {counts['low_conf']:,} 条按低置信口径单列待人工，不计入本门）",
     ])
 
-    table: List[str] = [
-        "| 项 | 数量 |",
-        "| --- | --- |",
-    ]
-    for name in (
-        "entries",
-        "translated",
-        "missing",
-        "still_english",
-        "todo_with_text",
-        "todo_empty",
-        "failed",
-        "version_exempt",
-        "cleared_slots",
-        "unverified",
-        "residual",
-        "low_conf",
-        "book_pages",
-        "book_overflow",
-        "book_translate_pages",
-        "book_uncovered",
-        "book_gaps",
-    ):
-        table.append(f"| {name} | {counts[name]} |")
-    # D：三轴的机器可读版本（抬头是给人看的，这几个是给对账脚本看的）
-    table.append(f"| write_axis_written | {counts['write_axis']} |")
-    table.append(f"| write_axis_noop | {counts['noop']} |")
-    table.append(f"| write_axis_noop_shape | {counts['noop_shape']} |")
-    # 最后一次 `write` 调用的增量（只作旁注；上面的 write_axis_* 才是累计）
-    table.append(
-        f"| write_last_run_written | {axes['last_run']['written'] if axes['last_run'] else '-'} |"
+    table = _summary_table(
+        counts,
+        axes,
+        tiers,
+        failures,
+        counts_ctx["vanilla_rows"],  # type: ignore[arg-type]
+        counts_ctx["scan_failures"],  # type: ignore[arg-type]
+        counts_ctx["file_failed"],  # type: ignore[arg-type]
     )
-    table.append(
-        f"| write_last_run_noop | {axes['last_run']['noop'] if axes['last_run'] else '-'} |"
-    )
-    table.append(f"| verify_axis_written | {axes['verify']} |")
-    table.append(f"| idle_pending | {counts['idle_pending']} |")
-    table.append(f"| should_translate | {counts['should_translate']} |")
-    # `rejects.json` 里「条目已改判 kept / 已落盘」的过期行（不计入有效拒收）
-    table.append(f"| stale_rejects | {counts['stale_rejects']} |")
-    # 同键别名本轮没抄到译文的槽（0 时不显示，免得空表占位）
-    if counts.get("alias_unlanded"):
-        table.append(f"| alias_unlanded | {counts['alias_unlanded']} |")
-    # 修正层未消化的译文（0 时不显示；非 0 时它解释了「失败态 / 待翻」为何还能救）
-    if counts.get("agent_ready"):
-        table.append(f"| agent_ready | {counts['agent_ready']} |")
-    table.append(f"| noop_idle_kept | {tiers['kept']} |")
-    table.append(f"| noop_idle_reject | {tiers['reject']} |")
-    table.append(f"| noop_idle_pending | {tiers['idle_pending']} |")
-    for name in FIVE_FAILURES:
-        table.append(f"| {name} | {failures[name]} |")
-    # 单列一行，不新增 stats 计数键（进 protected_skipped，计数键不动）
-    table.append(f"| scope:vanilla | {len(vanilla_rows)} |")
-    table.append(f"| scan_failed | {len(scan_failures)} |")
-    table.append(f"| file_failed | {file_failed['count']} |")
-    # 去重后的命中文本个数（明细见「运行时会被英文覆盖」段）
-    table.append(f"| runtime_override | {counts['runtime_override']} |")
-    # 残留审计五桶（机器可读；`audit_residual = A + B`）
-    table.append(f"| audit_missing | {counts['audit_missing']} |")
-    table.append(f"| audit_unwritten | {counts['audit_unwritten']} |")
-    table.append(f"| audit_allowed | {counts['audit_allowed']} |")
-    table.append(f"| audit_decided | {counts['audit_decided']} |")
-    table.append(f"| audit_unsettled | {counts['audit_unsettled']} |")
-    table.append(f"| audit_residual | {counts['audit_residual']} |")
 
     # `stats.json` 的 `verify` 段必须**在写报告之前**落盘：下面的「阶段耗时」表读的就是
     # 它。以前这一步在全文末尾，于是耗时表永远只看到上一轮的 `verify`（本节自己的
@@ -2875,370 +3381,35 @@ def run(
         raise apply.ApplyError(
             f"准备报告临时文件失败：{report_path.name}（{exc.__class__.__name__}）"
         ) from exc
-    write_header(report_path, lines)
-    # 摘要段**置顶**（`first=True`）。跑完一轮 `run` 之后 `report.md` 里先后有
-    # `check` 的闸门段与 `verify` 的十几段明细，最先要看的是这张计数表与达标结论 ——
-    # 让它沉在几千行明细之后等于没有。
-    merge_section(report_path, "摘要", table, heading="## 摘要（计数）", first=True)
-    # 阶段耗时紧贴摘要（慢在哪是这个报告最常被问的第二个问题）。
-    # 旧产物没有 `elapsed` ⇒ 不写这一段（`_timing_body` 返回空表）。
-    timing = _timing_body(out_dir)
-    if timing:
-        merge_section(report_path, "阶段耗时", timing, heading="## 阶段耗时")
-    for title, rows, slug in (
-        ("已翻", done, "done"),
-        # `missing` 与验收门（`should_translate`）**不是同一个集合**：
-        # 前者是「有译文、但与源里现值不符」的明细（翻过却没落到源里），后者是
-        # 「该翻未翻」的验收门。同名会让人以为是同一个数（CLI 一度打 23、报告门是 12）。
-        ("已识别未翻（明细）", missing, "missing"),
-        ("仍英文", still_english, "still-english"),
-        ("失败态", failed, "failed"),
-    ):
-        # D：`已翻` 的段头**必须点明它是什么**。以前就是一个孤立的「已翻（20,561）」，
-        # 读者会当成「翻了多少条」；它其实是「译文在**当前源文件**里逐条比对通过」的条数
-        # —— 与 `stats.verify.written`（状态计数）和 `stats.write.written`（字节变更）
-        # 都不是同一个口径，所以三个数必须各自带名字（三个数必须各自带名字的原因）。
-        heading = (
-            f"## 已翻（源内比对通过，{len(rows)}）"
-            if title == "已翻"
-            else f"## {title}（{len(rows)}）"
-        )
-        merge_section(
-            report_path,
-            title,
-            _section_body(rows, out_dir, slug),
-            heading=heading,
-        )
-
-    # D / E：零字节变更独立成段（明细走这里；它既不进「已翻」也不算「仍英文」）
-    merge_section(
-        report_path,
-        # 段名**不含括号**（`merge_section` 的匹配规则见「书本」段的注释）
-        "零字节变更",
-        _idle_body(payload, tiers, out_dir),
-        heading=(
-            f"## 零字节变更（译文==原文）（{tiers['noop_total']}）"
-            f"：合法保留 {tiers['kept']} / 该翻未翻 {tiers['reject']}"
-            f" / 待人工 {tiers['idle_pending']}"
-        ),
-        legacy=("空转",),
-    )
-
-    still_body: List[str] = [
-        "### 本来不该翻（正确结果）",
-        "",
-        f"共 {len(by_design)} 条：`kept` / `skipped`，按保护规则本就该留英文。",
-        "（未引用的 objective 显示名不在此列 —— 那批是**推断**，见下一小节。）",
-        "",
-        f"非英文源（西里尔 / 希腊 / 假名 / 谚文）条目 {non_english_source} 条："
-        "**照翻**，只把数字判据放宽成「个数不得减少」（时刻形态改写不算不守恒）。",
-        "",
-        f"归一化重写 {normalized_entries} 条：同一原文在全图出现了多种译法，"
-        "已统一到 uid 最小的那条（`why = consistency:normalized`，状态仍 accepted，"
-        "不拒收）。多义短词（`Set` / `Ready` 等）按语境保留各自译法。",
-        "",
-        f"空槽 todo（`face:empty-slot`）{empty_slots} 条：四槽全空的告示牌面，本来就没有"
-        "原文可翻 —— 它们计入 `todo` 但**不属于**「该翻未翻」，验收门不计它们，"
-        "**也不阻断写回**（无字节可写；仍作为同一面的续行槽位保留，不改判 `kept`）。",
-        "",
-    ]
-    still_body.extend(_section_body(by_design, out_dir, "by-design"))
-    # 「推断不可见」必须**紧跟**在「本来不该翻」之后：两段读起来是「确定的」与
-    # 「推断的」对照，中间插别的段会让读者以为它们同属一类结论。
-    if inferred_invisible:
-        still_body.extend(
-            [
-                "",
-                f"### 推断不可见（未核实）（{len(inferred_invisible)}）",
-                "",
-                "这批**没有**玩家侧的确认，只是判据推断「没被任何显示槽 / 命令引用」：",
-                "`scoreboard:unreferenced` —— 全图既没有 `DisplaySlots` 指向它、也没有 "
-                "`setdisplay` / `objectives list` / `players get` / `players list <目标>` "
-                "会打印它。",
-                "",
-                "与上一段的区别：上一段（`protect:ident` / `shape` / `coupled`）是"
-                "**机制上确定**不可翻；这一段是**推断**，判据一旦漏采证据（宏行、"
-                "未登记命令族、存档字段位置变了）就会把它们判错。",
-                "",
-                "复核方式：看 `manifest.json` 的 `scoreboard.referenced` / `scoreboard.listed` "
-                "两键，或直接在游戏里执行 `scoreboard objectives list`。",
-                "",
-                "**作者起了人话标题的（`DisplayName != Name`）不在这一段** —— 起标题本身"
-                "就是「这条要上屏给人看」的证据，已按可见处理。这一段剩下的都是值等于"
-                "内部名、且全图没采到任何引用证据的纯标识符。",
-                "",
-            ]
-        )
-        still_body.extend(_section_body(inferred_invisible, out_dir, "inferred-invisible"))
-    if scoreboard_listed_note:
-        # `objectives list` 一出现就全图放行 —— 这是**判据整体失效**的保守选择，
-        # 不是「核实过都可见」。不写清楚，读者会把「本档 0 条」误读成「本图没有不可见的显示名」。
-        still_body.extend(
-            [
-                "",
-                "**注意**：本图出现过会逐个打印全部显示名的命令（`scoreboard objectives list` "
-                "或带参数的 `scoreboard players list`），按「宁可多翻」取全图放行 —— "
-                "全部 objective 显示名都按可见处理（「推断不可见」一档因此为 0）。"
-                "这是判据整体失效时的保守选择，**不是**核实结果。",
-                "",
-            ]
-        )
-    # 两类「人工判过 / 机器判过」的结论单列出来 —— 以前它们混在几千条 by-design
-    # 里，想复核「谁定的保持英文」「哪些名字因为被选择器引用而不翻」只能翻 `entries.json`。
-    if keep_override:
-        still_body.extend(
-            ["", f"### 人工保留（override:KEEP / glossary:keep）（{len(keep_override)}）", "",
-             "人工判了「保持英文」：`overrides.tsv` 显式行，或术语表里 `Term⇥Term` 的 identity 行。"
-             "这是**人工决定**，下面列出以便复核（改判就改对应输入文件后重跑 validate）：", ""]
-        )
-        still_body.extend(_section_body(keep_override, out_dir, "override-keep"))
-    if keep_decided:
-        still_body.extend(
-            [
-                "",
-                f"### 人工裁决保留（keep:candidate）（{len(keep_decided)}）",
-                "",
-                "派工前在 `lists/keep-candidates.tsv` 里填「保留」的整串文本（署名 / 品牌 / "
-                "罗马数字 / 纯格式串 / 命令）。它们按**整串等值**保留原文，不走术语表。",
-                "",
-                "这一段是**唯一可审计面**：裁决填错（把本该译的 UI 文案判成保留）时，"
-                "这里能看见；改判就在同一张表里改成「照翻」后重跑 scan。",
-                "",
-            ]
-        )
-        still_body.extend(_section_body(keep_decided, out_dir, "keep-decided"))
-    if coupled_rows:
-        still_body.extend(
-            ["", f"### 选择器耦合 coupled（{len(coupled_rows)}）", "",
-             "这些名字被命令选择器按名引用（`@e[name=…]` / `nbt={CustomName:…}`），"
-             "翻了会让红石 / 交易 / `clear` / `kill` 全部落空 ⇒ **保原样**。", ""]
-        )
-        still_body.extend(_section_body(coupled_rows, out_dir, "coupled"))
-    still_body.extend(["", "### 该翻未翻（交付缺陷）", "", f"共 {len(still_english)} 条。", ""])
-    still_body.extend(_section_body(still_english, out_dir, "still-english"))
-    merge_section(
-        report_path, "仍英文分类", still_body, heading=f"## 仍英文分类（{len(by_design) + len(still_english)}）"
-    )
-
-    # 残留英文单列一段（不并入「仍英文」—— 后者是没翻，前者是翻了但仍是英文）
-    merge_section(
-        report_path,
-        "残留英文（需人工确认）",
-        _residual_body(residual, payload, out_dir),
-        heading=f"## 残留英文（需人工确认）（{len(residual)}）",
-    )
-    # 残留审计单列一段 —— 独立于 `entries` 的第二条读档路径（A 漏扫 / B 漏写 /
-    # C 白名单 / D 已裁决 / E 未写成）。外置明细与内联行由 `audit.row_line()` 同一份渲染保证一致。
-    merge_section(
-        report_path,
-        "残留审计",
-        _audit_body(audit_rows, audit_counts, audit_lang, out_dir, audit_allow_legacy),
-        heading=(
-            f"## 残留审计（A 漏扫 {counts['audit_missing']} / B 漏写 {counts['audit_unwritten']}"
-            f" / C 白名单 {counts['audit_allowed']} / D 已裁决 {counts['audit_decided']}"
-            f" / E 未写成 {counts['audit_unsettled']}）"
-        ),
-    )
-    #: 低置信单列一段（不派发 / 不写回，等人工确认；与 residual 分账）
-    merge_section(
-        report_path,
-        "低置信（未派发，待人工确认）",
-        [
-            '判据：`conf == "low"`。这些条目**不进 `translate` 候选集合、不进 `write` '
-            "写回集合**，因此既不花钱也不改存档；确认无误后人工把 `conf` 改回 `high` "
-            "再 `run --only` 重放。",
-            "",
-        ]
-        + _section_body(low_conf, out_dir, "low-conf"),
-        heading=f"## 低置信（未派发，待人工确认）（{len(low_conf)}）",
-    )
-
-    merge_section(
-        report_path,
-        "固定条目",
-        _section_body(fixed, out_dir, "fixed"),
-        heading=f"## 固定条目（{len(fixed)}）",
-    )
-    merge_section(
-        report_path,
-        "中英混排",
-        _section_body(mixed, out_dir, "mixed"),
-        heading=f"## 中英混排（{len(mixed)}）",
-    )
-    # ⑦ 代号判据收紧后的 KEEP 候选。只计数 + 指路径，明细在 lists/ 下。
-    codename_path = pathlib.Path(out_dir) / "lists" / "codename-keep-candidates.txt"
-    codename_listed = _list_row_count(codename_path)
-    merge_section(
-        report_path,
-        "代号判据收紧后的候选",
-        _codename_candidates_body(out_dir),
-        heading=f"## 代号判据收紧后的候选（{codename_listed}）",
-    )
-    # ⑧ 中英混排待裁决（非阻断）。只计数 + 指路径。
-    mixed_residue_path = pathlib.Path(out_dir) / "lists" / "mixed-residue.txt"
-    mixed_residue_count = _list_row_count(mixed_residue_path)
-    merge_section(
-        report_path,
-        "中英混排待裁决",
-        _mixed_residue_body(out_dir),
-        heading=f"## 中英混排待裁决（{mixed_residue_count}，不阻断交付）",
-    )
-    merge_section(
-        report_path,
-        "命令结构异常",
-        _syntax_bad_body(payload, out_dir)
-        + [""]
-        + ["（全图现状另见「全图命令体检」段）"],
-        heading=f"## 命令结构异常（{failures['syntax_bad']}）",
-    )
-    merge_section(
-        report_path,
-        "失败态清单",
-        _failure_body(payload, failures, out_dir),
-        heading=f"## 失败态清单（{sum(failures.values())}）",
-    )
-
-    # 命令侧文本会在运行时被英文整面覆盖的告警段（只报不改）
-    merge_section(
-        report_path,
-        "运行时会被英文覆盖",
-        _runtime_override_body(runtime_override_rows),
-        heading=f"## 运行时会被英文覆盖（{len(runtime_override_rows)} 个去重值）",
-    )
-
-    unchanged: List[str] = []
-    if not version_exempt:
-        unchanged.append("无")
-    else:
-        for item in version_exempt:
-            unchanged.append(
-                f"- `{item.get('source_file')}` chunk {item.get('chunk_index')}"
-                f"（{item.get('reason')}）"
-            )
-    merge_section(
-        report_path,
-        "本次未改写",
-        unchanged,
-        heading=f"## 本次未改写（{len(version_exempt)}）",
-    )
-
-    merge_section(
-        report_path,
-        "解析失败清单",
-        [
-            f"- `{item.get('source_file')}` chunk {item.get('chunk_index')}"
-            f"（{item.get('reason')}）"
-            for item in scan_failures
-        ]
-        or ["无"],
-        heading=f"## 解析失败清单（{len(scan_failures)}）",
-    )
-    merge_section(
-        report_path,
-        "失败文件清单",
-        (file_failed["rows"] or ["无"]) + ([file_failed["note"]] if file_failed["note"] else []),
-        heading=f"## 失败文件清单（{file_failed['count']}）",
-    )
-    merge_section(
-        report_path,
-        "已替换文件清单",
-        file_failed["replaced_rows"],
-        heading=f"## 已替换文件清单（{file_failed['replaced_count']}）",
-    )
-    # 单列一行说明 protected_skipped 里有多少条属原版闸门（不加计数键）
-    merge_section(
-        report_path,
-        "原版闸门",
-        [
-            f"scope:vanilla {len(vanilla_rows)} 条（不删键、回落官方中文）。",
-            "",
-            "这些语言键的英文值与原版词库同名键逐字节相同、且原版有中文 ⇒ "
-            "`status = skipped`、`why = scope:vanilla`：游戏按键合并回落官方 `zh_cn`，"
-            "玩家看到的是官方中文而非英文，因此**不算「该翻未翻」**。"
-            "原版值被作者改过的键照常翻；原版无中文的键照常翻；"
-            "`.properties` 不套本闸门（边界 ③）。",
-        ],
-        heading=f"## 原版闸门（scope:vanilla，{len(vanilla_rows)} 条）",
-    )
-
-    # 书本结论段。两条写回路径分开写清楚 —— `text` 页看「翻了几页 / 拆出几页」，
-    # `translate` 页看「引用了哪些键、哪些在语言文件里查不到」。
-    book_body = _book_audit(payload, manifest, book_rows)
-    book_body.extend(["", "### 逐本完整性（拆页后逐字拼回）", ""])
-    if book_gaps:
-        book_body.append(
-            f"**{len(book_gaps)} 处对不上**（「绝不丢字」不成立，全量段因此不达标）："
-        )
-        book_body.extend(f"- {gap}" for gap in book_gaps)
-    else:
-        book_body.append(
-            "无：每个已写回的书页按 `book.split_pages()` 拆成 k 页后，"
-            "存档里对应位置 k 页的可见文本拼回去与译文逐字相同。"
-        )
-    merge_section(
-        report_path,
-        # 段名必须**不含括号**：`merge_section()` 的匹配规则是
-        # `line == "## <title>"` 或 `line.startswith("## <title>（")`，
-        # 段名里自带 `` 会让匹配串变成 `## 书本（`，永远匹配不上自己写出的
-        # `## 书本（2 本 / 4 页条目）` ⇒ 每跑一次 `report` 就**多一段**旧的书本结论。
-        "书本",
-        book_body,
-        heading=(
-            f"## 书本（{len(book_rows)} 本 / {counts['book_pages']} 页条目"
-            + (f" / {len(book_gaps)} 处缺口" if book_gaps else "")
-            + "）"
-        ),
-    )
-
-    merge_section(
-        report_path,
-        "全量达标状态",
-        full_body,
-        heading=f"## 全量达标状态（{'通过' if full_ok else '不通过'}）",
-    )
-    merge_section(
-        report_path,
-        "本次重放集合状态",
-        replay_body,
-        heading="## 本次重放集合状态（"
-        + ("不适用" if replay_ok is None else ("通过" if replay_ok else "不通过"))
-        + "）",
-    )
-
-    merge_section(
-        report_path,
-        "全图命令体检",
-        _e11_body(_command_health(root)),
-        heading="## 全图命令体检（只读）",
-    )
-
-    # 可视化文字素材清单（附录）—— 只列路径 + 数量，不建条目、不进流水线。
-    visual_assets = _visual_text_assets(str(manifest.get("root") or root))
-    merge_section(
-        report_path,
-        "可视化文字素材清单",
-        _visual_body(visual_assets),
-        heading=(
-            "## 可视化文字素材清单（附录，只看路径；"
-            f"PNG {len(visual_assets['png'])} / 字体 {len(visual_assets['font'])}）"
-        ),
-    )
-
-    cleared_body: List[str] = []
-    if not cleared:
-        cleared_body.append("无")
-    else:
-        for entry in cleared:
-            cleared_body.append(
-                f"- group `{entry.get('group_id')}` 原文 {_cell(entry.get('original'), 24)!r}"
-                f"（{entry.get('source_file')}）"
-            )
-    merge_section(
-        report_path,
-        "原文被清空告警",
-        cleared_body,
-        heading=f"## 原文被清空告警（{len(cleared)}）",
-    )
+    # 段上下文 = 本轮已算好的一切。`counts_ctx` 已是成品（键名就是段里用的名字），
+    # 这里只补 `run()` 独有、不由计数派生的那几项。
+    sections_ctx: Dict[str, object] = dict(counts_ctx)
+    sections_ctx.update({
+        "audit_allow_legacy": audit_allow_legacy,
+        "audit_counts": audit_counts,
+        "audit_lang": audit_lang,
+        "audit_rows": audit_rows,
+        "book_gaps": book_gaps,
+        "done": done,
+        "failed": failed,
+        "full_body": full_body,
+        "full_ok": full_ok,
+        "lines": lines,
+        "low_conf": low_conf,
+        "manifest": manifest,
+        "missing": missing,
+        "out_dir": out_dir,
+        "payload": payload,
+        "replay_body": replay_body,
+        "replay_ok": replay_ok,
+        "report_path": report_path,
+        "residual": residual,
+        "root": root,
+        "still_english": still_english,
+        "table": table,
+        "unverified": unverified,
+    })
+    _sections(sections_ctx)
 
     # 全部段合并完 ⇒ 一次原子替换（`os.replace` 同分区是原子的）。到这里为止
     # 出任何异常，旧的 `report.md` 都没被动过，临时文件留给下次覆盖。

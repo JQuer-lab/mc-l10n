@@ -139,7 +139,6 @@ CHAIN_SPAN = 3
 BUCKET_SIZE = 5
 NEIGHBOR_DY = 2
 NEIGHBOR_DIST = 5
-NEIGHBOR_TOP = 4
 ENTITY_RADIUS = 8
 FACE_TEXT_MAX = 36
 CONNECT_WORDS: frozenset = frozenset(
@@ -480,6 +479,9 @@ def _json_component_text(raw: str) -> str:
     TODO(spec-gap)：1.21.5 前后的写法差异（JSON 字符串 ↔ 裸 SNBT 文本组件）由
     `mc_band` 分档处理（注），但未给出**逐档精确变换**；此处只做「能解析
     出 `{"text": …}` 就取该 `text`，否则原样」的最小实现，不猜其它键。
+
+    **不要与另外三处「组件文本」实现合并**：本处是「旧档只认裸 `{"text":…}`」的最小
+    实现（不认 `fallback` / `raw`），合并会改变旧档的检测召回；另三处口径见各自 docstring。
     """
     stripped = (raw or "").strip()
     if not stripped.startswith("{"):

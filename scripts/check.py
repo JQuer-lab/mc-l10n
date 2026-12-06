@@ -591,38 +591,6 @@ def _override_satisfied(entry: Mapping[str, object], expected: str) -> bool:
 #: `_override_satisfied()` 判），列进来会把「已生效」和「已定局、改不动」混成一档。
 _SETTLED_STATUSES = frozenset({"written", "written_noop", "unsupported"})
 
-#: 已落盘、但 `validate` 仍会接受 `KEEP` 的两态 —— `validate._REOPENABLE_WRITTEN` 的
-#: 只读镜像。自造词 / 双关条目落盘后仍是英文，「保留英文」与磁盘一致，改判不矛盾。
-_REOPENABLE_STATUSES = frozenset({"written", "written_noop"})
-
-
-def _translation_text(entry: Mapping[str, object]) -> str:
-    """条目现行译文的可判文本（与 `validate._translation_text()` 同口径）。
-
-    多槽拼接、`None` / 非字符串单元按空处理 —— 判据是「磁盘上有没有中文」，
-    与槽位结构无关。
-    """
-    slots = entry.get("translation")
-    if isinstance(slots, str):
-        return slots
-    if isinstance(slots, (list, tuple)):
-        return "".join(str(slot) for slot in slots if isinstance(slot, str))
-    return ""
-
-
-def _keep_reopenable(entry: Mapping[str, object], record: Mapping[str, object]) -> bool:
-    """这条人工决定是否还没生效、但 `validate` 仍会接受（= 算 pending，不算 settled）。
-
-    三条同时成立：标记 `KEEP`、状态属于 `_REOPENABLE_STATUSES`、现行译文不含中文。
-    与 `validate._keep_applicable_on_written()` 逐条对应 —— 判据一处分叉，同一条行就会
-    在「闸门说已定局」与「validate 说能改判」之间反复拉扯。
-    """
-    if str(record.get("flag") or "") != "KEEP":
-        return False
-    if str(entry.get("status") or "") not in _REOPENABLE_STATUSES:
-        return False
-    return not cmdkit.has_cjk(_translation_text(entry))
-
 
 def _gate_overrides(
     out_dir: pathlib.Path,
@@ -688,7 +656,7 @@ def _gate_overrides(
                     str(entry.get("status") or "") not in _SETTLED_STATUSES
                     # `written` 一般算已定局，但「已落盘 + 译文不含中文」的 KEEP
                     # 仍会被 `validate` 改判 ⇒ 那是 pending，不是 settled。
-                    or _keep_reopenable(entry, record)
+                    or classify.keep_reopenable(entry, record)
                 )
             ]
             # 已定局 = 命中项里既不满足、也不等待改判的那部分（written 等）。
@@ -772,10 +740,10 @@ def _gate_overrides(
         # 不拦闸门 —— 拦了会让老产物里那些历史行突然全红。
         if (
             record.get("flag") == "KEEP"
-            and str(entry.get("status") or "") in _REOPENABLE_STATUSES
+            and str(entry.get("status") or "") in classify.REOPENABLE_STATUSES
             and not _override_satisfied(entry, "kept")
         ):
-            if _keep_reopenable(entry, record):
+            if classify.keep_reopenable(entry, record):
                 reopenable_rows += 1
             else:
                 refused_rows += 1
@@ -983,9 +951,7 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     `源已被改写（ref 不符）`，正确做法是**重跑 `scan`** 取得新 `ref` 后再 `check`。
     """
     out_dir = scan.out_dir_for(root, work)
-    entries_path = out_dir / "entries.json"
-    if not entries_path.is_file():
-        raise CheckError(f"缺少 {entries_path.name}，请先跑 scan")
+    scan.require_entries(out_dir, CheckError)
     # check 是独立进程入口，配置追加与本图声明的 structural 命令必须在本进程同样生效
     # —— 否则 `scan` 认得出、`check` 第 2 道却判「表外前缀」，人工放行口形同虚设。
     try:
@@ -994,10 +960,7 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
         raise CheckError(f"默认配置不可用: {exc}") from exc
     except registry.RegistryError as exc:
         raise CheckError(str(exc)) from exc
-    try:
-        payload = entries.load(entries_path)
-    except entries.EntriesError as exc:
-        raise CheckError(f"entries.json 不可用: {exc}") from exc
+    payload = scan.load_entries(out_dir, CheckError)
     try:
         source_map = {item.rel: item for item in sources.iter_sources(root)}
     except sources.SourcesError as exc:
@@ -1169,7 +1132,7 @@ def _gate_entries_stat(out_dir: pathlib.Path) -> dict:
     return {"size": int(stat.st_size), "mtime_ns": int(stat.st_mtime_ns)}
 
 
-def gate_stamp(root: str, out_dir: pathlib.Path, result: Mapping[str, object]) -> dict:
+def gate_stamp(out_dir: pathlib.Path, result: Mapping[str, object]) -> dict:
     """把本次闸门结论连同**失效条件**一起记下来。
 
     为什么必须记「凭什么还能用」：`translate` 每轮开头重跑八道闸门，其中第 4 道要对
@@ -1206,7 +1169,7 @@ def save_state_gate(root: str, out_dir: pathlib.Path) -> dict:
 
 
 def gate_stamp_reusable(
-    root: str, out_dir: pathlib.Path, manifest: Mapping[str, object]
+    out_dir: pathlib.Path, manifest: Mapping[str, object]
 ) -> Tuple[bool, str]:
     """`manifest.gate_stamp` 还能不能用；返回 `(可复用, 原因)`。
 
@@ -1368,7 +1331,7 @@ def run(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     #（blocked 的 check 没跑完，阶段链停在上一阶段，报告抬头会如实写出来）。
     scan.record_stage(manifest, STAGE_CHECKED, produced=result["gate"] == GATE_PASS)
     # 闸门结论与其失效条件一起落盘（下一轮 `translate` 据此省掉 1–8 道）。
-    manifest["gate_stamp"] = gate_stamp(root, out_dir, result)
+    manifest["gate_stamp"] = gate_stamp(out_dir, result)
     scan.write_manifest(out_dir / "manifest.json", manifest)
 
     counts = {

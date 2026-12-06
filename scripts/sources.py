@@ -17,14 +17,14 @@
 
 from __future__ import annotations
 
-import io
 import os
 import pathlib
 import zipfile
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Tuple
 
-#: `detect_kind()` 认的四类输入。
+#: `detect_kind()` 认的四类输入 —— 清单只在这里维护一份。`detect_kind_detail()`
+#: 按目录结构分派，不拿它做 `in` 判断（判定靠证据串，不是靠列表成员）。
 KINDS: tuple = ("world", "datapack", "resourcepack", "shaderpack")
 
 #: `Source.file_kind` 的封闭枚举。
@@ -137,50 +137,8 @@ class Source:
         except OSError as exc:
             raise SourcesError(f"文件无法读取: {self.rel}: {exc}") from exc
 
-    def open_binary(self):
-        """返回二进制流；zip 内条目返回随流关闭的包装（不整条读入内存）。"""
-        if self.container is not None and self.entry is not None:
-            try:
-                archive = zipfile.ZipFile(self.container, "r")
-                handle = archive.open(self.entry, "r")
-            except (OSError, KeyError, zipfile.BadZipFile) as exc:
-                raise SourcesError(f"zip 条目无法打开: {self.rel}: {exc}") from exc
-            return _ZipMemberStream(handle, archive)
-        try:
-            return self.abs_path.open("rb")
-        except OSError as exc:
-            raise SourcesError(f"文件无法打开: {self.rel}: {exc}") from exc
-
     def __repr__(self) -> str:
         return f"Source(rel={self.rel!r}, file_kind={self.file_kind!r})"
-
-
-class _ZipMemberStream:
-    """把 zip 条目流与其归档的关闭绑在一起，避免句柄泄漏。"""
-
-    __slots__ = ("_handle", "_archive")
-
-    def __init__(self, handle: io.BufferedIOBase, archive: zipfile.ZipFile) -> None:
-        self._handle = handle
-        self._archive = archive
-
-    def read(self, size: int = -1) -> bytes:
-        return self._handle.read(size)
-
-    def readline(self) -> bytes:
-        return self._handle.readline()
-
-    def __enter__(self) -> "_ZipMemberStream":
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        self.close()
-
-    def close(self) -> None:
-        try:
-            self._handle.close()
-        finally:
-            self._archive.close()
 
 
 def file_kind_of(name: str) -> str:

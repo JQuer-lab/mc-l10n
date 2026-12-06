@@ -103,19 +103,6 @@ def _normalize(version: str | Tuple[int, int, int]) -> Tuple[int, int, int]:
     return parse_version(version)
 
 
-def compare_versions(
-    left: str | Tuple[int, int, int], right: str | Tuple[int, int, int]
-) -> int:
-    """比较两个版本，返回 -1 / 0 / 1；`26.x` 整体排在 `1.21.x` 之后。"""
-    left_value = _normalize(left)
-    right_value = _normalize(right)
-    if left_value < right_value:
-        return -1
-    if left_value > right_value:
-        return 1
-    return 0
-
-
 def band_for(version_str: str) -> str:
     """`< 1.21.5` ⇒ `pre-1.21.5`；其余（含全部 26.x）⇒ `post-1.21.5`。"""
     value = parse_version(version_str)

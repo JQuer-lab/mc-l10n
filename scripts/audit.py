@@ -43,7 +43,10 @@ import gzip
 import json
 import pathlib
 import re
-from typing import Dict, Iterable, Iterator, List, Mapping, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, Iterable, Iterator, List, Mapping, Sequence, Tuple
+
+if TYPE_CHECKING:  # 仅用于注解：`Reader` 在 `apply` 里，运行时导入会把两个阶段绑死
+    import apply
 
 import classify
 import cmdkit
@@ -287,7 +290,7 @@ def judge(text: str, path: str = "") -> str | None:
         return reason
     if classify.keep_shape(s):
         return "skip:keep-shape"
-    if classify.protect(s, path):
+    if classify.protect(s):
         return "skip:protect"
     if classify.is_decoration(s):
         return "skip:decoration"
@@ -311,7 +314,12 @@ def judge(text: str, path: str = "") -> str | None:
 
 
 def component_texts(text: str) -> List[str] | None:
-    """JSON 组件里的 `text` / `raw` 值；不是 JSON 返回 `None`（调用方自己决定怎么办）。"""
+    """JSON 组件里的 `text` / `raw` 值；不是 JSON 返回 `None`（调用方自己决定怎么办）。
+
+    **不要与另外三处「组件文本」实现合并**：本处是**独立复算**，刻意不复用 `cmdkit`
+    的解析 —— 同源错误两边一起错，交叉验证就失效了；键集取 `text` + `raw`（26.3
+    `Filterable` 的包装内层才是真文本）。口径差异是设计。
+    """
     try:
         document = json.loads(text)
     except (ValueError, TypeError):
@@ -410,31 +418,52 @@ def _nbt_rows(path: str, node: nbt.Node) -> Iterator[Tuple[str, str]]:
         yield from _rows_of_string(field_path, value)
 
 
-def _region_rows(source: sources.Source) -> Iterator[Tuple[str, str]]:
-    try:
-        plane = region.read(source.abs_path)
-    except (OSError, region.RegionError):
-        return
+def _region_rows(
+    source: sources.Source, reader: "apply.Reader | None" = None
+) -> Iterator[Tuple[str, str]]:
+    """逐 chunk 产出 NBT 文本；`reader` 给了就复用它**已缓存**的平面与 chunk 树。
+
+    `reader` 只作缓存查询（`cached_plane` / `cached_chunk_node`），取不到一律走本函数
+    原来的读法 —— 遍历顺序、`prefilter` 过滤、`nbt_bytes is None` 三条判据一个字未动，
+    所以「有没有 reader」产出的行完全相同（`case_audit_reader_parity` 钉住）。
+    """
+    plane = reader.cached_plane(source) if reader is not None else None
+    if plane is None:
+        try:
+            plane = region.read(source.abs_path)
+        except (OSError, region.RegionError):
+            return
     for index in sorted(plane.chunks):
         chunk = plane.chunks[index]
         # 类型 4 / 127（LZ4 / 自定义）解不出来 ⇒ `nbt_bytes is None`，与 `scan` 同口径跳过
         if chunk.nbt_bytes is None:
             continue
+        # 预筛**始终**照跑（只是子串比对的廉价操作）：若跳过它而直接吃缓存节点，
+        # 缓存里那些「预筛不命中」的 chunk 会突然多出可见文本，审计结论就变了。
         if not prefilter.match(chunk.nbt_bytes):
             continue
-        try:
-            node = nbt.parse(chunk.nbt_bytes)
-        except nbt.NbtError:
-            continue
+        node = (
+            reader.cached_chunk_node(source, index) if reader is not None else None
+        )
+        if node is None:
+            try:
+                node = nbt.parse(chunk.nbt_bytes)
+            except nbt.NbtError:
+                continue
         yield from _nbt_rows("", node)
 
 
-def _nbt_file_rows(source: sources.Source) -> Iterator[Tuple[str, str]]:
-    try:
-        raw = _gunzip_if_needed(source.read_bytes())
-        node = nbt.parse(raw)
-    except (OSError, nbt.NbtError, sources.SourcesError):
-        return
+def _nbt_file_rows(
+    source: sources.Source, reader: "apply.Reader | None" = None
+) -> Iterator[Tuple[str, str]]:
+    """整份 NBT 文件（`.dat` / `level.dat` / `.nbt`）：有缓存树就复用，否则自己解压解析。"""
+    node = reader.cached_tree(source) if reader is not None else None
+    if node is None:
+        try:
+            raw = _gunzip_if_needed(source.read_bytes())
+            node = nbt.parse(raw)
+        except (OSError, nbt.NbtError, sources.SourcesError):
+            return
     yield from _nbt_rows("", node)
 
 
@@ -488,15 +517,21 @@ def _json_rows(source: sources.Source) -> Iterator[Tuple[str, str]]:
     yield from walk(document, "")
 
 
-def iter_hits(source_list: Sequence[sources.Source]) -> Iterator[dict]:
-    """逐条产出候选：`{carrier, source_file, field_path, text}`（已去重）。"""
+def iter_hits(
+    source_list: Sequence[sources.Source], reader: "apply.Reader | None" = None
+) -> Iterator[dict]:
+    """逐条产出候选：`{carrier, source_file, field_path, text}`（已去重）。
+
+    `reader` 只在 NBT 两类载体上有意义：给了就复用 `report` 已解析的平面 / chunk 树 /
+    整棵 NBT 树（见 `_region_rows` / `_nbt_file_rows`），遍历与去重逻辑不变。
+    """
     seen: set = set()
     for source in source_list:
         kind = source.file_kind
         if kind == "mca":
-            carrier, rows = "nbt", _region_rows(source)
+            carrier, rows = "nbt", _region_rows(source, reader)
         elif kind in ("level_dat", "dat", "nbt"):
-            carrier, rows = "nbt", _nbt_file_rows(source)
+            carrier, rows = "nbt", _nbt_file_rows(source, reader)
         elif kind == "mcfunction":
             carrier, rows = "command", _command_file_rows(source)
         elif kind == "json":
@@ -776,7 +811,12 @@ def lang_summary(source_list: Sequence[sources.Source]) -> dict:
 # --------------------------------------------------------------------------
 
 
-def audit(root: str, payload: Mapping[str, object], out_dir: pathlib.Path | str | None = None) -> dict:
+def audit(
+    root: str,
+    payload: Mapping[str, object],
+    out_dir: pathlib.Path | str | None = None,
+    reader: "apply.Reader | None" = None,
+) -> dict:
     """跑一遍审计，返回 `{"rows", "counts", "lang"}`。
 
     `counts`：`{"A","B","C","D","E","residual","lines"}`（`residual = A + B`；
@@ -794,7 +834,7 @@ def audit(root: str, payload: Mapping[str, object], out_dir: pathlib.Path | str 
     set_unreferenced_displays(load_unreferenced(out_dir))
     counts = {"A": 0, "B": 0, "C": 0, "D": 0, "E": 0}
     rows: List[dict] = []
-    for hit in iter_hits(source_list):
+    for hit in iter_hits(source_list, reader):
         reason = judge(str(hit["text"]), str(hit["field_path"]))
         if reason is not None:
             entry = _override_kept_single_word(hit, reason, index, allowed)

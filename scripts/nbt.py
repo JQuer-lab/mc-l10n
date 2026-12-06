@@ -521,18 +521,28 @@ COMPONENT_TEXT_KEYS: tuple = ("text", "")
 FILTERABLE_KEYS: tuple = ("raw", "filtered")
 
 
-def _unwrap_filterable(tag: Tag) -> Tag:
-    """把 `Filterable<Component>` 包装**只解一层**，返回内部的组件节点。
+def filterable_wrapped(tag: Tag) -> Tuple[str | None, Tag]:
+    """`Filterable<Component>` 只解一层，返回 `(包装键名, 内部节点)`；无包装时键名为 `None`。
 
     `raw` 优先、无 `raw` 时回退 `filtered`；两者都没有（或类型不是复合/字符串）⇒
-    原样返回。不递归：包装套包装不是客户端的形态，多解一层只会掩盖异常数据。
-    告示牌组件里没有 `raw` / `filtered`，故此函数对它们恒等于恒等变换。
+    键名 `None`、节点原样返回。不递归：包装套包装不是客户端的形态，多解一层只会掩盖
+    异常数据。告示牌组件里没有 `raw` / `filtered`，故此函数对它们恒等于恒等变换。
+
+    **唯一实现**：`book` 需要包装键名去拼 `raw.text` 这类相对路径，`component_text_tag`
+    只要内部节点 —— 两边都从这里取，不再各写一份「只解一层」。
     """
+    if tag is None or tag.type_id != TAG_COMPOUND:
+        return None, tag
     for name in FILTERABLE_KEYS:
         child = compound_get(tag, name)
         if child is not None and child.type_id in (TAG_COMPOUND, TAG_STRING):
-            return child
-    return tag
+            return name, child
+    return None, tag
+
+
+def _unwrap_filterable(tag: Tag) -> Tag:
+    """把 `Filterable<Component>` 包装**只解一层**，返回内部的组件节点（无包装即原样）。"""
+    return filterable_wrapped(tag)[1]
 
 
 def component_text_tag(tag: Tag) -> Tag | None:

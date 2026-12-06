@@ -1765,49 +1765,13 @@ def _retry_rejected(payload: dict, out_dir: pathlib.Path, entries_path: pathlib.
 #:
 #: **落盘不等于必然是中文**：自造词 / 双关条目（`SHMUG` → `SHMUG!`、`The {Viewing}` →
 #: `{Viewing}`）落盘后仍是英文，人工裁决「这个就该留英文」时没有出口 —— 见
-#: `_keep_applicable_on_written()` 这条窄例外。
+#: `classify.keep_reopenable()` 这条窄例外（唯一实现，`check` 第 6 道共用同一份）。
 #:
 #: `check._SETTLED_STATUSES` 是这条判据的只读镜像（check 不 import validate），改一处必须
 #: 同步另一处。
 _OVERRIDE_TERMINAL = frozenset(
     {"written", "written_noop", "kept", "skipped", "unsupported"}
 )
-
-#: 已落盘、但**仍可能**被 KEEP 改判的两态（`_OVERRIDE_TERMINAL` 的真子集）。
-#:
-#: 前提是「现行译文不含中文」：那时磁盘上本来就是英文，「保留英文」与磁盘完全一致，
-#: 改判 `kept` 不产生任何矛盾。译文含中文时一律不改判 —— 报告说「按设计保留」而文件里
-#: 是中文，正是这条常量原本要防的事故。
-_REOPENABLE_WRITTEN = frozenset({"written", "written_noop"})
-
-
-def _translation_text(entry: Mapping[str, object]) -> str:
-    """条目现行译文的可判文本：多槽拼接，`None` / 非字符串单元按空处理。
-
-    只看文本内容、不看槽位结构 —— 判据是「磁盘上有没有中文」，与槽位无关。
-    """
-    slots = entry.get("translation")
-    if isinstance(slots, str):
-        return slots
-    if isinstance(slots, (list, tuple)):
-        return "".join(str(slot) for slot in slots if isinstance(slot, str))
-    return ""
-
-
-def _keep_applicable_on_written(
-    entry: Mapping[str, object], record: Mapping[str, object]
-) -> bool:
-    """这条人工决定能否改判**已落盘**的条目（`check` 第 6 道有同口径只读镜像）。
-
-    三条同时成立才算：标记是 `KEEP`、状态属于 `_REOPENABLE_WRITTEN`、现行译文不含中文。
-    `SKIP` 一律不算 —— 「不翻」对已落盘的条目没有意义（译文早就在那儿了，改判成
-    `skipped` 只会让报告与磁盘对不上）。
-    """
-    if str(record.get("flag") or "") != "KEEP":
-        return False
-    if str(entry.get("status") or "") not in _REOPENABLE_WRITTEN:
-        return False
-    return not cmdkit.has_cjk(_translation_text(entry))
 
 
 def _apply_overrides(
@@ -1832,7 +1796,7 @@ def _apply_overrides(
     「N 行没匹配到任何条目」的假告警。
 
     **唯一的窄例外**：已落盘条目的 `KEEP` —— 条件是现行译文不含中文
-    （`_keep_applicable_on_written()`）。这类条目落盘后仍是英文（自造词 / 双关），
+    （`classify.keep_reopenable()`）。这类条目落盘后仍是英文（自造词 / 双关），
     「保留英文」与磁盘一致，改判不产生矛盾；译文含中文的照旧不动。
     """
     overrides = classify.load_overrides(out_dir / "overrides.tsv")
@@ -1852,10 +1816,10 @@ def _apply_overrides(
         hit.add(id(record))
         status = str(entry.get("status") or "")
         if status in _OVERRIDE_TERMINAL:
-            if not _keep_applicable_on_written(entry, record):
+            if not classify.keep_reopenable(entry, record):
                 # 已定局：这行人工决定此前就生效过（`written` 的更是早已落盘），本轮不改判。
                 terminal_hit.add(id(record))
-                if record.get("flag") == "KEEP" and status in _REOPENABLE_WRITTEN:
+                if record.get("flag") == "KEEP" and status in classify.REOPENABLE_STATUSES:
                     # 走到这里只可能是译文含中文 —— 保留它会与磁盘矛盾，必须点名。
                     refused_cjk.append(uid)
                 continue
@@ -1964,17 +1928,12 @@ def run(
     started = time.monotonic()
     messages: List[str] = []
     out_dir = scan.out_dir_for(root, work)
-    entries_path = out_dir / "entries.json"
-    if not entries_path.is_file():
-        raise ValidateError(f"缺少 {entries_path.name}，请先跑 scan")
+    entries_path = scan.require_entries(out_dir, ValidateError)
     #: 旧产物（schema 1）拒跑 —— 阶段链与 `attempts` 在旧结构里不存在。
     schema_problem = scan.schema_error(scan.read_manifest(out_dir))
     if schema_problem:
         raise ValidateError(schema_problem)
-    try:
-        payload = entries.load(entries_path)
-    except entries.EntriesError as exc:
-        raise ValidateError(f"entries.json 不可用: {exc}") from exc
+    payload = scan.load_entries(out_dir, ValidateError)
 
     if retry_rejected:
         return _retry_rejected(payload, out_dir, entries_path, messages)

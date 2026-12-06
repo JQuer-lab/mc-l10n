@@ -229,8 +229,9 @@ mc-l10n/
 │   ├── apply.py              写回：单文件原子替换
 │   ├── layout.py             显示宽度预算与折行
 │   └── …                     解析、校验、报告、去重
-├── references/               按需读取的细则：agent-backend / artifacts / config / troubleshooting
-├── data/snap/                原版语言快照：1.21.11、26.3 及增量
+├── references/               按需读取的细则：commands / book / keep-decisions / limits /
+│                             agent-backend / artifacts / config / troubleshooting
+├── data/snap/                原版语言快照：1.21.11、26.3
 ├── README.md
 └── LICENSE
 ```

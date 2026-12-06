@@ -1073,6 +1073,24 @@ class Reader:
             self._trees[source.rel] = nbt.parse(data)
         return self._trees[source.rel]
 
+    # ---- 只读取用（`audit` 复用已缓存结果，绝不触发新读取） ----
+    #
+    # 三个 `cached_*` 一律**只查不改**：取不到就返回 `None`，由调用方回退到自己的读法。
+    # 这样 `verify` 里的审计不会把「全图 chunk 节点」都钉在内存里 —— 只复用 `report`
+    # 先前已经解析过的那部分，最坏情况与优化前同开销。
+
+    def cached_plane(self, source: sources.Source) -> region.Region | None:
+        """已缓存的 region 解析结果；没读过 ⇒ `None`。"""
+        return self._planes.get(source.rel)
+
+    def cached_chunk_node(self, source: sources.Source, index: int) -> nbt.Node | None:
+        """已缓存的 chunk 树；没读过或上次解析失败 ⇒ `None`。"""
+        return self._chunk_nodes.get((source.rel, index))
+
+    def cached_tree(self, source: sources.Source) -> nbt.Node | None:
+        """已缓存的整份 NBT 树（`.dat` / `level.dat` / `.nbt`）；没读过 ⇒ `None`。"""
+        return self._trees.get(source.rel)
+
     # ---- 文本 / JSON 载体（整行重建与 patch 用） ----
 
     def text_of(self, source: sources.Source) -> str:
@@ -1960,11 +1978,33 @@ def plan_lang_file(
             continue
         applied.append(item)
 
+    changed = target_raw is None or plan["new_bytes"] != target_raw
+    target_rel = _lang_target_rel(source)
+    # 写回前读回校验：`plan_lang()` 不落盘，`new_bytes` 是内存里的成品 ⇒ 这里判失败时
+    # 磁盘上不存在半成品，也不需要新状态 / 新计数 —— `ApplyError` 走 `write` 现有出口。
+    # 期望值只取**本次实际写入**的键（`applied`）加 `FORCED` 三键：`equal` /
+    # `skipped_existing` 的键本来就在原文件里，不属于本次写入口径，混进来会把
+    # 「已有合法值」误判成写坏。
+    if changed:
+        expected: Dict[str, str] = {}
+        for item in applied:
+            loc_entry = item["entry"].get("loc")
+            if not isinstance(loc_entry, Mapping):
+                continue
+            target_text = str(item.get("target") or "")
+            if target_text.strip():
+                expected[str(loc_entry.get("key"))] = target_text
+        expected.update(packs.FORCED)
+        problems = packs.verify_roundtrip(target_name, plan["new_bytes"], expected)
+        if problems:
+            raise ApplyError(
+                f"语言文件读回与译文不一致（{target_rel}）：{len(problems)} 处，"
+                f"前 5 个 {problems[:5]}"
+            )
+
     creates: List[Tuple[str, bytes]] = []
     if plan["created"]:
         creates.append((target_name, plan["new_bytes"]))
-    changed = target_raw is None or plan["new_bytes"] != target_raw
-    target_rel = _lang_target_rel(source)
     return {
         "source_file": source.rel,
         "old_bytes": target_raw if target_raw is not None else b"",
@@ -2285,17 +2325,12 @@ def run(
     except registry.RegistryError as exc:
         raise ApplyError(str(exc)) from exc
 
-    entries_path = out_dir / "entries.json"
-    if not entries_path.is_file():
-        raise ApplyError(f"缺少 {entries_path.name}，请先跑 scan")
+    entries_path = scan.require_entries(out_dir, ApplyError)
     #: 旧产物（schema 1）拒跑 —— 阶段链与 `attempts` 在旧结构里不存在。
     schema_problem = scan.schema_error(scan.read_manifest(out_dir))
     if schema_problem:
         raise ApplyError(schema_problem)
-    try:
-        payload = entries.load(entries_path)
-    except entries.EntriesError as exc:
-        raise ApplyError(f"entries.json 不可用: {exc}") from exc
+    payload = scan.load_entries(out_dir, ApplyError)
     try:
         source_map = {item.rel: item for item in sources.iter_sources(root)}
     except sources.SourcesError as exc:
@@ -2370,7 +2405,7 @@ def run(
     protected = [
         item
         for item in supported
-        if classify.protect(str(item.get("original") or ""), str(item.get("field_path") or ""))
+        if classify.protect(str(item.get("original") or ""))
     ]
     if protected:
         messages.append(f"保护集再查命中 {len(protected)} 条，已跳过（不改状态）")

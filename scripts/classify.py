@@ -283,6 +283,14 @@ WHY_REQUIRED_STATUSES: frozenset = frozenset(
     }
 )
 
+#: 已落盘、但人工 `KEEP` 仍**可以**改判的两态（`check` 闸门第 6 道与 `validate`
+#: 改判共用这一份，不再各留一份镜像 —— 两份镜像靠注释维持一致，迟早一边放宽一边
+#: 收紧，同一条行就会在「闸门说已定局」与「validate 说能改判」之间反复拉扯）。
+#:
+#: 前提是「现行译文不含中文」：那时磁盘上本来也是英文，改判 `kept` 与磁盘一致；
+#: 译文含中文时一律不改判 —— 报告说「按设计保留」而文件里是中文，正是要防的事故。
+REOPENABLE_STATUSES: frozenset = frozenset({"written", "written_noop"})
+
 
 class ClassifyError(Exception):
     """判据参数错误、原因码越界或 `overrides.tsv` 格式错误。"""
@@ -307,6 +315,10 @@ def set_status(entry: dict, status: str, why: str | None) -> None:
     if status not in entries.STATUSES:
         raise ClassifyError(f"状态 {status!r} 不在状态枚举内")
     validate_why(why)
+    if why is None and status in WHY_REQUIRED_STATUSES:
+        #: 把 `WHY_REQUIRED_STATUSES` 声明的不变量变成可触发的校验点 —— 此前只声明
+        #: 不校验，`validate_why(None)` 直接放过，等于这条 MUST 从未生效。
+        raise ClassifyError(f"状态 {status!r} 必须给出 why（见 WHY_REQUIRED_STATUSES）")
     entry["status"] = status
     entry["why"] = why
 
@@ -314,6 +326,33 @@ def set_status(entry: dict, status: str, why: str | None) -> None:
 # --------------------------------------------------------------------------
 # 判据
 # --------------------------------------------------------------------------
+
+
+def translation_text(entry: Mapping[str, object]) -> str:
+    """条目现行译文的可判文本：多槽拼接，`None` / 非字符串单元按空处理。
+
+    只看文本内容、不看槽位结构 —— 判据是「磁盘上有没有中文」，与槽位无关。
+    """
+    slots = entry.get("translation")
+    if isinstance(slots, str):
+        return slots
+    if isinstance(slots, (list, tuple)):
+        return "".join(str(slot) for slot in slots if isinstance(slot, str))
+    return ""
+
+
+def keep_reopenable(entry: Mapping[str, object], record: Mapping[str, object]) -> bool:
+    """这条人工决定能否改判**已落盘**的条目（唯一实现，不再两侧各一份）。
+
+    三条同时成立：标记是 `KEEP`、状态属于 `REOPENABLE_STATUSES`、现行译文不含中文。
+    `SKIP` 一律不算 —— 「不翻」对已落盘的条目没有意义（译文早就在那儿了，改判成
+    `skipped` 只会让报告与磁盘对不上）。
+    """
+    if str(record.get("flag") or "") != "KEEP":
+        return False
+    if str(entry.get("status") or "") not in REOPENABLE_STATUSES:
+        return False
+    return not cmdkit.has_cjk(translation_text(entry))
 
 
 def _spaced_letters(text: str) -> bool:
@@ -1033,7 +1072,7 @@ def visible_english(text: str, min_words: int = 2) -> bool:
     return len(_LETTERS_OTHER.findall(s)) >= int(min_words)
 
 
-def protect(text: str, path: str = "") -> bool:
+def protect(text: str) -> bool:
     """保护集：`name=` / `Name:""` 形态的机制标识符与非 ASCII 标记名。"""
     s = (text or "").strip()
     if not s:
@@ -1532,7 +1571,7 @@ def classify(
         # 决定，两者冲突时以后手为准。排在一切形状判据之前：这条是人的结论，
         # 不该再被启发式覆盖。
         status, why = "kept", "keep:candidate"
-    elif protect(text, str(path)):
+    elif protect(text):
         status, why = "kept", "protect:ident"
     elif context.get("scope_exempt"):
         status, why = "skipped", registry.SCOPE_EXEMPT_KEYS["level.dat"]["why"]
@@ -1627,7 +1666,7 @@ def classify_face_empty_slot(
         status, why = (
             ("kept", "override:KEEP") if override["flag"] == "KEEP" else ("skipped", "override:SKIP")
         )
-    elif protect(text, str(path)):
+    elif protect(text):
         status, why = "kept", "protect:ident"
     elif is_decoration(text):
         status, why = "kept", "protect:border"

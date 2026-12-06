@@ -1,8 +1,59 @@
 # 产物目录：每个文件是什么、能不能删
 
-> 只在要判断「这个文件能不能删 / 能不能手改」时读。目录树与「四件不能删」
-> 的结论在 `SKILL.md` 的「产物目录」一节。
+> 只在要判断「这个文件能不能删 / 能不能手改」时读。目录树与「真正不能删的六件」
+> 都在本页，`SKILL.md` 只留一行指针。
 
+## 目录树（`--work` 根下，每个输入路径一个 `<图名>_<hash>` 子目录）
+
+代码目录与产物目录严格分开，产物目录里不会出现工具代码。
+
+```
+./.mc-l10n/<图名>_<hash>/
+  glossary.tsv              术语表（人写，check 冻结后只读）
+  glossary.candidates.tsv   专名候选表（旁路）；.filtered.tsv = 被剔掉的普通名词
+  overrides.tsv             人工「不翻」决定（三列）
+  structural.tsv            本图专用命令族声明（人写，一行一个首词；首次 scan 前建才生效）
+  lists/audit_allow.txt     残留审计白名单（每行 `source_file|field_path|原文`）
+  lists/keep-candidates.tsv 保留项裁决（署名 / 罗马数字 / 格式串 / 命令）：整串要不要译
+  lists/idle-pending.tsv    待人工裁决（V5 的 c 档）
+  lists/decisions.tsv       待裁决统一清单：unsupported / idle_pending / rejected 逐条 + 建议列
+  lists/override-candidates.tsv  术语表装不下的多行原文：`text:` KEEP 行，可直接追加进 overrides.tsv
+  lists/v5-keep-candidates.txt  V5 疑似署名 / 代号：数据行可直接贴进 glossary.tsv
+  lists/alias-unlanded.txt  同键别名本轮没抄到译文的槽（保持 todo，非失败）
+  lists/agent-batches.jsonl 派工清单（仅 agent 后端）
+  lists/agent-plan.json    派工计划（仅 agent 后端）：dispatch[] 本轮新批 / inflight[] 在途批 / last_batch 批号水位
+  lists/agent-waiting.tsv  待译组（仅 agent 后端）：group_id / 缺失 uid / 原文首 40 字
+  lists/agent-system.txt    派工用系统提示（仅 agent 后端）
+  lists/agent-translations.jsonl  译文修正层（仅 agent 后端，追加写；同 uid 优先于派工文件）
+  lists/agent-dispatch/batch-<n>.md  指派文件（仅 agent 后端）：模板 + 本批条目，整份交给子代理
+  lists/agent-dispatch/batch-<n>.translated.jsonl  子代理的回填口（仅 agent 后端）
+  lists/agent-dispatch/archive/<时间戳>/  已回填的旧指派文件（留底，可清）
+  lists/agent-dispatch/.last_batch    批号水位（一行整数；删了会撞号，别手改）
+  lists/agent-ignored.tsv   回填里没被采用的行（批 / n / 给出的 uid / 期望 uid / 原因）；
+                            它在就说明有人抄错了，先看它再重发；无行即不存在
+  lists/status.tsv          只读现状（每轮重写）：uid / status / why / 原文首 80 字，
+                            只列非终态与待裁决，**不含定位字段**（别拿它当条目表改）；
+                            空槽不逐条列，条数在末尾一行 `#` 注释里
+  rejects.json              拒收记录（`uid` 恒为数组，`scope` 区分 entry / group）
+  replay.txt                未完成组：一行一个 uid
+  其余派生（不要手改）：entries.json / manifest.json / stats.json /
+    stats.<阶段>.jsonl / fingerprint.json / cache.sqlite / report.md
+```
+
+`lists/` 下每份清单的首行是 `# scope: …`（条目级 / 组级、判决 / 待办）—— 文件名看不出
+这一层，读清单先看那一行。要回答「这几百条分别是什么、该翻还是该留」看 `decisions.tsv`：
+它逐条列出 `unsupported` / `idle_pending` / `rejected` 并给处置建议，`todo` /
+`translate_failed` 只在表头计数（待补翻，清单见 `replay.txt`）。原文里的换行 / Tab 按
+`\n` / `\t` 两字符写，一行一条，不会把 TSV 撑断。
+
+**真正不能删的只有六件**：`glossary.tsv`、`overrides.tsv`、`structural.tsv`、
+`lists/keep-candidates.tsv`（人工填的`裁决`）、`lists/audit_allow.txt`、
+`lists/agent-translations.jsonl`（它是输入不是产出）—— 外加
+`lists/agent-dispatch/*.translated.jsonl`（同样是写进去的译文）。其余全是派生，删了下次跑到相应阶段会重建；
+`agent-batches` / `agent-plan` / `agent-system` / `agent-dispatch/*.md` 每次整文件重写，
+没有待译组时一并删除；**`translate --backend api` 启动时也会先清掉它们**（清单还在就
+等于说「还没翻完」，会让人对着已被 api 取代的清单反复派工）。
+逐文件的语义与写入方见 `references/artifacts.md`。
 ## 逐文件语义
 
 | 文件 | 语义 | 谁写 | 能不能删 |

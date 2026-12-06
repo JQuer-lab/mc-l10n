@@ -596,10 +596,11 @@ COMPONENT_KEYS: tuple = (
     "nbt",
     "separator",
     "fallback",
+    # 显示样式键（`see_through` / `line_width` / `background` / `text_opacity`）**不在
+    # 上表里**：它们改的是画法，不是文本载荷。单独记在这里而不是定义成 `DISPLAY_KEYS`：
+    # 常量本身零引用（唯一定义处），留着只会让人以为有代码读它。真要按分类遍历时，
+    # 从这段注释抄出四个键即可 —— 它们就是全部。
 )
-
-#: 显示样式键。
-DISPLAY_KEYS: tuple = ("see_through", "line_width", "background", "text_opacity")
 
 #: 注记（不得据「不处理」为由整块跳过）。
 NOTES: Dict[str, str] = {

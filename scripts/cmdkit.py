@@ -1975,6 +1975,12 @@ def _collect_component_text(node: object) -> Tuple[List[str], bool]:
 
     `translate:…` 出现即 `False`：那种节点的可见文本由语言文件决定，改它没有意义
     （与 `inline_literals` 排除 `translate` 值同一条纪律）。
+
+    **不要与另外三处「组件文本」实现合并**（各回答不同问题，合并即错判）：这里问的是
+    「结构是否单一且可定位」（写回前置），键集 = `text` + 空键；`report` 问「屏幕上还有
+    没有英文」（`text` + `fallback` + `extra`，不收键名）；`audit` 问「独立复算一遍」
+    （`text` + `raw`，刻意不复用本函数以保留交叉验证）；`detect` 问「旧档能取到哪个
+    `text`」。四份键集不同是设计。
     """
     values: List[str] = []
     ok = True
