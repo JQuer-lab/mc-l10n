@@ -31,6 +31,7 @@ import book
 import check as check_gate  # 本模块有同名函数 `check()`，必须起别名
 import classify
 import cmdkit
+import config
 import entries
 import glossary
 import layout
@@ -759,9 +760,15 @@ def _write_v5_keep_candidates(
     `#` 开头的是注释，粘贴时不要带上。命中条数写在上方注释行里，**不能写行尾** ——
     `glossary` 只认两列，第三个 `#` 列会让整张表报「列数不对」。
 
+    **组件字面量不入表**（实测 80 行数据行里 71 行是这种）：整条 `{"text":…}` 的 V5 空转
+    是**结构问题**（模型看到的是 JSON 源码，没有可翻的字），不是「该保留的署名」。
+    把它们混进这张「建议保留」的表，等于让 89% 的行指向一个错误的处置动作。这里只
+    计数、写在表头，让人知道「这一类另有 N 条，别在这张表里找」。
+
     每轮重写（含空表）：留着上一轮的内容会让人以为这一轮还有候选。
     """
     counts: Dict[str, int] = {}
+    component_rows = 0
     for entry in rows:
         if str(entry.get("why") or "") != "V5":
             continue
@@ -769,6 +776,9 @@ def _write_v5_keep_candidates(
         if not original or "\t" in original or "\n" in original:
             # TSV 断列 / 断行：这类原文贴不进术语表 —— 它们去
             # `lists/override-candidates.tsv`（`text:` + 转义，一行写完）。
+            continue
+        if cmdkit.is_component_literal(original):
+            component_rows += 1
             continue
         counts[original] = counts.get(original, 0) + 1
     lines = [
@@ -778,6 +788,11 @@ def _write_v5_keep_candidates(
         "# 含换行 / Tab 的原文在这里装不下，见 lists/override-candidates.tsv",
         "# 每行上方注释写它命中多少个槽 / 载体",
     ]
+    if component_rows:
+        lines.append(
+            f"# 另有 {component_rows} 条是整条组件字面量（`{{` / `[` 开头），**没有**列在这里："
+            "它们翻不动是结构问题，不是该保留的署名，贴进术语表只会把漏翻洗成正常"
+        )
     for original in sorted(counts, key=lambda key: (-counts[key], key)):
         lines.append(f"# {counts[original]} 条")
         lines.append(f"{original}\t{original}")
@@ -935,6 +950,7 @@ def _write_override_candidates(
         "# 数据行原样追加进 overrides.tsv（`cat lists/override-candidates.tsv >> overrides.tsv`",
         "# 会连注释一起带上 —— 注释行是合法的，`load_overrides()` 会跳过），再重跑 validate。",
         "# 数据行是 `text:<转义原文><TAB>KEEP<TAB><转义原文>`；\\n \\r \\t \\\\ 按两字符写。",
+        "# 合法取值只有 `KEEP`（整条不译）与 `SKIP`（这条不译、译文清空）；别写「保留」这类中文。",
         f"# 命中 {sum(counts.values())} 条 · {len(counts)} 种原文",
     ]
     for original in sorted(counts, key=lambda key: (-counts[key], key)):
@@ -998,6 +1014,7 @@ def _write_codename_candidates(
         "# validate（`cat lists/codename-keep-candidates.txt >> overrides.tsv` 会连注释",
         "# 一起带上 —— 注释行合法，`load_overrides()` 会跳过）。",
         "# 数据行是 `text:<转义原文><TAB>KEEP<TAB><转义原文>`；\\n \\r \\t \\\\ 按两字符写。",
+        "# 合法取值只有 `KEEP`（整条不译）与 `SKIP`（这条不译、译文清空）；别写「保留」这类中文。",
         f"# 翻回 {len(flipped)} 条 · 其中 ≤3 token 的 {len(counts)} 种原文进候选"
         f"（共 {sum(counts.values())} 条）",
     ]
@@ -2083,7 +2100,7 @@ def run(
         raise ValidateError(
             "术语表在 check 之后被改动（第 3 条）："
             f"记录 {str(recorded)[:12]}…，当前 {current[:12]}…。下一步："
-            f"`mc-l10n check --work \"{work}\"`（重新冻结术语表）→ 再跑 validate"
+            f"{config.self_command('check', '--work', work)}（重新冻结术语表）→ 再跑 validate"
         )
     try:
         frozen = glossary.load_frozen(glossary_path)
@@ -2278,9 +2295,7 @@ def run(
         )
     # 第二个请示点：拒收 + 待裁决一旦过阈值，就把「收尾还要多久」摆到人眼前。
     # 此前这一段零建模 —— 真图 146 分钟里 104 分钟花在这里，而预算句只在首翻前响过一次。
-    finishing_hint = agentplan.finishing_hint(
-        len(rejected) + len(idle_pending), len(candidates)
-    )
+    finishing_hint = agentplan.finishing_hint(len(rejected) + len(idle_pending))
     if finishing_hint:
         messages.append(finishing_hint)
     if width_warn:

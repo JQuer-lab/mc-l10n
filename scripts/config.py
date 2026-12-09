@@ -30,6 +30,7 @@ import json
 import os
 import pathlib
 import re
+import sys
 from typing import Dict, Mapping, Tuple
 
 import agentplan
@@ -304,6 +305,29 @@ class Config(dict):
 def _default_config_path() -> pathlib.Path:
     """skill 根下的默认配置；相对 `__file__` 定位。"""
     return pathlib.Path(__file__).resolve().parent.parent / "config.default.json"
+
+
+def _quote_argument(text: str) -> str:
+    """需要引号就加双引号：空串、含空白、含反斜杠（bash 与 cmd 都认这一种）。
+
+    反斜杠那条是为 bash 留的：`E:\\saves\\world` 不加引号会被当成转义序列吃掉，
+    粘过去就变成一个不存在的路径。
+    """
+    if not text or any(char.isspace() or char == "\\" for char in text):
+        return f'"{text}"'
+    return text
+
+
+def self_command(*args: object) -> str:
+    """拼一条**任意 CWD 都能粘**的自身调用命令：`<python> "<skill 根>/scripts/cli.py" <参数…>`。
+
+    只此一种形态：skill 里没有装成可执行文件的 `mc-l10n`，`python cli.py` 又只在
+    `scripts/` 里成立 —— 文档与报错照抄这两种旧写法都会当场失败。解释器与脚本都走
+    绝对路径并按需加引号（`sys.executable` 自己也可能带空格）。
+    """
+    parts = [sys.executable, str(pathlib.Path(__file__).resolve().parent / "cli.py")]
+    parts.extend(str(arg) for arg in args)
+    return " ".join(_quote_argument(part) for part in parts)
 
 
 def _read_json(path: pathlib.Path, what: str) -> object:

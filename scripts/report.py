@@ -361,6 +361,13 @@ def _residual_text(entry: Mapping[str, object]) -> str | None:
 VERIFY_CACHE = "verify.cache.json"
 VERIFY_CACHE_SCHEMA = 1
 
+#: 派工自检的产物（`translate` 写、`report` 读）：请求投影里一个字母都没有的条目。
+PROJECTION_DEFECT_FILE = "projection-defect.tsv"
+
+#: 停派工清单（`translate` 写、`report` 读）。与 `translate.STALLED_FILE` 同值，
+#: 但这里不 import `translate` —— 那会形成 `translate → report → translate` 的环。
+STALLED_FILE = "stalled.tsv"
+
 
 def _source_fp(source: sources.Source) -> Optional[List[int]]:
     """源文件的 `(size, mtime_ns)`；读不到 stat ⇒ `None`（该条不缓存，照常真读）。
@@ -1374,7 +1381,36 @@ def _failure_body(
             _section_body(picked, out_dir, f"failed-{name}", render=_failure_line)
         )
         body.append("")
+    # 停派工：同因失败到上限的条目仍在这几类失败态里（状态没被改），但光看「N 条失败」
+    # 会让人继续重发 —— 而重发正是它们不动的唯一原因。这一行把出口指出来。
+    if out_dir is not None:
+        stalled = _stalled_rows(out_dir)
+        if stalled:
+            body.extend(
+                [
+                    f"其中 **{len(stalled)} 条已连续 2 轮同因失败**，`translate` 已停止派发"
+                    f"（重发零收益）：见 `lists/{STALLED_FILE}`。处置只有两条 ——"
+                    "换路线（改载体 / 手工写回）或人工裁决，别继续重跑。",
+                    "",
+                ]
+            )
     return body
+
+
+def _stalled_rows(out_dir: pathlib.Path) -> List[List[str]]:
+    """读 `lists/stalled.tsv`（`translate` 每轮重写，无停派工条目即不存在）。"""
+    path = pathlib.Path(out_dir) / "lists" / STALLED_FILE
+    if not path.is_file():
+        return []
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return [
+        line.split("\t")
+        for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
 
 
 def _failure_line(entry: object) -> str:
@@ -2144,10 +2180,11 @@ def _replay_status(
 
 #: 单段最多**内联**多少条明细；超出的写进 `lists/<slug>.txt`。
 #:
-#: 实测的 `## 已翻` 有 5,000+ 行、`## 该翻未翻` 上千行 —— `report.md` 涨到几 MB，
-#: 编辑器打开就卡，而真正要看的只有「有多少条、头几条长什么样」。前 200 条足够
-#: 判断性质，剩下的外置成 TSV 供 `grep` / Excel 打开。
-INLINE_LIMIT = 200
+#: 实测的 `## 已翻` 有 5,000+ 行、`## 该翻未翻` 上千行 —— `report.md` 涨到 325 KB /
+#: 2,544 行 / 36 段，被直接推到面板上根本读不动。而正文真正要回答的只有「有多少条、
+#: 头几条长什么样」；**性质判完就该停**，剩下的全在清单里（`grep` / Excel 都行）。
+#: 5 条足够看出「是正文还是署名」，200 条只是把清单复制了一遍。
+INLINE_LIMIT = 5
 
 #: 外置清单里单个字段最多保留多少字符（一行上万字符的原文会让 TSV 没法看）。
 LIST_CELL_LIMIT = 200
@@ -2281,7 +2318,7 @@ def _entry_line(entry: object) -> str:
 #: 「全量达标状态」段。用例 `case_report_size_budget` 就钉这一条（超预算时 `ok` 不变）。
 REPORT_MAX_BYTES = 2 * 1024 * 1024
 
-#: 块级明细上限 = `INLINE_LIMIT`。**按块判，不按段判**（QA 裁决 1）。
+#: 块级明细上限：一个**连续明细块**内联超过这么多条、又没有外置指引行 ⇒ 违规。
 #:
 #: 为什么不能按段：一道缺口 5,394 项是**合法**的（每道闸门各自外置），三道 5,000 项的
 #: 段共 600 多行也照样合法 —— 段级行数把它们判成超预算（不该报却报），而单道
@@ -2291,7 +2328,11 @@ REPORT_MAX_BYTES = 2 * 1024 * 1024
 #: 内联 ≤ `INLINE_LIMIT` 并把其余写进 `lists/<slug>.txt`、段尾留一行指引。所以
 #: 「一个连续明细块既超过上限、又**没有**指引行」就是唯一的违规形态（= 有人绕过了
 #: 外置通路，直接往段里灌明细），这条判据正好只抓它。
-BLOCK_DETAIL_LIMIT = INLINE_LIMIT
+#:
+#: **故意不等于 `INLINE_LIMIT`**：`INLINE_LIMIT` 是「正文留几条样例」，可以随时调小；
+#: 这条是「多到这个量级就是绕过外置」的体量红线。把两者绑在一起，调小样例数会让
+#: 手写的十几条要点段（本来合规）全被判违规。
+BLOCK_DETAIL_LIMIT = 200
 
 #: 段尾那行指引的起始串（它也算 `- ` 开头，但**不是**明细，不能计入块内条数）。
 _POINTER_PREFIX = "- …（其余"
@@ -2565,6 +2606,158 @@ def merge_section(
         ) from exc
 
 
+#: 段序：摘要 → 结论（全量达标 / 重放 / 工具缺陷）→ 阶段耗时 → 闸门缺口与提示 → 其余。
+#:
+#: 为什么要有这一张表：段是**各阶段各自 merge 进来的**，谁先跑谁在前 —— `check` 的
+#: 闸门段因此排在全量达标状态之前，读者第一眼看到的是「哪道闸门过了」，而不是
+#: 「翻译做完了没有」。实测一份 36 段的报告里，结论段排在第 28 位。
+#: 表外的段按原相对顺序排在最后（新段不必登记也不会被丢掉）。
+SECTION_ORDER = (
+    "摘要",
+    "全量达标状态",
+    "本次重放集合状态",
+    "工具缺陷",
+    "阶段耗时",
+    "闸门缺口清单",
+    "闸门写回后不复检",
+    "闸门提示",
+)
+
+#: 正文只有「无」时也**必须保留**的段：它们本身就是结论（「需人工裁剪 0 条」与
+#: 「这一步没跑」是两件事，删掉段头就分不清了）。
+#: 其余纯列举段在空轮次直接不渲染 —— 一份报告里挂七八个「无」只增加噪声，
+#: 真实信息量为零。
+KEEP_WHEN_EMPTY = frozenset(
+    {
+        "摘要",
+        "全量达标状态",
+        "本次重放集合状态",
+        "工具缺陷",
+        "阶段耗时",
+        "闸门缺口清单",
+        "闸门写回后不复检",
+        "无可译文本",
+    }
+)
+
+#: 空段折叠进摘要那一行的行首。**每次先删再写**：报告是增量合并的，不清掉就会
+#: 一轮一轮地累积出十几行「本轮为 0」。
+COLLAPSED_PREFIX = "- 本轮为 0、未单列："
+
+
+def _split_sections(lines: Sequence[str]) -> Tuple[List[str], List[List[str]]]:
+    """把 `report.md` 切成 `(抬头行, [[段头, 正文…], …])`，块尾空行一律剥掉。"""
+    head: List[str] = []
+    blocks: List[List[str]] = []
+    for line in lines:
+        if line.startswith("## "):
+            blocks.append([line])
+        elif blocks:
+            blocks[-1].append(line)
+        else:
+            head.append(line)
+    for block in blocks:
+        while block and not block[-1].strip():
+            block.pop()
+    return head, blocks
+
+
+def _section_title(block: Sequence[str]) -> str:
+    """段头 `## 已翻（源内比对通过，5321）` ⇒ `已翻`（与 `merge_section` 同一匹配口径）。
+
+    只剥**末尾**那一对括号：段名自身可以带括号（`## 已识别未翻（明细）（0）` 的名字是
+    「已识别未翻（明细）」）。从第一个括号切会把名字削成「已识别未翻」，折叠进摘要
+    之后就对不上任何段名了。
+    """
+    text = block[0][3:] if block and block[0].startswith("## ") else ""
+    if text.endswith(("）", ")")):
+        cut = max(text.rfind("（"), text.rfind("("))
+        if cut > 0:
+            text = text[:cut]
+    return text.strip()
+
+
+def _arrange_report(path: pathlib.Path) -> List[str]:
+    """按 `SECTION_ORDER` 重排段序、折叠空段；返回被折叠的段名。
+
+    **重排必须是幂等的**：报告每跑一轮 `verify` 就被读进来重写一次，排序若不收敛，
+    同一份报告会一轮一个样。这里用「表内按表序、表外按原相对顺序」的稳定排序，
+    同一个输入永远给出同一个输出。
+
+    折叠只针对**纯列举段**（正文恰好一行「无」）：结论段在 `KEEP_WHEN_EMPTY` 里，
+    一条都不删 —— 「本轮需人工裁剪 0 条」和「本轮没跑这一步」是两件事。
+    """
+    target = pathlib.Path(path)
+    if not target.is_file():
+        return []
+    lines = target.read_text(encoding="utf-8").splitlines()
+    head, blocks = _split_sections(lines)
+    order = {name: index for index, name in enumerate(SECTION_ORDER)}
+
+    kept: List[List[str]] = []
+    dropped: List[str] = []
+    for block in blocks:
+        title = _section_title(block)
+        body = [line for line in block[1:] if line.strip()]
+        if title not in KEEP_WHEN_EMPTY and body == ["无"]:
+            dropped.append(title)
+            continue
+        kept.append(block)
+
+    present = {_section_title(block) for block in kept}
+    # 折叠行要**收敛**：这一段本身是上一次跑出来的产物，读回来时若只按「这一轮新折叠
+    # 了谁」重写，第二次跑就没有新折叠对象 ⇒ 行消失 ⇒ 同一份产物一轮一个样。
+    # 所以名字取「上次记下的 ∪ 这次新折叠的」，再减掉已经重新出现的段。
+    names: List[str] = []
+    for block in kept:
+        if _section_title(block) != "摘要":
+            continue
+        for line in block:
+            if not line.startswith(COLLAPSED_PREFIX):
+                continue
+            for name in line[len(COLLAPSED_PREFIX) :].split("、"):
+                name = name.strip()
+                if name and name not in names:
+                    names.append(name)
+    for name in dropped:
+        if name not in names:
+            names.append(name)
+    names = [name for name in names if name not in present]
+
+    if names:
+        note = f"{COLLAPSED_PREFIX}{'、'.join(names)}"
+        for block in kept:
+            if _section_title(block) != "摘要":
+                continue
+            # 先删旧行再追加，否则一轮加一行。删完还要剥掉它前面那行空行 ——
+            # 留着的话下一轮会在同一位置再叠一行空行，文件就一轮长一行。
+            block[:] = [line for line in block if not line.startswith(COLLAPSED_PREFIX)]
+            while block and not block[-1].strip():
+                block.pop()
+            block.extend(["", note])
+            break
+    else:
+        for block in kept:
+            if _section_title(block) == "摘要":
+                block[:] = [line for line in block if not line.startswith(COLLAPSED_PREFIX)]
+                break
+
+    ordered = sorted(
+        enumerate(kept), key=lambda pair: (order.get(_section_title(pair[1]), len(order)), pair[0])
+    )
+    merged: List[str] = []
+    if head:
+        merged.extend(head)
+        while merged and not merged[-1].strip():
+            merged.pop()
+    for _, block in ordered:
+        if merged:
+            merged.append("")
+        merged.extend(block)
+    target.write_text("\n".join(merged).rstrip("\n") + "\n", encoding="utf-8")
+    return dropped
+
+
 def write_header(path: pathlib.Path, header: Sequence[str]) -> None:
     """只替换 `## ` 之前的抬头（标题 + 输入 / 版本），已有各段原样保留。"""
     target = pathlib.Path(path)
@@ -2622,43 +2815,45 @@ def _write_chain_gap(counts: Mapping[str, object], out_dir: pathlib.Path) -> str
     )
 
 def _timing_body(out_dir: pathlib.Path) -> List[str]:
-    """「阶段耗时」段正文（只读 `stats.json`；一段 `elapsed` 都没有时返回空表 → 省略）。
+    """「阶段耗时」段正文（读 `stats.<阶段>.jsonl` 的全部行；一行 `elapsed` 都没有则省略）。
 
     为什么值得单列一段：`stats.json` 每段只留 `ran_at` 的时候，阶段耗时只能靠相邻两段
     相减，中间插了别的阶段就减错。实测 44 分钟的图里 `check` 占 18'32"（42%），
     却是翻 `at` 才发现 —— 问题不是没有数据，是数据不在一个能读的地方。
 
+    **必须读 jsonl 而不是 `stats.json`**：后者按阶段只留最后一次运行，把它当合计就是
+    拿末次冒充累计。实测 `check` 真实累计 438.9 s，旧实现印 82.8 s（低报 5.3 倍）——
+    而「慢在哪」问的正是累计。三列口径各自写清：累计 / 运行次数 / 最后一次。
+
     `elapsed` 是**诊断量**：它不进任何闸门、不影响达标判定，只回答「慢在哪」。
     旧产物没有这个键 ⇒ 整段省略（不印一张空表）。
     """
-    groups = stats.read_payload(out_dir)
     rows: List[str] = []
     total = 0.0
     for phase in stats.PHASES:
-        group = groups.get(phase) or {}
-        value = group.get(stats.ELAPSED_KEY)
-        if value is None:
+        history = stats.elapsed_history(out_dir, phase)
+        if not history["runs"]:
             continue
-        seconds = float(value)  # type: ignore[arg-type]
+        seconds = float(history["total"])
         total += seconds
         rows.append(
-            f"| {phase} | {seconds:.1f} s | {group.get(stats.RAN_AT_KEY) or '-'} |"
+            f"| {phase} | {seconds:.1f} s | {history['runs']} | {history['last'] or '-'} |"
         )
     if not rows:
         return []
     body = [
-        "墙钟耗时（`stats.json` 各段的 `elapsed`，**诊断量，不进任何判定**）：",
+        "墙钟耗时（`stats.<阶段>.jsonl` 逐行累计，**诊断量，不进任何判定**）：",
         "",
-        "| 阶段 | 耗时 | 收尾时刻（UTC） |",
-        "| --- | --- | --- |",
+        "| 阶段 | 累计 | 运行次数 | 最后一次（UTC） |",
+        "| --- | --- | --- | --- |",
     ]
     body.extend(rows)
-    body.append(f"| **合计** | **{total:.1f} s** | — |")
+    body.append(f"| **合计** | **{total:.1f} s** | — | — |")
     body.extend(
         [
             "",
-            "口径：只统计**完整跑完**的阶段（`write --dry-run` 不落统计；中途抛错也不落）。"
-            "同一阶段重跑会覆盖本段，历史看 `stats.<阶段>.jsonl`。",
+            "口径：累计 = 该阶段**历次运行**之和（含中途失败前已耗的时间；同一阶段重跑不再"
+            "覆盖）。只统计完整跑完并落了快照的阶段（`write --dry-run` 不落统计）。",
         ]
     )
     return body
@@ -3108,6 +3303,27 @@ def _sections_diagnostic(ctx: Mapping[str, object]) -> None:
     )
 
 
+def _projection_defect_rows(out_dir: pathlib.Path) -> List[List[str]]:
+    """读 `lists/projection-defect.tsv`：派工时**发不出可译文本**的条目（工具缺陷）。
+
+    不是待裁决：这些条目在任何后端都不会变（请求里只剩 `__MC_KEEP_n__`），重翻无效。
+    文件由 `translate` 每轮重写，无缺陷时不存在 ⇒ 这里返回空表。
+    """
+    path = pathlib.Path(out_dir) / "lists" / PROJECTION_DEFECT_FILE
+    if not path.is_file():
+        return []
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    rows: List[List[str]] = []
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        rows.append(line.split("\t"))
+    return rows
+
+
 def _sections_tail(ctx: Mapping[str, object]) -> None:
     """成书结论、全量达标、重放段状态、全图命令体检、可视化素材、原文被清空告警。
     """
@@ -3146,6 +3362,28 @@ def _sections_tail(ctx: Mapping[str, object]) -> None:
         "全量达标状态",
         ctx["full_body"],
         heading=f"## 全量达标状态（{'通过' if ctx["full_ok"] else '不通过'}）",
+    )
+    # 工具缺陷单列一段：它不是「待裁决」也不是「待重翻」，把处置写清楚才不会有人
+    # 拿着这批 uid 反复重发（重发零收益 —— 请求里本来就没有可译的字）。
+    defect_body: List[str] = []
+    if not ctx["defects"]:
+        defect_body.append("无")
+    else:
+        defect_body.extend(
+            f"- `{row[0]}` 原文 {_cell(row[3] if len(row) > 3 else '', 24)!r}"
+            f"（{row[1] if len(row) > 1 else ''} / {row[2] if len(row) > 2 else ''}）"
+            for row in ctx["defects"]
+        )
+        defect_body.append("")
+        defect_body.append(
+            "这些条目的请求投影里只剩占位符（没有可译文本），任何后端都翻不动 ⇒ "
+            "**重翻无效**。处置只有两条：改载体解析（让文本能被抽出来）或人工写回。"
+        )
+    merge_section(
+        ctx["report_path"],
+        "工具缺陷",
+        defect_body,
+        heading=f"## 工具缺陷（无法下发文本，{len(ctx["defects"])} 条）",
     )
     merge_section(
         ctx["report_path"],
@@ -3415,6 +3653,7 @@ def _judgement_body(
     residual: List[dict],
     low_conf: List[dict],
     entries_total: int,
+    defects: Sequence[Sequence[str]] = (),
 ) -> tuple:
     """全量段的判定正文：逐条列依据，最后落脚到「判定：达标 / 不达标」。
 
@@ -3454,9 +3693,7 @@ def _judgement_body(
     )
     # 收尾闭环估算（**告警，不进判定**）：与 `validate` 收尾摘要同一句话、同一份算术。
     # 只在报告里也印一份的理由很实在 —— 终端那一闪而过，人真正回头翻的是这一份。
-    finishing_hint = agentplan.finishing_hint(
-        counts["idle_pending"] + rejects_now, entries_total
-    )
+    finishing_hint = agentplan.finishing_hint(counts["idle_pending"] + rejects_now)
     if finishing_hint:
         full_body.append(f"- {finishing_hint}")
     # 修正层未消化的译文：**不是门**（不改任何状态），但必须可见 ——
@@ -3490,6 +3727,15 @@ def _judgement_body(
         " 不计入；明细见「残留审计」段）"
     )
     full_ok = full_ok and counts["audit_residual"] == 0
+    # 工具缺陷**计入不达标**，但原因是「工具发不出可译文本」而不是「译者没翻」：
+    # 这些条目重翻多少轮都不会变（模型拿到的就是几个占位符）。不单列的话，报告只会
+    # 把它们算进「该翻未翻」，让人以为再派一轮就能解决。
+    if defects:
+        full_body.append(
+            f"- 工具缺陷 = {len(defects)}（请求投影里一个字母都没有，只剩占位符 ⇒ "
+            "重翻无效；明细见「工具缺陷」段与 "
+            f"`lists/{PROJECTION_DEFECT_FILE}`）"
+        )
     if judgement_line:
         full_body.append(
             f"- 判定：{'达标' if full_ok else '不达标'}（统计范围＝全量 `entries.json`）"
@@ -3584,6 +3830,9 @@ def _publish_report(out_dir: pathlib.Path, ctx: Dict[str, object]) -> None:
         ) from exc
     ctx["report_path"] = report_path
     _sections(ctx)
+    # 段序与空段折叠在**全部段合并之后**做：段是各阶段各自 merge 进来的，只有到这里
+    # 才知道这一轮究竟有哪几段、各自几行。
+    _arrange_report(report_path)
 
     # 全部段合并完 ⇒ 一次原子替换（`os.replace` 同分区是原子的）。到这里为止
     # 出任何异常，旧的 `report.md` 都没被动过，临时文件留给下次覆盖。
@@ -3675,8 +3924,9 @@ def run(
     # 抬头与摘要表要的三轴 / 空转分层 / 五类失败态，同样出自 `counts_ctx`。
     axes, tiers, failures = counts_ctx["axes"], counts_ctx["tiers"], counts_ctx["failures"]
 
+    defects = _projection_defect_rows(out_dir)
     full_ok, full_body = _judgement_body(
-        counts, failures, rejects_now, residual, low_conf, len(payload["entries"])
+        counts, failures, rejects_now, residual, low_conf, len(payload["entries"]), defects
     )
     if replay is None:
         replay_ok: bool | None = None
@@ -3742,6 +3992,7 @@ def run(
         "audit_rows": audit_rows,
         "book_gaps": book_gaps,
         "done": done,
+        "defects": defects,
         "failed": failed,
         "full_body": full_body,
         "full_ok": full_ok,

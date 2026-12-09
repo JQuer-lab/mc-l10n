@@ -54,7 +54,7 @@ from __future__ import annotations
 import hashlib
 import pathlib
 import time
-from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import apply
 import classify
@@ -584,6 +584,8 @@ def _gate_glossary(out_dir: pathlib.Path, bucket: dict, empty_input: bool) -> st
     path = out_dir / "glossary.tsv"
     candidates_path = out_dir / "glossary.candidates.tsv"
     digest = glossary.frozen_hash(path)
+    # 两条 fail 文案都要给「重跑 check」的命令，图名与产物根不许让执行者自己拼。
+    next_check = config.self_command("check", "--work", str(out_dir.parent))
     if not path.is_file():
         if empty_input:
             #  空输入段：`gate = pass（不是 blocked）`；0 条 todo 不发提示词、
@@ -594,7 +596,7 @@ def _gate_glossary(out_dir: pathlib.Path, bucket: dict, empty_input: bool) -> st
             bucket,
             f"缺少冻结术语表 {path}：候选表见 {candidates_path}；"
             f"把候选表里的专名定稿后写进 {path.name}（至少 1 条），再重跑 check。"
-            f"下一步：`mc-l10n check --work \"{out_dir.parent}\"`",
+            f"下一步：{next_check}",
         )
         return digest
     try:
@@ -626,7 +628,7 @@ def _gate_glossary(out_dir: pathlib.Path, bucket: dict, empty_input: bool) -> st
                 "打通流程，后续再补；"
                 "0 字节表等于「没建表」——空表照跑会让 V4 术语校验与跨条目一致性"
                 "全部静默失效。请给候选表定稿后写进 glossary.tsv 再重跑 check。"
-                f"下一步：`mc-l10n check --work \"{out_dir.parent}\"`",
+                f"下一步：{next_check}",
             )
             return digest
         _note(
@@ -635,14 +637,17 @@ def _gate_glossary(out_dir: pathlib.Path, bucket: dict, empty_input: bool) -> st
             "空表是唯一可能的表",
         )
     _note(bucket, f"glossary_hash = {digest[:12]}…")
-    # 重叠登记是**合法且常见**的（`Smith` / `Smith & Sons`）：V4 按「长词优先」
-    # 处理，短词只在独立出现时才被要求定译。这里只把组合摆出来，不参与判定 ——
-    # 不做这条提示的话，人看到译文里没有「史密斯」会以为漏译，实际是长词的定译
-    # 已经覆盖（`term_violations()` 的口径）。
+    # 重叠登记是**合法且常见**的（`Smith` / `Smith & Sons`）。但「长词优先」是**逐次出现**
+    # 判的：只有当这一次出现被某个已登记长词完整包住，才不单独要求短词。说成无条件的
+    # 「短词仅在独立出现时才要求」，人会以为登记了 `RING` 就不必再管 `RED RING` 里的
+    # 「金环」—— 而 `RED RING` 自己没登记，那一处照旧要求定译，于是攒出一批莫名其妙的
+    # V4 拒收。判据在 `glossary._covered_by_longer()`，这里只把话说准，不参与判定。
     for short, long in glossary.overlapping_terms(frozen):
         _note(
             bucket,
-            f"术语表重叠登记：{short} ⊂ {long}（长词优先，短词仅在独立出现时才要求）",
+            f"术语表重叠登记：{short} ⊂ {long}。长词优先只在**这一次出现被某个已登记长词"
+            f"完整包住**时生效；{short} 只要有任意一次落在长词之外（`{long}` 本身没登记"
+            "也算），照旧要求它的定译",
         )
     return digest
 
@@ -1047,6 +1052,48 @@ def _glossary_override_conflicts(
     return found
 
 
+def precheck(root: str, work: str = scan.DEFAULT_WORK) -> dict:
+    """只跑第 5 / 8 道（术语表 + 保留项裁决），给 `run` 在 `scan` 之后用。
+
+    为什么只这两道：八道里只有它们是「**人还没准备好**」的闸门 —— 其余六道判的是产物
+    与源的一致性，`scan` 刚跑完时必然成立。而 `run` 被定为默认入口「一条命令跑完」，
+    有候选的图却注定在 `check` 停一次，那一次的花费（实测 63.9 s，其中第 4 道 62.5 s）
+    是纯损失：明明两条 `0.0 s` 的判定就能提前说「先去填表」。
+
+    **判据一条不放宽**：调的是 `gate()` 里同一对实现（`_gate_glossary` /
+    `_gate_keep_candidates`），只是不跑其余六道；`check` 之后仍按原样全跑。
+    """
+    out_dir = scan.out_dir_for(root, work)
+    scan.require_entries(out_dir, CheckError)
+    try:
+        registry.apply_config(config.load(require_key=False), out_dir)
+    except config.ConfigError as exc:
+        raise CheckError(f"默认配置不可用: {exc}") from exc
+    except registry.RegistryError as exc:
+        raise CheckError(str(exc)) from exc
+    payload = scan.load_entries(out_dir, CheckError)
+    manifest = entries.read_json_map(out_dir / "manifest.json")
+    problem = scan.schema_error(manifest) or scan.structural_error(manifest, out_dir)
+    if problem:
+        raise CheckError(problem)
+    row_list = list(payload["entries"])  # type: ignore[index]
+    todo = sum(1 for entry in row_list if entry.get("status") == "todo")
+    empty_input = not row_list or todo == 0
+
+    glossary_bucket = _gate(5)
+    _gate_glossary(out_dir, glossary_bucket, empty_input)
+    keep_bucket = _gate(8)
+    _gate_keep_candidates(out_dir, payload, keep_bucket)
+    gaps = [bucket for bucket in (glossary_bucket, keep_bucket) if not bucket["ok"]]
+    return {
+        "gate": GATE_BLOCKED if gaps else GATE_PASS,
+        "out_dir": str(out_dir),
+        "checks": [glossary_bucket, keep_bucket],
+        "gaps": gaps,
+        "empty_input": empty_input,
+    }
+
+
 def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     """跑完第 0 道 + 八道闸门并汇总（**纯只读**，不落盘）；返回 `checks` / `gaps` / `gate`。
 
@@ -1144,25 +1191,29 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     checks.append(bucket)
 
     # 4. 按组重建器往返
-    bucket = _gate(4)
     broken: List[str] = []
-    _gate_rebuild(payload, source_map, bucket, broken)
-    # 写回之后本道的前提失效（源已是译文）：有写前通过记录时记 `stale`，**不阻断**，
-    # 但差异明细一条不删 —— 报告里要能看到「哪些组按写回后的源重建会不一致」。
-    stale_reason = (
-        _rebuild_stale_reason(manifest, out_dir, checks[0]["ok"]) if not bucket["ok"] else ""
-    )
-    if stale_reason:
-        bucket["stale"] = True
-        bucket["stale_reason"] = stale_reason
-        bucket["ok"] = True
-        _note(bucket, f"写回后不复检：{len(bucket['items'])} 项往返差异按「前提已变」处理")
-    _note(
-        bucket,
-        f"往返自检 {bucket.get('groups', 0)} 组：按源文件批量重建"
-        f"（{bucket.get('files', 0)} 次 plan_file 覆盖全文件，逐组判定）",
-    )
-    _note(bucket, "载荷自检只覆盖参与 chunk（未建条目的 chunk 不解析）")
+    bucket = _rebuild_reused(out_dir, manifest)
+    if bucket is not None:
+        _note(bucket, REBUILD_REUSE_NOTE)
+    else:
+        bucket = _gate(4)
+        _gate_rebuild(payload, source_map, bucket, broken)
+        # 写回之后本道的前提失效（源已是译文）：有写前通过记录时记 `stale`，**不阻断**，
+        # 但差异明细一条不删 —— 报告里要能看到「哪些组按写回后的源重建会不一致」。
+        stale_reason = (
+            _rebuild_stale_reason(manifest, out_dir, checks[0]["ok"]) if not bucket["ok"] else ""
+        )
+        if stale_reason:
+            bucket["stale"] = True
+            bucket["stale_reason"] = stale_reason
+            bucket["ok"] = True
+            _note(bucket, f"写回后不复检：{len(bucket['items'])} 项往返差异按「前提已变」处理")
+        _note(
+            bucket,
+            f"往返自检 {bucket.get('groups', 0)} 组：按源文件批量重建"
+            f"（{bucket.get('files', 0)} 次 plan_file 覆盖全文件，逐组判定）",
+        )
+        _note(bucket, "载荷自检只覆盖参与 chunk（未建条目的 chunk 不解析）")
     checks.append(bucket)
 
     # 5. 术语表
@@ -1229,7 +1280,15 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
 #: 闸门结论凭据的 schema（格式一变就必须整体失效，不许「旧格式当新格式读」）。
 #: 2 起多记 `keep_candidates_hash`：裁决表改了而凭据还能复用，等于让「填了但不重扫」
 #: 的那批条目直接从复用的闸门底下溜过去。
-GATE_STAMP_SCHEMA = 2
+#: 3 起多记 `rebuild` 子凭据（只服务第 4 道，见 `rebuild_key()`）。
+GATE_STAMP_SCHEMA = 3
+
+#: 第 4 道子凭据在 `gate_stamp` 里的键名。
+REBUILD_STAMP_KEY = "rebuild"
+
+#: 第 4 道沿用上次结论时追加的信息项。它**不进凭据**：进了就会一轮一轮地累积
+#: （沿用 → 记下含「沿用」的 notes → 下次沿用又把它们读回来再加一条）。
+REBUILD_REUSE_NOTE = "第 4 道沿用上次通过结论（产物 / 源 / 载体表 / 代码均未变）"
 
 
 def keep_candidates_hash(out_dir: str | pathlib.Path) -> str:
@@ -1256,6 +1315,104 @@ def _gate_entries_stat(out_dir: pathlib.Path) -> dict:
     return {"size": int(stat.st_size), "mtime_ns": int(stat.st_mtime_ns)}
 
 
+def code_fingerprint() -> str:
+    """`scripts/*.py` 的 `(名字, 大小, mtime_ns)` 摘要 —— 第 4 道判据的**代码侧**开关。
+
+    改了第 4 道的判据代码却沿用上次结论，等于拿旧结论给新代码背书。glob 一次覆盖
+    全部模块（含以后新增的），不必手工维护清单。
+    """
+    items: List[str] = []
+    for path in sorted(pathlib.Path(__file__).resolve().parent.glob("*.py")):
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        items.append(f"{path.name}\t{stat.st_size}\t{stat.st_mtime_ns}")
+    return hashlib.sha256("\n".join(items).encode("utf-8")).hexdigest()
+
+
+def rebuild_key(out_dir: pathlib.Path) -> dict:
+    """第 4 道结论的失效条件：产物 / 源 / 载体表 / 代码，四项全不变才认上次的结论。
+
+    **不含术语表**：这正是本道独立凭据的全部意义 —— 第 4 道做的是「按 ref 重建源字节」，
+    与术语表定译了什么无关；把它算进 key 就退化成「改术语表陪跑 62.5 秒」。
+    """
+    recorded = fingerprint.load(out_dir) or {}
+    return {
+        "entries": _gate_entries_stat(out_dir),
+        "fingerprint_digest": str(recorded.get("digest") or ""),
+        "registry_hash": registry.registry_hash(),
+        "code": code_fingerprint(),
+    }
+
+
+def _rebuild_reused(
+    out_dir: pathlib.Path, manifest: Mapping[str, object]
+) -> Optional[dict]:
+    """第 4 道能否沿用上次结论：能则返回**等价 bucket**，否则 `None`。
+
+    为什么单给这一道做凭据：整体 `gate_stamp` 是全有或全无，改一次术语表就把第 1–8
+    道全部重跑，而第 4 道与术语表无关 —— 实测 6 次 `check` 共 438.9 秒，其中 4 次是
+    这种陪跑。其余 7 道合计 1.4 秒，再各造一套凭据只会多出失效面、不换来时间。
+
+    只认「干净通过」的记录（`ok` 且非 `stale`、差异为空）：差异项与 stale 判据都是
+    **当时那一版产物**的结论，换个时刻未必成立；而且差异项里带路径，塞进凭据就破了
+    「凭据只放判据」这条。这两种情形宁可重跑，省下的时间不值这个风险。
+    `notes` / `groups` / `files` 一并还原 —— 它们决定报告里那两行信息项，重算就得
+    重跑本道，等于没省。
+    """
+    stamp = manifest.get("gate_stamp")
+    if not isinstance(stamp, Mapping) or stamp.get("schema") != GATE_STAMP_SCHEMA:
+        return None
+    recorded = stamp.get(REBUILD_STAMP_KEY)
+    if not isinstance(recorded, Mapping) or not recorded.get("ok"):
+        return None
+    if recorded.get("items") or recorded.get("stale"):
+        return None
+    try:
+        current = rebuild_key(out_dir)
+    except (registry.RegistryError, OSError):
+        return None
+    if dict(recorded.get("key") or {}) != current:
+        return None
+    bucket = _gate(4)
+    bucket["notes"] = [str(note) for note in (recorded.get("notes") or [])]
+    for name in ("groups", "files"):
+        if recorded.get(name):
+            bucket[name] = int(recorded[name])  # type: ignore[arg-type]
+    return bucket
+
+
+def _rebuild_stamp(result: Mapping[str, object], out_dir: pathlib.Path) -> dict:
+    """从本次 `gate()` 的结果里抽出第 4 道，连同它的失效条件一起记下。
+
+    不记差异项：它只在「本道没过」或「写回后不复检」时非空，而这两种情形一律不复用
+    （理由见 `_rebuild_reused()`），记下来只是把路径写进凭据。`ok` / `items` / `stale`
+    三个字段仍留在结构里，读侧据此判「这条不能复用」。
+    """
+    for bucket in result["checks"]:  # type: ignore[union-attr]
+        if int(bucket.get("no") or 0) != 4:
+            continue
+        try:
+            key = rebuild_key(out_dir)
+        except (registry.RegistryError, OSError):
+            key = {}
+        return {
+            "ok": bool(bucket.get("ok")),
+            "items": len(bucket.get("items") or []),
+            "stale": bool(bucket.get("stale")),
+            "notes": [
+                str(note)
+                for note in (bucket.get("notes") or [])
+                if str(note) != REBUILD_REUSE_NOTE
+            ],
+            "groups": int(bucket.get("groups") or 0),
+            "files": int(bucket.get("files") or 0),
+            "key": key,
+        }
+    return {}
+
+
 def gate_stamp(out_dir: pathlib.Path, result: Mapping[str, object]) -> dict:
     """把本次闸门结论连同**失效条件**一起记下来。
 
@@ -1280,6 +1437,8 @@ def gate_stamp(out_dir: pathlib.Path, result: Mapping[str, object]) -> dict:
         "overrides_hash": str(hashes.get("overrides_hash") or ""),  # type: ignore[union-attr]
         "registry_hash": str(hashes.get("registry_hash") or ""),  # type: ignore[union-attr]
         "keep_candidates_hash": str(hashes.get("keep_candidates_hash") or ""),  # type: ignore[union-attr]
+        # 第 4 道的独立凭据：整体凭据失效（如改了术语表）时，本道仍可能命中。
+        REBUILD_STAMP_KEY: _rebuild_stamp(result, out_dir),
     }
 
 
@@ -1343,6 +1502,8 @@ def refresh_gate_stamp(
     —— 重判就成了「顺手把闸门也重跑一遍」，与复用的目的正相反。
     """
     recorded = fingerprint.load(out_dir) or {}
+    previous = manifest.get("gate_stamp")
+    rebuild = dict(previous.get(REBUILD_STAMP_KEY) or {}) if isinstance(previous, Mapping) else {}
     return {
         "schema": GATE_STAMP_SCHEMA,
         "gate": str(manifest.get("gate") or ""),
@@ -1356,6 +1517,10 @@ def refresh_gate_stamp(
         # 失效条件，按**现场**重签（不是结论，不重判）：重签发生在闸门刚跑过的同一轮，
         # 此刻的裁决表就是被校验过的那一份。
         "keep_candidates_hash": keep_candidates_hash(out_dir),
+        # 子凭据原样带上，**不重签**：它的 key 含 `entries.json` 的 stat，而本函数正是
+        # 在 `entries.json` 刚被改过之后调用 —— 重签等于把「产物已变」洗成「没变」，
+        # 下一轮第 4 道就会拿旧结论去背书新产物。原样带着，key 自然对不上，本道重跑。
+        REBUILD_STAMP_KEY: rebuild,
     }
 
 

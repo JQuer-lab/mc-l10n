@@ -381,6 +381,48 @@ def snapshot(
     return target
 
 
+def elapsed_history(out_dir: pathlib.Path | str, phase: str) -> dict:
+    """某阶段**历次运行**的耗时汇总：`{"total", "runs", "last"}`。
+
+    为什么不读 `stats.json`：它按阶段只留**最后一次**（`merge()` 只替换自己那段），
+    把它当合计就是拿末次冒充累计 —— 实测 `check` 的真实累计 438.9 s 被印成 82.8 s，
+    低报 5.3 倍，而「慢在哪」这个问题恰恰要累计。真相在 `stats.<阶段>.jsonl`：
+    每一行的 `counts[phase].elapsed` 就是那一次运行的墙钟秒数。
+
+    缺 `elapsed` 的行（旧产物）不计入累计，但**仍算一次运行** —— 次数回答「跑了几轮」，
+    与「有几轮记了耗时」是两件事。
+    """
+    path = pathlib.Path(out_dir) / SNAPSHOT_TEMPLATE.format(phase=phase)
+    total = 0.0
+    runs = 0
+    last = ""
+    if not path.is_file():
+        return {"total": total, "runs": runs, "last": last}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {"total": total, "runs": runs, "last": last}
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        group = (record.get("counts") or {}).get(phase)
+        if not isinstance(group, dict):
+            continue
+        runs += 1
+        value = group.get(ELAPSED_KEY)
+        if isinstance(value, (int, float)):
+            total += float(value)
+        last = str(group.get(RAN_AT_KEY) or last or "")
+    return {"total": total, "runs": runs, "last": last}
+
+
 def _materialize(
     out_dir: pathlib.Path | str, payload: Mapping[str, Mapping[str, object]]
 ) -> None:

@@ -1603,6 +1603,8 @@ LIST_SCOPES = {
     "codename-keep-candidates": "条目级 · 疑似打码串（可直接贴进 overrides.tsv 的 `text:` KEEP 行）",
     "mixed-residue": "条目级 · 中英混排待裁决（不阻断交付）",
     "idle-pending": "条目级 · 待裁决（按原文分组）",
+    "projection-defect": "条目级 · 工具缺陷（请求投影里没有可译文本，重翻无效）",
+    "stalled": "条目级 · 停派工（同一原因连续失败到上限，重发零收益）",
     "v5-keep-candidates": "条目级 · 疑似署名（按原文分组，可贴进 glossary.tsv）",
     "keep-candidates": "条目级 · 裁决（署名 / 品牌 / 罗马数字 / 纯格式串：整串要不要译）",
     "done": "条目级 · 译文与源内现值逐条相等",

@@ -1158,7 +1158,7 @@ def structural_error(
         f"{registry.MAP_STRUCTURAL_FILE} 的声明与产物不一致（声明只在 scan 建条目那一刻"
         f"生效，对已有条目没有追溯力）：{'；'.join(detail)}。"
         "继续跑会在**旧视图**上出清单（该抽的字面量没抽、该放行的地方还在待办里）。"
-        f'下一步：`mc-l10n scan "{root}" --work "{work}"`'
+        f"下一步：{config.self_command('scan', root, '--work', work)}"
         "（重扫不会丢已翻内容：按 source_file + stable_key 搬运旧译文）"
     )
 

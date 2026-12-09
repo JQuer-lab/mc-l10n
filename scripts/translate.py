@@ -53,6 +53,7 @@ import layout
 import registry
 import report
 import scan
+import sources
 import stats as stats_mod
 
 # --------------------------------------------------------------------------
@@ -118,7 +119,7 @@ SAVE_INTERVAL = 60.0
 #:
 #: 风格类说明追加到规则末尾会让模型收缩输出，该教训与替代做法见 `_NOTE_CONTEXT` 上方。
 #: 这几条是「改一处连带改另一处」的耦合：升版前先读 `_NOTE_CONTEXT` 与 `build_body()`。
-PROMPT_VERSION = "v13"
+PROMPT_VERSION = "v14"
 
 SYSTEM_PROMPT = """你是 Minecraft 地图本地化译者。把输入的原文逐条译成简体中文，只输出一个 JSON 对象。原文可能是英文，也可能是其他语言（德语、匈牙利语等），一律按语义译成中文；语言本身不构成保留原文的理由。
 
@@ -485,6 +486,11 @@ _NOTE_UI_LABEL = (
     "单个英文词也照常译。"
 )
 
+_NOTE_MULTI_SEGMENT = (
+    "多段组件：占位符之间是同一行里的连续片段，逐段译、不得跨占位符搬字；"
+    "占位符本身原样带回。"
+)
+
 
 def _is_ui_label(text: str) -> bool:
     """这段原文是不是**纯方括号 UI 标签**（`[Next]` / `[ Rounds ]` / `[ Stage `）。
@@ -509,22 +515,78 @@ def _masked_of(entry: Mapping[str, object]) -> Tuple[str, List[str]]:
     """该条的 `(挖空串, 片段清单)`；请求与还原共用同一份推导。"""
     return excavate(str(entry.get("original") or ""))
 
-def _request_text_of(entry: Mapping[str, object]) -> Tuple[str, List[str]]:
-    """**请求侧**的 `(挖空串, 片段清单)`。
+def _component_projection(original: str) -> Optional[Tuple[str, List[str]]]:
+    """多节点组件 → `(挖空串, 骨架片段)`，形态是 `K0 + t0 + K1 + t1 + … + Kn`（`K` 是占位符、`t` 是段内文本）。
 
-    原文是「整条组件字面量且只有一个 `text` 节点」时（实测 10 条
-    `["",{"text":"Fishing Net","italic":false}]`），只把内层文本下发 —— 否则模型看到的是
-    JSON 源码，`excavate()` 会把整条当 JSON 碎片保护起来、一个可译片段都不剩，
-    模型只能原样抄回（V5 拒收）。
+    骨架片段**含各段 `text` 值两侧的引号**，`restore()` 原样拼回即得完整组件 ——
+    与单节点路径的 `splice_component_text()` 同一个语义（译文落在引号内、骨架逐字节
+    不变），但不需要在回包后再定位一次。
 
-    回包侧由 `_restore_group()` 按**原字节位置**回填（`cmdkit.splice_component_text`），
-    两处必须成对：请求换了入参而还原没跟着换，就会把 JSON 骨架当译文写回去。
+    任一骨架片段为空 ⇒ `None`：`restore_ok()` 不接受空片段，而且空片段意味着两段文本
+    紧贴，那种形态不该猜。段内文本仍过 `excavate()`：单节点路径一直保护 `%s` / `§a`，
+    多段不该降级。
+    """
+    spans = cmdkit.component_text_spans(original)
+    if not spans:
+        return None
+    fragments: List[str] = []
+    pieces: List[str] = []
+    cursor = 0
+
+    def _emit_skeleton(fragment: str) -> None:
+        fragments.append(fragment)
+        pieces.append(KEEP_TOKEN.format(len(fragments) - 1))
+
+    for inner, (start, end) in spans:
+        if not inner.strip():
+            return None
+        # 区间**含两侧引号**（`component_text_spans()` 的口径）：开引号收进这一段骨架，
+        # 闭引号留给下一段 —— 译文字面量因此落在原来的引号之间，不需要重新转义。
+        skeleton = original[cursor : start + 1]
+        if not skeleton:
+            return None
+        _emit_skeleton(skeleton)
+        masked_inner, inner_fragments = excavate(inner)
+        # 段内片段的编号顺延到已发出的骨架之后：`excavate()` 的编号是段内从 0 起的。
+        offset = len(fragments)
+        pieces.append(
+            KEEP_PATTERN.sub(
+                lambda match: KEEP_TOKEN.format(int(match.group(1)) + offset), masked_inner
+            )
+        )
+        fragments.extend(inner_fragments)
+        cursor = end - 1
+    tail = original[cursor:]
+    if not tail:
+        return None
+    _emit_skeleton(tail)
+    return "".join(pieces), fragments
+
+
+def _request_text_of(entry: Mapping[str, object]) -> Tuple[str, List[str], bool]:
+    """**请求侧**的 `(挖空串, 片段清单, 是否多段投影)`。
+
+    三档，按「模型能看见多少可译文本」排：
+
+    1. 整条组件且**只有一个** `text` 节点（实测 10 条
+       `["",{"text":"Fishing Net","italic":false}]`）⇒ 只下发内层文本。否则模型看到的是
+       JSON 源码，`excavate()` 会把整条当 JSON 碎片保护起来、一个可译片段都不剩。
+    2. 整条组件且有**多个** `text` 节点 ⇒ 骨架挖成占位符、各段内层文本留在明处
+       （`_component_projection()`）。整串下发的旧路对这类条目**永远翻不动**（V5 空转）。
+    3. 其余 ⇒ 整串 `excavate()`。
+
+    回包侧由 `_restore_group()` 配对：第 1 档按**原字节位置**回填
+    （`cmdkit.splice_component_text`），第 2 档靠 `restore()` 把骨架拼回去。
+    请求换了入参而还原没跟着换，就会把 JSON 骨架当译文写回去。
     """
     original = str(entry.get("original") or "")
     span = cmdkit.component_text_span(original)
-    if span is None:
-        return _masked_of(entry)
-    return excavate(span[0])
+    if span is not None:
+        return excavate(span[0]) + (False,)
+    projection = _component_projection(original)
+    if projection is not None:
+        return projection + (True,)
+    return _masked_of(entry) + (False,)
 
 
 def _measured_text(text: str) -> str:
@@ -556,6 +618,7 @@ def build_body(
     groups: List[dict] = []
     has_ui_label = False
     has_context = False
+    has_multi_segment = False
     item_count = 0
 
     def title_terms(text: str) -> List[str]:
@@ -574,7 +637,8 @@ def build_body(
     for group in batch["groups"]:  # type: ignore[index]
         items: List[dict] = []
         for entry in group["entries"]:
-            masked, _fragments = _request_text_of(entry)
+            masked, _fragments, multi_segment = _request_text_of(entry)
+            has_multi_segment = has_multi_segment or multi_segment
             hints = _hints_of(entry)
             if hints.get("context"):
                 has_context = True
@@ -623,6 +687,8 @@ def build_body(
         notes.append(_NOTE_CONTEXT)
     if has_ui_label:
         notes.append(_NOTE_UI_LABEL)
+    if has_multi_segment:
+        notes.append(_NOTE_MULTI_SEGMENT)
     if notes:
         content["note"] = "".join(notes)
     body: dict = {
@@ -4064,8 +4130,8 @@ def _restore_group(
         if raw is None:
             restored[uid] = None  # 刻意清空，原样保留
             continue
-        # 请求侧只发了组件内层文本 ⇒ 还原也必须按内层文本判、再回填骨架
-        _masked, fragments = _request_text_of(entry)
+        # 请求侧只发了组件内层文本 / 多段投影 ⇒ 还原也必须按同一档判、再回填骨架
+        _masked, fragments, _multi = _request_text_of(entry)
         span = cmdkit.component_text_span(str(entry.get("original") or ""))
         whole = False
         if span is not None:
@@ -4100,6 +4166,12 @@ def _restore_group(
                 # 请求时能定位、还原时定位不到 ⇒ 只可能是原文被改过；不猜位置，按 shape 废该组
                 return None, WHY_SHAPE, f"uid={uid} 组件字面量回填失败（text 节点不可定位）"
             out = spliced
+        elif cmdkit.is_component_literal(original) and not cmdkit.is_component_literal(out):
+            # 多段投影把译文拼回引号内：译文里若带未转义的 `"` / `\`，拼出来的就不是组件了。
+            # 不猜、也不写坏字节 —— 按 shape 废该组，别等 `apply` 的行级体检兜底。
+            return None, WHY_SHAPE, (
+                f"uid={uid} 组件回填后不再是合法组件（译文含未转义的引号 / 反斜杠）"
+            )
         restored[uid] = out
     return restored, "", ""
 
@@ -4322,7 +4394,8 @@ def _write_aux_lists(
     header = [
         "# 未完成组清单（供 `--only` 重放）：一行一个未完成条目",
         "# 列：uid<TAB>group_id<TAB>原因（todo 且无 why 时写 todo）",
-        "# 用法：mc-l10n run <路径> --only <uid>（可重复；同组条目会自动一起重置）",
+        f"# 用法：{config.self_command('run', '<路径>', '--only', '<uid>')}"
+        "（可重复；同组条目会自动一起重置）",
     ]
     body = "\n".join(list(header) + list(replay_lines))
     try:
@@ -5282,6 +5355,161 @@ def _batch_thresholds(
     return batch_size, max_chars, max_groups, rows
 
 
+#: 同一 `uid` + 同一 `rule` 失败到这个次数就不再派发。
+#:
+#: 判据是「同因重复」而不是「失败几次」：换了个原因失败说明上一轮确实动了（可能是新
+#: 问题），继续重发有意义；同一条同一条原因反复失败，重发就是纯粹的浪费 —— 实测对
+#: 同一批条目重翻三轮，`entries.json` 一个字节都没变。
+STALL_LIMIT = 2
+
+#: 停派工清单（`lists/` 下）。派生件，每轮重写，无停派工条目即删文件。
+STALLED_FILE = "stalled.tsv"
+
+
+def stalled_uids(
+    out_dir: pathlib.Path, payload: Mapping[str, object]
+) -> Dict[str, Dict[str, object]]:
+    """`{uid: {"rule": 原因, "count": 次数}}` —— 同因失败已达 `STALL_LIMIT` 的条目。
+
+    数据源是 `lists/rejects-history.jsonl`（只增不减的留痕），不是 `rejects.json`
+    —— 后者每阶段替换，只剩当前一轮，「连续几轮」根本无从判断。
+
+    只数 `event == "reject"`：`idle_pending` 是「待人工裁决」，不是失败；把它算进来会
+    让「等人决定」的条目被误判成「翻不动」。同一 uid 有多条原因时取**次数最多的那条**
+    —— 那才是它真正卡住的地方。
+
+    **`todo` 不算停**：状态被退回 `todo` 只有一条路 —— 用户显式 `--retry-failed`（或
+    改完东西重跑）。那时他明确要求再试一次，工具不该替他拒绝；而只要这次又失败，
+    状态回到失败态，下一轮立刻重新计入。这条不是放宽判据，而是把「自动重发」与
+    「人工要求重试」分开：前者正是「翻三轮零变化」那条路。
+    """
+    pending = {
+        str(entry.get("uid"))
+        for entry in payload["entries"]  # type: ignore[index]
+        if str(entry.get("status") or "") == STATUS_TODO
+    }
+    tally: Dict[Tuple[str, str], int] = {}
+    for row in entries.load_rejects_history(out_dir / "rejects.json"):
+        if str(row.get("event") or "reject") != "reject":
+            continue
+        rule = str(row.get("rule") or "").strip()
+        if not rule:
+            continue
+        uids = row.get("uid")
+        for uid in uids if isinstance(uids, (list, tuple)) else [uids]:
+            if not str(uid or "") or str(uid) in pending:
+                continue
+            key = (str(uid), rule)
+            tally[key] = tally.get(key, 0) + 1
+    worst: Dict[str, Dict[str, object]] = {}
+    for (uid, rule), count in tally.items():
+        if count < STALL_LIMIT:
+            continue
+        current = worst.get(uid)
+        if current is None or count > int(current["count"]):  # type: ignore[arg-type]
+            worst[uid] = {"rule": rule, "count": count}
+    return worst
+
+
+def _write_stalled(
+    out_dir: pathlib.Path,
+    payload: Mapping[str, object],
+    stalled: Mapping[str, Mapping[str, object]],
+) -> int:
+    """把停派工条目落成 `lists/stalled.tsv`（无则删文件），返回条数。
+
+    **不改状态、不改 `ok`**：它们停在 `todo` / `rejected`，所以写回前置照旧拒绝它们
+    —— 不虚报完成。这张表只回答「哪些条目再发也没用、该换路线或交人工」。
+    """
+    path = pathlib.Path(out_dir) / "lists" / STALLED_FILE
+    rows: List[Mapping[str, object]] = []
+    if stalled:
+        originals = {
+            str(entry.get("uid")): entry
+            for entry in payload["entries"]  # type: ignore[index]
+            if str(entry.get("uid")) in stalled
+        }
+        for uid in sorted(stalled):
+            info = stalled[uid]
+            entry = originals.get(uid) or {}
+            original = str(entry.get("original") or "").replace("\t", " ").replace("\n", " ")
+            rows.append(
+                {
+                    "uid": uid,
+                    "original": original[:80],
+                    "rule": str(info["rule"]),
+                    "count": int(info["count"]),  # type: ignore[arg-type]
+                    "where": f"{entry.get('source_file') or '?'} · {entry.get('field_path') or '?'}",
+                }
+            )
+    if not rows:
+        try:
+            path.unlink()
+        except OSError:
+            pass  # 本来就没有：删不掉不是错误
+        return 0
+    lines = [
+        *entries.scope_header("stalled"),
+        "# uid<TAB>原文（首 80 字）<TAB>原因<TAB>同因次数<TAB>位置",
+        "# 这些条目同一原因已连续失败到上限，**重发零收益**：换路线（改载体 / 手工写回）"
+        "或人工裁决；状态仍是 todo / rejected，写回前置照旧拒绝它们。",
+    ]
+    for row in rows:
+        lines.append(
+            "\t".join(
+                [
+                    str(row["uid"]),
+                    str(row["original"]),
+                    str(row["rule"]),
+                    str(row["count"]),
+                    str(row["where"]),
+                ]
+            )
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sources.atomic_write_text(path, "\n".join(lines) + "\n")
+    return len(rows)
+
+
+def _drop_stalled(
+    groups: List[dict],
+    stalled: Mapping[str, Mapping[str, object]],
+    out_dir: pathlib.Path,
+    payload: Mapping[str, object],
+    messages: List[str],
+) -> List[dict]:
+    """整组都停 ⇒ 本轮不派发；只停一部分 ⇒ **照发整组**。
+
+    为什么不做「按条剔除」：一组是共享语境的单位（一块牌子的四个面、`extra` 里的
+    两段），拆开送会让译文失去上下文，还会让回包侧把「没问的那几条」当成缺条目。
+    而「只停一部分」本身就说明这一组里有从没失败过的新条目 —— 整组再试一次是对的。
+    """
+    count = _write_stalled(out_dir, payload, stalled)
+    if not count:
+        return groups
+
+    def _all_stalled(group: Mapping[str, object]) -> bool:
+        members = group.get("entries") or []
+        return bool(members) and all(
+            str(entry.get("uid")) in stalled for entry in members  # type: ignore[union-attr]
+        )
+
+    kept = [group for group in groups if not _all_stalled(group)]
+    skipped = len(groups) - len(kept)
+    if skipped:
+        messages.append(
+            f"停派工：{skipped} 组（{count} 条）同一原因已连续失败 {STALL_LIMIT} 次，"
+            f"本轮不派发（重发零收益）；明细见 lists/{STALLED_FILE}，"
+            "状态仍是 todo / rejected，写回前置照旧拒绝"
+        )
+    else:
+        messages.append(
+            f"停派工：{count} 条同因失败已达 {STALL_LIMIT} 次，但它们所在的组还有"
+            f"从未失败的条目，整组照发（明细见 lists/{STALLED_FILE}）"
+        )
+    return kept
+
+
 def _pick_groups(
     payload: Mapping[str, object],
     only: Optional[Sequence[str]],
@@ -5301,6 +5529,11 @@ def _pick_groups(
     「组内少 uid」，整组被判 `translate:shape` —— 把「还没翻」污染成「翻坏了」。
     """
     groups_all = _select_groups(payload, only, agent=agent_mode)
+    # 停派工判定放在选组**之后**：`--only` 显式点名时也照拦 —— 重发同一批同因失败的
+    # 条目正是「零变化」那条路的起点，`--only` 不该成为绕过它的后门。
+    groups_all = _drop_stalled(
+        groups_all, stalled_uids(out_dir, payload), out_dir, payload, messages
+    )
     marked_aliases: Dict[str, List[dict]] = {}
     if groups_all:
         groups_all, marked_aliases = _split_dedup(groups_all)
@@ -5497,6 +5730,59 @@ def _plan_batches_for(
             messages.append(f"api 分批：{len(batches)} 批 → {len(tight)} 批（同预算内合并）")
             batches = tight
     return batches
+
+
+def _write_projection_defects(
+    out_dir: pathlib.Path, groups: Sequence[Mapping[str, object]]
+) -> int:
+    """派工前自检：请求投影里**一个字母都没有**的组件条目 —— 工具缺陷，不是待裁决。
+
+    请求体只剩 `__MC_KEEP_n__` 时模型没有可翻的字，任何后端都只会照抄或回空，重翻
+    多少轮都不变。这些条目**保持原状态**（不写 `idle_pending`、不改 `ok`），只落一张表
+    让缺陷显式暴露 —— 记成「等人工裁决」等于让人去裁决一个工具 bug。
+
+    只判**组件字面量**：纯格式符 / 纯颜色码的条目（`%s`、`§a`）是空槽那一档，不是投影
+    缺陷，混进来会把这张表的信号冲掉。每轮重写；无缺陷时删文件（留着上一轮的行会让
+    人以为这一轮还有）。
+    """
+    rows: List[Mapping[str, object]] = []
+    for group in groups:
+        for entry in group.get("entries") or []:  # type: ignore[union-attr]
+            original = str(entry.get("original") or "")
+            if not cmdkit.is_component_literal(original):
+                continue
+            masked, _fragments, _multi = _request_text_of(entry)
+            if any(char.isalpha() for char in KEEP_PATTERN.sub("", masked)):
+                continue
+            rows.append(entry)
+    path = pathlib.Path(out_dir) / "lists" / report.PROJECTION_DEFECT_FILE
+    if not rows:
+        try:
+            path.unlink()
+        except OSError:
+            pass  # 本来就没有：删不掉不是错误
+        return 0
+    lines = [
+        *entries.scope_header("projection-defect"),
+        "# uid<TAB>source_file<TAB>field_path<TAB>原文（首 200 字）",
+    ]
+    for entry in rows:
+        original = (
+            str(entry.get("original") or "").replace("\t", " ").replace("\n", " ")[:200]
+        )
+        lines.append(
+            "\t".join(
+                [
+                    str(entry.get("uid") or ""),
+                    str(entry.get("source_file") or ""),
+                    str(entry.get("field_path") or ""),
+                    original,
+                ]
+            )
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return len(rows)
 
 
 def _mark_cache_and_lookup(
@@ -6329,6 +6615,14 @@ def run(
         primaries, batch_size, max_chars, max_groups, agent_mode, messages
     )
     counts["batches"] = len(batches)
+
+    # ---- 派工前自检：投影里没有可译文本 ⇒ 工具缺陷（保持原状态，只落表）
+    defect_count = _write_projection_defects(out_dir, primaries)
+    if defect_count:
+        messages.append(
+            f"工具缺陷 {defect_count} 条：请求投影里没有可译文本（只剩占位符），"
+            f"重翻无效；明细见 lists/{report.PROJECTION_DEFECT_FILE}"
+        )
 
     # ---- 按片补打缓存键 + 命中一次取回（口径见 `_mark_cache_and_lookup()`）
     _mark_cache_and_lookup(batches, prompt_version, model, digest, only, connection)

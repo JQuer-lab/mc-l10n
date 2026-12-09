@@ -99,10 +99,10 @@ HARD_BUDGET_MIN = 20.0
 FINISH_FIXED_MIN = 3.0
 FINISH_MIN_PER_ITEM = 0.06
 
-#: 收尾告警阈值：`max(50, 判定条数 × 10%)`。**这是告警，不是验收判据** ——
-#: 超过它只说明「该问人了」，不代表这一轮不合格，也不改变任何条目的状态。
-FINISH_ALERT_FLOOR = 50
-FINISH_ALERT_RATIO = 0.10
+#: 收尾告警阈值（分钟）。按**成本**判，不按「本轮判定条数的占比」：占比口径随图变大而
+#: 变宽，大图恰恰是长尾最痛的地方 —— 越该报的图越报不出来。8 分钟 ≈ 84 条（3 + 0.06N）。
+#: **这是告警，不是验收判据**：超过它只说明「该问人了」，不改变任何条目的状态。
+FINISH_ALERT_MIN = 8.0
 
 #: 配置键名（`agent_plan` 对象的子键）→ 缺省值。
 DEFAULTS: Dict[str, float] = {
@@ -438,25 +438,22 @@ def finishing_min(items: int) -> float:
     return round(FINISH_FIXED_MIN + FINISH_MIN_PER_ITEM * count, 2)
 
 
-def finishing_hint(pending: int, judged: int) -> str:
-    """超阈值时的收尾提示；**阈值内返回空串**（不要天天喊狼来了）。
+def finishing_hint(pending: int) -> str:
+    """收尾耗时超过 `FINISH_ALERT_MIN` 时的提示；没超返回空串（不要天天喊狼来了）。
 
-    阈值 = `max(50, 本轮判定条数 × 10%)`，严格大于才报。`pending` 是
-    `rejected + idle_pending` 的条数，`judged` 是本轮进了判定的条目总数。
-
-    这一段是**告警**：它不拦任何东西、不改任何状态，只做一件事 —— 把「接下来要花多久」
-    摆到人眼前，并点名这是第二个请示点（第一个是首翻派工前的预算确认）。
+    `pending` 是 `rejected + idle_pending` 的条数。判的是**分钟数**，不是条数占比：
+    占比阈值随图变大而变宽，而大图正是长尾最痛的地方。这一段是**告警**：它不拦任何
+    东西、不改任何状态，只做一件事 —— 把「接下来要花多久」摆到人眼前，并点名这是
+    第二个请示点（第一个是首翻派工前的预算确认）。
     """
     count = max(int(pending), 0)
-    total = max(int(judged), 0)
-    threshold = max(FINISH_ALERT_FLOOR, int(total * FINISH_ALERT_RATIO))
-    if count <= threshold:
+    minutes = finishing_min(count)
+    if minutes <= FINISH_ALERT_MIN:
         return ""
     return (
         f"收尾闭环：{count} 条待人工裁决 ⇒ 按 {fmt_number(FINISH_FIXED_MIN)} + "
-        f"{fmt_number(FINISH_MIN_PER_ITEM)}×N 估算 ≈ {fmt_number(finishing_min(count))} 分钟"
-        f"（估算）。超过 {fmt_number(HARD_BUDGET_MIN)} 分钟必须先问用户："
-        "人工裁决 / 重翻 / 继续"
+        f"{fmt_number(FINISH_MIN_PER_ITEM)}×N 估算 ≈ {fmt_number(minutes)} 分钟（估算）。"
+        "这是第二个请示点：先问用户「人工裁决 / 重翻 / 继续」，别自己决定"
     )
 
 

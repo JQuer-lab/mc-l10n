@@ -2012,21 +2012,19 @@ def _collect_component_text(node: object) -> Tuple[List[str], bool]:
     return values, ok
 
 
-def component_text_span(text: str) -> Optional[Tuple[str, Tuple[int, int]]]:
-    """整条组件字面量里**唯一**那个 `text` 节点的 `(内层文本, 引号串的字符区间)`。
+def component_text_spans(text: str) -> Optional[List[Tuple[str, Tuple[int, int]]]]:
+    """整条组件字面量里**每一个** `text` 节点的 `(内层文本, 引号串的字符区间)`，按源码顺序。
 
-    （实测 10 条 `["",{"text":"Fishing Net","italic":false}]` 原样返回被 V4/V5 拒收）：
-    这种条目整条都是组件，模型看到的是 JSON 源码，很难「只改 text 值」而不重排结构。
-    请求侧只下发内层文本、回包侧按**原字节位置**回填（不重新序列化），骨架因此逐字节
-    不变 —— 兄弟字段（`italic` / `color` / `click_event`）不可能被模型改坏。
+    与 `component_text_span()` 同一套定位判据，只是不再要求「恰好一个」。多节点组件
+    （`{"text":"A","extra":[{"text":"B"}]}`）整串下发时会被 `excavate()` 整块当 JSON
+    碎片保护起来 —— 请求体里一个可译片段都不剩，模型只能照抄原文，V5 空转（实测
+    131 条 100% 失败）。调用方据此把骨架挖成占位符、各段内层文本留在明处逐段译。
 
-    返回 `None` 的四种情形（都退回整串下发的旧路径，**不报错**）：
-    * 不是组件字面量 / 解析不出 `dict|list`；
-    * `text` 节点不是恰好一个（多个 text、含 `translate`、text 非字符串）；
-    * 原文里 `text` 键出现不止一次（无法确定是哪一个）；
-    * 值不是双引号串（SNBT 裸串 / 单引号串）或与解析结果对不上。
-
-    区间**含引号**（`"Fishing Net"` 整段），回填时整段替换成新的引号串。
+    返回 `None` 的四种情形（**不猜**，调用方退回整串下发）：
+    * 不是组件字面量 / 解析不出 `dict|list` / 一个 `text` 都没有；
+    * 结构里含 `translate`，或某个 `text` 不是字符串（判据在 `_collect_component_text()`）；
+    * 源码里 `text` 键的出现次数与解析出的值个数不等（对不上就配不出一一对应）；
+    * 任一处值不是双引号串，或 `scanstring` 解出来的值与解析结果不一致。
     """
     stripped = str(text or "").strip()
     if not stripped or stripped[0] not in "[{":
@@ -2035,24 +2033,45 @@ def component_text_span(text: str) -> Optional[Tuple[str, Tuple[int, int]]]:
     if not isinstance(loaded, (dict, list)):
         return None
     values, ok = _collect_component_text(loaded)
-    if not ok or len(values) != 1 or not values[0].strip():
+    if not ok or not values:
         return None
-    inner = values[0]
     matches = list(_COMPONENT_TEXT_KEY.finditer(text))
-    if len(matches) != 1:
+    if len(matches) != len(values):
         return None
-    start = matches[0].end()
-    if start >= len(text) or text[start] != '"':
+    spans: List[Tuple[str, Tuple[int, int]]] = []
+    for match, inner in zip(matches, values):
+        start = match.end()
+        if start >= len(text) or text[start] != '"':
+            return None
+        try:
+            # `scanstring` 的第二个参数是**开引号之后**的下标（解码器内部约定），
+            # 返回 `(解出的字符串, 闭引号之后的下标)`。
+            value, end = json.decoder.scanstring(text, start + 1)
+        except ValueError:
+            return None
+        if value != inner:
+            return None
+        spans.append((inner, (start, end)))
+    return spans
+
+
+def component_text_span(text: str) -> Optional[Tuple[str, Tuple[int, int]]]:
+    """整条组件字面量里**唯一**那个 `text` 节点的 `(内层文本, 引号串的字符区间)`。
+
+    （实测 10 条 `["",{"text":"Fishing Net","italic":false}]` 原样返回被 V4/V5 拒收）：
+    这种条目整条都是组件，模型看到的是 JSON 源码，很难「只改 text 值」而不重排结构。
+    请求侧只下发内层文本、回包侧按**原字节位置**回填（不重新序列化），骨架因此逐字节
+    不变 —— 兄弟字段（`italic` / `color` / `click_event`）不可能被模型改坏。
+
+    只有**恰好一个**非空 `text` 时才返回；多个 / 空 / 含 `translate` 一律 `None`
+    （定位判据本体在 `component_text_spans()`，这里只加「唯一且非空」这一层）。
+
+    区间**含引号**（`"Fishing Net"` 整段），回填时整段替换成新的引号串。
+    """
+    spans = component_text_spans(text)
+    if not spans or len(spans) != 1 or not spans[0][0].strip():
         return None
-    try:
-        # `json.decoder.scanstring` 的第二个参数是**开引号之后**的下标（解码器内部约定），
-        # 返回 `(解出的字符串, 闭引号之后的下标)`。
-        value, end = json.decoder.scanstring(text, start + 1)
-    except ValueError:
-        return None
-    if value != inner:
-        return None
-    return inner, (start, end)
+    return spans[0]
 
 
 def component_inner_text(text: str) -> Optional[str]:

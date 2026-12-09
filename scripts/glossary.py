@@ -461,9 +461,13 @@ def write_candidates(path: str | pathlib.Path, rows: Sequence[Mapping[str, objec
 
     读入端（`load_candidates`）对带不带 BOM 都能吃：BOM 会被剥掉，不算错。
 
-    空候选 ⇒ 写零字节文件（不是报错）：空输入也须产出完整产物。
+    首行是一句粘贴提示：这张表的行**不能整行**贴进 `glossary.tsv`（那是严格两列），
+    而人最常做的就是整行复制 —— 提示写在表里比写在文档里管用。有候选才写这一行：
+    零候选仍写零字节文件（空输入也须产出完整产物，且「空」本身是有意义的信号）。
     """
     lines: List[str] = []
+    if rows:
+        lines.append("# 贴进 glossary.tsv 只留两列：英文<TAB>中文（本表的次数、示例两列不要带）")
     for row in rows:
         term = str(row["term"]).replace("\t", " ")
         example = _example_of(str(row.get("example") or ""))
@@ -669,6 +673,12 @@ def merge_keep_candidates(
         return 0, len(existing), undecided
     target.parent.mkdir(parents=True, exist_ok=True)
     lines: List[str] = list(entries.scope_header("keep-candidates"))
+    # 列名与合法取值写在表里：这张表要人工逐行填，写错一个取值要等 `check` 第 8 道
+    # 才报（还带一次全量闸门的耗时），表头是唯一能在填的时候看见的说明书。
+    lines.append(
+        "# 列：原文<TAB>次数<TAB>原因<TAB>示例<TAB>裁决"
+        f"（只允许 {' / '.join(KEEP_DECISIONS)}；空 = 未裁决，闸门会拦）"
+    )
     for row in merged:
         lines.append("\t".join([_clean_cell(row.get(key)) for key in KEEP_COLUMNS]))
     target.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
@@ -709,9 +719,17 @@ def load_frozen(path: str | pathlib.Path) -> Dict[str, str]:
             continue
         columns = line.split("\t")
         if len(columns) != 2:
+            # 3 列几乎总是「从候选表整行复制」：候选表是 `英文<TAB>次数<TAB>示例`，
+            # 长得和术语表很像，整行贴过来只差一句话的提示 —— 这里直接把那句话说了。
+            hint = (
+                "；3 列是候选表形态（`glossary.candidates.tsv` 是 英文/次数/示例），"
+                "贴进本表要删掉后两列、补上中文"
+                if len(columns) == 3
+                else ""
+            )
             raise GlossaryError(
                 f"glossary.tsv 第 {lineno} 行必须是 2 列（原文<TAB>译文），"
-                f"实际 {len(columns)} 列"
+                f"实际 {len(columns)} 列{hint}"
             )
         source, translated = columns[0].strip(), columns[1].strip()
         if not source or not translated:
@@ -799,6 +817,10 @@ def load_candidates(path: str | pathlib.Path) -> List[dict]:
     rows: List[dict] = []
     for line in text.splitlines():
         if not line.strip():
+            continue
+        # `#` 起头是注释（首行粘贴提示就是一条）：不跳会把提示当成候选词，
+        # 于是「本图有候选」被这条提示凭空造出来，0 行冻结表被误拦。
+        if line.lstrip().startswith("#"):
             continue
         columns = line.split("\t")
         term = columns[0].strip()

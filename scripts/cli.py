@@ -50,6 +50,9 @@ COMMANDS = STAGES + ("run", "dedup")
 
 DEFAULT_WORK = "./.mc-l10n"
 
+#: skill 根（`cli.py` 所在目录的上一级）。产物落进来就会跟着 skill 一起被分发 / 提交。
+SKILL_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
 _STAGE_HELP = {
     "scan": "只读盘点：建 entries.json / manifest.json / census 与专名候选表",
     "check": "翻译前覆盖闸门：unsupported 清单、census、registry 自检、按组重建器往返",
@@ -198,6 +201,47 @@ class CliError(Exception):
     pass
 
 
+def _work_inside_skill(work: str) -> pathlib.Path | None:
+    """`--work` 解析后落进 skill 根 ⇒ 返回该路径，否则 `None`。
+
+    默认值是 CWD 相对的 `./.mc-l10n`，而入口 `cli.py` 就在 `scripts/` 里：在 skill
+    目录里直接敲命令，产物正好落进 skill 本体。判据只管「是不是落在 skill 根里」，
+    不猜用户想用哪个目录。
+    """
+    try:
+        target = pathlib.Path(work).expanduser().resolve()
+    except (OSError, RuntimeError):  # 路径非法 / 盘符不存在 —— 交给后续阶段自己报
+        return None
+    if target == SKILL_ROOT or SKILL_ROOT in target.parents:
+        return target
+    return None
+
+
+def _work_guard(args: argparse.Namespace) -> str | None:
+    """产物根落在 skill 根内时的拦截文案（含一条能直接粘的正确命令）。"""
+    target = _work_inside_skill(str(args.work))
+    if target is None:
+        return None
+    given = getattr(args, "path", None)
+    # 建议落点跟着输入路径走（存档 / 包旁边）；`check` / `write` 这类命令没有输入路径，
+    # 退回当前目录（用户正站在自己的工区里），当前目录也在 skill 里时再退回 skill 的
+    # 上一级 —— 三种情形都保证不在 skill 根内。
+    if isinstance(given, str) and given:
+        base = pathlib.Path(given).expanduser().resolve().parent
+    else:
+        cwd = pathlib.Path.cwd().resolve()
+        base = SKILL_ROOT.parent if _work_inside_skill(str(cwd)) else cwd
+    suggestion: List[str] = [str(args.command)]
+    if isinstance(given, str) and given:
+        suggestion.append(given)  # scan / run 的输入路径是必填位置参数，不能丢
+    suggestion.extend(["--work", str(base / ".mc-l10n")])
+    return (
+        f"--work 落在 skill 目录内（{target}）：产物不得写进随包分发的 skill 本体。\n"
+        "改法：把 --work 指到工作区（存档 / 包所在目录，或任意不属于 skill 的目录），例如\n"
+        f"  {config_mod.self_command(*suggestion)}"
+    )
+
+
 def _is_map_dir(path: pathlib.Path) -> bool:
     """单图目录判据（自识别）：同时含 `entries.json` 与 `manifest.json`。"""
     return (path / "entries.json").is_file() and (path / "manifest.json").is_file()
@@ -238,8 +282,8 @@ def _resolve_map_dir(work: str, explicit: str | None) -> pathlib.Path:
         # 「unrecognized arguments」。
         raise CliError(
             f"存在多个图目录，请显式指定其一：{names}。下一步："
-            f'`mc-l10n {_current_command()} "{subs[0].name}" --work "{work}"`'
-            f"（把引号里的图名换成要处理的那一个）"
+            f'{config_mod.self_command(_current_command(), subs[0].name, "--work", work)}'
+            f"（把命令里的图名换成要处理的那一个）"
         )
     return subs[0]
 
@@ -449,11 +493,12 @@ def _run_translate(args: argparse.Namespace) -> int:
                 print(f"  {agentplan.summary_line(pre['plan'])}")
                 print(
                     f"agent 路线（不联网、不计量）："
-                    f'`mc-l10n translate --work "{work}"`'
+                    f'{config_mod.self_command("translate", "--work", work)}'
                 )
                 print(
                     f"api 路线（联网、计量）：再跑一次 "
-                    f'`mc-l10n translate --work "{work}" --backend api` 即按此体量执行'
+                    f'{config_mod.self_command("translate", "--work", work, "--backend", "api")}'
+                    " 即按此体量执行"
                 )
                 return EXIT_USAGE
         result = translate_mod.run(
@@ -511,8 +556,8 @@ def _run_translate(args: argparse.Namespace) -> int:
         # 那条路要重新导出、重新排批，为几条失败不值当，也容易把「补发」误读成
         # 「换路线重来」（路线由体量决定，不由失败次数决定）。
         print(
-            f"下一步：`mc-l10n translate --work \"{work}\" --retry-failed` 补发这 {failed} 条"
-            "（只重发失败条目，不动已翻的）；补不齐再把清单交主 Agent 手工补"
+            f"下一步：{config_mod.self_command('translate', '--work', work, '--retry-failed')}"
+            f" 补发这 {failed} 条（只重发失败条目，不动已翻的）；补不齐再把清单交主 Agent 手工补"
         )
     return EXIT_OK if result["ok"] else EXIT_GATE_FAILED
 
@@ -725,6 +770,39 @@ def _say(text: str) -> None:
     print(text, flush=True)
 
 
+def _precheck_before_check(root: str, work: str) -> int:
+    """`run` 的前置自检：只跑第 5 / 8 道，不过就停在 `check` 之前。返回退出码（0 = 继续）。
+
+    这两道判的都是「人写的表还没准备好」：术语表空着、候选表裁决没填。`run` 承诺
+    「一条命令跑完」，但有候选的图注定在 `check` 停一次 —— 那一次的花费是纯损失，
+    而两条 `0.0 s` 的判定已经足够说清「先去填哪张表、填完重跑同一条命令」。
+    """
+    try:
+        result = check_mod.precheck(root, work)
+    except check_mod.CheckError as exc:
+        _err(f"run 在 check 前停止：{exc}")
+        return EXIT_USAGE
+    if result["gate"] == check_mod.GATE_PASS:
+        return 0
+    tables = {
+        5: "产物目录下的 `glossary.tsv`（两列 原文<TAB>译文，可为空文件；候选表见同目录 "
+        "`glossary.candidates.tsv`）",
+        8: "`lists/keep-candidates.tsv`（第五列「裁决」只认 `保留` / `照翻`）",
+    }
+    for bucket in result["gaps"]:
+        _err(
+            f"run 在 check 之前停止：第 {bucket['no']} 道·{bucket['title']} 未过"
+            f"（{len(bucket['items'])} 项）"
+        )
+        for item in list(bucket["items"])[:5]:
+            _err(f"  - {item}")
+        if len(bucket["items"]) > 5:
+            _err(f"  - …（其余 {len(bucket['items']) - 5} 项见 lists/gate-{bucket['no']}.txt）")
+        _err(f"  去填：{tables.get(int(bucket['no']), '见上')}")
+    _err(f"修复命令：{config_mod.self_command('run', root, '--work', work)}")
+    return EXIT_GATE_FAILED
+
+
 def _run_pipeline(args: argparse.Namespace) -> int:
     """`run <路径>`：串六阶段，任一不过即停并给出固定修复命令。"""
     root = args.path
@@ -777,6 +855,12 @@ def _run_pipeline(args: argparse.Namespace) -> int:
         except (scan.ScanError, config_mod.ConfigError) as exc:
             _err(f"run 在 scan 停止：{exc}")
             return EXIT_USAGE
+        # `scan` 之后、`check` 之前的前置自检：第 5 / 8 道判的是「人填了没有」，
+        # 两条都是 0.0 s，却能在花掉一次全量 check（实测 63.9 s）之前说清「先去填表」。
+        # 判据一条不放宽 —— `check` 阶段仍按原样全跑。
+        code = _precheck_before_check(root, work)
+        if code:
+            return code
 
     results: dict = {}
     for name in stages:
@@ -829,7 +913,7 @@ def _run_pipeline(args: argparse.Namespace) -> int:
 
 def _print_fix(stage: str, root: str, work: str, replay: dict | None) -> None:
     """每个停止点给一条**可直接粘贴**的固定命令（末句）。"""
-    base = f"python cli.py run {root} --work {work}"
+    base = config_mod.self_command("run", root, "--work", work)
     if stage == "verify":
         fix = (
             f"按 report.md「未完成组（供 --only）」抄 uid 后重放：{base} --only <uid>"
@@ -861,6 +945,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_USAGE
     global _CURRENT_COMMAND
     _CURRENT_COMMAND = args.command  # 错误文案据此拼出可粘贴的下一步
+    guard = _work_guard(args)
+    if guard:
+        print(guard, file=sys.stderr)
+        return EXIT_USAGE
     if args.command == "scan":
         return _run_scan(args)
     if args.command == "check":
