@@ -1922,6 +1922,132 @@ def _resign_gate_stamp(out_dir: pathlib.Path, manifest: dict) -> bool:
     return True
 
 
+def _judge(
+    candidates: List[dict],
+    frozen: Mapping[str, str],
+    covered_slots: set,
+) -> tuple:
+    """V1–V5 的判定本体：逐条规则 + 组级规则，返回 `(entry_rules, soft, by_group,
+    group_failures)`。
+
+    顺序有依赖，不能重排：逐条判据先于组级 V1（组级失败要把逐条子项也挂上），
+    组级数字守恒必须在组级 V1 之后抑制（同一数字跨槽断行是合法断行）。
+    """
+    entry_rules: Dict[str, List[dict]] = {}
+    soft: List[dict] = []
+    for entry in candidates:
+        uid = str(entry.get("uid"))
+        for item in check(entry, frozen, covered=uid in covered_slots):
+            if item.get("warning"):
+                soft.append({**item, "uid": uid, "source_file": entry.get("source_file")})
+                continue
+            entry_rules.setdefault(uid, []).append(item)
+
+    # 步骤 4：整组 V1（face 换行合计守恒）
+    group_failures: List[dict] = []
+    by_group = _face_groups(candidates)
+    for group_id, members in by_group.items():
+        source_total = sum(str(entry.get("original") or "").count("\n") for entry in members)
+        target_total = sum((_head(entry) or "").count("\n") for entry in members)
+        if source_total == target_total:
+            continue
+        reason = (
+            f"整面换行合计不守恒：原文 {source_total} 个，译文 {target_total} 个"
+            f"（{len(members)} 条合计）"
+        )
+        for entry in members:
+            entry_rules.setdefault(str(entry.get("uid")), []).append({"rule": "V1", "reason": reason})
+        group_failures.append(
+            {
+                "group_id": group_id,
+                "rule": "V1",
+                "reason": reason,
+                "entries": list(members),
+            }
+        )
+
+    # 步骤 4b：face 组数字守恒改**组级** —— 断点可在槽间移动，同一数字被拆到
+    # 相邻两槽（`number 4` / `15 plushies!`）是合法断行，逐条判必然误拒。组级通过就撤掉
+    # 组内逐条的数字子项；**术语子项照旧逐条守**（`kind` 区分，不误撤）。
+    _suppress_group_digits(by_group, entry_rules)
+
+    # 步骤 5：跨条目译名一致性
+    for term, members, detail in _cross_term_failures(candidates, frozen):
+        reason = (
+            f"同一专名 {term!r} 在全图出现两种以上定译（跨条目一致性，rule=V4）：{detail}"
+        )
+        for entry in members:
+            entry_rules.setdefault(str(entry.get("uid")), []).append({"rule": "V4", "reason": reason})
+
+    # 步骤 6：`clear` 谓词必须与物品端同原文同译法，否则只拒 clear 侧
+    for members, detail in _clear_predicate_failures(candidates):
+        reason = f"`clear` 谓词与物品端同原文两译法，谓词会匹配不上（rule=V4）：{detail}"
+        for entry in members:
+            entry_rules.setdefault(str(entry.get("uid")), []).append({"rule": "V4", "reason": reason})
+
+    return entry_rules, soft, by_group, group_failures
+
+
+def _classify(
+    candidates: List[dict],
+    entry_rules: Mapping[str, List[dict]],
+    covered_slots: set,
+) -> tuple:
+    """把每条候选落成 `accepted` / `rejected` / `idle_pending`，并产 `rejects.json` 行。
+
+    返回 `(accepted, rejected, idle_pending, rejects)`；`idle_pending` 是 V5 的 (c) 档
+    「待人工裁决」，不是失败态，所以不与 `rejected` 合并。
+    """
+    accepted: List[dict] = []
+    rejected: List[dict] = []
+    #: V5 的 (c) 档「待人工裁决」。**不是失败态**（不进 `FIVE_FAILURES`），
+    #: 所以不并入 `rejected`、不影响本阶段 `ok`；但照常进 `rejects.json` 留料给人看。
+    idle_pending: List[dict] = []
+    rejects: List[dict] = []
+    for entry in candidates:
+        uid = str(entry.get("uid"))
+        problems = entry_rules.get(uid, [])
+        if not problems:
+            if isinstance(entry, dict):
+                entry["status"] = "accepted"
+                entry["why"] = None
+                #: 放行的 `[null]` 必须带上凭据，否则 `write` 侧 schema 自检会把
+                # 它判成「非 face 组的 null」整盘拒写。
+                if uid in covered_slots and _head(entry) is None:
+                    entry["null_slot"] = "sibling"
+            accepted.append(entry)
+            continue
+        rule = _best_rule([item["rule"] for item in problems])
+        reason = next(item["reason"] for item in problems if item["rule"] == rule)
+        # V5 分两档落状态 —— (b) 该翻未翻 ⇒ `rejected`；(c) 拿不准 ⇒ `idle_pending`。
+        tier = next(
+            (item.get("tier") for item in problems if item["rule"] == rule), None
+        )
+        status = "idle_pending" if tier == classify.IDLE_PENDING else "rejected"
+        if isinstance(entry, dict):
+            entry["status"] = status
+            entry["why"] = rule
+        (idle_pending if status == "idle_pending" else rejected).append(entry)
+        rejects.append(
+            {
+                "uid": [uid],
+                "group_id": str(entry.get("group_id")),
+                "original": entry.get("original"),
+                "translation": entry.get("translation"),
+                "rule": rule,
+                "reason": reason,
+                "stage": STAGE_NAME,
+                "scope": entries.REJECT_SCOPE_ENTRY,
+                #: 只进 `lists/rejects-history.jsonl`（`write_stage_rejects()` 写
+                # `rejects.json` 时把这一键剔掉）。V5 的 (c) 档是「待人工裁决」而不是
+                # 「拒收」，全记成 reject 会让读历史的人以为这批原文都被拒了。
+                "event": "idle_pending" if status == "idle_pending" else "reject",
+            }
+        )
+
+    return accepted, rejected, idle_pending, rejects
+
+
 def run(
     root: str, work: str = scan.DEFAULT_WORK, retry_rejected: bool = False
 ) -> dict:
@@ -1980,105 +2106,10 @@ def run(
     # 算 —— 回填会改写前槽译文，判据要看最终值；也必须在 `check()` 之前算 —— 结论要
     # 透传进去。桶建在全量条目上，理由见 `_covered_null_slots()` 文档串。
     covered_slots = _covered_null_slots(candidates, payload["entries"])
-    entry_rules: Dict[str, List[dict]] = {}
-    soft: List[dict] = []
-    for entry in candidates:
-        uid = str(entry.get("uid"))
-        for item in check(entry, frozen, covered=uid in covered_slots):
-            if item.get("warning"):
-                soft.append({**item, "uid": uid, "source_file": entry.get("source_file")})
-                continue
-            entry_rules.setdefault(uid, []).append(item)
-
-    # 步骤 4：整组 V1（face 换行合计守恒）
-    group_failures: List[dict] = []
-    by_group = _face_groups(candidates)
-    for group_id, members in by_group.items():
-        source_total = sum(str(entry.get("original") or "").count("\n") for entry in members)
-        target_total = sum((_head(entry) or "").count("\n") for entry in members)
-        if source_total == target_total:
-            continue
-        reason = (
-            f"整面换行合计不守恒：原文 {source_total} 个，译文 {target_total} 个"
-            f"（{len(members)} 条合计）"
-        )
-        for entry in members:
-            entry_rules.setdefault(str(entry.get("uid")), []).append({"rule": "V1", "reason": reason})
-        group_failures.append(
-            {
-                "group_id": group_id,
-                "rule": "V1",
-                "reason": reason,
-                "entries": list(members),
-            }
-        )
-
-    # 步骤 4b：face 组数字守恒改**组级** —— 断点可在槽间移动，同一数字被拆到
-    # 相邻两槽（`number 4` / `15 plushies!`）是合法断行，逐条判必然误拒。组级通过就撤掉
-    # 组内逐条的数字子项；**术语子项照旧逐条守**（`kind` 区分，不误撤）。
-    _suppress_group_digits(by_group, entry_rules)
-
-    # 步骤 5：跨条目译名一致性
-    for term, members, detail in _cross_term_failures(candidates, frozen):
-        reason = (
-            f"同一专名 {term!r} 在全图出现两种以上定译（跨条目一致性，rule=V4）：{detail}"
-        )
-        for entry in members:
-            entry_rules.setdefault(str(entry.get("uid")), []).append({"rule": "V4", "reason": reason})
-
-    # 步骤 6：`clear` 谓词必须与物品端同原文同译法，否则只拒 clear 侧
-    for members, detail in _clear_predicate_failures(candidates):
-        reason = f"`clear` 谓词与物品端同原文两译法，谓词会匹配不上（rule=V4）：{detail}"
-        for entry in members:
-            entry_rules.setdefault(str(entry.get("uid")), []).append({"rule": "V4", "reason": reason})
-
-    accepted: List[dict] = []
-    rejected: List[dict] = []
-    #: V5 的 (c) 档「待人工裁决」。**不是失败态**（不进 `FIVE_FAILURES`），
-    #: 所以不并入 `rejected`、不影响本阶段 `ok`；但照常进 `rejects.json` 留料给人看。
-    idle_pending: List[dict] = []
-    rejects: List[dict] = []
-    for entry in candidates:
-        uid = str(entry.get("uid"))
-        problems = entry_rules.get(uid, [])
-        if not problems:
-            if isinstance(entry, dict):
-                entry["status"] = "accepted"
-                entry["why"] = None
-                #: 放行的 `[null]` 必须带上凭据，否则 `write` 侧 schema 自检会把
-                # 它判成「非 face 组的 null」整盘拒写。
-                if uid in covered_slots and _head(entry) is None:
-                    entry["null_slot"] = "sibling"
-            accepted.append(entry)
-            continue
-        rule = _best_rule([item["rule"] for item in problems])
-        reason = next(item["reason"] for item in problems if item["rule"] == rule)
-        # V5 分两档落状态 —— (b) 该翻未翻 ⇒ `rejected`；(c) 拿不准 ⇒ `idle_pending`。
-        tier = next(
-            (item.get("tier") for item in problems if item["rule"] == rule), None
-        )
-        status = "idle_pending" if tier == classify.IDLE_PENDING else "rejected"
-        if isinstance(entry, dict):
-            entry["status"] = status
-            entry["why"] = rule
-        (idle_pending if status == "idle_pending" else rejected).append(entry)
-        rejects.append(
-            {
-                "uid": [uid],
-                "group_id": str(entry.get("group_id")),
-                "original": entry.get("original"),
-                "translation": entry.get("translation"),
-                "rule": rule,
-                "reason": reason,
-                "stage": STAGE_NAME,
-                "scope": entries.REJECT_SCOPE_ENTRY,
-                #: 只进 `lists/rejects-history.jsonl`（`write_stage_rejects()` 写
-                # `rejects.json` 时把这一键剔掉）。V5 的 (c) 档是「待人工裁决」而不是
-                # 「拒收」，全记成 reject 会让读历史的人以为这批原文都被拒了。
-                "event": "idle_pending" if status == "idle_pending" else "reject",
-            }
-        )
-
+    entry_rules, soft, by_group, group_failures = _judge(candidates, frozen, covered_slots)
+    accepted, rejected, idle_pending, rejects = _classify(
+        candidates, entry_rules, covered_slots
+    )
     # face 组的拒收按组聚合成一条，附同面各槽原文与译文（`uid` 为 list[str]，
     #  既有形态）。明细另落 `lists/rejects-faces.txt` —— 人工不必再从 `block_pos` /
     # `slot` 反推几何。**同一组只一条**：组级 V1 失败与逐条 V1/V4 都汇总到这一条里。

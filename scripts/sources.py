@@ -24,8 +24,12 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Tuple
 
 #: `detect_kind()` 认的四类输入 —— 清单只在这里维护一份。`detect_kind_detail()`
-#: 按目录结构分派，不拿它做 `in` 判断（判定靠证据串，不是靠列表成员）。
+#: 按目录结构分派，不拿它做 `in` 判断（判定靠证据串，不是靠列表成员）；但每个结果都过
+#: `_kind_result()` 校验：新增一类载体却忘了登记，会当场报错而不是悄悄流进 `manifest.kind`
+#: 与报告文案（下游按字符串分派，静默多出一个值没人接）。
 KINDS: tuple = ("world", "datapack", "resourcepack", "shaderpack")
+
+_KIND_SET = frozenset(KINDS)
 
 #: `Source.file_kind` 的封闭枚举。
 FILE_KINDS: tuple = (
@@ -248,6 +252,17 @@ def _detect_kind_from_names(names: List[str]) -> Tuple[str, List[str]]:
     raise SourcesError("无法判定的包类型：既无 assets/ 与 data/，也无 shaders/")
 
 
+def _kind_result(kind: str, evidence: List[str]) -> Dict[str, Any]:
+    """判定结果的统一出口：`kind` 必须已登记在 `KINDS`。
+
+    四个目录分支与 zip 分支都从这里返回，`KINDS` 因此不是注释性清单 —— 它是下游
+    （`manifest.kind`、报告文案、`snapshot` 的资源类判定）真正依赖的契约。
+    """
+    if kind not in _KIND_SET:
+        raise SourcesError(f"内部错误：判定结果 {kind!r} 未登记在 KINDS")
+    return {"kind": kind, "evidence": evidence}
+
+
 def detect_kind_detail(path: str | pathlib.Path) -> Dict[str, Any]:
     """返回 `{"kind": ..., "evidence": [...]}`；证据串供 `report.md` 的版本溯源输出。"""
     target = pathlib.Path(path)
@@ -255,24 +270,24 @@ def detect_kind_detail(path: str | pathlib.Path) -> Dict[str, Any]:
         raise SourcesError(f"输入路径不存在: {target.name}")
     if target.is_dir():
         if (target / "level.dat").is_file():
-            return {"kind": "world", "evidence": [f"level.dat（{target.name}）"]}
+            return _kind_result("world", [f"level.dat（{target.name}）"])
         has_meta = (target / "pack.mcmeta").is_file()
         has_assets = (target / "assets").is_dir()
         has_data = (target / "data").is_dir()
         if has_meta and has_assets:
             note = " 同时存在 data/，以 assets/ 优先" if has_data else ""
-            return {"kind": "resourcepack", "evidence": [f"pack.mcmeta+assets/{note}"]}
+            return _kind_result("resourcepack", [f"pack.mcmeta+assets/{note}"])
         if has_meta and has_data:
-            return {"kind": "datapack", "evidence": ["pack.mcmeta+data/"]}
+            return _kind_result("datapack", ["pack.mcmeta+data/"])
         if (target / "shaders").is_dir():
-            return {"kind": "shaderpack", "evidence": ["shaders/"]}
+            return _kind_result("shaderpack", ["shaders/"])
         raise SourcesError(
             f"无法判定输入类型（需 level.dat / pack.mcmeta+data/ / pack.mcmeta+assets/ / shaders）: "
             f"{target.name}"
         )
     if zipfile.is_zipfile(target):
         kind, evidence = _detect_kind_from_names(_zip_names(target))
-        return {"kind": kind, "evidence": evidence}
+        return _kind_result(kind, evidence)
     raise SourcesError(f"输入既不是目录也不是 zip 归档: {target.name}")
 
 

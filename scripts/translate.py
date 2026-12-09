@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import collections
 import concurrent.futures
+import functools
 import datetime
 import hashlib
 import http.client
@@ -5143,7 +5144,7 @@ def _finalize(
     # **无条件**调用 —— 本次没失败就传空 rows，等于清掉上一轮遗留的 translate 行
     #（「失败后重试成功也不清旧行」正是无条件写回要修的缺陷之一）。
     _write_stage_rejects(out_dir / "rejects.json", rejects)
-    # 直接用内存里的 `payload`（就是上面 `_save()` 刚写出去的那一份），不再
+    # 直接用内存里的 `payload`（就是上面刚 `_save_entries()` 出去的那一份），不再
     # `entries.load()` 一遍 —— 实测 163 MB / 20,561 条，末尾多解析一次纯属白烧。
     # 两段清单是 payload 的纯函数（见 `_report_sections` 文档），读写同一份数据即可。
     _write_report(out_dir, payload, circuit_line)
@@ -5253,7 +5254,7 @@ def _batch_thresholds(
     max_groups = _max_groups_of(cfg)
     if agent_mode:
         # agent 路线没有 `max_tokens`：条目数与字符数上限取消，只控「一口能吃几组」。
-        # 取消后 `_oversized_rows()` 恒假，`plan_batches()` 也不会再切片 —— 切片会把
+        # 取消后 `_is_oversize()` 恒假，`plan_batches()` 也不会再切片 —— 切片会把
         # 一个组拆成几片，子代理那边就没有「一组一译」可言了。
         batch_size = max_chars = 10**9
         # 与导出用的是同一份 caps（`_agent_pack`）：这一轮是「已齐的组回填」，
@@ -5281,79 +5282,25 @@ def _batch_thresholds(
     return batch_size, max_chars, max_groups, rows
 
 
-def run(
-    root: str,
-    work: str = scan.DEFAULT_WORK,
-    only: Optional[Sequence[str]] = None,
-    *,
-    transport: Optional[Callable[[dict, float], dict]] = None,
-    gate_checked: bool = False,
-    progress: bool = False,
-    retry_failed: bool = False,
-    backend: str = "agent",
-) -> dict:
-    """执行 `translate`；返回 `{"ok", "out_dir", "counts", "messages"}`。
+def _pick_groups(
+    payload: Mapping[str, object],
+    only: Optional[Sequence[str]],
+    agent_mode: bool,
+    out_dir: pathlib.Path,
+    stale_snapshot: str,
+    stale_files: int,
+    digest: str,
+    messages: List[str],
+) -> Dict[str, object]:
+    """待翻集合：选组 → 别名分流 → （agent）按译文清单分 ready / waiting。
 
-    前置检查顺序固定（任一不过直接抛，不捕获）：产物目录 → `--retry-failed` 重置 →
-    `check.gate` → `glossary_hash` 比对 → `config.load`（agent 后端不要求密钥）。
+    别名组**不进批、不发请求**：同键 ⇒ 提示词逐字节相同 ⇒ 译文必然相同，落盘后
+    由 `_land_aliases()` 按位置抄。标记缺失（旧产物）时全部按 primary，与原来一致。
 
-    `gate_checked`（`--only` 重放分支）：调用方（`run` 编排）已按闸门结果复验过
-    `gate == pass` 与三哈希未变，**跳过第 2 步重跑闸门**。必须跳过而不能「重跑后容忍」：
-    第 4 道闸门拿 `ref` 与**当前源**比对，写回后源里已是译文，重跑必然报「源已被改写」——
-    重放路径上这个报错是假阳性（`check.gate` 的 docstring 已写明该前提）。
-    第 3 步（`glossary_hash` 比对）仍照跑，它是防「术语表在重放中途被改」的独立护栏。
-
-    `progress`：每批往 **stderr** 打一行 `[12/91] 3.2s 32组 成功30/失败2 累计38.4s`。
-    CLI 打开；`run` 编排关闭（它已经有阶段级摘要，逐批行会淹掉）。走 stderr 是刻意的：
-    进度是给人看的、可被 `2>/dev/null` 关掉，不污染 `stdout` 的摘要与退出码判据。
-
-    `retry_failed`：**把上一轮 `translate_failed` 的条目整组退回 `todo`** 再重翻。
-    与 `--only` 互斥（一个是「按状态整批重置」，一个是「按 uid 重放」，混在一起语义不清）。
-    重置走 `entries.reset_statuses()` → `prepare_replay()`，与 `--only` 是同一份逻辑。
-
-    落盘节奏：**节流保存** `entries.json` —— 满 `SAVE_EVERY_BATCHES` 个脏批
-    或距上次落盘 `SAVE_INTERVAL` 秒才写一次，末尾 / 熔断 / 异常路径一律强写。
-    崩溃窗口 ≤ `SAVE_INTERVAL` 秒，丢的是 `status`（`cache.sqlite` 每批已提交，
-    重跑零 API 成本），换掉的是「每批一次全量 `entries.json` 序列化 + 落盘」。
-
-    `backend`：`agent`（默认，读写 `<out_dir>/lists/` 下两个本地清单，**不调 API、
-    不要密钥、不冒烟、不自动重出**）或 `api`（走 HTTP，需要密钥）。两条路线只差
-    「译文从哪来」：切批 → 三重校验 → 占位符还原 → 宽度自检 → 按 uid 回填全部复用
-    同一段代码。默认取 `agent` 的理由：不吃密钥、不计量、长文本译风稳定；`api` 是
-    **提速选项**，体量超出预算时由主 Agent 问过用户再显式指定。
+    agent 后端的 ready / waiting 分流不可省：缺条目的组若照发，假 sender 会拼成
+    「组内少 uid」，整组被判 `translate:shape` —— 把「还没翻」污染成「翻坏了」。
     """
-    started = time.monotonic()
-    messages: List[str] = []
-    if backend not in ("api", "agent"):
-        raise TranslateError(f"未知的 backend：{backend!r}（只支持 api / agent）")
-    agent_mode = backend == "agent"
-    if agent_mode and transport is not None:
-        # 译文只能有一个来源：注入 transport 又指定 agent，等于两条路线打架。
-        raise TranslateError("backend=agent 与注入的 transport 互斥")
-
-    out_dir, entries_path, payload, manifest = _stage_entries(
-        root, work, only, retry_failed, messages
-    )
-    _stage_gate(root, work, out_dir, manifest, gate_checked, messages)
-    digest, glossary_path, stale_snapshot, stale_files, cfg = _stage_environment(
-        out_dir, manifest, agent_mode
-    )
-    observe = _stage_observer(out_dir, cfg, agent_mode)
-
-
-    connection, orig_filled, orig_groups = _prefill_from_orig(
-        payload, out_dir, entries_path, only, cfg, digest, agent_mode, messages
-    )
-
-    # ---- 待翻集合
-    #
-    # agent 后端多一步：把候选组按「译文清单是否已覆盖组内每个 uid」劈成 ready / waiting。
-    # 只有 ready 进批 —— 缺条目的组若照发，假 sender 会把它拼成「组内少 uid」，整组被判
-    # `translate:shape`，把「还没翻」污染成「翻坏了」。
     groups_all = _select_groups(payload, only, agent=agent_mode)
-    # 去重前移：`scan` 已给条目打好 `primary` / `alias`。别名组**不进批、不发请求**
-    # （同键 ⇒ 提示词逐字节相同 ⇒ 译文必然相同），译文由 `_land_aliases()` 按位置抄。
-    # 标记缺失（之前的旧产物）⇒ 全部按 primary，行为与原来逐字节一致。
     marked_aliases: Dict[str, List[dict]] = {}
     if groups_all:
         groups_all, marked_aliases = _split_dedup(groups_all)
@@ -5369,9 +5316,11 @@ def run(
             f"去重标记：{alias_groups_total} 组 / {alias_chars} 字符是同键别名，"
             "不进批、不发请求（primary 落盘后按位置抄）"
         )
+
     translations: Dict[str, Optional[str]] = {}
     waiting: List[dict] = []
     ignored_rows: List[Tuple[int, int, str, str, str]] = []
+    duplicate_uids = 0
     if agent_mode:
         if stale_snapshot:
             # 术语表在派工之后被改过：旧回填按旧术语翻的，一律不采用。
@@ -5393,194 +5342,117 @@ def run(
         ignored_rows.extend(fresh_ignored)
         groups, waiting = _agent_ready(groups_all, translations)
     else:
-        groups, duplicate_uids = groups_all, 0
-    counts: Dict[str, int] = {
-        "groups": len(groups_all),
-        "requested_groups": 0,
-        "cache_hit_groups": 0,
-        #: 同轮去重掉的组数（与 `cache_hit_groups` 分开计 —— 那不是 DB 命中，
-        #: 是「本轮 primary 已经翻过一遍、别名直接抄」）。
-        "deduped_groups": 0,
-        #: 原文表（`orig`）整组命中、直接复用而不发请求的组数 / 条目数。
-        "orig_hits": orig_filled,
-        "orig_groups": orig_groups,
-        #: 本轮回填的条目数（原文表复用 + 缓存命中 + 真实翻译三条来源都算）。
-        "translated": orig_filled,
-        "translate_failed": 0,
-        #: 补发后仍缺、保持 `todo` 的组数（**不进失败态**，也不进 `stats.json`：
-        #: `stats.COUNT_KEYS` 是封闭白名单，且这些条目在 verify / 报告里本来就可见）。
-        "missing_groups": 0,
-        "batches": 0,
-        "re_emit": 0,
-        "chars_sent": 0,
-        #: **真实请求数**（含缺组补发 / 硬超宽重出 / 冒烟 / 429 重试链）。
-        #: `requested_groups` 是「待发组数」，两者不是一回事 —— CLI 以前把前者
-        #: 印成「请求 N」，让人以为发了 N 个请求。
-        "requests": 0,
-        #: agent 后端专用（api 恒为 0）：本次导出的派工批数 / 条目数、待译组数、
-        #: 译文清单里被后写覆盖的条数。
-        "agent_batches": 0,
-        "agent_items": 0,
-        #: 在途批数（上一轮派出、回填文件还没出现）：主 Agent 据此「等，不重发」。
-        "agent_inflight": 0,
-        "agent_waiting_groups": len(waiting),
-        "agent_duplicate_uids": duplicate_uids,
+        groups = groups_all
+    return {
+        "groups_all": groups_all,
+        "groups": groups,
+        "marked_aliases": marked_aliases,
+        "alias_groups_total": alias_groups_total,
+        "translations": translations,
+        "waiting": waiting,
+        "ignored_rows": ignored_rows,
+        "duplicate_uids": duplicate_uids,
     }
-    if agent_mode:
-        # 忽略清单**每轮都重写**（无行即删）：它在，就说明这一轮回填有人抄错了。
-        _write_agent_ignored(out_dir, ignored_rows)
-        if ignored_rows:
-            messages.append(
-                f"忽略 {len(ignored_rows)} 行回填（见 {AGENT_IGNORED_FILE}）：这些行没有被采用，"
-                "先看清单再重发那一批"
-            )
-    if not groups:
-        if agent_mode:
-            # 首次跑 / 一个组的译文都还没齐：**只导出、不回填**。早退时下面「切批阈值」
-            # 那段的 caps 覆盖还没执行，`batch_size` / `max_groups` 仍是配置值 ——
-            # 所以这里显式切批，不复用那几个变量。
-            #
-            # `only` 收窄没命中（waiting 空但有 only）**不导出**：那不代表全图没待翻，
-            # 删掉清单就是误删（清单是派生件，但下一轮全图跑才会重导回来）。
-            exported: Optional[dict] = None
-            if waiting or not only:
-                export_rows = (
-                    sorted(glossary.load_frozen(glossary_path).items()) if waiting else []
-                )
-                batches, plan_obj = _agent_pack(waiting, cfg)
-                exported = export_agent_batches(
-                    batches,
-                    out_dir,
-                    cfg,
-                    export_rows,
-                    plan=plan_obj,
-                    alias_counts=_alias_counts(marked_aliases),
-                )
-                counts["agent_batches"] = exported["batches"]
-                counts["agent_items"] = exported["items"]
-                counts["agent_inflight"] = exported["inflight"]
-            counts["agent_waiting_groups"] = len(waiting)
-            # 待译组清单与派工单同一次导出（每轮重写）：`--only` 收窄没命中时**不动**它，
-            # 理由与不清派工单相同 —— 那不代表全图没待翻了，写成空表是误报。
-            waiting_uids = _waiting_uids(waiting, translations)
-            if waiting or not only:
-                _write_agent_waiting(out_dir, waiting, translations)
-            messages.append(
-                f"translate（agent）：待译组 {len(waiting)} / 导出批 {counts['agent_batches']}"
-                f" / 条目 {counts['agent_items']}"
-                f" / 缺 {waiting_uids} 条 uid（见 {AGENT_WAITING_FILE}）"
-            )
-            if exported and exported.get("inflight"):
-                # 在途批：上一轮派出去、回填文件还没出现。主 Agent 必须等它回来，
-                # 不能把同一批再派一次。
-                numbers = "、".join(str(no) for no in exported["inflight_batches"])
-                messages.append(
-                    f"另有 {exported['inflight']} 批在途（第 {numbers} 批）：原派工单原地保留，"
-                    "等它回填，不要重发"
-                )
-            if waiting or not only:
-                messages.append(agentplan.summary_line(plan_obj))
-                if plan_obj.get("recommend") == "api":
-                    messages.append(
-                        "体量超出 agent 预算：按 SKILL.md 的「批次计划与后端选择」问用户"
-                        "（API 提速 / 继续 agent），不要静默直接派"
-                    )
-        else:
-            messages.append("无待翻条目")
-            if only:
-                # MUST 3：`--only` 命中的组整组全空时明确回报「无可译文本」，
-                # 与「根本没命中任何 todo 条目」区分开，不静默空跑。
-                hint = _no_text_hint(payload, only)
-                if hint:
-                    messages.append(hint)
-                else:
-                    messages.append(
-                        f"--only 未命中任何 todo 条目（传入 {len(list(only))} 个 uid）"
-                    )
-        # **空转轮次也要重签凭据**。本轮闸门刚刚验过（复用或重跑都算通过），
-        # 但 `entries.json` 的 stat 可能早在上一轮之后就被动过（例如手工 `touch`）——
-        # 不重签的话下一轮会拿一个本就过期的 stat 去比对，白跑一次全量闸门。
-        if manifest:
-            manifest["gate_stamp"] = check.refresh_gate_stamp(out_dir, manifest)
-            # 后端选择落账：后续阶段只读不改 —— 报告 / 复盘要能回答
-            # 「这张图当初为什么走 api」，而不是靠人回忆。
-            manifest["backend"] = _backend_record(backend)
-            scan.write_manifest(out_dir / "manifest.json", manifest)
-        connection.close()  # 连接开得比原来早了，早退路径必须关（Windows 删目录会失败）
-        # 空转轮次也要留一行 `round`（`requests=0`）：没有它，事后无法区分
-        # 「这轮一条没发」与「这轮根本没跑」。
-        observe.close({"backend": backend, "ok": True})
-        return {"ok": True, "out_dir": str(out_dir), "counts": counts, "messages": messages}
 
-    batch_size, max_chars, max_groups, rows = _batch_thresholds(
-        cfg, groups, agent_mode, glossary_path, out_dir, connection
-    )
-    model = str(cfg["model"])
-    prompt_version = str(cfg["prompt_version"])
-    timeout = _read_timeout(cfg)
-    # 超限批的读超时与常规批不同，整轮只需算一次（与批内容无关）。
-    oversize_timeout = _read_timeout(cfg, oversize=True)
-    retries = int(cfg["retries"])
-    use_response_format = bool(cfg.get("response_format"))
-    # 观测包在 transport 外层（一行一个**线上请求**）。`observe` 同时是本轮真实
-    # 请求数的唯一计数器（`counts["requests"]` 用它替换掉「待发组数」那个假口径）；
-    # 实例在 `cfg` 载入后就已经建好（早退路径也要落 `round` 行，见上）。
-    batch_log = _BatchLog(out_dir)
-    if agent_mode:
-        # 不包 `_observed_sender`：`net.jsonl` 记的是**线上请求**，假 sender 既无 usage
-        # 也无真实耗时，写进去只是把观测数据污染成假的。`batches.jsonl` 照常写（# `_BatchLog` 与 sender 无关）。
-        sender = agent_transport(translations)
-    else:
-        sender = _observed_sender(
-            transport if transport is not None else http_transport(cfg), observe
+
+def _export_waiting(
+    out_dir: pathlib.Path,
+    waiting: List[dict],
+    translations: Mapping[str, Optional[str]],
+    marked_aliases: Mapping[str, List[dict]],
+    cfg: Mapping[str, object],
+    glossary_path: pathlib.Path,
+    only: Optional[Sequence[str]],
+    counts: Dict[str, int],
+    messages: List[str],
+) -> Optional[dict]:
+    """agent 后端首跑 / 译文未齐：只导出、不回填。
+
+    `--only` 收窄没命中（waiting 空但有 only）**既不导出也不动清单** —— 那不代表
+    全图没待翻，写成空表或删表都是误报（清单是派生件，下一轮全图跑才会重导回来）。
+    """
+    exported: Optional[dict] = None
+    plan_obj: Optional[dict] = None
+    if waiting or not only:
+        export_rows = sorted(glossary.load_frozen(glossary_path).items()) if waiting else []
+        batches, plan_obj = _agent_pack(waiting, cfg)
+        exported = export_agent_batches(
+            batches,
+            out_dir,
+            cfg,
+            export_rows,
+            plan=plan_obj,
+            alias_counts=_alias_counts(marked_aliases),
         )
+        counts["agent_batches"] = exported["batches"]
+        counts["agent_items"] = exported["items"]
+        counts["agent_inflight"] = exported["inflight"]
+    counts["agent_waiting_groups"] = len(waiting)
+    # 待译组清单与派工单同一次导出（每轮重写）：`--only` 收窄没命中时**不动**它，
+    # 理由与不清派工单相同 —— 那不代表全图没待翻了，写成空表是误报。
+    waiting_uids = _waiting_uids(waiting, translations)
+    if waiting or not only:
+        _write_agent_waiting(out_dir, waiting, translations)
+    messages.append(
+        f"translate（agent）：待译组 {len(waiting)} / 导出批 {counts['agent_batches']}"
+        f" / 条目 {counts['agent_items']}"
+        f" / 缺 {waiting_uids} 条 uid（见 {AGENT_WAITING_FILE}）"
+    )
+    if exported and exported.get("inflight"):
+        # 在途批：上一轮派出去、回填文件还没出现。主 Agent 必须等它回来，
+        # 不能把同一批再派一次。
+        numbers = "、".join(str(no) for no in exported["inflight_batches"])
+        messages.append(
+            f"另有 {exported['inflight']} 批在途（第 {numbers} 批）：原派工单原地保留，"
+            "等它回填，不要重发"
+        )
+    if waiting or not only:
+        messages.append(agentplan.summary_line(plan_obj))
+        if plan_obj is not None and plan_obj.get("recommend") == "api":
+            messages.append(
+                "体量超出 agent 预算：按 SKILL.md 的「批次计划与后端选择」问用户"
+                "（API 提速 / 继续 agent），不要静默直接派"
+            )
+    return exported
 
-    rejects: List[dict] = []
-    # `report.md` 两段不再用 `done` / `failed` 累加器，改从 `entries.json` 全量
-    # 状态推导（`_report_sections`）；这里只留 `rejects.json` 与计数要用的两个集合。
-    failed_uids: set = set()
 
-    #: 补漏：组件字面量页跳过行数判据的计数（**不进 `counts`**，`stats.json` 的键冻结）。
-    #: `run()` 末尾汇总成一行提示，避免「跳过了但没人知道」。
-    skips: Dict[str, int] = {"component_pages": 0}
+def _is_oversize(group: Mapping[str, object], batch_size: int, max_chars: int) -> bool:
+    rows = list(group["entries"])  # type: ignore[index]
+    chars = sum(len(str(row.get("original") or "")) for row in rows)
+    return len(rows) > batch_size or chars > max_chars
 
-    # ----  同轮去重：同一个组级缓存键只发一次
-    #
-    # 背景：`cache.sqlite` 只在**开局**查一次，本轮刚翻出来的组要到下一轮才进缓存 ⇒
-    # 同一段文字在**同一次运行里**被反复送（实测 5,675 组只对应 2,888 个键，
-    # 重复最狠的键出现 698 次 —— 77% 的字符是重复劳动）。
-    #
-    # 安全性论证：`entries.group_cache_key()` 已把 `parts` / `width` / `width_px` /
-    # `context` / `loc_type`（经每条 `cache_key`）+ `prompt_version` / `model` /
-    # `glossary_hash` 全部入键。**同键 ⇒ 送给模型的提示词逐字节相同 ⇒ 译文必然相同**，
-    # 这正是「下一次运行命中缓存」会给出的结果，我们只是把它提前到同轮生效。
-    # 所以这里不是「猜」，是把已有的缓存语义前移一步。
-    #
-    # 两个例外，都**不**参与去重（各自照常发请求，行为与 primary 组一致）：
-    #   * 超限组（条数/字符越界）：它们要么被切片、要么单独成 oversize 批，键是**片级**
-    #     的（`_split_group` 之后每片 entries 不同），拿父组键当别名会把不同片的译文串起来；
-    #   * 切片后的片本身就不是「组」，没有别名可言。
-    # 实测上超大组只有 3 个（且互不相同），付出「可能多花 1~2 个 oversize 请求」换掉
-    # 整条「片级别名」逻辑，是划算的。
-    def _oversized_rows(group: Mapping[str, object]) -> bool:
-        rows = list(group["entries"])  # type: ignore[index]
-        chars = sum(len(str(row.get("original") or "")) for row in rows)
-        return len(rows) > batch_size or chars > max_chars
 
+def _dedup_primaries(
+    groups: List[dict],
+    batch_size: int,
+    max_chars: int,
+    prompt_version: str,
+    model: str,
+    digest: str,
+    messages: List[str],
+) -> Dict[str, object]:
+    """同轮去重：同一个组级缓存键只发一次。
+
+    背景：`cache.sqlite` 只在**开局**查一次，本轮刚翻出来的组要到下一轮才进缓存 ⇒
+    同一段文字在同一次运行里被反复送（实测 5,675 组只对应 2,888 个键，最狠的键出现
+    698 次 —— 77% 的字符是重复劳动）。键已含 `parts` / `width` / `width_px` /
+    `context` / `loc_type` + 版本 / 模型 / 术语哈希 ⇒ **同键即提示词逐字节相同**，
+    所以这不是猜，是把「下一轮命中缓存」提前一步。
+
+    超限组与切片后的片**不参与**：它们的键是片级的（`_split_group` 之后每片 entries
+    不同），拿父组键当别名会把不同片的译文串起来。实测超大组只有 3 个（互不相同），
+    用「可能多花 1~2 个 oversize 请求」换掉整条「片级别名」逻辑是划算的。
+    """
     primaries: List[Mapping[str, object]] = []
     aliases: Dict[str, List[Mapping[str, object]]] = {}
     owners: Dict[str, Mapping[str, object]] = {}
-    #: 本轮「没能从 primary 抄到译文」的别名单槽：落 `lists/alias-unlanded.txt`。
-    #: 不是失败态 —— 这些条目保持 `todo`，下一轮自然成为 primary 自己重试。
-    alias_unlanded: List[dict] = []
     for group in groups:
-        if _oversized_rows(group):
-            primaries.append(group)  # 键在下面的逐组打标里算（不参与去重）
+        if _is_oversize(group, batch_size, max_chars):
+            primaries.append(group)  # 键在后面的逐组打标里算（不参与去重）
             continue
         key = _cache_key_of(group["entries"], prompt_version, model, digest)  # type: ignore[arg-type]
         group["cache_key"] = key
-        owner = owners.get(key)
-        if owner is None:
+        if key not in owners:
             owners[key] = group
             # 命中查询**推迟**到 `_cache_prefetch()`：这里只定键与去重归属。
             primaries.append(group)
@@ -5589,10 +5461,8 @@ def run(
         group["cached_texts"] = None
         aliases.setdefault(key, []).append(group)
 
-    counts["deduped_groups"] = alias_groups_total + sum(
-        len(items) for items in aliases.values()
-    )
     if aliases:
+        alias_groups = sum(len(items) for items in aliases.values())
         saved = sum(
             len(str(row.get("original") or ""))
             for items in aliases.values()
@@ -5600,56 +5470,67 @@ def run(
             for row in group["entries"]
         )
         messages.append(
-            f"同轮去重：{sum(len(items) for items in aliases.values())} 组 / {saved} 字符与 "
+            f"同轮去重：{alias_groups} 组 / {saved} 字符与 "
             f"{len(aliases)} 个缓存键重复，复用首批译文、不发请求"
         )
+    return {"primaries": primaries, "aliases": aliases}
 
-    # ---- 切批：**只拿 primary 组**（别名组一个都不进批，也就不占请求）
-    #
-    # api 路线再算一次紧凑装箱（大块先放 + first-fit），**只有真的更少才采用** ——
-    # 「批数只减不增」因此是构造上成立的，不靠启发式自觉（first-fit 在极端分布上
-    # 理论上也可能比顺序贪心多一批）。平手时保留顺序贪心：分组与日志形态不变。
-    # agent 路线不算这一次 —— 派工单的顺序是给人以「按图区一段段翻」的直觉的。
+
+def _plan_batches_for(
+    primaries: List[Mapping[str, object]],
+    batch_size: int,
+    max_chars: int,
+    max_groups: int,
+    agent_mode: bool,
+    messages: List[str],
+) -> List[dict]:
+    """切批：只拿 primary 组（别名一个都不进批，也就不占请求）。
+
+    api 再算一次紧凑装箱，**只有真的更少才采用** —— 「批数只减不增」因此是构造上
+    成立的（first-fit 在极端分布上理论上也可能比顺序贪心多一批）；平手保留顺序贪心，
+    分组与日志形态不变。agent 不算：派工单的顺序要给「按图区一段段翻」的直觉。
+    """
     batches = plan_batches(primaries, batch_size, max_chars, max_groups)
     if not agent_mode:
         tight = plan_batches(primaries, batch_size, max_chars, max_groups, tight=True)
         if len(tight) < len(batches):
-            messages.append(
-                f"api 分批：{len(batches)} 批 → {len(tight)} 批（同预算内合并）"
-            )
+            messages.append(f"api 分批：{len(batches)} 批 → {len(tight)} 批（同预算内合并）")
             batches = tight
-    counts["batches"] = len(batches)
+    return batches
 
-    # 缓存打标**在切批之后**补做 —— 被切开的片各有自己的 `entries`，缓存键必须按片
-    # 算（拿父组的键会让几片互相覆盖）。已经打过标的组（primary）不重算：它们的键必须是
-    # **整组**键，别名表就是按整组键挂的。
+
+def _mark_cache_and_lookup(
+    batches: List[dict],
+    prompt_version: str,
+    model: str,
+    digest: str,
+    only: Optional[Sequence[str]],
+    connection,
+) -> None:
+    """按片补打缓存键 + 一次取回命中（原来每组一次 `SELECT`）。
+
+    打标必须**在切批之后**：被切开的片各有自己的 `entries`，拿父组键会让几片互相
+    覆盖；已打标的 primary 不重算 —— 它们的键必须是整组键，别名表就挂在整组键上。
+
+    `--only` 是**人工点名重翻**（含写回后改译），这类请求不查缓存：缓存键由提示词 +
+    原文算出，改译的输入与上次逐字节相同 ⇒ 必然命中 ⇒ 拿回同一份旧译文，人点名的
+    「改」等于没改，而流程一路上报成功（写回判零字节空转），比报错更难发现。
+    代价有界：`only` 已把候选收窄到被点名的组，至多多发这几个组的请求。
+    """
     for batch in batches:
         for group in batch["groups"]:
             if "cache_key" in group:
                 continue
-            key = _cache_key_of(group["entries"], prompt_version, model, digest)  # type: ignore[arg-type]
-            group["cache_key"] = key
+            group["cache_key"] = _cache_key_of(group["entries"], prompt_version, model, digest)  # type: ignore[arg-type]
 
-    # ----：命中查询**一次取回**（原来每组一次 `SELECT`）
-    #
-    # 键与组一一对应到「这一组要判命中」的粒度：整组键（primary）与片键（切批后补打标
-    # 的片）都进同一张表，只查一次。同键多条时取**首见**的那条的 `entries` 去解 ——
-    # 键是 entries 内容算出来的，同键 ⇒ uid 集合相同，取谁解出来的 `uid → 译文` 都一样。
+    # 同键多条时取**首见**那条的 `entries` 去解 —— 键是内容算出来的，同键即 uid 集合
+    # 相同，取谁解出来的 `uid → 译文` 都一样。
     lookup: Dict[str, Sequence[Mapping[str, object]]] = {}
     for batch in batches:
         for group in batch["groups"]:
             if "cached_texts" in group:  # 别名组：恒 None，不查库
                 continue
             lookup.setdefault(str(group["cache_key"]), group["entries"])  # type: ignore[arg-type]
-    # `--only` 是**人工点名重翻**（含写回后改译）：这类请求不查缓存。
-    #
-    # 理由很硬：缓存键是「提示词 + 原文」算出来的，改译的输入与上次逐字节相同 ⇒
-    # 必然命中 ⇒ 拿回**同一份旧译文**，人点名的「改」等于没改，而流程一路上报成功
-    # （写回判零字节空转），比报错更难发现。人的裁决优先于历史缓存。
-    #
-    # 代价有界：`only` 已经把候选集合收窄到被点名的组（`_select_groups(payload, only)`），
-    # 不查缓存至多多发这几个组的请求。其余四条重放入口（`rejected` / `translate_failed` /
-    # `todo` / `idle_pending`）本来也没有可用缓存行 —— 它们从没成功落盘过。
     cached_by_key = _cache_prefetch(connection, lookup) if not only else {}
     for batch in batches:
         for group in batch["groups"]:
@@ -5657,240 +5538,418 @@ def run(
                 continue
             group["cached_texts"] = cached_by_key.get(str(group["cache_key"]))
 
-    # ----  落盘节流
-    #
-    # 老实现是「每批结束保存一次 `entries.json`」。实测 91 批 × 约 7,900 条 ⇒ 91 次
-    # 全量序列化 + 落盘（每次几十毫秒到上百毫秒），纯属自己拖自己；本轮还把批数从
-    # 53 抬到 91（组数上限），再按批落盘等于把提速又吃掉。
-    #
-    # 节流后崩溃窗口 ≤ `SAVE_INTERVAL` 秒，丢的只是 `status`：
-    #   * `cache.sqlite` 是**每批 commit** 的（`_cache_store`）⇒ 译文不丢；
-    #   * 重跑时这些组全部命中缓存 ⇒ **零 API 成本**，只白跑一遍本地解析。
-    # 所以「脏批 ≥ SAVE_EVERY_BATCHES 或距上次 ≥ SAVE_INTERVAL」才写，其余情况只在
-    # 内存里改；末尾 / 熔断 / 异常路径一律 `force=True` 强写（见 `finally`）。
-    saved_at = [time.monotonic()]
-    dirty_batches = [0]
 
-    def _save(force: bool = False) -> None:
-        if not force:
-            dirty_batches[0] += 1
-            due = dirty_batches[0] >= SAVE_EVERY_BATCHES or (
-                time.monotonic() - saved_at[0]
-            ) >= SAVE_INTERVAL
-            if not due:
-                return
-        entries.save(entries_path, payload)
-        saved_at[0] = time.monotonic()
-        dirty_batches[0] = 0
 
-    def _is_cached(group: Mapping[str, object]) -> bool:
-        return group.get("cached_texts") is not None
+def _save_entries(
+    entries_path: pathlib.Path,
+    payload: Mapping[str, object],
+    state: Dict[str, float],
+    force: bool = False,
+) -> None:
+    """节流口径与崩溃窗口见 `run()` 的「落盘节流」段。"""
+    if not force:
+        state["dirty"] = state.get("dirty", 0) + 1
+        due = state["dirty"] >= SAVE_EVERY_BATCHES or (
+            time.monotonic() - state["saved_at"]
+        ) >= SAVE_INTERVAL
+        if not due:
+            return
+    entries.save(entries_path, payload)  # type: ignore[arg-type]
+    state["saved_at"] = time.monotonic()
+    state["dirty"] = 0
 
-    def _land_cached(group: Mapping[str, object]) -> None:
-        """组级缓存命中：整组按 `uid` 回填，仍要过宽度自检。"""
-        texts = group["cached_texts"]  # type: ignore[assignment]
-        for member in group["entries"]:  # type: ignore[index]
-            text = texts.get(str(member.get("uid")))  # type: ignore[union-attr]
-            _land_entry(member, text)  # type: ignore[arg-type]
-            counts["translated"] += 1
-            if text is None:
-                continue
-            issue = _width_issue(
-                _measured_text(text),
-                str((member.get("hints") or {}).get("width") or "none"),
-                skips,
-            )
-            if issue is not None:
-                messages.append(
-                    f"缓存命中但超出显示限制（{issue['enforce']}）：uid={member.get('uid')} "
-                    f"{issue['measured']}{issue['unit']} > {issue['limit']}{issue['unit']}，交由 validate 终判"
-                )
+def _is_cached(group: Mapping[str, object]) -> bool:
+    return group.get("cached_texts") is not None
 
-    def _land_aliases(primary: Mapping[str, object], texts: Mapping[str, Optional[str]]) -> int:
-        """把 primary 的逐**位置**译文抄给同键别名组，返回回填的条目数。
-
-        **必须按位置 zip，不能按 `slot` 值查表**（实测崩溃的根因）：
-
-        * `entries.cache_key()` **不含 slot 值**（只含 `parts` / `width` / `width_px` /
-          `context` / `loc_type` / 版本），`group_cache_key()` 只是「按 slot 升序把每条
-          `cache_key` 串起来哈希」；
-        * 所以「同键」只保证**内容序列相同**，**不保证 slot 数值相同**。实测里
-          `emit()` 指纹合并出的 `text` 组 slot 是不连续的（0、2、3、4…1966），两个不同
-          容器里的同内容组各有一套编号 —— 拿 slot 值当字典键查表必然落空，落空就传
-          `None`，`_land_entry` 写 `[null]`，而 `[null]` **只有 face 组合法**，
-          非 face 组会让 `entries.save()` 的 schema 自检抛错、整轮 translate 崩掉。
-
-        正确做法：两边都按 slot 升序排序（与 `group_cache_key` 的排序同口径），再按
-        **`parts` 序列**配对 —— slot 数值根本不参与。
-
-        条数不同（键不该相同，只可能是键被谁改坏了）时**按 `parts` 逐槽对齐**：
-        能对上的槽照抄，对不上的留 `todo` 并落 `lists/alias-unlanded.txt`。以前这里
-        整组跳过、只打一行 message —— 实测 `Green Life Drink` 组（3 vs 2）的别名于是
-        永远 `todo`，还得人工补一轮。
-
-        宽度自检**不重复做**：`width` / `width_px` 都在缓存键里，别名与 primary 的判定
-        逐字节相同，再报一遍只会让「698 个别名」刷出 698 条一样的告警。
-
-        别名从哪来（去重前移后）：
-        * **标记**（`scan` 打的 `dedup_role == "alias"` + `dedup_of == primary.gid`）——
-          常态。别名组在 `run()` 里已被 `_split_dedup()` 挑走，根本没进 `groups`，
-          所以这里按 `group_id` 从 `marked_aliases` 取；
-        * **现场算**（旧产物 / 同轮才出现的同键组）—— 标记缺失时退回原来的
-          `aliases[cache_key]`。两条来源互斥（被标成别名就不会出现在 `groups` 里），
-          不会重复回填同一条。
-        """
-        group_list = marked_aliases.get(str(primary.get("group_id")))
-        if not group_list:
-            key = str(primary.get("cache_key") or "")
-            group_list = aliases.get(key) if key else None
-        if not group_list:
-            return 0
-        primary_sorted = sorted(
-            primary["entries"], key=lambda member: int(member.get("slot") or 0)  # type: ignore[index,union-attr]
+def _land_cached(
+    group: Mapping[str, object],
+    counts: Dict[str, int],
+    messages: List[str],
+    skips: Dict[str, int],
+) -> None:
+    """组级缓存命中：整组按 `uid` 回填，仍要过宽度自检。"""
+    texts = group["cached_texts"]  # type: ignore[assignment]
+    for member in group["entries"]:  # type: ignore[index]
+        text = texts.get(str(member.get("uid")))  # type: ignore[union-attr]
+        _land_entry(member, text)  # type: ignore[arg-type]
+        counts["translated"] += 1
+        if text is None:
+            continue
+        issue = _width_issue(
+            _measured_text(text),
+            str((member.get("hints") or {}).get("width") or "none"),
+            skips,
         )
-        # 按原文分桶：同键组之间 slot 数值不保证相同（见本函数开头），
-        # 但**同一槽的原文序列**一定相同 —— 那就是对齐键。桶内保持 slot 升序。
-        # schema 3 不再落 `parts`（恒等于 `[original]`），这里直接用 `original`；
-        # 逐行建模下两者等价，桶键从「长度 1 的元组」变成裸串，一一对应不变。
-        donors: Dict[str, List[Mapping[str, object]]] = {}
-        for member in primary_sorted:
-            donors.setdefault(str(member.get("original") or ""), []).append(member)
-        landed = 0
-        for alias in group_list:
-            alias_sorted = sorted(
-                alias["entries"], key=lambda member: int(member.get("slot") or 0)  # type: ignore[index,union-attr]
+        if issue is not None:
+            messages.append(
+                f"缓存命中但超出显示限制（{issue['enforce']}）：uid={member.get('uid')} "
+                f"{issue['measured']}{issue['unit']} > {issue['limit']}{issue['unit']}，交由 validate 终判"
             )
-            # 游标**每个别名组各一份**：同原文的多个槽（同一容器里重复的原文）
-            # 按出现顺序依次取 donor；换一个别名组要从头开始 —— 每个别名组都对应
-            # 完整的一组译文，游标跨组共享会让第二组起全部落空（实测 698 组别名）。
-            cursor = {key: 0 for key in donors}
-            for member in alias_sorted:
-                bucket_key = str(member.get("original") or "")
-                bucket = donors.get(bucket_key) or []
-                index = cursor.get(bucket_key, 0)  # type: ignore[arg-type]
-                if index >= len(bucket):
-                    # 本轮没人为这一槽翻过（primary 组比别名组短 / 该槽还没回填）⇒ 保持 todo。
-                    # 以前这里整组跳过：一条都抄不到，别名永远 `todo`，还得人工补一轮。
-                    alias_unlanded.append(
-                        {
-                            "uid": str(member.get("uid")),
-                            "group_id": str(alias.get("group_id")),
-                            "original": str(member.get("original") or "")[:80],
-                        }
-                    )
-                    continue
-                donor_uid = str(bucket[index].get("uid"))
-                if donor_uid not in texts:
-                    # 该 primary 本轮没拿到译文（切片 / 未回填）：**绝不能落 None** ——
-                    # 非 face 组会写成 `[null]`，`entries.save()` 的 schema 自检会整盘拒写。
-                    alias_unlanded.append(
-                        {
-                            "uid": str(member.get("uid")),
-                            "group_id": str(alias.get("group_id")),
-                            "original": str(member.get("original") or "")[:80],
-                        }
-                    )
-                    continue
-                cursor[bucket_key] = index + 1
-                _land_entry(member, texts[donor_uid])  # type: ignore[arg-type]
-                counts["translated"] += 1
-                landed += 1
-        return landed
 
-    # ----  冒烟试译：常规批前置、独立请求、不回填 / 不改状态 / 不计入 translated
-    #
-    # **凭据复用**。冒烟是「端点 + 模型 + 提示词现在还能正常回包」的探针，判据只有
-    # 5 项（见 `_smoke_key`）。这 5 项都没变时再冒一次烟，结论必然相同 —— 白白多花一个
-    # 请求，还让「重跑」多一个可能失败的点（实测重跑就常被这一下绊住）。
-    # 凭据只认上次**真的通过**的那一套判据：失败时 `_drop_smoke()` 会把文件删掉。
-    # agent 后端整块跳过：子代理不是端点，没有「端点 + 模型 + 提示词还能不能回包」
-    # 这回事；冒烟只会白读一次 `smoke.json`。
+def _land_aliases(
+    primary: Mapping[str, object],
+    texts: Mapping[str, Optional[str]],
+    marked_aliases: Mapping[str, List[dict]],
+    aliases: Mapping[str, List[Mapping[str, object]]],
+    counts: Dict[str, int],
+    alias_unlanded: List[dict],
+) -> int:
+    """把 primary 的逐**位置**译文抄给同键别名组，返回回填的条目数。
+
+    **必须按位置 zip，不能按 `slot` 值查表**（实测崩溃的根因）：
+
+    * `entries.cache_key()` **不含 slot 值**（只含 `parts` / `width` / `width_px` /
+      `context` / `loc_type` / 版本），`group_cache_key()` 只是「按 slot 升序把每条
+      `cache_key` 串起来哈希」；
+    * 所以「同键」只保证**内容序列相同**，**不保证 slot 数值相同**。实测里
+      `emit()` 指纹合并出的 `text` 组 slot 是不连续的（0、2、3、4…1966），两个不同
+      容器里的同内容组各有一套编号 —— 拿 slot 值当字典键查表必然落空，落空就传
+      `None`，`_land_entry` 写 `[null]`，而 `[null]` **只有 face 组合法**，
+      非 face 组会让 `entries.save()` 的 schema 自检抛错、整轮 translate 崩掉。
+
+    正确做法：两边都按 slot 升序排序（与 `group_cache_key` 的排序同口径），再按
+    **`parts` 序列**配对 —— slot 数值根本不参与。
+
+    条数不同（键不该相同，只可能是键被谁改坏了）时**按 `parts` 逐槽对齐**：
+    能对上的槽照抄，对不上的留 `todo` 并落 `lists/alias-unlanded.txt`。以前这里
+    整组跳过、只打一行 message —— 实测 `Green Life Drink` 组（3 vs 2）的别名于是
+    永远 `todo`，还得人工补一轮。
+
+    宽度自检**不重复做**：`width` / `width_px` 都在缓存键里，别名与 primary 的判定
+    逐字节相同，再报一遍只会让「698 个别名」刷出 698 条一样的告警。
+
+    别名从哪来（去重前移后）：
+    * **标记**（`scan` 打的 `dedup_role == "alias"` + `dedup_of == primary.gid`）——
+      常态。别名组在 `_pick_groups()` 里已被 `_split_dedup()` 挑走，根本没进 `groups`，
+      所以这里按 `group_id` 从 `marked_aliases` 取；
+    * **现场算**（旧产物 / 同轮才出现的同键组）—— 标记缺失时退回原来的
+      `aliases[cache_key]`。两条来源互斥（被标成别名就不会出现在 `groups` 里），
+      不会重复回填同一条。
+    """
+    group_list = marked_aliases.get(str(primary.get("group_id")))
+    if not group_list:
+        key = str(primary.get("cache_key") or "")
+        group_list = aliases.get(key) if key else None
+    if not group_list:
+        return 0
+    primary_sorted = sorted(
+        primary["entries"], key=lambda member: int(member.get("slot") or 0)  # type: ignore[index,union-attr]
+    )
+    # 按原文分桶：同键组之间 slot 数值不保证相同（见本函数开头），
+    # 但**同一槽的原文序列**一定相同 —— 那就是对齐键。桶内保持 slot 升序。
+    # schema 3 不再落 `parts`（恒等于 `[original]`），这里直接用 `original`；
+    # 逐行建模下两者等价，桶键从「长度 1 的元组」变成裸串，一一对应不变。
+    donors: Dict[str, List[Mapping[str, object]]] = {}
+    for member in primary_sorted:
+        donors.setdefault(str(member.get("original") or ""), []).append(member)
+    landed = 0
+    for alias in group_list:
+        alias_sorted = sorted(
+            alias["entries"], key=lambda member: int(member.get("slot") or 0)  # type: ignore[index,union-attr]
+        )
+        # 游标**每个别名组各一份**：同原文的多个槽（同一容器里重复的原文）
+        # 按出现顺序依次取 donor；换一个别名组要从头开始 —— 每个别名组都对应
+        # 完整的一组译文，游标跨组共享会让第二组起全部落空（实测 698 组别名）。
+        cursor = {key: 0 for key in donors}
+        for member in alias_sorted:
+            bucket_key = str(member.get("original") or "")
+            bucket = donors.get(bucket_key) or []
+            index = cursor.get(bucket_key, 0)  # type: ignore[arg-type]
+            if index >= len(bucket):
+                # 本轮没人为这一槽翻过（primary 组比别名组短 / 该槽还没回填）⇒ 保持 todo。
+                # 以前这里整组跳过：一条都抄不到，别名永远 `todo`，还得人工补一轮。
+                alias_unlanded.append(
+                    {
+                        "uid": str(member.get("uid")),
+                        "group_id": str(alias.get("group_id")),
+                        "original": str(member.get("original") or "")[:80],
+                    }
+                )
+                continue
+            donor_uid = str(bucket[index].get("uid"))
+            if donor_uid not in texts:
+                # 该 primary 本轮没拿到译文（切片 / 未回填）：**绝不能落 None** ——
+                # 非 face 组会写成 `[null]`，`entries.save()` 的 schema 自检会整盘拒写。
+                alias_unlanded.append(
+                    {
+                        "uid": str(member.get("uid")),
+                        "group_id": str(alias.get("group_id")),
+                        "original": str(member.get("original") or "")[:80],
+                    }
+                )
+                continue
+            cursor[bucket_key] = index + 1
+            _land_entry(member, texts[donor_uid])  # type: ignore[arg-type]
+            counts["translated"] += 1
+            landed += 1
+    return landed
+
+
+def _smoke_check(
+    sender: Callable[..., object],
+    batches: List[dict],
+    cfg: Mapping[str, object],
+    rows: object,
+    timeout: float,
+    retries: int,
+    use_response_format: bool,
+    digest: str,
+    out_dir: pathlib.Path,
+    counts: Dict[str, int],
+    messages: List[str],
+    connection,
+    observe,
+    backend: str,
+    agent_mode: bool,
+) -> Optional[dict]:
+    """冒烟试译：常规批前置、独立请求、不回填 / 不改状态 / 不计入 `translated`。
+
+    **凭据复用**：冒烟探的是「端点 + 模型 + 提示词现在还能正常回包」，判据只有 5 项
+    （见 `_smoke_key`）。这 5 项都没变时再冒一次烟，结论必然相同 —— 白花一个请求，
+    还让重跑多一个失败点（实测重跑就常被这一下绊住）。凭据只认上次**真通过**的那套：
+    失败时 `_drop_smoke()` 会把文件删掉。
+
+    agent 后端整块跳过：子代理不是端点，没有「端点 + 模型 + 提示词还能不能回包」这
+    回事；冒烟只会白读一次 `smoke.json`。
+
+    失败时返回早退结果（`ok=False`）：整批不发、`entries.json` 不动，但冒烟那一次
+    请求是真的花掉了 —— `counts["requests"]` 必须填真实值，否则 CLI 会印「请求 0」。
+    """
     pending_any = (not agent_mode) and any(
         not _is_cached(group) for batch in batches for group in batch["groups"]
     )
-    if pending_any:
-        # 只拿**未命中缓存**的常规批做冒烟（命中缓存的组没有请求可冒烟）
-        smoke_batch = next(
-            (
-                batch
-                for batch in batches
-                if not batch["oversize"]
-                and any(not _is_cached(group) for group in batch["groups"])
-            ),
-            None,
+    if not pending_any:
+        return None
+    # 只拿**未命中缓存**的常规批做冒烟（命中缓存的组没有请求可冒烟）
+    smoke_batch = next(
+        (
+            batch
+            for batch in batches
+            if not batch["oversize"]
+            and any(not _is_cached(group) for group in batch["groups"])
+        ),
+        None,
+    )
+    sample = None
+    if smoke_batch is not None:
+        sample = _smoke_sample(
+            {
+                "groups": [
+                    group for group in smoke_batch["groups"] if not _is_cached(group)
+                ],
+                "oversize": False,
+            }
         )
-        sample = None
-        if smoke_batch is not None:
-            sample = _smoke_sample(
-                {
-                    "groups": [
-                        group for group in smoke_batch["groups"] if not _is_cached(group)
-                    ],
-                    "oversize": False,
-                }
-            )
-        #: 本轮冒烟用的判据（只在真冒烟时赋值）：通过后立刻写成凭据。
-        smoke_key: Optional[dict] = None
-        if sample is not None:
-            smoke_key = _smoke_key(cfg, digest)
-            if _load_smoke(out_dir) == smoke_key:
-                # 凭据命中：一个请求都不发（`_send` 调用 0 次），但要**说出来**，不许静默。
-                messages.append(
-                    "冒烟复用（smoke.json 判据未变：prompt_version / model / glossary_hash / "
-                    "registry_hash / base_url_sha），本轮跳过前置试译、不发请求"
-                )
-                sample = None
-                smoke_key = None
-        if sample is not None:
-            try:
-                content, _finish = _content_of(
-                    _send(sender, build_body(sample, cfg, rows), timeout, retries)
-                )
-                if content is None:
-                    raise ResponseShapeError("冒烟试译：响应 content 为空")
-                smoke_parsed = parse_content(content, use_response_format)
-                # 冒烟样本缺组同样先补发，补上则该批照常发（实测重放就卡在这一步）。
-                smoke_parsed = _repair_missing(
-                    sender,
-                    sample["groups"],
-                    smoke_parsed,
-                    cfg,
-                    rows,
-                    timeout,
-                    retries,
-                    use_response_format,
-                    messages,
-                )
-                _check_smoke(smoke_parsed, sample)
-            except Exception as exc:  # noqa: BLE001 - 任何失败都不发整批
-                messages.append(f"冒烟试译失败，整批不发、entries.json 未改动：{exc}")
-                # 坏端点 / 坏凭据不许留下「已通过」的凭据 —— 下一轮必须重新冒烟。
-                _drop_smoke(out_dir)
-                counts["translate_failed"] = sum(
-                    len(group["entries"]) for batch in batches for group in batch["groups"]
-                )
-                connection.close()
-                # 冒烟失败也要留一行 `round`（`ok=false`）：这条路整批不发，
-                # 但冒烟那一次请求是真的花掉了，轮次记录必须能解释它。
-                observe.close({"backend": backend, "ok": False})
-                # 冒烟失败这条路也得把**真实请求数**填上 —— 否则坏端点下
-                # `net.jsonl` 有 1 行、transport 被调 1 次，而 `counts.requests` 是 0，
-                # CLI 会印「请求 0」，直接顶翻 `counts.requests` 的「真计数」。
-                counts["requests"] = observe.count
-                return {
-                    "ok": False,
-                    "out_dir": str(out_dir),
-                    "counts": counts,
-                    "messages": messages,
-                }
+    #: 本轮冒烟用的判据（只在真冒烟时赋值）：通过后立刻写成凭据。
+    smoke_key: Optional[dict] = None
+    if sample is not None:
+        smoke_key = _smoke_key(cfg, digest)
+        if _load_smoke(out_dir) == smoke_key:
+            # 凭据命中：一个请求都不发（`_send` 调用 0 次），但要**说出来**，不许静默。
             messages.append(
-                f"冒烟试译通过（{len(sample['groups'])} 组 / 共 "
-                f"{sum(len(group['entries']) for group in sample['groups'])} 条）"
+                "冒烟复用（smoke.json 判据未变：prompt_version / model / glossary_hash / "
+                "registry_hash / base_url_sha），本轮跳过前置试译、不发请求"
             )
-            # 记下「这套判据下冒烟已通过」，下一轮同样判据直接跳过这个请求。
-            if smoke_key is not None:
-                _save_smoke(out_dir, smoke_key)
+            sample = None
+            smoke_key = None
+    if sample is not None:
+        try:
+            content, _finish = _content_of(
+                _send(sender, build_body(sample, cfg, rows), timeout, retries)
+            )
+            if content is None:
+                raise ResponseShapeError("冒烟试译：响应 content 为空")
+            smoke_parsed = parse_content(content, use_response_format)
+            # 冒烟样本缺组同样先补发，补上则该批照常发（实测重放就卡在这一步）。
+            smoke_parsed = _repair_missing(
+                sender,
+                sample["groups"],
+                smoke_parsed,
+                cfg,
+                rows,
+                timeout,
+                retries,
+                use_response_format,
+                messages,
+            )
+            _check_smoke(smoke_parsed, sample)
+        except Exception as exc:  # noqa: BLE001 - 任何失败都不发整批
+            messages.append(f"冒烟试译失败，整批不发、entries.json 未改动：{exc}")
+            # 坏端点 / 坏凭据不许留下「已通过」的凭据 —— 下一轮必须重新冒烟。
+            _drop_smoke(out_dir)
+            counts["translate_failed"] = sum(
+                len(group["entries"]) for batch in batches for group in batch["groups"]
+            )
+            connection.close()
+            # 冒烟失败也要留一行 `round`（`ok=false`）：这条路整批不发，
+            # 但冒烟那一次请求是真的花掉了，轮次记录必须能解释它。
+            observe.close({"backend": backend, "ok": False})
+            # 冒烟失败这条路也得把**真实请求数**填上 —— 否则坏端点下
+            # `net.jsonl` 有 1 行、transport 被调 1 次，而 `counts.requests` 是 0，
+            # CLI 会印「请求 0」，直接顶翻 `counts.requests` 的「真计数」。
+            counts["requests"] = observe.count
+            return {
+                "ok": False,
+                "out_dir": str(out_dir),
+                "counts": counts,
+                "messages": messages,
+            }
+        messages.append(
+            f"冒烟试译通过（{len(sample['groups'])} 组 / 共 "
+            f"{sum(len(group['entries']) for group in sample['groups'])} 条）"
+        )
+        # 记下「这套判据下冒烟已通过」，下一轮同样判据直接跳过这个请求。
+        if smoke_key is not None:
+            _save_smoke(out_dir, smoke_key)
+    return None
 
+
+def _prepare(index: int, batch: Mapping[str, object]) -> Tuple[int, dict, list]:
+    """提交前的**纯读**步骤：分出缓存命中 / 待发。"""
+    pending: List[Mapping[str, object]] = [
+        group for group in batch["groups"] if not _is_cached(group)  # type: ignore[union-attr]
+    ]
+    return index, dict(batch), pending
+
+
+def _submit(
+    pool: "concurrent.futures.ThreadPoolExecutor",
+    index: int,
+    batch: Mapping[str, object],
+    *,
+    sender: Callable[..., object],
+    cfg: Mapping[str, object],
+    rows: object,
+    timeout: float,
+    retries: int,
+    use_response_format: bool,
+    oversize_timeout: float,
+    batch_log,
+    counts: Dict[str, int],
+    agent_mode: bool,
+) -> Tuple[int, dict, list, "concurrent.futures.Future"]:
+    """把一批挂到线程池；缓存命中的组不产生请求（落盘时才回填）。"""
+    index, frozen_batch, pending = _prepare(index, batch)
+    # 批级观测的 start 行（主线程写，与 land 行按 `batch` 配对）。
+    batch_log.start(
+        index,
+        groups=len(frozen_batch["groups"]),
+        pending=len(pending),
+        oversize=bool(frozen_batch["oversize"]),
+    )
+    if not pending:
+        # 整批都命中缓存：不需要占线程，给一个已完成的 future 保持流水线同构。
+        done: "concurrent.futures.Future" = concurrent.futures.Future()
+        done.set_result(_new_outcome(index))
+        return index, frozen_batch, pending, done
+    counts["requested_groups"] += len(pending)
+    counts["chars_sent"] += _chars_of(pending)
+    body = build_body({"groups": pending, "oversize": bool(frozen_batch["oversize"])}, cfg, rows)
+    future = pool.submit(
+        _fetch_batch,
+        sender=sender,
+        body=body,
+        timeout=timeout,
+        retries=retries,
+        use_response_format=use_response_format,
+        oversize=bool(frozen_batch["oversize"]),
+        timeout_oversize=oversize_timeout,
+        cfg=cfg,
+        rows=rows,
+        pending=pending,
+        index=index,
+        allow_reemit=not agent_mode,
+    )
+    return index, frozen_batch, pending, future
+
+
+def _outcome_of(future, index: int, pending: List[Mapping[str, object]]) -> dict:
+    """取一个 worker 的结果；**任何异常都兜成该批失败**，不许掀翻整轮、不许静默丢批。"""
+    try:
+        return future.result()
+    except BaseException as exc:  # noqa: BLE001 - worker 异常必须只影响本批
+        outcome = _new_outcome(index)
+        outcome["messages"].append(f"第 {index} 批 worker 异常：{exc!r}")
+        for group in pending:
+            outcome["failures"].append(
+                {"entries": list(group["entries"]), "why": WHY_API, "row": None}
+            )
+        return outcome
+
+
+def _settle_batch(
+    outcome: Mapping[str, object],
+    batch: Mapping[str, object],
+    pending: List[Mapping[str, object]],
+    *,
+    connection,
+    counts: Dict[str, int],
+    messages: List[str],
+    rejects: List[dict],
+    failed_uids: set,
+    skips: Dict[str, int],
+    cfg: Mapping[str, object],
+    digest: str,
+    land_aliases: Callable[..., int],
+) -> int:
+    """一批的落盘：先整组回填缓存命中，再按提交顺序落网络结果，返回成功组数。
+
+    两步都在主线程、按批序执行 —— 与串行实现逐字节相同，是并发版可复现的前提。
+    """
+    success = 0
+
+    # ① 缓存命中先整组回填（仍在主线程、按批序）
+    for group in batch["groups"]:  # type: ignore[union-attr]
+        if _is_cached(group):
+            _land_cached(group, counts, messages, skips)
+            counts["cache_hit_groups"] += 1
+            # DB 命中的 primary 也要把译文抄给同键别名组
+            land_aliases(group, group["cached_texts"])  # type: ignore[arg-type]
+            success += 1
+
+    # ② 网络判定落盘（**按提交顺序**，与串行执行逐字节相同）
+    if pending:
+        success += _land_batch(
+            outcome,  # type: ignore[arg-type]
+            connection=connection,
+            counts=counts,
+            messages=messages,
+            reject_rows=rejects,
+            failed_uids=failed_uids,
+            skips=skips,
+            cfg=cfg,
+            glossary_hash=digest,
+            land_aliases=land_aliases,
+        )
+    return success
+
+
+def _drive_batches(
+    batches: List[dict],
+    submit: Callable[..., tuple],
+    settle: Callable[..., int],
+    save: Callable[..., None],
+    batch_log,
+    observe,
+    connection,
+    messages: List[str],
+    progress: bool,
+    workers: int,
+    backend: str,
+) -> Dict[str, object]:
+    """并发跑完所有批，返回 `circuit` / `circuit_at` / `degraded_batches`。
+
+    线程池按**初始** `workers` 建（缩池不安全），实际在飞数量由 `current_workers`
+    控制 —— 降并发只是「不再续杯」，已发出的批照常收尾，结果一条都不少。
+
+    熔断只做三件事：置标记、记批次、跳出。**不改判任何组、不删任何已写的 rejects
+    汇总行** —— 零成功批里的组各自保留它自己那条具体 `why`（shape / truncated / api /
+    placeholder），比笼统的 `translate:circuit` 更可行动。
+
+    「任何退出路径都不丢状态」的三件事在 `finally`：异常逃逸时强写 `entries.json`
+    并补一行 `round`（`ok=false`），请求级观测与连接无条件收尾 —— 后者漏掉会让
+    Windows 上 `cache.sqlite` 一直被占，后续删目录直接报「另一个程序正在使用」。
+    """
     circuit = False
     circuit_at = 0
     zero_streak = 0
@@ -5899,8 +5958,6 @@ def run(
     # 退化批计数 —— 首轮回包组数不到请求一半的批。它不参与成败判定，
     # 只作为末尾一行提示：连续出现说明 `max_groups_per_batch` 还可以再小。
     degraded_batches = 0
-    # 并发度从 `config["concurrency"]` 来（`<= 0` 已由 config 夹成 1）。
-    workers = _workers_of(cfg)
     # 线程池按初始 `workers` 建（缩池不安全），实际在飞数量由 `current_workers`
     # 控制 —— 降并发只是「不再续杯」，已发出的批照常收尾，结果一条都不少。
     current_workers = workers
@@ -5910,65 +5967,6 @@ def run(
     # `loop_started` 是整轮起点（进度行里的 `累计38.4s`）。
     loop_started = time.monotonic()
     batch_started = loop_started
-
-    #: `index → 该批待发的组`，供 worker 异常兜底时把「这一批没落盘」变成明确的失败。
-    plan_batches_index: Dict[int, List[Mapping[str, object]]] = {}
-
-    def _prepare(index: int, batch: Mapping[str, object]) -> Tuple[int, dict, list]:
-        """提交前的**纯读**步骤：分出缓存命中 / 待发。"""
-        pending: List[Mapping[str, object]] = [
-            group for group in batch["groups"] if not _is_cached(group)  # type: ignore[union-attr]
-        ]
-        return index, dict(batch), pending
-
-    def _submit(pool: "concurrent.futures.ThreadPoolExecutor", index: int, batch: Mapping[str, object]):
-        """把一批挂到线程池；缓存命中的组不产生请求（落盘时才回填）。"""
-        index, frozen_batch, pending = _prepare(index, batch)
-        plan_batches_index[index] = pending
-        # 批级观测的 start 行（主线程写，与 land 行按 `batch` 配对）。
-        batch_log.start(
-            index,
-            groups=len(frozen_batch["groups"]),
-            pending=len(pending),
-            oversize=bool(frozen_batch["oversize"]),
-        )
-        if not pending:
-            # 整批都命中缓存：不需要占线程，给一个已完成的 future 保持流水线同构。
-            done: "concurrent.futures.Future" = concurrent.futures.Future()
-            done.set_result(_new_outcome(index))
-            return index, frozen_batch, pending, done
-        counts["requested_groups"] += len(pending)
-        counts["chars_sent"] += _chars_of(pending)
-        body = build_body({"groups": pending, "oversize": bool(frozen_batch["oversize"])}, cfg, rows)
-        future = pool.submit(
-            _fetch_batch,
-            sender=sender,
-            body=body,
-            timeout=timeout,
-            retries=retries,
-            use_response_format=use_response_format,
-            oversize=bool(frozen_batch["oversize"]),
-            timeout_oversize=oversize_timeout,
-            cfg=cfg,
-            rows=rows,
-            pending=pending,
-            index=index,
-            allow_reemit=not agent_mode,
-        )
-        return index, frozen_batch, pending, future
-
-    def _outcome_of(future, index: int) -> dict:
-        """取一个 worker 的结果；**任何异常都兜成该批失败**，不许掀翻整轮、不许静默丢批。"""
-        try:
-            return future.result()
-        except BaseException as exc:  # noqa: BLE001 - worker 异常必须只影响本批
-            outcome = _new_outcome(index)
-            outcome["messages"].append(f"第 {index} 批 worker 异常：{exc!r}")
-            for group in plan_batches_index.get(index, []):
-                outcome["failures"].append(
-                    {"entries": list(group["entries"]), "why": WHY_API, "row": None}
-                )
-            return outcome
 
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
@@ -5981,8 +5979,7 @@ def run(
                 if item is None:
                     return False
                 index, batch = item
-                prepared = _submit(pool, index, batch)
-                plan_batches_index[index] = prepared[2]
+                prepared = submit(pool, index, batch)
                 inflight.append(prepared)
                 return True
 
@@ -5991,34 +5988,10 @@ def run(
             while inflight:
                 batch_started = time.monotonic()
                 index, batch, pending, future = inflight.popleft()
-                outcome = _outcome_of(future, index)
-                success = 0
+                outcome = _outcome_of(future, index, pending)
+                success = settle(outcome, batch, pending)
 
-                # ① 缓存命中先整组回填（仍在主线程、按批序）
-                for group in batch["groups"]:
-                    if _is_cached(group):
-                        _land_cached(group)
-                        counts["cache_hit_groups"] += 1
-                        # DB 命中的 primary 也要把译文抄给同键别名组
-                        _land_aliases(group, group["cached_texts"])  # type: ignore[arg-type]
-                        success += 1
-
-                # ② 网络判定落盘（**按提交顺序**，与串行执行逐字节相同）
-                if pending:
-                    success += _land_batch(
-                        outcome,
-                        connection=connection,
-                        counts=counts,
-                        messages=messages,
-                        reject_rows=rejects,
-                        failed_uids=failed_uids,
-                        skips=skips,
-                        cfg=cfg,
-                        glossary_hash=digest,
-                        land_aliases=_land_aliases,
-                    )
-
-                _save()  # 节流；真正落盘由脏批数 / 时间间隔决定
+                save()  # 节流；真正落盘由脏批数 / 间隔决定
 
                 # 退化批：首轮回包组数不到请求一半（`returned` 为 None 表示没走到
                 # 解析，那属于失败而不是退化，不计）。
@@ -6088,11 +6061,11 @@ def run(
         # **任何**退出路径都不许把内存里的最后状态丢掉。
         #
         # 删掉重复的那一次 —— 正常走完 / 熔断 break 这两条路径都会落到函数尾部那次
-        # `_save(force=True)`（相隔几十行，见结尾），在这里再整份序列化一遍纯属白烧
+        # `_save_entries(force=True)`（相隔几十行，见结尾），在这里再整份序列化一遍纯属白烧
         # （实测 20,561 条，一次全量 dump + 原子替换）。真正只有**异常逃逸**这一条路径
         # 到不了末尾，所以这里只给它兜底。
         if sys.exc_info()[0] is not None:
-            _save(force=True)
+            save(force=True)
             # 异常逃逸这条路走不到函数尾部，`round` 行在这里补（`ok=false`）。
             # 没有它，最需要解释的那一轮反而一个字都不留。
             observe.close({"backend": backend, "ok": False})
@@ -6102,30 +6075,352 @@ def run(
         # 后续删产物目录 / 临时目录直接报「另一个程序正在使用此文件」—— 把真正的异常盖掉。
         connection.close()
 
+    return {
+        "circuit": circuit,
+        "circuit_at": circuit_at,
+        "degraded_batches": degraded_batches,
+    }
+
+
+
+def _circuit_summary(payload: Mapping[str, object], circuit_at: int) -> str:
+    """熔断提示行：「未处理组数」要排除两类不该算的组。
+
+    低置信条目本就不派发（不在候选集合内），算进去等于把「没让发的」报成「被熔断
+    耽误的」；已派发但有成员失败的组也要排除 —— 整组失败时空槽保持 `todo`，不排除
+    会让熔断 / 截断过的组顺着剩余空槽冒回来，把未处理组数报大。
+    """
+    failed_groups = {
+        str(member.get("group_id"))
+        for member in payload["entries"]  # type: ignore[index]
+        if member.get("status") == STATUS_FAILED
+    }
+    untouched = {
+        str(member.get("group_id"))
+        for member in payload["entries"]  # type: ignore[index]
+        if member.get("status") == STATUS_TODO
+        and entries.conf_of(member) != "low"
+        and str(member.get("group_id")) not in failed_groups
+    }
+    return (
+        f"熔断于第 {circuit_at} 批（连续 {CIRCUIT_LIMIT} 批零译文），"
+        f"未处理组数 {len(untouched)}"
+    )
+
+
+def _new_counts(
+    groups_total: int,
+    waiting_total: int,
+    duplicate_uids: int,
+    orig_filled: int,
+    orig_groups: int,
+) -> Dict[str, int]:
+    """本轮计数的初始值。`translated` 从原文表复用的条数起算（三条来源都累加到它）。"""
+    return {
+        "groups": groups_total,
+        "requested_groups": 0,
+        "cache_hit_groups": 0,
+        #: 同轮去重掉的组数（与 `cache_hit_groups` 分开计 —— 那不是 DB 命中，
+        #: 是「本轮 primary 已经翻过一遍、别名直接抄」）。
+        "deduped_groups": 0,
+        #: 原文表（`orig`）整组命中、直接复用而不发请求的组数 / 条目数。
+        "orig_hits": orig_filled,
+        "orig_groups": orig_groups,
+        #: 本轮回填的条目数（原文表复用 + 缓存命中 + 真实翻译三条来源都算）。
+        "translated": orig_filled,
+        "translate_failed": 0,
+        #: 补发后仍缺、保持 `todo` 的组数（**不进失败态**，也不进 `stats.json`：
+        #: `stats.COUNT_KEYS` 是封闭白名单，且这些条目在 verify / 报告里本来就可见）。
+        "missing_groups": 0,
+        "batches": 0,
+        "re_emit": 0,
+        "chars_sent": 0,
+        #: **真实请求数**（含缺组补发 / 硬超宽重出 / 冒烟 / 429 重试链）。
+        #: `requested_groups` 是「待发组数」，两者不是一回事 —— CLI 以前把前者
+        #: 印成「请求 N」，让人以为发了 N 个请求。
+        "requests": 0,
+        #: agent 后端专用（api 恒为 0）：本次导出的派工批数 / 条目数、待译组数、
+        #: 译文清单里被后写覆盖的条数。
+        "agent_batches": 0,
+        "agent_items": 0,
+        #: 在途批数（上一轮派出、回填文件还没出现）：主 Agent 据此「等，不重发」。
+        "agent_inflight": 0,
+        "agent_waiting_groups": waiting_total,
+        "agent_duplicate_uids": duplicate_uids,
+    }
+
+
+def run(
+    root: str,
+    work: str = scan.DEFAULT_WORK,
+    only: Optional[Sequence[str]] = None,
+    *,
+    transport: Optional[Callable[[dict, float], dict]] = None,
+    gate_checked: bool = False,
+    progress: bool = False,
+    retry_failed: bool = False,
+    backend: str = "agent",
+) -> dict:
+    """执行 `translate`；返回 `{"ok", "out_dir", "counts", "messages"}`。
+
+    前置检查顺序固定（任一不过直接抛，不捕获）：产物目录 → `--retry-failed` 重置 →
+    `check.gate` → `glossary_hash` 比对 → `config.load`（agent 后端不要求密钥）。
+
+    `gate_checked`（`--only` 重放分支）：调用方（`run` 编排）已按闸门结果复验过
+    `gate == pass` 与三哈希未变，**跳过第 2 步重跑闸门**。第 4 道拿 `ref` 与
+    **当前源**比对，写回后源已是译文、前提已变（满足守卫时记 `stale`，不阻断）——
+    重放路径再跑一遍只是多一次全集重建，忠实性已由首次 `check` 记进 `gate_stamp`。
+    第 3 步（`glossary_hash` 比对）仍照跑，它是防「术语表在重放中途被改」的独立护栏。
+
+    `progress`：每批往 **stderr** 打一行 `[12/91] 3.2s 32组 成功30/失败2 累计38.4s`。
+    CLI 打开；`run` 编排关闭（它已经有阶段级摘要，逐批行会淹掉）。走 stderr 是刻意的：
+    进度是给人看的、可被 `2>/dev/null` 关掉，不污染 `stdout` 的摘要与退出码判据。
+
+    `retry_failed`：**把上一轮 `translate_failed` 的条目整组退回 `todo`** 再重翻。
+    与 `--only` 互斥（一个是「按状态整批重置」，一个是「按 uid 重放」，混在一起语义不清）。
+    重置走 `entries.reset_statuses()` → `prepare_replay()`，与 `--only` 是同一份逻辑。
+
+    落盘节奏：**节流保存** `entries.json` —— 满 `SAVE_EVERY_BATCHES` 个脏批
+    或距上次落盘 `SAVE_INTERVAL` 秒才写一次，末尾 / 熔断 / 异常路径一律强写。
+    崩溃窗口 ≤ `SAVE_INTERVAL` 秒，丢的是 `status`（`cache.sqlite` 每批已提交，
+    重跑零 API 成本），换掉的是「每批一次全量 `entries.json` 序列化 + 落盘」。
+
+    `backend`：`agent`（默认，读写 `<out_dir>/lists/` 下两个本地清单，**不调 API、
+    不要密钥、不冒烟、不自动重出**）或 `api`（走 HTTP，需要密钥）。两条路线只差
+    「译文从哪来」：切批 → 三重校验 → 占位符还原 → 宽度自检 → 按 uid 回填全部复用
+    同一段代码。默认取 `agent` 的理由：不吃密钥、不计量、长文本译风稳定；`api` 是
+    **提速选项**，体量超出预算时由主 Agent 问过用户再显式指定。
+    """
+    started = time.monotonic()
+    messages: List[str] = []
+    if backend not in ("api", "agent"):
+        raise TranslateError(f"未知的 backend：{backend!r}（只支持 api / agent）")
+    agent_mode = backend == "agent"
+    if agent_mode and transport is not None:
+        # 译文只能有一个来源：注入 transport 又指定 agent，等于两条路线打架。
+        raise TranslateError("backend=agent 与注入的 transport 互斥")
+
+    out_dir, entries_path, payload, manifest = _stage_entries(
+        root, work, only, retry_failed, messages
+    )
+    _stage_gate(root, work, out_dir, manifest, gate_checked, messages)
+    digest, glossary_path, stale_snapshot, stale_files, cfg = _stage_environment(
+        out_dir, manifest, agent_mode
+    )
+    observe = _stage_observer(out_dir, cfg, agent_mode)
+
+    connection, orig_filled, orig_groups = _prefill_from_orig(
+        payload, out_dir, entries_path, only, cfg, digest, agent_mode, messages
+    )
+
+    # ---- 待翻集合（选组 → 别名分流 → agent 就绪分流，细节见 `_pick_groups()`）
+    picked = _pick_groups(
+        payload, only, agent_mode, out_dir, stale_snapshot, stale_files, digest, messages
+    )
+    groups_all: List[dict] = picked["groups_all"]  # type: ignore[assignment]
+    groups: List[dict] = picked["groups"]  # type: ignore[assignment]
+    marked_aliases: Dict[str, List[dict]] = picked["marked_aliases"]  # type: ignore[assignment]
+    alias_groups_total = int(picked["alias_groups_total"])  # type: ignore[arg-type]
+    translations: Dict[str, Optional[str]] = picked["translations"]  # type: ignore[assignment]
+    waiting: List[dict] = picked["waiting"]  # type: ignore[assignment]
+    ignored_rows: List[Tuple[int, int, str, str, str]] = picked["ignored_rows"]  # type: ignore[assignment]
+    duplicate_uids = int(picked["duplicate_uids"])  # type: ignore[arg-type]
+    counts = _new_counts(
+        len(groups_all), len(waiting), duplicate_uids, orig_filled, orig_groups
+    )
+    if agent_mode:
+        # 忽略清单**每轮都重写**（无行即删）：它在，就说明这一轮回填有人抄错了。
+        _write_agent_ignored(out_dir, ignored_rows)
+        if ignored_rows:
+            messages.append(
+                f"忽略 {len(ignored_rows)} 行回填（见 {AGENT_IGNORED_FILE}）：这些行没有被采用，"
+                "先看清单再重发那一批"
+            )
+    if not groups:
+        if agent_mode:
+            # 首次跑 / 一个组的译文都还没齐：**只导出、不回填**。早退时「切批阈值」
+            # 那段的 caps 覆盖还没执行，`batch_size` / `max_groups` 仍是配置值 ——
+            # 所以导出路径自己切批，不复用那几个变量（见 `_export_waiting()`）。
+            _export_waiting(
+                out_dir,
+                waiting,
+                translations,
+                marked_aliases,
+                cfg,
+                glossary_path,
+                only,
+                counts,
+                messages,
+            )
+        else:
+            messages.append("无待翻条目")
+            if only:
+                # MUST 3：`--only` 命中的组整组全空时明确回报「无可译文本」，
+                # 与「根本没命中任何 todo 条目」区分开，不静默空跑。
+                hint = _no_text_hint(payload, only)
+                if hint:
+                    messages.append(hint)
+                else:
+                    messages.append(
+                        f"--only 未命中任何 todo 条目（传入 {len(list(only))} 个 uid）"
+                    )
+        # **空转轮次也要重签凭据**。本轮闸门刚刚验过（复用或重跑都算通过），
+        # 但 `entries.json` 的 stat 可能早在上一轮之后就被动过（例如手工 `touch`）——
+        # 不重签的话下一轮会拿一个本就过期的 stat 去比对，白跑一次全量闸门。
+        if manifest:
+            manifest["gate_stamp"] = check.refresh_gate_stamp(out_dir, manifest)
+            # 后端选择落账：后续阶段只读不改 —— 报告 / 复盘要能回答
+            # 「这张图当初为什么走 api」，而不是靠人回忆。
+            manifest["backend"] = _backend_record(backend)
+            scan.write_manifest(out_dir / "manifest.json", manifest)
+        connection.close()  # 连接开得比原来早了，早退路径必须关（Windows 删目录会失败）
+        # 空转轮次也要留一行 `round`（`requests=0`）：没有它，事后无法区分
+        # 「这轮一条没发」与「这轮根本没跑」。
+        observe.close({"backend": backend, "ok": True})
+        return {"ok": True, "out_dir": str(out_dir), "counts": counts, "messages": messages}
+
+    batch_size, max_chars, max_groups, rows = _batch_thresholds(
+        cfg, groups, agent_mode, glossary_path, out_dir, connection
+    )
+    model = str(cfg["model"])
+    prompt_version = str(cfg["prompt_version"])
+    timeout = _read_timeout(cfg)
+    # 超限批的读超时与常规批不同，整轮只需算一次（与批内容无关）。
+    oversize_timeout = _read_timeout(cfg, oversize=True)
+    retries = int(cfg["retries"])
+    use_response_format = bool(cfg.get("response_format"))
+    # 观测包在 transport 外层（一行一个**线上请求**）。`observe` 同时是本轮真实
+    # 请求数的唯一计数器（`counts["requests"]` 用它替换掉「待发组数」那个假口径）；
+    # 实例在 `cfg` 载入后就已经建好（早退路径也要落 `round` 行，见上）。
+    batch_log = _BatchLog(out_dir)
+    if agent_mode:
+        # 不包 `_observed_sender`：`net.jsonl` 记的是**线上请求**，假 sender 既无 usage
+        # 也无真实耗时，写进去只是把观测数据污染成假的。`batches.jsonl` 照常写（# `_BatchLog` 与 sender 无关）。
+        sender = agent_transport(translations)
+    else:
+        sender = _observed_sender(
+            transport if transport is not None else http_transport(cfg), observe
+        )
+
+    rejects: List[dict] = []
+    # `report.md` 两段不再用 `done` / `failed` 累加器，改从 `entries.json` 全量
+    # 状态推导（`_report_sections`）；这里只留 `rejects.json` 与计数要用的两个集合。
+    failed_uids: set = set()
+
+    #: 补漏：组件字面量页跳过行数判据的计数（**不进 `counts`**，`stats.json` 的键冻结）。
+    #: `run()` 末尾汇总成一行提示，避免「跳过了但没人知道」。
+    skips: Dict[str, int] = {"component_pages": 0}
+
+    # ---- 同轮去重：同一个组级缓存键只发一次（判据与例外见 `_dedup_primaries()`）
+    deduped = _dedup_primaries(
+        groups, batch_size, max_chars, prompt_version, model, digest, messages
+    )
+    primaries: List[Mapping[str, object]] = deduped["primaries"]  # type: ignore[assignment]
+    aliases: Dict[str, List[Mapping[str, object]]] = deduped["aliases"]  # type: ignore[assignment]
+    #: 本轮「没能从 primary 抄到译文」的别名单槽：落 `lists/alias-unlanded.txt`。
+    #: 不是失败态 —— 这些条目保持 `todo`，下一轮自然成为 primary 自己重试。
+    alias_unlanded: List[dict] = []
+    counts["deduped_groups"] = alias_groups_total + sum(
+        len(items) for items in aliases.values()
+    )
+
+    # ---- 切批：只拿 primary 组（别名一个都不进批，也就不占请求）
+    batches = _plan_batches_for(
+        primaries, batch_size, max_chars, max_groups, agent_mode, messages
+    )
+    counts["batches"] = len(batches)
+
+    # ---- 按片补打缓存键 + 命中一次取回（口径见 `_mark_cache_and_lookup()`）
+    _mark_cache_and_lookup(batches, prompt_version, model, digest, only, connection)
+
+    # ----  落盘节流
+    #
+    # 老实现是「每批结束保存一次 `entries.json`」。实测 91 批 × 约 7,900 条 ⇒ 91 次
+    # 全量序列化 + 落盘（每次几十毫秒到上百毫秒），纯属自己拖自己；本轮还把批数从
+    # 53 抬到 91（组数上限），再按批落盘等于把提速又吃掉。
+    #
+    # 节流后崩溃窗口 ≤ `SAVE_INTERVAL` 秒，丢的只是 `status`：
+    #   * `cache.sqlite` 是**每批 commit** 的（`_cache_store`）⇒ 译文不丢；
+    #   * 重跑时这些组全部命中缓存 ⇒ **零 API 成本**，只白跑一遍本地解析。
+    # 所以「脏批 ≥ SAVE_EVERY_BATCHES 或距上次 ≥ SAVE_INTERVAL」才写，其余情况只在
+    # 内存里改；末尾 / 熔断 / 异常路径一律 `force=True` 强写（异常路径见 `_drive_batches()`）。
+    save_state: Dict[str, float] = {"saved_at": time.monotonic(), "dirty": 0}
+    land_aliases = functools.partial(
+        _land_aliases,
+        marked_aliases=marked_aliases,
+        aliases=aliases,
+        counts=counts,
+        alias_unlanded=alias_unlanded,
+    )
+
+    # ---- 冒烟试译：常规批前置、独立请求、不回填 / 不改状态（判据见 `_smoke_check()`）
+    failure = _smoke_check(
+        sender,
+        batches,
+        cfg,
+        rows,
+        timeout,
+        retries,
+        use_response_format,
+        digest,
+        out_dir,
+        counts,
+        messages,
+        connection,
+        observe,
+        backend,
+        agent_mode,
+    )
+    if failure is not None:
+        return failure
+
+    submit = functools.partial(
+        _submit,
+        sender=sender,
+        cfg=cfg,
+        rows=rows,
+        timeout=timeout,
+        retries=retries,
+        use_response_format=use_response_format,
+        oversize_timeout=oversize_timeout,
+        batch_log=batch_log,
+        counts=counts,
+        agent_mode=agent_mode,
+    )
+    settle = functools.partial(
+        _settle_batch,
+        connection=connection,
+        counts=counts,
+        messages=messages,
+        rejects=rejects,
+        failed_uids=failed_uids,
+        skips=skips,
+        cfg=cfg,
+        digest=digest,
+        land_aliases=land_aliases,
+    )
+    save = functools.partial(_save_entries, entries_path, payload, save_state)
+
+    drive = _drive_batches(
+        batches,
+        submit,
+        settle,
+        save,
+        batch_log,
+        observe,
+        connection,
+        messages,
+        progress,
+        _workers_of(cfg),
+        backend,
+    )
+    circuit = bool(drive["circuit"])
+    circuit_at = int(drive["circuit_at"])
+    degraded_batches = int(drive["degraded_batches"])
+
     circuit_line: Optional[str] = None
     if circuit:
-        # 低置信条目本就不派发（不在候选集合内），不计入「未处理组」——
-        # 否则熔断了也会把它们算成「被熔断耽误的组」，误导人工判断。
-        #
-        # 还要排除「已经派发过、但有成员失败」的组：整组失败时**空槽**
-        # 保持 `todo`（它们没有待翻文本），若不排除，被熔断/截断过的组会因为
-        # 剩下的空槽又冒回 `todo` 而被算成「没发出去的组」，把未处理组数报大。
-        failed_groups = {
-            str(member.get("group_id"))
-            for member in payload["entries"]  # type: ignore[index]
-            if member.get("status") == STATUS_FAILED
-        }
-        untouched = {
-            str(member.get("group_id"))
-            for member in payload["entries"]  # type: ignore[index]
-            if member.get("status") == STATUS_TODO
-            and entries.conf_of(member) != "low"
-            and str(member.get("group_id")) not in failed_groups
-        }
-        circuit_line = (
-            f"熔断于第 {circuit_at} 批（连续 {CIRCUIT_LIMIT} 批零译文），"
-            f"未处理组数 {len(untouched)}"
-        )
+        circuit_line = _circuit_summary(payload, circuit_at)
         messages.append(circuit_line)
 
     # 连接已在上面 `finally` 里关闭（异常路径也要关，见那里的注释）。
@@ -6133,7 +6428,7 @@ def run(
     # 真实请求数（含补发 / 重出 / 冒烟 / 重试），与「待发组数」分开报。
     counts["requests"] = observe.count
 
-    _save(force=True)  # 末尾强写：`_save()` 的节流不能把最终状态留在内存里
+    _save_entries(entries_path, payload, save_state, force=True)  # 末尾强写：节流不能把最终状态留在内存里
 
     return _finalize(
         out_dir,

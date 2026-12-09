@@ -1301,7 +1301,7 @@ def _file_failed_rows(
     `write` 与 `verify` 在 `run` 里是两次独立调用，文件级事实必须由 `write` 落到
     `manifest.write_failures` / `manifest.write_replaced`（与 `manifest.scan_failures`
     同形状），否则 `report.md` 只能写出条数、列不出文件名 —— 而两段清单都必须能列出来。
-    原因码只取 `FILE_FAILURE_CODES`（`FS_WRITE` / `ZIP_CHECK`），文件缺失时不猜。
+    原因码只取 `FS_WRITE` / `ZIP_CHECK` / `OOM` / `RECHECK`，文件缺失时不猜。
     """
     rows: List[str] = []
     for item in manifest.get("write_failures") or ():
@@ -2797,6 +2797,17 @@ def _sections(ctx: Mapping[str, object]) -> None:
     原版闸门 → 书本 → 全量达标 → 重放 → 命令体检 → 可视化素材 → 原文被清空告警」。
     增删段必须在这一条清单里同步，否则下一次读报告找不着段落。
     """
+    _sections_summary(ctx)
+    _sections_residual(ctx)
+    _sections_diagnostic(ctx)
+    _sections_tail(ctx)
+
+
+def _sections_summary(ctx: Mapping[str, object]) -> None:
+    """摘要与四条主清单：抬头、计数表、阶段耗时、已翻 / 明细 / 仍英文 / 失败态、零字节变更。
+
+    「先看结论再看明细」的读法靠这一段的位置保证 —— 它必须最先写。
+    """
     write_header(ctx["report_path"], ctx["lines"])
     # 摘要段**置顶**（`first=True`）。跑完一轮 `run` 之后 `report.md` 里先后有
     # `check` 的闸门段与 `verify` 的十几段明细，最先要看的是这张计数表与达标结论 ——
@@ -2845,6 +2856,13 @@ def _sections(ctx: Mapping[str, object]) -> None:
         ),
         legacy=("空转",),
     )
+
+
+def _sections_residual(ctx: Mapping[str, object]) -> None:
+    """仍英文分类（含推断不可见 / 人工保留 / 耦合）、残留英文、残留审计、低置信。
+
+   这一组都回答「还有哪些英文留着、为什么」，与「翻了多少」分账。
+    """
 
     still_body: List[str] = [
         "### 本来不该翻（正确结果）",
@@ -2975,6 +2993,12 @@ def _sections(ctx: Mapping[str, object]) -> None:
         heading=f"## 低置信（未派发，待人工确认）（{len(ctx["low_conf"])}）",
     )
 
+
+def _sections_diagnostic(ctx: Mapping[str, object]) -> None:
+    """诊断类清单：固定条目、中英混排、待裁决候选、命令结构异常、失败态、运行时覆盖、
+    未改写 / 解析失败 / 失败文件 / 已替换、原版闸门。
+    """
+
     merge_section(
         ctx["report_path"],
         "固定条目",
@@ -3082,6 +3106,11 @@ def _sections(ctx: Mapping[str, object]) -> None:
         ],
         heading=f"## 原版闸门（scope:vanilla，{len(ctx["vanilla_rows"])} 条）",
     )
+
+
+def _sections_tail(ctx: Mapping[str, object]) -> None:
+    """成书结论、全量达标、重放段状态、全图命令体检、可视化素材、原文被清空告警。
+    """
 
     # 书本结论段。两条写回路径分开写清楚 —— `text` 页看「翻了几页 / 拆出几页」，
     # `translate` 页看「引用了哪些键、哪些在语言文件里查不到」。
@@ -3379,6 +3408,195 @@ def _counts_block(
     }
 
 
+def _judgement_body(
+    counts: Mapping[str, object],
+    failures: Mapping[str, object],
+    rejects_now: int,
+    residual: List[dict],
+    low_conf: List[dict],
+    entries_total: int,
+) -> tuple:
+    """全量段的判定正文：逐条列依据，最后落脚到「判定：达标 / 不达标」。
+
+    `_full_status()` 只给状态轴的基线结论；独立验收门（该翻未翻）、有效拒收、残留、
+    残留审计由这里并进来 —— 判定口径只许在这一处改，散回 `run()` 就又会出现
+    「抬头说达标、正文说拒收」的自相矛盾。返回 `(ok, body)`。
+    """
+    full_ok, full_body = _full_status(counts, failures, entries_total == 0)
+    # 独立验收门接进全量段（「该翻未翻」= 0 才算达标）。
+    # `_full_status()` 的最后一行是「判定：…」，先把这行取出来，等下面的新判据
+    # 都并完、`ok` 定了再放回去 —— 否则判定行会出现在依据之前（读起来是倒的）。
+    judgement_line = full_body.pop() if full_body and full_body[-1].startswith("- 判定：") else ""
+    full_body.append(
+        f"- 该翻未翻（验收门）= {counts['should_translate']}（空转非 (a) 档"
+        f" {counts['noop_should_translate']} + idle_pending {counts['idle_pending']}"
+        f" + 已派发未翻 {counts['still_english']}）"
+    )
+    full_ok = full_ok and counts["should_translate"] == 0
+    # 当前有效拒收非 0 ⇒ 不达标。它进的是**判定**（不是新栏目）：
+    # 拒收意味着有一条该翻的没落进源里、且需要人工补表，那正是「验收不通过」的定义。
+    full_body.append(
+        f"- 当前有效拒收（`rejects.json`）= {rejects_now}"
+        f"（非 0 即不达标；另有 {counts['stale_rejects']} 行已过期 ——"
+        "对应条目已改判 kept / 已落盘，不计入；"
+        f"{counts['misjudge_rejects']} 行是体检器误判留痕 —— 不计入，"
+        "明细见「检查器误判（已放行）」段；"
+        "明细见「拒收清单」段，历史见 `lists/rejects-history.jsonl`）"
+    )
+    full_ok = full_ok and rejects_now == 0
+    # 「不可修复项另计」：容量类拒收结构上无解 ⇒ **不进** `full_ok`，
+    # 但「清单非空时报告必须显式写出 N 条需人工裁剪，不得隐藏」。
+    # 隐藏的后果很具体：一张有 3 个超宽牌子的图，会和「全部翻完」在报告里长得一样。
+    capacity_blocked = int(failures.get("capacity_rejected", 0))
+    full_body.append(
+        f"- 需人工裁剪 = {capacity_blocked}（容量类拒收：牌子超宽 / 成书拆页超 100 页；"
+        "结构上无解，**不计入**达标判定，明细见「失败态清单 · capacity_rejected」段）"
+    )
+    # 收尾闭环估算（**告警，不进判定**）：与 `validate` 收尾摘要同一句话、同一份算术。
+    # 只在报告里也印一份的理由很实在 —— 终端那一闪而过，人真正回头翻的是这一份。
+    finishing_hint = agentplan.finishing_hint(
+        counts["idle_pending"] + rejects_now, entries_total
+    )
+    if finishing_hint:
+        full_body.append(f"- {finishing_hint}")
+    # 修正层未消化的译文：**不是门**（不改任何状态），但必须可见 ——
+    # 它正是「失败态 56 / 待翻 16，其实译文已经在清单里」这句话的唯一出口。
+    if counts["agent_ready"] or counts["agent_ready_rows"]:
+        full_body.append(
+            f"- 未回填译文（`lists/agent-translations.jsonl`）= {counts['agent_ready']}"
+            f"（清单共 {counts['agent_ready_rows']} 行，其中 {counts['agent_ready_orphan']}"
+            " 行 uid 已不在 `entries.json`；本项不进判定，只说明「差一次重跑」："
+            "`translate` → `validate` → `write`）"
+        )
+    # 残留英文**计入不达标**（`RESIDUAL_BLOCKS = True`，不得仅告警）
+    if residual:
+        if RESIDUAL_BLOCKS:
+            full_ok = False
+            full_body.append(
+                f"- residual = {len(residual)}（RESIDUAL_BLOCKS=True，计入不达标）"
+            )
+        else:
+            full_body.append(
+                f"- residual = {len(residual)}（仅告警：RESIDUAL_BLOCKS=False，不计入不达标）"
+            )
+    # 残留审计（A 漏扫 + B 漏写）**计入不达标** —— 它兜的正是「整段没建条目」
+    # 与「有条目始终没写回」这两类，只告警就等于又放宽回去。
+    # 不并进 `should_translate`：B 里绝大多数条目已在「仍英文 / 明细」里统计过，相加会
+    # 重复计数；门的效果相同（非 0 即不达标），数字却不虚高。
+    full_body.append(
+        f"- 残留审计（A 漏扫 {counts['audit_missing']} + B 漏写 {counts['audit_unwritten']}）"
+        f" = {counts['audit_residual']}（C 白名单 {counts['audit_allowed']} /"
+        f" D 已裁决 {counts['audit_decided']} / E 未写成 {counts['audit_unsettled']}"
+        " 不计入；明细见「残留审计」段）"
+    )
+    full_ok = full_ok and counts["audit_residual"] == 0
+    if judgement_line:
+        full_body.append(
+            f"- 判定：{'达标' if full_ok else '不达标'}（统计范围＝全量 `entries.json`）"
+        )
+    if low_conf:
+        full_body.append(
+            f"- 低置信 = {len(low_conf)}（不派发 / 不写回，单列待人工确认，不计入本段）"
+        )
+    return full_ok, full_body
+
+
+def _header_lines(
+    root: str,
+    manifest: Mapping[str, object],
+    axes: Mapping[str, object],
+    counts: Mapping[str, object],
+    done: List[dict],
+    chain_gap_note: str,
+    out_dir: pathlib.Path,
+) -> List[str]:
+    """报告抬头：输入 / 版本 / 扫描器 / 阶段 / 判定 + 三轴并列 + 该翻未翻。
+
+    阶段与判定都从 `manifest` 派生，不写死 `verified` —— 阶段链是单调的，写死就会
+    在「先达标、后出现拒收」的第二轮印出与正文相反的抬头。
+    """
+    # 抬头两行都从 `manifest` 派生（阶段名 + 互斥 verdict），不再写死 `verified`。
+    head_stage = header_stage(manifest)
+    head_verdict = header_verdict(manifest)
+    lines: List[str] = [
+        "# mc-l10n 验收报告",
+        "",
+        f"- 输入：`{manifest.get('root', root)}`（kind={manifest.get('kind')}）",
+        f"- 版本：{manifest.get('mc_version')} / {manifest.get('mc_band')}"
+        f"（{manifest.get('version_source')}；词库档位 {manifest.get('snapshot_tier')}）",
+        # 扫描器签名：读者据此判断「这份产物是不是当前代码扫出来的」。缺失（旧产物）
+        # 时明写「缺失」—— 那正是 `scan.schema_error()` 会拒跑的情形，不该让人从
+        # 报告里看不出来。
+        f"- 扫描器签名：{manifest.get('scanner') or '缺失'}"
+        f"（revision {scan.SCANNER_REVISION}）",
+        f"- 阶段：{head_stage}",
+        f"- 判定：{head_verdict}（{_verdict_note(manifest, head_verdict)}）",
+        _counts_provenance(out_dir),
+    ]
+    if chain_gap_note:
+        lines.append(chain_gap_note)
+    lines.extend([
+        # D：三轴并列写进抬头 —— 以前抬头只有一个「已翻（20,504）」，那是 verify 轴的
+        # 观测值（含空转），被当成覆盖率读就会虚高一大截。三行都在，且各自注明轴名。
+        "- 写回口径（**三轴并列，不得互相顶替**）：",
+        f"  - verify 轴 `stats.verify.written` = {axes['verify']:,}"
+        "（`entries.json` 里 `status=written` 的条数：含历史累计，**不是**覆盖率；"
+        f"逐条在源里比对通过的另有 {len(done):,} 条，见「已翻」段）",
+        _write_axis_line(axes),
+        f"  - 零字节变更（**累计**，取自 `entries.json`）= {axes['noop']:,}"
+        "（`status=written_noop`：写回层实测字节没变，**不是已翻**；"
+        f"其中译文与原文等价 {axes['noop_shape']:,}"
+        f" / 源里本已是目标值（含空槽清空）{axes['noop_source']:,}）",
+        f"- 条目内该翻未翻（**独立验收门，不是栏目**）= {counts['should_translate']:,}"
+        f"（空转非 (a) 档 {counts['noop_should_translate']:,}"
+        f" + `idle_pending` {counts['idle_pending']:,}"
+        f" + 已派发未翻 {counts['still_english']:,}；"
+        f"`todo_with_text` {counts['todo_with_text']:,} 里另有 `conf=low`"
+        f" {counts['low_conf']:,} 条按低置信口径单列待人工，不计入本门）；"
+        # 同一页还有「残留审计 A 漏扫」这个更大的数：它是「整段没建条目」，与上面
+        # 「条目内」是不同口径。两个数并列时必须互相指路，否则读者不知道该信哪个。
+        f"另有**残留审计 A 漏扫 {counts['audit_missing']:,} 处**（整段未建条目，"
+        "口径不同），单列于「残留审计」段并计入不达标，**不并入本门**",
+    ])
+    return lines
+
+
+def _publish_report(out_dir: pathlib.Path, ctx: Dict[str, object]) -> None:
+    """报告事务化：所有段先在 `.tmp` 上合并，全部成功才原子替换。
+
+    断在中间时旧 `report.md` 一个字节都不动 —— 边算边覆盖会留下「前半新、后半旧」
+    却看上去完整的报告。
+    """
+    # `report.md` 只合并自己这几段：`check` / `validate` 写的段原样保留
+    # **报告事务化**：所有段先在 `report.md.tmp` 上合并，全部成功才原子替换。
+    # 段构造中途抛错时旧 `report.md` 一个字节都不动 —— 以前是边算边整文件覆盖，
+    # 断在中间就留下一份「前半新、后半旧」的报告，而它看上去是完整的。
+    report_final = out_dir / "report.md"
+    report_path = out_dir / "report.md.tmp"
+    try:
+        if report_final.is_file():
+            report_path.write_bytes(report_final.read_bytes())
+        else:
+            report_path.write_text("", encoding="utf-8")
+    except OSError as exc:
+        raise apply.ApplyError(
+            f"准备报告临时文件失败：{report_path.name}（{exc.__class__.__name__}）"
+        ) from exc
+    ctx["report_path"] = report_path
+    _sections(ctx)
+
+    # 全部段合并完 ⇒ 一次原子替换（`os.replace` 同分区是原子的）。到这里为止
+    # 出任何异常，旧的 `report.md` 都没被动过，临时文件留给下次覆盖。
+    try:
+        os.replace(report_path, report_final)
+    except OSError as exc:
+        raise apply.ApplyError(
+            f"替换 {report_final.name} 失败（{exc.__class__.__name__}）："
+            "旧报告保持原样，临时文件见 report.md.tmp"
+        ) from exc
+
+
+
 def run(
     root: str,
     work: str = scan.DEFAULT_WORK,
@@ -3457,82 +3675,9 @@ def run(
     # 抬头与摘要表要的三轴 / 空转分层 / 五类失败态，同样出自 `counts_ctx`。
     axes, tiers, failures = counts_ctx["axes"], counts_ctx["tiers"], counts_ctx["failures"]
 
-    full_ok, full_body = _full_status(counts, failures, not payload["entries"])
-    # 独立验收门接进全量段（「该翻未翻」= 0 才算达标）。
-    # `_full_status()` 的最后一行是「判定：…」，先把这行取出来，等下面的新判据
-    # 都并完、`ok` 定了再放回去 —— 否则判定行会出现在依据之前（读起来是倒的）。
-    judgement_line = full_body.pop() if full_body and full_body[-1].startswith("- 判定：") else ""
-    full_body.append(
-        f"- 该翻未翻（验收门）= {counts['should_translate']}（空转非 (a) 档"
-        f" {counts['noop_should_translate']} + idle_pending {counts['idle_pending']}"
-        f" + 已派发未翻 {counts['still_english']}）"
+    full_ok, full_body = _judgement_body(
+        counts, failures, rejects_now, residual, low_conf, len(payload["entries"])
     )
-    full_ok = full_ok and counts["should_translate"] == 0
-    # 当前有效拒收非 0 ⇒ 不达标。它进的是**判定**（不是新栏目）：
-    # 拒收意味着有一条该翻的没落进源里、且需要人工补表，那正是「验收不通过」的定义。
-    full_body.append(
-        f"- 当前有效拒收（`rejects.json`）= {rejects_now}"
-        f"（非 0 即不达标；另有 {counts['stale_rejects']} 行已过期 ——"
-        "对应条目已改判 kept / 已落盘，不计入；"
-        f"{counts['misjudge_rejects']} 行是体检器误判留痕 —— 不计入，"
-        "明细见「检查器误判（已放行）」段；"
-        "明细见「拒收清单」段，历史见 `lists/rejects-history.jsonl`）"
-    )
-    full_ok = full_ok and rejects_now == 0
-    # 「不可修复项另计」：容量类拒收结构上无解 ⇒ **不进** `full_ok`，
-    # 但「清单非空时报告必须显式写出 N 条需人工裁剪，不得隐藏」。
-    # 隐藏的后果很具体：一张有 3 个超宽牌子的图，会和「全部翻完」在报告里长得一样。
-    capacity_blocked = int(failures.get("capacity_rejected", 0))
-    full_body.append(
-        f"- 需人工裁剪 = {capacity_blocked}（容量类拒收：牌子超宽 / 成书拆页超 100 页；"
-        "结构上无解，**不计入**达标判定，明细见「失败态清单 · capacity_rejected」段）"
-    )
-    # 收尾闭环估算（**告警，不进判定**）：与 `validate` 收尾摘要同一句话、同一份算术。
-    # 只在报告里也印一份的理由很实在 —— 终端那一闪而过，人真正回头翻的是这一份。
-    finishing_hint = agentplan.finishing_hint(
-        counts["idle_pending"] + rejects_now, len(payload["entries"])
-    )
-    if finishing_hint:
-        full_body.append(f"- {finishing_hint}")
-    # 修正层未消化的译文：**不是门**（不改任何状态），但必须可见 ——
-    # 它正是「失败态 56 / 待翻 16，其实译文已经在清单里」这句话的唯一出口。
-    if counts["agent_ready"] or counts["agent_ready_rows"]:
-        full_body.append(
-            f"- 未回填译文（`lists/agent-translations.jsonl`）= {counts['agent_ready']}"
-            f"（清单共 {counts['agent_ready_rows']} 行，其中 {counts['agent_ready_orphan']}"
-            " 行 uid 已不在 `entries.json`；本项不进判定，只说明「差一次重跑」："
-            "`translate` → `validate` → `write`）"
-        )
-    # 残留英文**计入不达标**（`RESIDUAL_BLOCKS = True`，不得仅告警）
-    if residual:
-        if RESIDUAL_BLOCKS:
-            full_ok = False
-            full_body.append(
-                f"- residual = {len(residual)}（RESIDUAL_BLOCKS=True，计入不达标）"
-            )
-        else:
-            full_body.append(
-                f"- residual = {len(residual)}（仅告警：RESIDUAL_BLOCKS=False，不计入不达标）"
-            )
-    # 残留审计（A 漏扫 + B 漏写）**计入不达标** —— 它兜的正是「整段没建条目」
-    # 与「有条目始终没写回」这两类，只告警就等于又放宽回去。
-    # 不并进 `should_translate`：B 里绝大多数条目已在「仍英文 / 明细」里统计过，相加会
-    # 重复计数；门的效果相同（非 0 即不达标），数字却不虚高。
-    full_body.append(
-        f"- 残留审计（A 漏扫 {counts['audit_missing']} + B 漏写 {counts['audit_unwritten']}）"
-        f" = {counts['audit_residual']}（C 白名单 {counts['audit_allowed']} /"
-        f" D 已裁决 {counts['audit_decided']} / E 未写成 {counts['audit_unsettled']}"
-        " 不计入；明细见「残留审计」段）"
-    )
-    full_ok = full_ok and counts["audit_residual"] == 0
-    if judgement_line:
-        full_body.append(
-            f"- 判定：{'达标' if full_ok else '不达标'}（统计范围＝全量 `entries.json`）"
-        )
-    if low_conf:
-        full_body.append(
-            f"- 低置信 = {len(low_conf)}（不派发 / 不写回，单列待人工确认，不计入本段）"
-        )
     if replay is None:
         replay_ok: bool | None = None
         replay_body = ["不适用：本次不是 `--only` 重放 `run`（本段只在重放时判定）"]
@@ -3572,45 +3717,7 @@ def run(
     if manifest_path.is_file():
         scan.record_stage(manifest, STAGE_VERIFIED, produced=bool(full_ok))
 
-    # 抬头两行都从 `manifest` 派生（阶段名 + 互斥 verdict），不再写死 `verified`。
-    head_stage = header_stage(manifest)
-    head_verdict = header_verdict(manifest)
-    lines: List[str] = [
-        "# mc-l10n 验收报告",
-        "",
-        f"- 输入：`{manifest.get('root', root)}`（kind={manifest.get('kind')}）",
-        f"- 版本：{manifest.get('mc_version')} / {manifest.get('mc_band')}"
-        f"（{manifest.get('version_source')}；词库档位 {manifest.get('snapshot_tier')}）",
-        # 扫描器签名：读者据此判断「这份产物是不是当前代码扫出来的」。缺失（旧产物）
-        # 时明写「缺失」—— 那正是 `scan.schema_error()` 会拒跑的情形，不该让人从
-        # 报告里看不出来。
-        f"- 扫描器签名：{manifest.get('scanner') or '缺失'}"
-        f"（revision {scan.SCANNER_REVISION}）",
-        f"- 阶段：{head_stage}",
-        f"- 判定：{head_verdict}（{_verdict_note(manifest, head_verdict)}）",
-        _counts_provenance(out_dir),
-    ]
-    if chain_gap_note:
-        lines.append(chain_gap_note)
-    lines.extend([
-        # D：三轴并列写进抬头 —— 以前抬头只有一个「已翻（20,504）」，那是 verify 轴的
-        # 观测值（含空转），被当成覆盖率读就会虚高一大截。三行都在，且各自注明轴名。
-        "- 写回口径（**三轴并列，不得互相顶替**）：",
-        f"  - verify 轴 `stats.verify.written` = {axes['verify']:,}"
-        "（`entries.json` 里 `status=written` 的条数：含历史累计，**不是**覆盖率；"
-        f"逐条在源里比对通过的另有 {len(done):,} 条，见「已翻」段）",
-        _write_axis_line(axes),
-        f"  - 零字节变更（**累计**，取自 `entries.json`）= {axes['noop']:,}"
-        "（`status=written_noop`：写回层实测字节没变，**不是已翻**；"
-        f"其中译文与原文等价 {axes['noop_shape']:,}"
-        f" / 源里本已是目标值（含空槽清空）{axes['noop_source']:,}）",
-        f"- 该翻未翻（**独立验收门，不是栏目**）= {counts['should_translate']:,}"
-        f"（空转非 (a) 档 {counts['noop_should_translate']:,}"
-        f" + `idle_pending` {counts['idle_pending']:,}"
-        f" + 已派发未翻 {counts['still_english']:,}；"
-        f"`todo_with_text` {counts['todo_with_text']:,} 里另有 `conf=low`"
-        f" {counts['low_conf']:,} 条按低置信口径单列待人工，不计入本门）",
-    ])
+    lines = _header_lines(root, manifest, axes, counts, done, chain_gap_note, out_dir)
 
     table = _summary_table(
         counts,
@@ -3625,21 +3732,6 @@ def run(
     # `stats.json` 的 `verify` 段已在上方（抬头之前）落盘：此后任何读 `stats` 的地方
     # ——包括报告里的「阶段耗时」表——拿到的都是本轮的数字。
 
-    # `report.md` 只合并自己这几段：`check` / `validate` 写的段原样保留
-    # **报告事务化**：所有段先在 `report.md.tmp` 上合并，全部成功才原子替换。
-    # 段构造中途抛错时旧 `report.md` 一个字节都不动 —— 以前是边算边整文件覆盖，
-    # 断在中间就留下一份「前半新、后半旧」的报告，而它看上去是完整的。
-    report_final = out_dir / "report.md"
-    report_path = out_dir / "report.md.tmp"
-    try:
-        if report_final.is_file():
-            report_path.write_bytes(report_final.read_bytes())
-        else:
-            report_path.write_text("", encoding="utf-8")
-    except OSError as exc:
-        raise apply.ApplyError(
-            f"准备报告临时文件失败：{report_path.name}（{exc.__class__.__name__}）"
-        ) from exc
     # 段上下文 = 本轮已算好的一切。`counts_ctx` 已是成品（键名就是段里用的名字），
     # 这里只补 `run()` 独有、不由计数派生的那几项。
     sections_ctx: Dict[str, object] = dict(counts_ctx)
@@ -3661,25 +3753,13 @@ def run(
         "payload": payload,
         "replay_body": replay_body,
         "replay_ok": replay_ok,
-        "report_path": report_path,
         "residual": residual,
         "root": root,
         "still_english": still_english,
         "table": table,
         "unverified": unverified,
     })
-    _sections(sections_ctx)
-
-    # 全部段合并完 ⇒ 一次原子替换（`os.replace` 同分区是原子的）。到这里为止
-    # 出任何异常，旧的 `report.md` 都没被动过，临时文件留给下次覆盖。
-    try:
-        os.replace(report_path, report_final)
-    except OSError as exc:
-        raise apply.ApplyError(
-            f"替换 {report_final.name} 失败（{exc.__class__.__name__}）："
-            "旧报告保持原样，临时文件见 report.md.tmp"
-        ) from exc
-
+    _publish_report(out_dir, sections_ctx)
     if export_unsupported:
         exported = _export_unsupported(out_dir, payload)
         messages.append(f"已导出 unsupported 清单 {exported} 条 → {UNSUPPORTED_NAME}")

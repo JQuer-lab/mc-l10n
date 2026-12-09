@@ -37,6 +37,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -80,10 +81,14 @@ H1_WHY_MISJUDGE = "H1_CHECKER_MISJUDGE"
 #: 与 `classify.WHY_CODES` 同名同义（那边登记了同一个串，写 `why` 前要过封闭枚举校验）。
 NOOP_SAME_BYTES = "NOOP_SAME_BYTES"
 
-#: 文件级失败原因码（`FILE_FAILURE_CODES` 的写回分支）。
+#: 文件级失败原因码，落进 `manifest.write_failures` 的 `reason`。
 REASON_FS_WRITE = "FS_WRITE"
 #: zip 容器三条校验不过的原因码（「失败文件清单」）。
 REASON_ZIP_CHECK = "ZIP_CHECK"
+#: 写盘阶段内存不足的原因码。计划阶段同一根因，但那时还没动盘，整轮报错即可、不必记文件级失败。
+REASON_OOM = "OOM"
+#: 第二段重建与第一段不一致（两段之间源被改，或重建本身不确定）——都不许写这一份。
+REASON_RECHECK = "RECHECK"
 
 #: UTF-8 BOM 字节。Minecraft 资源包里的 `assets/**/lang/en_us.json` 常带 BOM
 #: （实测 `resourcepacks/resources.zip` 就是），而 `json.loads()` 见到 U+FEFF 直接抛
@@ -2199,6 +2204,50 @@ def _plan_writes(
     ]
 
 
+def _sha(blob: bytes) -> str:
+    return hashlib.sha256(bytes(blob)).hexdigest()
+
+
+def _plan_digest(plan: Mapping[str, object]) -> Dict[str, object]:
+    """判断「第二次重建是否与第一次一致」的凭据：两条哈希 + 逐类条目计数。
+
+    只比 verdict 不够 —— 同一条目、不同译文也会重建出不同字节；新旧字节哈希才是
+    「同一输入两次重建结果一致」的证据。重建是确定性的，不一致即真缺陷，不许猜。
+    """
+    kinds: Dict[str, int] = {}
+    for item in plan["verdicts"]:  # type: ignore[union-attr]
+        kinds[str(item["kind"])] = kinds.get(str(item["kind"]), 0) + 1
+    return {
+        "old_sha": _sha(plan["old_bytes"]),  # type: ignore[arg-type]
+        "new_sha": _sha(plan["new_bytes"]),  # type: ignore[arg-type]
+        "new_len": len(plan["new_bytes"]),  # type: ignore[arg-type]
+        "applied": len(plan["applied"]),  # type: ignore[arg-type]
+        "equal": len(plan["equal"]),  # type: ignore[arg-type]
+        "kinds": dict(sorted(kinds.items())),
+        "writes": [(str(rel), _sha(blob)) for rel, blob in plan.get("writes", [])],  # type: ignore[union-attr]
+    }
+
+
+def _plan_unit(
+    first: sources.Source,
+    items: List[dict],
+    source_map: Mapping[str, sources.Source],
+    vanilla_by_rel: Mapping[str, set],
+) -> dict:
+    """一个落盘单元的计划：zip 成员先各自计划、再整包重打包；其它文件单计划。"""
+    if not first.is_zip_member:
+        return plan_file(first, items, vanilla_keys=vanilla_by_rel.get(first.rel, set()))
+    member_plans = [
+        plan_file(
+            source_map[rel],
+            [i for i in items if i["source_file"] == rel],
+            vanilla_keys=vanilla_by_rel.get(rel, set()),
+        )
+        for rel in sorted({str(i["source_file"]) for i in items})
+    ]
+    return plan_container(first.container, member_plans)
+
+
 #: 未到终态的状态（`write` 默认据此拒绝，见 `run()` 的 docstring）。
 PENDING_STATUSES: Tuple[str, ...] = (
     "todo",
@@ -2209,6 +2258,14 @@ PENDING_STATUSES: Tuple[str, ...] = (
     "syntax_bad",
     "capacity_rejected",
 )
+
+
+#: 「已翻未校验」——`translate` 的产出、`validate` 的输入。
+#:
+#: 它**不在** `PENDING_STATUSES` 里：那一档的口径是「还需人做点什么」，而这一档只差一条
+#: 命令。但它同样不能写回 —— 写回会整段跳过 V1–V5，未校验的译文直接落进存档。所以单列
+#: 一条硬拦，`--allow-pending` 也不放行（那个开关的语义是「放行已知遗留」，不是「跳过校验」）。
+UNVALIDATED_STATUSES: Tuple[str, ...] = ("translated",)
 
 
 def pending_counts(payload: Mapping[str, object]) -> Dict[str, int]:
@@ -2359,77 +2416,36 @@ def _refresh_fingerprint(
     )
 
 
-def run(
-    root: str,
-    work: str = scan.DEFAULT_WORK,
-    dry_run: bool = False,
-    allow_pending: bool = False,
-) -> dict:
-    """执行 `write`；返回 `{"ok", "out_dir", "counts", "messages"}`。
+def _oom_note(units: int, disk_untouched: bool) -> str:
+    """`MemoryError` 的统一文案：先交代源文件有没有被动过，再给真实出口。
 
-    `allow_pending=False`（默认）：内存里还有未到终态的条目就**拒绝写回**。
-    理由是一次真实事故：604 条未裁决 + 56 条 `translate_failed` 的情况下先写了回，
-    之后闸门 4 必然要重扫才能复核（源已是译文），而 `translate` 要求 `gate=pass`
-    —— 补翻通道当场关闭，只能整图重扫重翻。默认拒绝把这条死锁挡在写回之前；
-    确实要先写回（例如只写回已判定部分）再显式加 `--allow-pending`。
+    峰值口径与同一句提示同时写在 `references/limits.md`：两段式逐单元重建，驻留的只是
+    当前单元的新旧字节 ⇒ 规模看「最大单元」而不是「整图总量」，`--dry-run` 因此与正式写
+    同界（能估规模，不能替代腾内存）。「源文件零改动」只在第一段成立；第二段已经换过
+    文件，那句话会变成假话。
     """
-    started = time.monotonic()
-    messages: List[str] = []
-    out_dir = scan.out_dir_for(root, work)
-    try:
-        # `write` 也要认配置追加与本图声明的 structural 词 —— 整行重建时 `_detect` 与本轮
-        # `scan` 必须同口径，否则同一行会算出不同的字面量集合（体检会整行退回英文）。
-        registry.apply_config(config.load(require_key=False), out_dir)
-    except config.ConfigError as exc:
-        raise ApplyError(f"默认配置不可用: {exc}") from exc
-    except registry.RegistryError as exc:
-        raise ApplyError(str(exc)) from exc
+    where = "源文件未被改动" if disk_untouched else "已替换的文件见下方清单，其余未动"
+    return (
+        f"内存不足，写回中止（{where}）：本次共 {units} 个落盘单元，"
+        "峰值按单个单元计（该单元新旧字节同时驻留，zip 归档按单个包整包计），"
+        "整图文件再多也不叠加。"
+        "可做：关闭游戏 / 编辑器等占内存的程序后重试；一次只写一张图；"
+        "先用 --dry-run 看清要写多少个文件（内存与正式写同一量级，不能替代腾内存）；"
+        "单个包本身就超出可用内存时，换体量更小的图或加内存"
+    )
 
-    entries_path = scan.require_entries(out_dir, ApplyError)
-    #: 旧产物（schema 1）拒跑 —— 阶段链与 `attempts` 在旧结构里不存在。
-    schema_problem = scan.schema_error(scan.read_manifest(out_dir))
-    if schema_problem:
-        raise ApplyError(schema_problem)
-    payload = scan.load_entries(out_dir, ApplyError)
-    try:
-        source_map = {item.rel: item for item in sources.iter_sources(root)}
-    except sources.SourcesError as exc:
-        raise ApplyError(str(exc)) from exc
 
-    # **先比指纹，再算任何计划**。放在最前面是刻意的 —— 拒绝时不该先吐五条
-    # 「低置信 / 保护集 / 组内混排」之类的过程消息，那段话就是结论。
-    refused = _refuse_if_save_changed(root, out_dir, dry_run, messages)
-    if refused is not None:
-        return refused
+def _write_targets(
+    payload: Mapping[str, object],
+    source_map: Mapping[str, sources.Source],
+    messages: List[str],
+) -> tuple:
+    """决定这一轮写哪些条目、按哪个落盘单元分组。
 
-    # **未到终态就不写回**（第二道前置，见 `run()` 的 docstring）。放在指纹之后：
-    # 「存档已变」是更根本的前提，两个都不满足时先说那一个。
-    #
-    # 阻断口径用 `blocking_counts()`：无字空槽不算阻断（它们一个字都写不了，
-    # 拦住不产生任何保护，只会逼人用 `--allow-pending` 把真阻断一起放出去）。
-    pending = blocking_counts(payload)
-    idle_slots = empty_slot_counts(payload)
-    if pending and not allow_pending:
-        detail = "、".join(f"{name} {count}" for name, count in pending.items())
-        extra = f"；另有 {idle_slots} 条空槽无文本、不阻断" if idle_slots else ""
-        raise ApplyError(
-            f"仍有 {sum(pending.values())} 条未到终态（{detail}）{extra}，拒绝写回："
-            "写回后闸门 4 需要重扫才能复核，这些条目将无法补翻。"
-            "请先补翻（`translate`）/ 写 `overrides.tsv` 后重跑 `validate`；"
-            "确实要先写回请加 `--allow-pending`"
-        )
-    if pending:
-        messages.append(
-            f"`--allow-pending`：{sum(pending.values())} 条未到终态照常写回"
-            f"（{'、'.join(f'{name} {count}' for name, count in pending.items())}）"
-            "—— 本开关只应在真有带字待翻条目时使用"
-        )
-    if idle_slots:
-        messages.append(
-            f"{idle_slots} 条空槽无文本（原文空串），不阻断写回；"
-            "它们仍是同一面的续行槽位，保持 todo 不改判"
-        )
-
+    返回 `(candidates, protected, by_unit, vanilla_by_rel, mixed_groups)` ——
+    `candidates` 已剔掉低置信、载体不支持与保护集；`by_unit` 的键是落盘单元
+    （zip 内条目共用归档，其它文件各自一组）。判定与提示都只在这一处，别再散回 `run()`。
+    """
     #: `conf == "low"` 不写回（保持 `accepted` 等人工确认），口径统一取
     # `entries.conf_of()`，与 `translate` 的派发口径同源。
     write_set = [
@@ -2510,31 +2526,59 @@ def run(
             str(loc.get("key"))
         )
 
-    plans: List[dict] = []
+    return candidates, protected, by_unit, vanilla_by_rel, mixed_groups
+
+
+def _validate_units(
+    by_unit: Mapping[str, List[dict]],
+    source_map: Mapping[str, sources.Source],
+    vanilla_by_rel: Mapping[str, set],
+) -> List[dict]:
+    """第一段：逐单元完整校验，只留摘要 —— 新字节在这里就死掉。
+
+    峰值内存因此降到「单个落盘单元」（口径见 `references/limits.md`），而
+    「全部能重建成功之后才动第一个字节」这条安全属性不变：校验仍是全量的。
+    任何单元失败都在这里整轮报错 —— 此刻一次 `os.replace` 都没执行，源文件零改动。
+    """
+    metas: List[dict] = []
     for unit in sorted(by_unit):
         items = by_unit[unit]
         first = source_map[str(items[0]["source_file"])]
         try:
-            if first.is_zip_member:
-                member_plans = [
-                    plan_file(
-                        source_map[rel],
-                        [i for i in items if i["source_file"] == rel],
-                        vanilla_keys=vanilla_by_rel.get(rel, set()),
-                    )
-                    for rel in sorted({str(i["source_file"]) for i in items})
-                ]
-                plans.append(plan_container(first.container, member_plans))
-            else:
-                plans.append(
-                    plan_file(first, items, vanilla_keys=vanilla_by_rel.get(first.rel, set()))
-                )
+            plan = _plan_unit(first, items, source_map, vanilla_by_rel)
         except FileFailure:
             raise
+        except MemoryError as exc:
+            # 计划阶段整轮丢弃即可：还没执行任何 `os.replace`，源文件零改动
+            raise ApplyError(_oom_note(len(by_unit), disk_untouched=True)) from exc
         except (region.RegionError, nbt.NbtError, sources.SourcesError, OSError,
                 packs.LangError) as exc:
             raise ApplyError(f"{first.rel} 无法重建: {exc}") from exc
+        # 只留摘要与逐条去向：`applied` / `equal` 里是条目引用和小串，不含文件字节
+        metas.append(
+            {
+                "unit_key": unit,
+                "source_file": plan["source_file"],
+                "applied": plan["applied"],
+                "equal": plan["equal"],
+                "verdicts": plan["verdicts"],
+                "chunk_rejects": plan["chunk_rejects"],
+                "syntax_bad": plan.get("syntax_bad", []),
+                "warnings": plan.get("warnings", []),
+                "langs": plan.get("langs", []),
+                "digest": _plan_digest(plan),
+            }
+        )
+        del plan
+    return metas
 
+
+def _collect_outcomes(metas: List[dict], messages: List[str]) -> Dict[str, object]:
+    """把各单元的去向摊平成报告侧的分类清单。
+
+    `rejects` 是 `rejects.json` 的行；`applied` / `equal` / `syntax_bad` 是条目引用，
+    后面 `_settle_entries()` 就地改它们的状态 —— 这里不做任何副本。
+    """
     rejects: List[dict] = []
     applied: List[dict] = []
     equal: List[dict] = []
@@ -2544,7 +2588,7 @@ def run(
     #: **不计入** `syntax_bad`、不改 `status`、不进五类失败态。
     line_warnings: List[dict] = []
     lang_summaries: List[dict] = []
-    for plan in plans:
+    for plan in metas:
         applied.extend(plan["applied"])
         equal.extend(plan["equal"])
         lang_summaries.extend(plan.get("langs", []))
@@ -2571,20 +2615,82 @@ def run(
             f"语言文件 {len(lang_summaries)} 个：新建 {created_files} 个 `zh_cn.*`，"
             f"已有非空译文不覆盖 {kept_existing} 键"
         )
+    return {
+        "rejects": rejects,
+        "applied": applied,
+        "equal": equal,
+        "mismatched": mismatched,
+        "syntax_bad": syntax_bad,
+        "line_warnings": line_warnings,
+        "kept_existing": kept_existing,
+        "created_files": created_files,
+    }
 
+
+def _commit_units(
+    metas: List[dict],
+    by_unit: Mapping[str, List[dict]],
+    source_map: Mapping[str, sources.Source],
+    vanilla_by_rel: Mapping[str, set],
+    root: str,
+    dry_run: bool,
+    messages: List[str],
+) -> Dict[str, object]:
+    """第二段：按单元重建、与第一段摘要比对，一致才落盘。
+
+    摘要不符或重建失败都**不写这一份**：前者说明源在两段之间被改过（或重建不确定），
+    后者在第一段已证明能重建 —— 只能是环境变了。两种都停手，已替换的照实列出而
+    不抛异常，否则 `entries.save()` 会被连带跳过，落个「文件换了、条目没记账」。
+    """
     replaced: List[str] = []
     replaced_files: List[str] = []
     planned: List[str] = []
     planned_files: List[str] = []
     file_failed = 0
     failed: List[Tuple[str, str]] = []
-    if not dry_run:
-        stop = False
-        for plan in plans:
-            if stop:
-                break
+    stop = False
+    for meta in metas:
+        if stop:
+            break
+        items = by_unit[str(meta["unit_key"])]
+        first = source_map[str(items[0]["source_file"])]
+        try:
+            plan = _plan_unit(first, items, source_map, vanilla_by_rel)
+        except MemoryError:
+            file_failed += 1
+            failed.append((str(meta["source_file"]), f"{REASON_OOM}: 内存不足"))
+            messages.append(_oom_note(len(metas), disk_untouched=not replaced_files))
+            stop = True
+            break
+        except (FileFailure, region.RegionError, nbt.NbtError, sources.SourcesError,
+                OSError, packs.LangError) as exc:
+            # 第一段已证明这个单元能重建；这里失败只能是两段之间环境变了
+            file_failed += 1
+            failed.append((str(meta["source_file"]), f"{REASON_RECHECK}: 第二段重建失败 {exc}"))
+            messages.append(f"第二段重建失败并中止后续文件：{meta['source_file']}（{exc}）")
+            stop = True
+            break
+        if _plan_digest(plan) != meta["digest"]:
+            # 两种可能：源在两段之间被改过，或重建本身不确定。都不能写这一份，也不猜。
+            file_failed += 1
+            failed.append((str(meta["source_file"]), f"{REASON_RECHECK}: 两段重建结果不一致"))
+            messages.append(
+                f"第二段与第一段重建结果不一致，已停止：{meta['source_file']}"
+                "（源在两段之间被改动，或重建不确定；已替换的文件见下方清单）"
+            )
+            stop = True
+            break
+        try:
+            if dry_run:
+                same = meta["digest"]["old_sha"] == meta["digest"]["new_sha"]
+                messages.append(
+                    f"[dry-run] {meta['source_file']}：{len(meta['applied'])} 条，"
+                    f"新字节 {meta['digest']['new_len']}，与源{'一致' if same else '不同'}"
+                )
             writes = _plan_writes(plan, root, source_map)
             for path, blob, label in writes:
+                if dry_run:
+                    continue
                 try:
                     write_bytes_atomic(path, blob)
                 except FileFailure as exc:
@@ -2596,64 +2702,101 @@ def run(
                     stop = True
                     break
                 replaced_files.append(label)
-            if not stop:
-                replaced.append(plan["source_file"])
-    else:
-        for plan in plans:
-            same = plan["new_bytes"] == plan["old_bytes"]
-            messages.append(
-                f"[dry-run] {plan['source_file']}：{len(plan['applied'])} 条，"
-                f"新字节 {len(plan['new_bytes'])}，与源{'一致' if same else '不同'}"
-            )
-            writes = _plan_writes(plan, root, source_map)
+        except MemoryError:
+            # 走失败态而不是抛出去：已替换的文件必须落进 `manifest.write_failures` /
+            # `write_replaced`，抛出去会连 `entries.save()` 一起跳过。
+            file_failed += 1
+            failed.append((str(meta["source_file"]), f"{REASON_OOM}: 内存不足"))
+            messages.append(_oom_note(len(metas), disk_untouched=not replaced_files))
+            stop = True
+        finally:
+            del plan
+        if stop:
+            break
+        if dry_run:
             if writes:
-                planned.append(plan["source_file"])
+                planned.append(str(meta["source_file"]))
                 planned_files.extend(label for _path, _blob, label in writes)
+        else:
+            replaced.append(str(meta["source_file"]))
+    return {
+        "replaced": replaced,
+        "replaced_files": replaced_files,
+        "planned": planned,
+        "planned_files": planned_files,
+        "file_failed": file_failed,
+        "failed": failed,
+    }
 
-    #  中断语义：任一文件失败 ⇒ 该文件与其后文件的条目状态一律不动
-    halted = bool(failed)
-    reached: set = {plan["source_file"] for plan in plans} if not halted else set(replaced)
 
-    if not dry_run:
-        for plan in plans:
-            if plan["source_file"] not in reached:
-                continue
-            # `applied` 与 `equal` **分状态** ——
-            # `equal` 是「译文与原文逐字相同 / 源里本来就是它」，一个字节都没变；
-            # 以前两者共用 `written`，于是 6,673 条空转被算成「已翻」，
-            # `stats.write.written` 这个覆盖率轴虚高 +48%。
-            for item in plan["applied"]:
-                item["entry"]["status"] = "written"
-                item["entry"]["why"] = None
-                item["entry"]["written_value"] = _anchor_of(item, wrote=True)
-            for item in plan["equal"]:
+def _settle_entries(metas: List[dict], reached: set, dry_run: bool) -> None:
+    """把 `reached` 里各单元的条目推进到终态；没走到的单元一条不动。
+
+    `reached` 在中断时只含已替换的单元 —— 失败文件与其后文件的条目必须保持原状，
+    否则「条目说已写、文件还是英文」这种半截状态会骗过下一次 `check`。
+    """
+    if dry_run:
+        return
+    for meta in metas:
+        if meta["source_file"] not in reached:
+            continue
+        # `applied` 与 `equal` **分状态** ——
+        # `equal` 是「译文与原文逐字相同 / 源里本来就是它」，一个字节都没变；
+        # 以前两者共用 `written`，于是 6,673 条空转被算成「已翻」，
+        # `stats.write.written` 这个覆盖率轴虚高 +48%。
+        for item in meta["applied"]:
+            item["entry"]["status"] = "written"
+            item["entry"]["why"] = None
+            item["entry"]["written_value"] = _anchor_of(item, wrote=True)
+        for item in meta["equal"]:
+            item["entry"]["status"] = "written_noop"
+            item["entry"]["why"] = NOOP_SAME_BYTES
+            item["entry"]["written_value"] = _anchor_of(item, wrote=False)
+        for item in meta["verdicts"]:
+            if item["kind"] == "mismatch":
+                item["entry"]["status"] = "ref_mismatch"
+                item["entry"]["why"] = "ref:changed"
+            elif item["kind"] == "toolong":
+                item["entry"]["status"] = "capacity_rejected"
+                item["entry"]["why"] = RULE_NBT_LEN
+            elif item["kind"] == "skipped_existing":
+                # 目标语言文件里该键已有非空译文（不覆盖）⇒ 这条**已经
+                # 处理完了**，但一个字节都没改。以前它停在 `accepted`，于是「accepted 却
+                # 永远不变成 written」在报告里既不算完成也不算失败，看起来像漏写。
+                # 复用既有终态 `written_noop`（「已处理、零字节变更」），不新增状态。
                 item["entry"]["status"] = "written_noop"
                 item["entry"]["why"] = NOOP_SAME_BYTES
                 item["entry"]["written_value"] = _anchor_of(item, wrote=False)
-            for item in plan["verdicts"]:
-                if item["kind"] == "mismatch":
-                    item["entry"]["status"] = "ref_mismatch"
-                    item["entry"]["why"] = "ref:changed"
-                elif item["kind"] == "toolong":
-                    item["entry"]["status"] = "capacity_rejected"
-                    item["entry"]["why"] = RULE_NBT_LEN
-                elif item["kind"] == "skipped_existing":
-                    # 目标语言文件里该键已有非空译文（不覆盖）⇒ 这条**已经
-                    # 处理完了**，但一个字节都没改。以前它停在 `accepted`，于是「accepted 却
-                    # 永远不变成 written」在报告里既不算完成也不算失败，看起来像漏写。
-                    # 复用既有终态 `written_noop`（「已处理、零字节变更」），不新增状态。
-                    item["entry"]["status"] = "written_noop"
-                    item["entry"]["why"] = NOOP_SAME_BYTES
-                    item["entry"]["written_value"] = _anchor_of(item, wrote=False)
-            for summary in plan["chunk_rejects"]:
-                for victim in summary["entries"]:
-                    victim["status"] = "capacity_rejected"
-                    victim["why"] = RULE_CHUNK_SECTORS
-            for victim in plan.get("syntax_bad", []):
-                why = str(victim.get("why") or RULE_H1_LINE)
-                for entry in victim["entries"]:
-                    entry["status"] = "syntax_bad"
-                    entry["why"] = why
+        for summary in meta["chunk_rejects"]:
+            for victim in summary["entries"]:
+                victim["status"] = "capacity_rejected"
+                victim["why"] = RULE_CHUNK_SECTORS
+        for victim in meta.get("syntax_bad", []):
+            why = str(victim.get("why") or RULE_H1_LINE)
+            for entry in victim["entries"]:
+                entry["status"] = "syntax_bad"
+                entry["why"] = why
+
+
+def _summarize(
+    metas: List[dict],
+    outcomes: Mapping[str, object],
+    protected: List[dict],
+    mixed_groups: int,
+    file_failed: int,
+    files_replaced: int,
+    messages: List[str],
+) -> dict:
+    """结算：行级放行与清空槽位的提示 + `run()` 的 `counts`。
+
+    计数口径全部来自本轮的分类清单，不重算计划 —— `written` 与 `accepted_noop`
+    必须分开（见 `_settle_entries()` 的说明），否则覆盖率轴会虚高。
+    """
+    applied: List[dict] = outcomes["applied"]  # type: ignore[assignment]
+    equal: List[dict] = outcomes["equal"]  # type: ignore[assignment]
+    mismatched: List[dict] = outcomes["mismatched"]  # type: ignore[assignment]
+    syntax_bad: List[dict] = outcomes["syntax_bad"]  # type: ignore[assignment]
+    line_warnings: List[dict] = outcomes["line_warnings"]  # type: ignore[assignment]
 
     if line_warnings:
         messages.append(
@@ -2663,8 +2806,8 @@ def run(
 
     cleared = [
         item["entry"]
-        for plan in plans
-        for item in plan["applied"]
+        for meta in metas
+        for item in meta["applied"]
         if entries.null_slot_allowed(item["entry"]) and item["target"] == ""
     ]
     for entry in cleared:
@@ -2672,28 +2815,215 @@ def run(
             f"原文被清空：group {entry['group_id']} / 原文 {str(entry.get('original'))[:24]!r}"
         )
 
-    counts = {
+    return {
         "written": len(applied),
         "accepted_noop": len(equal),
         "ref_mismatch": len(mismatched),
         "syntax_bad": len(syntax_bad),
         "capacity_rejected": sum(
-            1
-            for plan in plans
-            for item in plan["verdicts"]
-            if item["kind"] == "toolong"
+            1 for meta in metas for item in meta["verdicts"] if item["kind"] == "toolong"
         )
-        + sum(len(summary["entries"]) for plan in plans for summary in plan["chunk_rejects"]),
+        + sum(len(summary["entries"]) for meta in metas for summary in meta["chunk_rejects"]),
         "protected_skipped": len(protected),
         "file_failed": file_failed,
-        "files_replaced": len(replaced_files) if not dry_run else len(planned_files),
+        "files_replaced": files_replaced,
         "cleared_slots": len(cleared),
         # 语言文件的两个口径：新建了几个 `zh_cn.*`、有多少键因已有译文而不覆盖
-        "lang_created": created_files,
-        "lang_kept_existing": kept_existing,
+        "lang_created": outcomes["created_files"],
+        "lang_kept_existing": outcomes["kept_existing"],
         # 组内混排的组数（有 rejected 也有写回的组）
         "mixed_groups": mixed_groups,
     }
+
+
+def _record_stats(out_dir: pathlib.Path, counts: Mapping[str, int], elapsed: float) -> None:
+    """`stats.write` 段：只替换本段，其余段原样保留（`stats_mod.merge()` 是唯一写入口）。"""
+    counter = stats_mod.Stats()
+    counter.set("write", "written", counts["written"])
+    # `accepted_noop` 以前只算进返回值的 counts、**没落盘**（`stats.write` 只有
+    # `written`），报告于是分不清「真写回了」与「零字节空转」。补上这一键，
+    # `stats.write` 才是「written + accepted_noop」的两栏口径。
+    counter.set("write", "accepted_noop", counts["accepted_noop"])
+    counter.set("write", "ref_mismatch", counts["ref_mismatch"])
+    counter.set("write", "syntax_bad", counts["syntax_bad"])
+    counter.set("write", "capacity_rejected", counts["capacity_rejected"])
+    # 组内混排（有 rejected 也有写回）—— 旧「整组不写」连坐的对照数
+    counter.set("write", "mixed_groups", counts["mixed_groups"])
+    counter.set("write", "protected_skipped", counts["protected_skipped"])
+    counter.set("write", "file_failed", counts["file_failed"])
+    stats_payload = stats_mod.merge(out_dir, "write", counter.to_dict()["write"], elapsed=elapsed)
+    # 阶段收尾追加一行快照（`stats.write.jsonl`）
+    stats_mod.snapshot(out_dir, "write", stats_payload)
+
+
+def _record_manifest(
+    root: str,
+    out_dir: pathlib.Path,
+    replaced_files: List[str],
+    failed: List[Tuple[str, str]],
+    halted: bool,
+    messages: List[str],
+) -> None:
+    """落 `manifest` 的文件级事实并定指纹。
+
+    指纹只在「整轮没中断」时刷到写回后：部分失败时保持扫描那份，让下一次 `write`
+    被拦住 —— 否则会在半新半旧的存档上继续写。
+    """
+    manifest_path = out_dir / "manifest.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        # 文件级事实落盘（`report.md` 的两段清单的唯一数据源）。
+        # 每次重写 ⇒ 幂等：上次的失败不会留在这次，这次成功也不留残影。
+        manifest["write_replaced"] = list(replaced_files)
+        manifest["write_failures"] = [
+            {
+                "source_file": label,
+                "reason": detail.split(":")[0] or REASON_FS_WRITE,
+                "detail": detail,
+            }
+            for label, detail in failed
+        ]
+        # `stage` 由阶段链派生。真正的产出是「有文件被替换」且整轮没中断 ——
+        # 全命中（一个字节都不用改）或中断都只记 `attempts`，不推进阶段链。
+        scan.record_stage(
+            manifest,
+            STAGE_WRITTEN,
+            produced=bool(replaced_files) and not halted,
+        )
+        scan.write_manifest(manifest_path, manifest)
+
+    # 全部替换成功 ⇒ 刷新指纹到「写回后」；部分失败 ⇒ 保持扫描时那份，
+    # 让下一次 write 被拦住而不是踩在半新半旧的存档上继续写。
+    if halted:
+        if replaced_files:
+            messages.append("部分文件已替换，存档指纹保持扫描时的快照：请重跑 scan 后再 write")
+    elif replaced_files:
+        _refresh_fingerprint(root, out_dir, replaced_files, messages)
+
+
+def run(
+    root: str,
+    work: str = scan.DEFAULT_WORK,
+    dry_run: bool = False,
+    allow_pending: bool = False,
+) -> dict:
+    """执行 `write`；返回 `{"ok", "out_dir", "counts", "messages"}`。
+
+    `allow_pending=False`（默认）：内存里还有未到终态的条目就**拒绝写回**。
+    理由是一次真实事故：604 条未裁决 + 56 条 `translate_failed` 的情况下先写了回，
+    之后闸门 4 必然要重扫才能复核（源已是译文），而 `translate` 要求 `gate=pass`
+    —— 补翻通道当场关闭，只能整图重扫重翻。默认拒绝把这条死锁挡在写回之前；
+    确实要先写回（例如只写回已判定部分）再显式加 `--allow-pending`。
+    另一条独立的硬拦不受该开关影响：还有 `translated` 条目（已翻未校验）时一律拒绝 ——
+    写回会跳过 V1–V5，跑一次 `validate` 就能过，没有放行的理由。
+    """
+    started = time.monotonic()
+    messages: List[str] = []
+    out_dir = scan.out_dir_for(root, work)
+    try:
+        # `write` 也要认配置追加与本图声明的 structural 词 —— 整行重建时 `_detect` 与本轮
+        # `scan` 必须同口径，否则同一行会算出不同的字面量集合（体检会整行退回英文）。
+        registry.apply_config(config.load(require_key=False), out_dir)
+    except config.ConfigError as exc:
+        raise ApplyError(f"默认配置不可用: {exc}") from exc
+    except registry.RegistryError as exc:
+        raise ApplyError(str(exc)) from exc
+
+    entries_path = scan.require_entries(out_dir, ApplyError)
+    #: 旧产物（schema 1）拒跑 —— 阶段链与 `attempts` 在旧结构里不存在。
+    schema_problem = scan.schema_error(scan.read_manifest(out_dir))
+    if schema_problem:
+        raise ApplyError(schema_problem)
+    payload = scan.load_entries(out_dir, ApplyError)
+    try:
+        source_map = {item.rel: item for item in sources.iter_sources(root)}
+    except sources.SourcesError as exc:
+        raise ApplyError(str(exc)) from exc
+
+    # **先比指纹，再算任何计划**。放在最前面是刻意的 —— 拒绝时不该先吐五条
+    # 「低置信 / 保护集 / 组内混排」之类的过程消息，那段话就是结论。
+    refused = _refuse_if_save_changed(root, out_dir, dry_run, messages)
+    if refused is not None:
+        return refused
+
+    # **未到终态就不写回**（第二道前置，见 `run()` 的 docstring）。放在指纹之后：
+    # 「存档已变」是更根本的前提，两个都不满足时先说那一个。
+    #
+    # 阻断口径用 `blocking_counts()`：无字空槽不算阻断（它们一个字都写不了，
+    # 拦住不产生任何保护，只会逼人用 `--allow-pending` 把真阻断一起放出去）。
+    pending = blocking_counts(payload)
+    idle_slots = empty_slot_counts(payload)
+    if pending and not allow_pending:
+        detail = "、".join(f"{name} {count}" for name, count in pending.items())
+        extra = f"；另有 {idle_slots} 条空槽无文本、不阻断" if idle_slots else ""
+        raise ApplyError(
+            f"仍有 {sum(pending.values())} 条未到终态（{detail}）{extra}，拒绝写回："
+            "写回后闸门 4 需要重扫才能复核，这些条目将无法补翻。"
+            "请先补翻（`translate`）/ 写 `overrides.tsv` 后重跑 `validate`；"
+            "确实要先写回请加 `--allow-pending`"
+        )
+    if pending:
+        messages.append(
+            f"`--allow-pending`：{sum(pending.values())} 条未到终态照常写回"
+            f"（{'、'.join(f'{name} {count}' for name, count in pending.items())}）"
+            "—— 本开关只应在真有带字待翻条目时使用"
+        )
+    if idle_slots:
+        messages.append(
+            f"{idle_slots} 条空槽无文本（原文空串），不阻断写回；"
+            "它们仍是同一面的续行槽位，保持 todo 不改判"
+        )
+
+    # **已翻未校验也不能写回**（见 `UNVALIDATED_STATUSES`）。放在 `--allow-pending` 之后
+    # 是刻意的：这个开关放行的是「已知遗留」，不是「跳过校验」。
+    unvalidated = sum(
+        1
+        for entry in payload["entries"]  # type: ignore[index]
+        if str(entry.get("status") or "") in UNVALIDATED_STATUSES
+    )
+    if unvalidated:
+        raise ApplyError(
+            f"有 {unvalidated} 条已翻译但未校验（status=translated），拒绝写回："
+            "写回会跳过 V1–V5，未校验的译文直接落到存档里。"
+            "请先跑 `validate`（它会把它们判成待写回或拒收）；"
+            "本项不受 `--allow-pending` 放行"
+        )
+
+    # 第一个返回值只需要计数（分组结果已在 `by_unit` 里），不参与后文
+    _candidates, protected, by_unit, vanilla_by_rel, mixed_groups = _write_targets(
+        payload, source_map, messages
+    )
+    # **第一段：逐单元完整校验，字节当场丢弃。**
+    metas = _validate_units(by_unit, source_map, vanilla_by_rel)
+
+    outcomes = _collect_outcomes(metas, messages)
+    rejects: List[dict] = outcomes["rejects"]  # type: ignore[assignment]
+
+    committed = _commit_units(
+        metas, by_unit, source_map, vanilla_by_rel, root, dry_run, messages
+    )
+    replaced: List[str] = committed["replaced"]  # type: ignore[assignment]
+    replaced_files: List[str] = committed["replaced_files"]  # type: ignore[assignment]
+    planned: List[str] = committed["planned"]  # type: ignore[assignment]
+    planned_files: List[str] = committed["planned_files"]  # type: ignore[assignment]
+    file_failed = int(committed["file_failed"])  # type: ignore[arg-type]
+    failed: List[Tuple[str, str]] = committed["failed"]  # type: ignore[assignment]
+
+    #  中断语义：任一文件失败 ⇒ 该文件与其后文件的条目状态一律不动
+    halted = bool(failed)
+    reached: set = {plan["source_file"] for plan in metas} if not halted else set(replaced)
+
+    _settle_entries(metas, reached, dry_run)
+
+    counts = _summarize(
+        metas,
+        outcomes,
+        protected,
+        mixed_groups,
+        file_failed,
+        len(replaced_files) if not dry_run else len(planned_files),
+        messages,
+    )
 
     if not dry_run:
         entries.save(entries_path, payload)
@@ -2701,57 +3031,8 @@ def run(
         # RESP_TRUNCATED 与 `validate` 的 V1–V5 行原样保留（以前这里会把它们全抹掉，
         # 导致补表导出缺料）。
         entries.write_stage_rejects(out_dir / "rejects.json", rejects, REJECT_STAGE)
-        counter = stats_mod.Stats()
-        counter.set("write", "written", counts["written"])
-        # `accepted_noop` 以前只算进返回值的 counts、**没落盘**（`stats.write` 只有
-        # `written`），报告于是分不清「真写回了」与「零字节空转」。补上这一键，
-        # `stats.write` 才是「written + accepted_noop」的两栏口径。
-        counter.set("write", "accepted_noop", counts["accepted_noop"])
-        counter.set("write", "ref_mismatch", counts["ref_mismatch"])
-        counter.set("write", "syntax_bad", counts["syntax_bad"])
-        counter.set("write", "capacity_rejected", counts["capacity_rejected"])
-        # 组内混排（有 rejected 也有写回）—— 旧「整组不写」连坐的对照数
-        counter.set("write", "mixed_groups", counts["mixed_groups"])
-        counter.set("write", "protected_skipped", counts["protected_skipped"])
-        counter.set("write", "file_failed", counts["file_failed"])
-        # 只替换 `write` 段，其余段原样保留（`stats.merge()` 是唯一写入口）
-        stats_payload = stats_mod.merge(
-            out_dir, "write", counter.to_dict()["write"], elapsed=time.monotonic() - started
-        )
-        # 阶段收尾追加一行快照（`stats.write.jsonl`）
-        stats_mod.snapshot(out_dir, "write", stats_payload)
-        manifest_path = out_dir / "manifest.json"
-        if manifest_path.is_file():
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            # 文件级事实落盘（`report.md` 的两段清单的唯一数据源）。
-            # 每次重写 ⇒ 幂等：上次的失败不会留在这次，这次成功也不留残影。
-            manifest["write_replaced"] = list(replaced_files)
-            manifest["write_failures"] = [
-                {
-                    "source_file": label,
-                    "reason": detail.split(":")[0] or REASON_FS_WRITE,
-                    "detail": detail,
-                }
-                for label, detail in failed
-            ]
-            # `stage` 由阶段链派生。真正的产出是「有文件被替换」且整轮没中断 ——
-            # 全命中（一个字节都不用改）或中断都只记 `attempts`，不推进阶段链。
-            scan.record_stage(
-                manifest,
-                STAGE_WRITTEN,
-                produced=bool(replaced_files) and not halted,
-            )
-            scan.write_manifest(manifest_path, manifest)
-
-        # 全部替换成功 ⇒ 刷新指纹到「写回后」；部分失败 ⇒ 保持扫描时那份，
-        # 让下一次 write 被拦住而不是踩在半新半旧的存档上继续写。
-        if halted:
-            if replaced_files:
-                messages.append(
-                    "部分文件已替换，存档指纹保持扫描时的快照：请重跑 scan 后再 write"
-                )
-        elif replaced_files:
-            _refresh_fingerprint(root, out_dir, replaced_files, messages)
+        _record_stats(out_dir, counts, time.monotonic() - started)
+        _record_manifest(root, out_dir, replaced_files, failed, halted, messages)
 
     if replaced_files:
         messages.append("已替换：" + " / ".join(replaced_files))

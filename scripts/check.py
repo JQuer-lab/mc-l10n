@@ -29,10 +29,11 @@
 7. `manifest.scan_failures` 为空；
 8. `lists/keep-candidates.tsv` 的保留项候选**已裁决且已生效**（`scan` 是唯一生效点）。
 
-**第 4 道的前提：源还没被改写。** 它靠 `ref` 与**当前源**比对来证明「定位 + 重建」忠实，
-所以必须在 `write` **之前**跑。`write` 之后源里已经是中文，`ref` 必然不符，本道会以
-`源已被改写（ref 不符）…请重跑 scan 后再 check` 报出 —— 那是**顺序错了**，不是重建器坏了：
-先 `scan`（重取 `ref`）再 `check`。
+**第 4 道只在 `write` 之前是充分判据。** 它靠 `ref` 与**当前源**比对来证明「定位 + 重建」
+忠实，前提是源仍是原文。`write` 之后源已是译文，重建基准随之改变 —— 满足
+`_rebuild_stale_reason()` 的三条守卫时记 `stale`（整体仍是 `pass`，差异一条不删，
+报告单列「写回后不复检」）；缺任一守卫（旧产物、写回前闸门就没过、写回后又手改了源）
+时照旧按缺口报。
 
 职责边界：
 
@@ -76,13 +77,6 @@ GATE_UNSET = "unset"
 GATE_PASS = "pass"
 GATE_BLOCKED = "blocked"
 
-#: 单道闸门的第三种结论：**前提已变，本道不复检**（目前只有第 4 道用）。
-#:
-#: 它不是第三个 `gate` 值：整体结论仍是 `pass`，但报告必须写明「哪一道是沿用写回前
-#: 的结论、为什么」。写成 `gate=stale` 会把一道闸门的状态冒充整体结论，读者再也
-#: 分不出「八道全跑过」与「四道跑过、三道沿用」。
-GATE_STALE = "stale"
-
 #: `manifest.stage` 的闸门完成值。
 STAGE_CHECKED = "checked"
 
@@ -110,7 +104,9 @@ def _check(no: int, name: str, title: str) -> dict:
         "items": [],
         "notes": [],
         # 本道是否「前提已变、沿用旧结论」。只有 `ok=True` 且 `stale=True` 才允许
-        # 出现在 `gate()["stale"]` 里（`ok=False` 一律是真缺口）。
+        # 出现在 `gate()["stale"]` 里（`ok=False` 一律是真缺口）。它不是第三个
+        # `gate` 取值：整体结论仍是 `pass`；写成 `gate=stale` 会把单道状态冒充
+        # 整体结论，读者分不出「八道全跑过」与「几道沿用」。目前只有第 4 道用。
         "stale": False,
     }
 
@@ -369,7 +365,8 @@ def _judge_rebuild_group(
         where = f"{group_id}（{rel} · {entries.loc_type(members[0])}）"
         if "mismatch" in bad:
             # 根因几乎总是「源已被改写」：本道闸门拿 `ref` 与**当前源**比对，
-            # 写回后源里已是译文，ref 一定不符 ⇒ 只能点明前提，别让人去查重建器。
+            # 写回后源里已是译文，未写回的条目一定 `ref` 不符 ⇒ 只能点明前提，
+            # 别让人去查重建器。
             # `current is None` 是「源里定位不到字段」（`_verdicts_of` 的取不到分支），
             # 与 ref 漂移不同因，报错也必须不同，否则照样看不出根因。
             drifted = all(
@@ -418,9 +415,10 @@ def _rebuild_stale_reason(
     """第 4 道能否按「写回后不复检」处理；返回理由（空串 = 不能，照旧按缺口报）。
 
     为什么需要这道：第 4 道的判据是「组内全槽取 `original` 重建 ⇒ 源逐字节不变」，
-    它成立的前提是**源仍是原文**。`write` 之后源已是译文，本道必然报 `ref 不符` ——
-    于是同一份产物「写回前 gate=pass、写回后 gate=blocked」，而报告正文还写着写回
-    与验收的实测值。归档实测：写回前 0 项，写回后 4 项。
+    它成立的前提是**源仍是原文**。`write` 之后源已是译文：已写回的条目按真实译文重建、
+    其余仍按 `original`，混合组与特殊载体都可能报差异 —— 于是同一份产物「写回前
+    gate=pass、写回后 gate=blocked」，而报告正文还写着写回与验收的实测值。
+    归档实测：写回前 0 项，写回后 4 项。
 
     沿用旧结论要**同时**满足三条，缺一条就照旧报缺口（宁可多报，不猜）：
 
@@ -1052,9 +1050,10 @@ def _glossary_override_conflicts(
 def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     """跑完第 0 道 + 八道闸门并汇总（**纯只读**，不落盘）；返回 `checks` / `gaps` / `gate`。
 
-    **前置：源仍为原文。** 第 4 道以「组内全槽取 `original` 再写回 ⇒ 源逐字节不变」为
-    判据，靠 `ref` 与当前源比对完成；`write` 之后源已是译文，本道必然报
-    `源已被改写（ref 不符）`，正确做法是**重跑 `scan`** 取得新 `ref` 后再 `check`。
+    **第 4 道只在写回前是充分判据。** 它靠 `ref` 与当前源比对证明「定位 + 重建」忠实，
+    前提是源仍为原文。`write` 之后源已是译文：满足 `_rebuild_stale_reason()` 的三条
+    守卫时本道记 `stale`（整体仍 `pass`，报告单列）；缺守卫时才照旧报
+    `源已被改写（ref 不符）`，那时才需要重跑 `scan`。
     """
     out_dir = scan.out_dir_for(root, work)
     scan.require_entries(out_dir, CheckError)
