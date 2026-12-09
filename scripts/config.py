@@ -30,7 +30,7 @@ import json
 import os
 import pathlib
 import re
-from typing import Dict, Iterator, List, Mapping, Tuple
+from typing import Dict, Mapping, Tuple
 
 import agentplan
 

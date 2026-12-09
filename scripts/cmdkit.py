@@ -41,7 +41,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import registry
 
@@ -1638,11 +1638,15 @@ _JSON_FAMILIES: frozenset = frozenset(family for _p, family, _e in registry.COMM
 
 def _unit_view(
     text: str, value_spans: Sequence[tuple], key_spans: Sequence[tuple]
-) -> Tuple[str, List[int]]:
-    """把每个引号单元压成**一个**掩码字符，返回 `(视图, 视图下标 → 原文下标)`。
+) -> str:
+    """把每个引号单元压成**一个**掩码字符，返回掩码视图。
 
-    压成单字符（而非等长掩码）是为了保住「两个单元直接相邻」这个事实 ——  的
-    M 判据正是靠它区分 `"a""b"`（缺逗号）与 `"a","b"`（合法）。
+    压成单字符（而非等长掩码）是为了保住「两个单元直接相邻」这个事实 ——  M 判据
+    正是靠它区分 `"a""b"`（缺逗号）与 `"a","b"`（合法）。
+
+    视图下标**不与原文对齐**（差值是前面被压缩掉的字符数），因此这里不返回下标映射：
+    问题串一律不带位置（见 `_component_json_issue()`），定位靠 `rejects.json` 的
+    `source_file` / 行号 / 原文与 `check_line()` 的逐槽体检。
     """
     units: List[Tuple[int, int, str]] = [
         (start, end, _MASK_VALUE) for start, end in value_spans
@@ -1651,19 +1655,15 @@ def _unit_view(
     units.sort()
 
     chars: List[str] = []
-    origin: List[int] = []
     cursor = 0
     for start, end, marker in units:
         for index in range(cursor, start):
             chars.append(text[index])
-            origin.append(index)
         chars.append(marker)
-        origin.append(start)
         cursor = max(cursor, end)
     for index in range(cursor, len(text)):
         chars.append(text[index])
-        origin.append(index)
-    return "".join(chars), origin
+    return "".join(chars)
 
 
 def _pairing(view: str, opening: str, closing: str) -> int:
@@ -1710,7 +1710,7 @@ def _top_level_spans(text: str, spans: Sequence[tuple]) -> List[Tuple[int, int]]
     return found
 
 
-def _missing_comma(view: str, origin: Sequence[int]) -> List[str]:
+def _missing_comma(view: str) -> List[str]:
     """缺逗号：`}`/`]` 或某个引号单元后，紧接（仅隔空白）下一个引号单元 / 开括号。
 
     **括号深度感知**：闭括号后紧跟 `{`/`[` 并不总是「缺逗号」—— 命令里这三种
@@ -1757,7 +1757,7 @@ def _missing_comma(view: str, origin: Sequence[int]) -> List[str]:
             if cursor >= length:
                 continue
             if view[cursor] in "{[\"'":
-                return [f"M: 缺逗号（原文位置 {origin[index]} 的 {char!r} 后紧跟值）"]
+                return [f"M: 缺逗号（'{char}' 后紧跟值）"]
             continue
         if char in _QUOTED_UNITS:
             cursor = index + 1
@@ -1767,7 +1767,14 @@ def _missing_comma(view: str, origin: Sequence[int]) -> List[str]:
                 continue
             following = view[cursor]
             if following in _QUOTED_UNITS or following in "{[":
-                return [f"M: 缺逗号（原文位置 {origin[index]} 的字符串后紧跟 {following!r}）"]
+                # 掩码字符换成可读说法（`\x00` 是值单元、`\x01` 是键单元），不影响差分
+                if following == _MASK_VALUE:
+                    what = "另一段文本"
+                elif following == _MASK_KEY:
+                    what = "一个键"
+                else:
+                    what = f"'{following}'"
+                return [f"M: 缺逗号（字符串后紧跟{what}）"]
     return []
 
 
@@ -2113,6 +2120,14 @@ def _component_json_issue(
     """末句：五族的组件位**必须 JSON 或 SNBT 任一种可解析**。
 
     两种都不过才报；同一行只报第一处（避免长行刷屏）。
+
+    **问题串只写判据身份，不写位置与片段**：`apply._rebuild_lines()` 用
+    `fresh = set(cmd_issue(rebuilt)) - set(cmd_issue(raw))` 判「译文有没有引入新问题」，
+    字符串就是差分键。一旦把源片段或字符下标嵌进去，同一处缺陷在原文与重建行里
+    必然是两串（片段跟着译文变、下标跟着长度变）⇒ 原文本来就坏的行（如作者写了
+    尾逗号的 `tellraw`）每一版译文都被算成「新引入」，永远翻不了。
+    要定位哪一处，用 `rejects.json` 的 `source_file` / 行号 / 原文，或走
+    `check_line()` 的逐槽体检。
     """
     for start, end in _top_level_spans(text, spans):
         if start < region:
@@ -2120,8 +2135,7 @@ def _component_json_issue(
         chunk = text[start:end]
         if _json_parsable(chunk) or _snbt_parsable(chunk):
             continue
-        head = chunk.replace("\n", " ")[:40]
-        return [f"JSON: 组件无法解析（位置 {start}）{head!r}"]
+        return ["JSON: 组件无法解析"]
     return []
 
 
@@ -2168,7 +2182,7 @@ def cmd_issue(line: str) -> List[str]:
     )
     normalized_keys = sorted((start, min(end, len(text))) for start, end in key_spans)
     spans = sorted(value_spans + normalized_keys)
-    view, origin = _unit_view(text, value_spans, normalized_keys)
+    view = _unit_view(text, value_spans, normalized_keys)
 
     # C 的「引号内」还要算上两类**不带引号**的正文位：`say` 之后的整段裸文本、
     # 四族的位置参数（`team add red 红队`）。它们的中文是译文本身，不是语法错误。
@@ -2179,9 +2193,9 @@ def cmd_issue(line: str) -> List[str]:
     if bare is not None and bare[2] is None:
         # 引号写法不必补：引号内的中文已被 value_spans 掩掉（补了会重复）
         c_spans.append((bare[0], bare[1]))
-    for match in _CJK.finditer(_masked_equal(text, c_spans)):
-        issues.append(f"C: 引号外出现中文 {text[match.start():match.end()]!r}（位置 {match.start()}）")
-        break  # 同类问题只报一次，避免长行刷屏
+    if _CJK.search(_masked_equal(text, c_spans)):
+        # 同类问题只报一次（避免长行刷屏）；不带片段与位置：理由见 `_component_json_issue`
+        issues.append("C: 引号外出现中文")
 
     net = _pairing(view, "{", "}")
     if net != 0:
@@ -2193,7 +2207,7 @@ def cmd_issue(line: str) -> List[str]:
         detail = f"多 {net} 个 '['" if net > 0 else f"多 {-net} 个 ']'"
         issues.append(f"K: 方括号 [] 不配对（{detail}）")
 
-    issues.extend(_missing_comma(view, origin))
+    issues.extend(_missing_comma(view))
 
     if family in _JSON_FAMILIES:
         issues.extend(_component_json_issue(text, spans, region))

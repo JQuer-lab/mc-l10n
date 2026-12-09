@@ -68,6 +68,37 @@ def fs_path(path: "str | pathlib.Path") -> str:
         return _LONG_PREFIX + "UNC" + absolute[1:]
     return _LONG_PREFIX + absolute
 
+
+def atomic_write_text(target: "str | pathlib.Path", text: str) -> None:
+    r"""文本落盘事务：同目录临时文件 → `fsync` → `os.replace`。
+
+    为什么要原子：这些文件（`entries.json` / `containers.json` / `rejects.json` /
+    `fingerprint.json` / `stats.json` / 验收缓存）都被别的阶段当**输入**读，裸写被
+    中断（Ctrl-C / 断电 / 进程被杀）会留下**截断的坏 JSON**，而调用方对坏 JSON 的
+    口径普遍是「读不出来就当没有」——一张本来不达标的图会静默变成「达标」
+    （`rejects.json` 截断 ⇒ `rejects_now = 0`）。
+
+    临时文件与目标**同目录**：`os.replace` 只在同一分区内保证原子，跨分区会退化成
+    「复制 + 删除」。临时名固定（`TMP_SUFFIX`，不加随机后缀）—— 同一份产物目录不会
+    被两个进程同时写，固定名反而让残留可被发现。IO 一律经 `fs_path()`：临时名比目标
+    多 12 字符，长路径下只有它那一条会 `[Errno 2]`。
+    """
+    path = pathlib.Path(target)
+    tmp_fs = fs_path(path.with_name(path.name + TMP_SUFFIX))
+    try:
+        with open(tmp_fs, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_fs, fs_path(path))
+    except BaseException:
+        try:
+            os.unlink(tmp_fs)
+        except FileNotFoundError:
+            pass
+        raise
+
+
 _EXT_KINDS = {
     ".mca": "mca",
     ".nbt": "nbt",

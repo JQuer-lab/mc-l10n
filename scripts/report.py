@@ -128,14 +128,44 @@ def _verdict_note(manifest: Mapping[str, object], verdict: str) -> str:
             "不得据此判达标（缺口明细见「闸门缺口」段）"
         )
     if verdict == VERDICT_PASS:
+        stale = manifest.get("gate_stale")
+        if isinstance(stale, list) and stale:
+            # 「闸门 pass」在写回后有两种含义，抬头必须分开说：八道全跑过 vs 有若干道
+            # 前提已变、沿用写回前的结论。合成一句话等于把「未复检」说成「通过」。
+            nos = "、".join(
+                f"第 {int(item.get('no') or 0)} 道"
+                for item in stale
+                if isinstance(item, Mapping)
+            )
+            return f"闸门写回前通过（{nos}写回后不复检）+ 阶段链已到 `{stage}`"
         return f"闸门 {gate} + 阶段链已到 `{stage}`"
     if VERIFY_OK_KEY in manifest and not bool(manifest.get(VERIFY_OK_KEY)):
         # 两种 incomplete 的成因必须分开说：这里不是「还没跑完」，而是**跑完了、没达标**。
         return "本轮验收未达标，依据见「全量达标状态」段"
     return f"闸门 {gate}、阶段链停在 `{stage}`：写回或验收尚未跑完"
 
-#: 失败态（verify 只统计，不改状态）。
-FAILED_STATUSES = ("ref_mismatch", "capacity_rejected", "syntax_bad", "rejected", "translate_failed")
+#: **真失败态**：计入两段达标判定（`full_ok` / `replay_ok`）。
+#:
+#: `capacity_rejected` **不在此列** —— 它是「结构性无解」的容量类拒收，
+#: 见 `CAPACITY_BLOCKED`。判定点只能用本常量，不得用 `FIVE_FAILURES`。
+GATING_FAILURES = ("rejected", "translate_failed", "ref_mismatch", "syntax_bad")
+
+#: **容量类拒收**：牌子超宽 / 成书拆页超 100 页，结构上无解。
+#:
+#: 容量类拒收「不可修复项另计」：单列「需人工裁剪」清单并如实上报，**不计入两段判定**，
+#: 也不阻断其余条目的交付结论。所以它不进 `full_ok` / `replay_ok`，
+#: 但报告必须显式写出条数（「不得隐藏」）。
+CAPACITY_BLOCKED = ("capacity_rejected",)
+
+#: 全部需要列出明细的终态 = 真失败态 + 容量类拒收（verify 只统计，不改状态）。
+#:
+#: **本常量只用于「列出」与计数**（摘要表 / `stats.json` / 逐类明细段）；
+#: 任何 `ok = ok and value == 0` 的判定都必须用 `GATING_FAILURES`。
+FIVE_FAILURES = GATING_FAILURES + CAPACITY_BLOCKED
+
+#: 同一份值的旧名。只保留一条字面量：两份定义一旦分叉，
+#: 「列出哪些」与「判定哪些」就会各说一套，而报告里两处数字长得一样。
+FAILED_STATUSES = FIVE_FAILURES
 
 #: 残留英文审计的判据常量（`_verify_entries` 的第六组）。
 #: 语义：**有译文、但译文本身看着还是英文** —— 与「仍英文」(`status == todo`) 是两回事：
@@ -163,6 +193,29 @@ RESIDUAL_MIN_WORDS = 1
 #: 残留英文是否计入不达标：**True**（不得仅告警）。
 #: 置 False 会退回「只列不拦」，等于默认接受「翻了但仍是英文」。
 RESIDUAL_BLOCKS = True
+
+#: 残留审计的**分桶说明**：`桶 → (表头标签, 含义, 计入不达标)`。
+#:
+#: 只写「每个桶是什么」，桶有哪几个、排第几由 `audit.BUCKETS` 说了算 —— 两边各写一份
+#: 就会漂（曾经模块头写四个桶、表里五行、E 桶完全没进说明）。缺一个桶 `_audit_body()`
+#: 会当场 `KeyError`，不会少印一行还看不出来。
+AUDIT_BUCKET_ROWS: Dict[str, Tuple[str, str, str]] = {
+    "A": ("A 漏扫", "源里有可见英文，`entries.json` 里根本没有条目", "是"),
+    "B": ("B 漏写", "有译文（`accepted` / `translated`）但源里没写进去", "是"),
+    "C": ("C 白名单", "`lists/audit_allow.txt` 人工放行", "否"),
+    "D": (
+        "D 已裁决",
+        "`kept` / `skipped` / `version_exempt` / `unsupported`，"
+        "含 `override:KEEP` 的单英文词",
+        "否",
+    ),
+    "E": (
+        "E 未写成",
+        "已建档但本轮没写成：`todo` / `idle_pending` / `rejected` 等失败态"
+        "（已由「该翻未翻」与「有效拒收」各挡一次）",
+        "否",
+    ),
+}
 
 
 def _collect_component_text(node: object, out: List[str]) -> None:
@@ -415,7 +468,7 @@ class _VerifyCache:
             },
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        entries.atomic_write_text(
+        sources.atomic_write_text(
             self.path,
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n",
         )
@@ -855,8 +908,8 @@ def _residual_body(
             "",
             "### 全图无中文统计",
             "",
-            "全图「有译文 && 译文无任何中文 && 含 ≥1 个 ASCII 词」的条目，"
-            "不受 ≥3 词门限限制（用来看整体干净度）。",
+            f"全图「有译文 && 译文无任何中文 && 含 ≥{RESIDUAL_MIN_WORDS} 个 ASCII 词」的条目，"
+            "不受统计分档限制（用来看整体干净度）。",
             "",
             "| 桶 | 条数 |",
             "| --- | --- |",
@@ -875,7 +928,7 @@ def _audit_body(
     out_dir: pathlib.Path,
     allow_legacy: int = 0,
 ) -> List[str]:
-    """`report.md` 的「残留审计」段正文（四桶 + 明细 + 白名单用法）。
+    """`report.md` 的「残留审计」段正文（`audit.BUCKETS` 那五个桶 + 明细 + 白名单用法）。
 
     明细走同一条外置通路（`lists/residual-audit.txt`），内联行与外置行用
     `audit.row_line()` **同一份渲染**，逐字节相同。
@@ -884,22 +937,26 @@ def _audit_body(
         "第二条读档路径：**不复用** `detect` 的条目流水线，只按「文本载体白名单 + 形状判据」"
         "重读一遍源，再拿回 `entries.json` 对账 —— 这样才兜得住「整段没建条目」这类漏扫。",
         "",
-        "判据：`looks_text` → `auto_skip` → `keep_shape` → `protect` → `is_decoration` "
-        "→ `is_fixed_slot` → ≥2 个 ASCII 单词且不含 CJK（单英文词放过：专名 / 缩写交人工）。",
+        # 阈值一律按常量插值：同一份报告里两段各写一个数（一段 ≥1、一段 ≥2）是
+        # 自相矛盾，读的人只会信那个更宽松的（以为单词级残留不在检查范围）。
+        f"判据：`looks_text` → `auto_skip` → `keep_shape` → `protect` → `is_decoration` "
+        f"→ `is_fixed_slot` → ≥{RESIDUAL_MIN_WORDS} 个 ASCII 单词且不含 CJK。",
         "",
-        "判据里的例外：**单个英文词但人工明确裁决为 `override:KEEP`**（品牌 / 密码 / 人名）"
-        "进 D 桶，不静默丢掉 —— 否则这一段会印「残留 0」，读的人以为画面里一个英文词都没有。"
-        "自动判据留下的单词（`shape` / `skip:*`）仍按跳过处理，不然整片单词会退回噪音。",
+        f"注意 `≥{RESIDUAL_MIN_WORDS}` 是**故意压到 1** 的：单英文词同样列出（专名 / 缩写由"
+        "人裁决，不由判据替你决定）；自动判据留下的形状（`shape` / `skip:*`）仍按跳过处理，"
+        "不然整片英文单词会退回噪音。",
+        "",
+        "判据里的另一条例外：**单个英文词但人工明确裁决为 `override:KEEP`**（品牌 / 密码 / 人名）"
+        "进 D 桶，不静默丢掉 —— 否则这一段会印「残留 0」，读的人以为画面里一个英文词都没有。",
         "",
         "| 桶 | 条数 | 含义 | 计入不达标 |",
         "| --- | --- | --- | --- |",
-        f"| A 漏扫 | {counts.get('A', 0)} | 源里有可见英文，`entries.json` 里根本没有条目 | 是 |",
-        f"| B 漏写 | {counts.get('B', 0)} | 有译文（`accepted` / `translated`）但源里没写进去 | 是 |",
-        f"| C 白名单 | {counts.get('C', 0)} | `lists/audit_allow.txt` 人工放行 | 否 |",
-        f"| D 已裁决 | {counts.get('D', 0)} | `kept` / `skipped` / `version_exempt` / `unsupported`，"
-        "含 `override:KEEP` 的单英文词 | 否 |",
-        f"| E 未写成 | {counts.get('E', 0)} | 已建档但本轮没写成：`todo` / `idle_pending` /"
-        " `rejected` 等失败态（已由「该翻未翻」与「有效拒收」各挡一次） | 否 |",
+        *[
+            f"| {label} | {counts.get(bucket, 0)} | {meaning} | {gating} |"
+            for bucket, (label, meaning, gating) in (
+                (bucket, AUDIT_BUCKET_ROWS[bucket]) for bucket in audit.BUCKETS
+            )
+        ],
         "",
         # 两个口径必须同时印：外置清单按行列出，只报「处」会让人以为清单被截断
         # （实测 2266 处落在 1761 行）。
@@ -953,6 +1010,48 @@ def _audit_body(
     _write_list(
         out_dir, "residual-audit", list(rows), render=lambda row: audit.row_line(row, full=True)
     )
+    # A 桶的**白名单候选行**：`source_file|field_path|原文` 三段，`cat` 进
+    # `lists/audit_allow.txt` 即生效（`load_allow()` 跳过 `#` 注释行）。抄
+    # `residual-audit.txt` 那行要剥反引号 / 引号 / 载体尾注，抄错一处就静默不生效。
+    candidate_lines, candidates_skipped = audit.allow_candidate_lines(rows)
+    # 这是派生件：A 桶为 0 时**删掉**，不留一份上一轮的旧行让人照着追加（那些片段
+    # 可能已经修掉了）。写的时候也不登记 `entries.LIST_SCOPES`、不写 `# scope:` 头 ——
+    # 它的用法是 `>>` 追加进人写的 `lists/audit_allow.txt`，而 `_drop_stale_lists()`
+    # 的判据之一正是「首行以 `# scope:` 开头」：白名单文件原本不存在时 `cat` 一跑，
+    # 首行就成了 scope 头，下一轮 `verify` 会把整份白名单当陈旧件删掉（静默回到全部漏扫）。
+    # 首行放一句普通 `#` 注释：`load_allow()` 跳过它，`cat` 过去也不影响白名单解析。
+    candidate_path = _list_path(out_dir, "audit-allow-candidates")
+    if candidate_lines:
+        _write_list(
+            out_dir,
+            "audit-allow-candidates",
+            [
+                "# 整份追加进 lists/audit_allow.txt 即生效"
+                "（三列 source_file|field_path|原文；# 行为注释，可原样保留）",
+                *candidate_lines,
+            ],
+            render=lambda line: str(line),
+        )
+    else:
+        candidate_path.unlink(missing_ok=True)
+    if candidate_lines:
+        body.extend(
+            [
+                "",
+                f"**白名单候选**：A 桶 {len(candidate_lines)} 条已按 "
+                "`source_file|field_path|原文` 逐条列在 `lists/audit-allow-candidates.txt`，"
+                "整份追加进 `lists/audit_allow.txt` 即生效"
+                "（`cat lists/audit-allow-candidates.txt >> lists/audit_allow.txt`）。"
+                "**先看内容再追加** —— 那是把 A 桶判成「不该翻」，写错了就是永久漏翻。",
+            ]
+        )
+    if candidates_skipped:
+        # 含换行的原文写不进 `source_file|field_path|原文` 这种一行三段 —— 静默丢最坏，
+        # 至少把条数说出来，让人去 `residual-audit.txt` 手工处理。
+        body.append(
+            f"另有 {candidates_skipped} 条 A 桶原文含换行或缺少路径，"
+            "`audit_allow.txt` 一行装不下，需手工处理（见 `lists/residual-audit.txt`）。"
+        )
     body.extend(
         [
             "",
@@ -969,25 +1068,6 @@ def _audit_body(
     )
     return body
 
-
-#: **真失败态**：计入两段达标判定（R35 ①②③）。
-#:
-#: `capacity_rejected` **不在此列** —— 它是「结构性无解」的容量类拒收，
-#: 见 `CAPACITY_BLOCKED`。判定点只能用本常量，不得用 `FIVE_FAILURES`。
-GATING_FAILURES = ("rejected", "translate_failed", "ref_mismatch", "syntax_bad")
-
-#: **容量类拒收**：牌子超宽 / 成书拆页超 100 页，结构上无解。
-#:
-#: R35「不可修复项另计」明写：单列「需人工裁剪」清单并如实上报，**不计入 ①②③**，
-#: 也不阻断其余条目的交付结论。所以它不进 `full_ok` / `replay_ok`，
-#: 但报告必须显式写出条数（「不得隐藏」）。
-CAPACITY_BLOCKED = ("capacity_rejected",)
-
-#: 全部需要列出明细的终态 = 真失败态 + 容量类拒收。
-#:
-#: **本常量只用于「列出」与计数**（摘要表 / `stats.json` / 逐类明细段）；
-#: 任何 `ok = ok and value == 0` 的判定都必须用 `GATING_FAILURES`。
-FIVE_FAILURES = GATING_FAILURES + CAPACITY_BLOCKED
 
 #: ③「固定条目」：固定槽的原因码（翻译键 / 运行时查询 / 作者已写好的中文）。
 FIXED_WHY = ("exempt:translate", "exempt:runtime_query", "skip:nontext")
@@ -1282,7 +1362,7 @@ def _failure_body(
     """
     body: List[str] = [
         "四类失败态（`rejected` / `translate_failed` / `ref_mismatch` / `syntax_bad`）"
-        "计入两段达标判定；`capacity_rejected` 属容量类拒收，R35 明写**不计入**达标判定"
+        "计入两段达标判定；`capacity_rejected` 属容量类拒收，**不计入**达标判定"
         "（另见「需人工裁剪」行），明细在此照列；`unsupported` 只在此列出。",
         "",
     ]
@@ -1466,7 +1546,7 @@ def _active_rejects(
     组级汇总行（`uid` 是 `list[str]`）只要有一个成员还没结论就整行保留 —— 那条
     拒收仍然指向一个待处理的槽。
 
-    `why == MISJUDGE_WHY` 的行**不出现在返回值里**：R35 ③ 明写「`rejects.json` 中
+    `why == MISJUDGE_WHY` 的行**不出现在返回值里**：口径写明「`rejects.json` 中
     属五类失败态的行为空（**行级体检误判的留痕行不算**）」。这类行对应的条目已被
     `apply` 放行写回（`status = written`），把它算进 `rejects_now` 等于用一条
     「曾判错过」的记录去拦达标 —— 而 `apply.py` 自己的注释就写着它「不该被当成
@@ -1733,7 +1813,7 @@ def _idle_body(payload: Mapping[str, object], tiers: Mapping[str, object],
         "但它也没翻 —— `validate` 按 V5 空转拒收（`rejects.json`）。两处口径因此不会打架："
         "本段只列真正零字节的条目，那批改写在拒收一侧。",
         "",
-        f"| 形状分档（`classify.idle_shape`） | 条数 | 处置 |",
+        "| 形状分档（`classify.idle_shape`） | 条数 | 处置 |",
         "| --- | --- | --- |",
         f"| (a) 合法保留（内部 ID / `LastOutput` / 符号 / 品牌缩写 / 空槽） | {tiers['kept']} | 不算缺陷 |",
         f"| (b) 该翻未翻（方括号 UI / 全大写牌面词 / 人名） | {tiers['reject']} | 计入验收门 |",
@@ -1936,7 +2016,11 @@ def _full_status(
     failures: Mapping[str, int],
     empty_input: bool,
 ) -> Tuple[bool, List[str]]:
-    """全量段：`该翻未翻 = 0` **且** 五类失败态全为 0 才算达标。
+    """全量段：`该翻未翻 = 0` **且** `GATING_FAILURES` 那四类失败态全为 0 才算达标。
+
+    为什么不是「五类」：`capacity_rejected`（牌子超宽 / 成书拆页超 100 页）是**结构性
+    无解**的容量类拒收，单列一行、照实上报，但**不进**达标判定（见 `GATING_FAILURES`
+    与 `CAPACITY_BLOCKED` 的注释）。把它算进来，任何一张有超宽牌的图都永远不会达标。
 
     另外 `book_gaps = 0`：拆页写回的书必须能逐字拼回译文
     （「绝不丢字」是不可妥协项）。它和 `missing` **同级** —— 溢出页丢了一片字，
@@ -1958,7 +2042,7 @@ def _full_status(
     book_gaps = int(counts.get("book_gaps", 0))
     lines.append(f"- book_gaps = {book_gaps}（逐本完整性：拆页后逐字拼回必须等于译文）")
     ok = ok and book_gaps == 0
-    # 判定只用 `GATING_FAILURES`：`capacity_rejected` 属 R35「不可修复项另计」，
+    # 判定只用 `GATING_FAILURES`：`capacity_rejected` 属「不可修复项另计」，
     # 不进达标判定（它另有专行，条数照实上报）。
     for name in GATING_FAILURES:
         value = int(failures.get(name, 0))
@@ -1975,7 +2059,7 @@ def _byte_mismatch_uids(
 
     为什么要单独一列：`written` 只是 `write` 阶段**自己**打的标。它之后源文件仍可能
     没真正带上译文（写回被回滚、用户手动改回、同组其它条目把它顶掉），这时重放段
-    的五类失败态全是 0、`非 written` 也是 0 —— 老口径照样报「达标」。
+    计入判定的那几类失败态全是 0、`非 written` 也是 0 —— 老口径照样报「达标」。
     这一列把「文件里到底是不是译文」接进判定：**集合内为 0 才算达标**。
 
     读不到（`ApplyError`）也算不符：那说明该条的内容确实不在源里，正是要报的东西。
@@ -2020,7 +2104,7 @@ def _replay_status(
         f"- 起始阶段：{replay.get('start')}",
     ]
     ok = True
-    # 同全量段：容量类拒收不进重放段判定（R35 豁免条款）。
+    # 同全量段：容量类拒收不进重放段判定。
     for name in GATING_FAILURES:
         value = sum(1 for entry in inside if str(entry.get("status")) == name)
         lines.append(f"- 集合内 {name} = {value}")
@@ -2522,7 +2606,7 @@ def _write_chain_gap(counts: Mapping[str, object], out_dir: pathlib.Path) -> str
 
     判据：已翻 `translated > 0`，但 `stats.json` 里**没有** `write` 段的收尾时刻
     （写回阶段没跑完整，或者只跑了 `--dry-run`）。这时报告里的「已翻」只是 validate
-    轴的数字，用它下「达标」结论等于把两段范围混用（R37）。
+    轴的数字，用它下「达标」结论等于把两段范围混用。
     """
     groups = stats.read_payload(out_dir)
     write_group = groups.get("write") or {}
@@ -3255,7 +3339,7 @@ def _counts_block(
     # 还要剔掉「条目已被改判 kept / 已落盘」的过期行，否则人工 KEEP 之后
     # 旧行永远留着，判定永远不达标（`rejects.json` 只在 write/validate 整段替换）。
     all_rejects = entries.load_rejects(out_dir / "rejects.json")
-    # 误判留痕行**单独计**：它们既不是「有效拒收」（R35 ③ 不算），也不是
+    # 误判留痕行**单独计**：它们既不是「有效拒收」（口径不计入），也不是
     # 「已过期」（过期指条目已改判 kept / 已落盘）。混进 `stale_rejects` 会让
     # 报告写「另有 N 行已过期 —— 对应条目已改判 kept / 已落盘」，而那 N 行其实
     # 是「曾判错过」的留痕，说法对不上。
@@ -3390,18 +3474,18 @@ def run(
         f"- 当前有效拒收（`rejects.json`）= {rejects_now}"
         f"（非 0 即不达标；另有 {counts['stale_rejects']} 行已过期 ——"
         "对应条目已改判 kept / 已落盘，不计入；"
-        f"{counts['misjudge_rejects']} 行是体检器误判留痕 —— R35 ③ 不算，"
+        f"{counts['misjudge_rejects']} 行是体检器误判留痕 —— 不计入，"
         "明细见「检查器误判（已放行）」段；"
         "明细见「拒收清单」段，历史见 `lists/rejects-history.jsonl`）"
     )
     full_ok = full_ok and rejects_now == 0
-    # R35「不可修复项另计」：容量类拒收结构上无解 ⇒ **不进** `full_ok`，
+    # 「不可修复项另计」：容量类拒收结构上无解 ⇒ **不进** `full_ok`，
     # 但「清单非空时报告必须显式写出 N 条需人工裁剪，不得隐藏」。
     # 隐藏的后果很具体：一张有 3 个超宽牌子的图，会和「全部翻完」在报告里长得一样。
     capacity_blocked = int(failures.get("capacity_rejected", 0))
     full_body.append(
         f"- 需人工裁剪 = {capacity_blocked}（容量类拒收：牌子超宽 / 成书拆页超 100 页；"
-        "结构上无解，按 R35 **不计入**达标判定，明细见「失败态清单 · capacity_rejected」段）"
+        "结构上无解，**不计入**达标判定，明细见「失败态清单 · capacity_rejected」段）"
     )
     # 收尾闭环估算（**告警，不进判定**）：与 `validate` 收尾摘要同一句话、同一份算术。
     # 只在报告里也印一份的理由很实在 —— 终端那一闪而过，人真正回头翻的是这一份。
@@ -3461,7 +3545,7 @@ def run(
     # 达标过一次就永远停在 `verified`，于是「先达标、后出现拒收」的第二轮抬头照样印
     # `pass`，正文却写「不通过」—— 报告第一行又说了一次假话。
     round_ok = full_ok if replay is None else bool(replay_ok)
-    # 一致性前置（R37 / RC11）：已翻 > 0 但阶段链没走到 `write` ⇒ **不得**判达标。
+    # 一致性前置：已翻 > 0 但阶段链没走到 `write` ⇒ **不得**判达标。
     # 这不是新栏目，是判定本身：数字来自 validate 轴，用它下结论就是混用范围。
     chain_gap_note = _write_chain_gap(counts, out_dir)
     if chain_gap_note:
@@ -3475,6 +3559,18 @@ def run(
         )
     # true / false **都写**：只写 true 的话上一轮的 true 会残留，等于没修。
     manifest[VERIFY_OK_KEY] = bool(round_ok)
+
+    # **先落「阶段」与「计数来源」，再取抬头**：抬头读的两样东西以前都在此处之后才
+    # 写，首次 `verify` 的抬头只能印上一轮的数（归档实测：抬头「数据时间 12:27:38」，
+    # 本轮 verify 是 12:28）。挪到抬头之前后，抬头 / 正文 / `stats.json` /
+    # `manifest.json` 用同一轮数字；`elapsed` 不含抬头构造与报告渲染。
+    _write_verify_stats(
+        out_dir, payload, counts, failures, elapsed=time.monotonic() - started
+    )
+    # 只改内存里的 manifest（供抬头读）：磁盘仍由末尾的 `write_manifest()` 一次写 ——
+    # 报告落盘失败时不会留下「manifest 说 verified、报告还是上一轮」的错配。
+    if manifest_path.is_file():
+        scan.record_stage(manifest, STAGE_VERIFIED, produced=bool(full_ok))
 
     # 抬头两行都从 `manifest` 派生（阶段名 + 互斥 verdict），不再写死 `verified`。
     head_stage = header_stage(manifest)
@@ -3526,15 +3622,11 @@ def run(
         counts_ctx["file_failed"],  # type: ignore[arg-type]
     )
 
-    # `stats.json` 的 `verify` 段必须**在写报告之前**落盘：下面的「阶段耗时」表读的就是
-    # 它。以前这一步在全文末尾，于是耗时表永远只看到上一轮的 `verify`（本节自己的
-    # 27.6 秒压根不出现）—— 数据是对的，读的位置错了。
-    _write_verify_stats(
-        out_dir, payload, counts, failures, elapsed=time.monotonic() - started
-    )
+    # `stats.json` 的 `verify` 段已在上方（抬头之前）落盘：此后任何读 `stats` 的地方
+    # ——包括报告里的「阶段耗时」表——拿到的都是本轮的数字。
 
     # `report.md` 只合并自己这几段：`check` / `validate` 写的段原样保留
-    # **报告事务化**（12-05 I-18）：所有段先在 `report.md.tmp` 上合并，全部成功才原子替换。
+    # **报告事务化**：所有段先在 `report.md.tmp` 上合并，全部成功才原子替换。
     # 段构造中途抛错时旧 `report.md` 一个字节都不动 —— 以前是边算边整文件覆盖，
     # 断在中间就留下一份「前半新、后半旧」的报告，而它看上去是完整的。
     report_final = out_dir / "report.md"
@@ -3601,8 +3693,8 @@ def run(
     # 这里只负责**落盘**，保证「报告抬头」与「manifest 记的」是同一个值。
     ok = round_ok
     if manifest_path.is_file():
-        # `stage` 由阶段链派生 —— 全量段达标才算「验收跑完」。
-        scan.record_stage(manifest, STAGE_VERIFIED, produced=bool(full_ok))
+        # 阶段已在抬头之前记好（见 `_write_verify_stats()` 上方那段注释）；这里只落盘，
+        # 保证「报告抬头」与「manifest.json 记的」是同一个值。
         scan.write_manifest(manifest_path, manifest)
 
     # 两个「该翻未翻」必须各带名字、同时出现 —— 只打一个数就会让人以为

@@ -41,7 +41,7 @@ import datetime
 import hashlib
 import json
 import pathlib
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence
 
 import sources
 
@@ -161,13 +161,19 @@ def write(
     *,
     stage: str = STAGE_SCANNED,
 ) -> dict:
-    """拍一份指纹并落盘到 `out_dir/fingerprint.json`；返回写下的那份。"""
+    """拍一份指纹并落盘到 `out_dir/fingerprint.json`；返回写下的那份。
+
+    落盘必须原子：`check` 第 0 道与 `write` 动手前都按这份文件判「存档有没有被改过」，
+    而 `load()` 对坏 JSON 返回 `None`（按「指纹缺失」处理，只发一句提示不拦）。裸写
+    被中断留下的截断文件会让「源已被改」这一事实**静默降级**成「没拍过指纹」，两次
+    运行之间的真实漂移就查不出来了。
+    """
     payload = take(root, stage=stage)
     path = pathlib.Path(out_dir) / FILE_NAME
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        sources.atomic_write_text(
+            path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
         )
     except OSError as exc:
         raise FingerprintError(f"指纹无法落盘 {path}: {exc}") from exc

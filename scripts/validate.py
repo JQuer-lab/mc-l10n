@@ -19,7 +19,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import pathlib
 import re
@@ -27,7 +26,6 @@ import time
 import unicodedata
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
-import apply
 import agentplan
 import book
 import check as check_gate  # 本模块有同名函数 `check()`，必须起别名
@@ -1831,6 +1829,11 @@ def _apply_overrides(
         entry["translation"] = None
         #: 译文清空了，续句并入的凭据也必须撤 —— 留着会让下一次写回把它当「可置空」。
         entry.pop("null_slot", None)
+        #: 盘上锚点同理必须撤：`written_value` 是「源里现在是上一版译文」的凭据，而
+        #: 改判成 `kept` / `skipped` 意味着这条**不写回**，锚点再留着就只剩害处 ——
+        #: 第 4 道按 `original` 造副本时与它语义冲突，报成 `E2` / 「定位失败」，两个
+        #: 文案都指不到真因（归档为此连续多轮误判成缓存 / uid 错配）。
+        entry.pop("written_value", None)
         applied += 1
         rejudged.append(uid)
     if applied:
@@ -1949,7 +1952,7 @@ def run(
             "manifest.glossary_hash 缺失：术语表尚未冻结，请先跑 check（第 3 条）"
         )
     if recorded != current:
-        # 交接文案（RC14）：报错必须能直接粘一条命令走下一步。只写「请重跑 check」，
+        # 交接文案：报错必须能直接粘一条命令走下一步。只写「请重跑 check」，
         # 执行者还得自己回去拼 `--work` 与图名 —— 那就是第二次猜。
         raise ValidateError(
             "术语表在 check 之后被改动（第 3 条）："
@@ -2210,7 +2213,7 @@ def run(
     scan.record_stage(manifest, STAGE_VALIDATED, produced=True)
     scan.write_manifest(out_dir / "manifest.json", manifest)
 
-    # 只读诊断面（RC10）：与 `translate` 同一份清单、同一个口径，每轮重写。
+    # 只读诊断面：与 `translate` 同一份清单、同一个口径，每轮重写。
     try:
         status_rows = entries.write_status(out_dir, payload)
     except OSError as exc:

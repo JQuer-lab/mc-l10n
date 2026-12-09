@@ -176,7 +176,7 @@ def out_dir_for(root: str, work: str = DEFAULT_WORK) -> pathlib.Path:
 #: 的配置追加在「存在」之后、「读回」之前；`check` 的配置追加夹在存在性与读回之间；
 #: `translate` 的 agent 计划要在读回**之前**早退（省掉一次 163 MB 解析）；`apply` /
 #: `translate` / `validate` 还要在读回之前过旧产物 schema 闸门。合成一个函数必然改变
-#: 出错文案的先后（R52 口径：这是行为变化），所以这里只统一「文案一份、异常包装一份」，
+#: 出错文案的先后（顺序本身也是行为的一部分），所以这里只统一「文案一份、异常包装一份」，
 #: 由调用方按各自顺序拼。
 def require_entries(
     out_dir: pathlib.Path, error: type[Exception] = entries.EntriesError
@@ -1097,6 +1097,72 @@ def schema_error(manifest: Mapping[str, object]) -> str | None:
     return None
 
 
+def structural_error(
+    manifest: Mapping[str, object], out_dir: str | pathlib.Path
+) -> str | None:
+    """`structural.tsv` 声明与产物记录不一致时的**拒跑提示**；一致返回 `None`。
+
+    声明只在 `scan` 建条目那一刻生效：`cmdkit` 对**表外**族一个字面量都不抽，
+    所以「扫描之后才把某个词声明成 structural」对已有条目**没有追溯力** ——
+    `entries.json` 里已经抽出来的字面量照旧在那儿，条目也照旧是 `todo`。
+    不提示的话现场是：声明写了 → `check` 第 2 道过了（census 是新的）→ 人以为生效了。
+
+    判据比的是**内容哈希**（`registry.declared_hash()`），不是文件 mtime：读一遍文件
+    不改内容会把 mtime 刷新，据此提示重扫是噪音；而补一行注释 / 调行序不改变判定，
+    也必须静默通过。
+
+    两种「读不到记录」的情形分开处理：
+
+    * 产物没有 `manifest.structural`（本版之前的产物）且当下也没有声明 ⇒ 静默
+      （最常见的场景就是没有 `structural.tsv`，为它每次都提示等于狼来了）；
+    * 有声明但产物没有记录 ⇒ 报错：无法确认这些词在扫描时就已生效，只能重扫。
+    """
+    if not manifest:
+        # 空 dict（产物缺失 / 损坏）由各阶段自己的「请先跑 scan」负责，不在这里重复。
+        return None
+    try:
+        current = registry.load_map_structural(out_dir)
+    except registry.RegistryError as exc:
+        # 声明文件本身不合法（词形 / 命中已登记族）：与 `scan` 同一份报错，带行号。
+        return str(exc)
+    recorded_raw = manifest.get("structural")
+    recorded: set = set()
+    has_record = isinstance(recorded_raw, Mapping)
+    if has_record:
+        listed = recorded_raw.get("declared")  # type: ignore[union-attr]
+        if isinstance(listed, list):
+            recorded = {str(word) for word in listed}
+            if str(recorded_raw.get("hash") or "") != registry.declared_hash(recorded):
+                # 记录自相矛盾（词表与哈希对不上）：产物被手改过，按不可信处理。
+                has_record = False
+    if not has_record and not current:
+        return None
+    added = sorted(current - recorded)
+    removed = sorted(recorded - current)
+    if has_record and not added and not removed:
+        return None
+    detail: List[str] = []
+    if not has_record:
+        detail.append(
+            f"产物没有记录声明（{len(current)} 个词：{', '.join(sorted(current))}）——"
+            "这份产物由旧版 scan 生成，无法确认它们在建条目时就已生效"
+        )
+    else:
+        if added:
+            detail.append(f"新增 {len(added)} 个：{', '.join(added)}")
+        if removed:
+            detail.append(f"删除 {len(removed)} 个：{', '.join(removed)}")
+    root = str(manifest.get("root") or "<存档路径>")
+    work = str(pathlib.Path(out_dir).parent)
+    return (
+        f"{registry.MAP_STRUCTURAL_FILE} 的声明与产物不一致（声明只在 scan 建条目那一刻"
+        f"生效，对已有条目没有追溯力）：{'；'.join(detail)}。"
+        "继续跑会在**旧视图**上出清单（该抽的字面量没抽、该放行的地方还在待办里）。"
+        f'下一步：`mc-l10n scan "{root}" --work "{work}"`'
+        "（重扫不会丢已翻内容：按 source_file + stable_key 搬运旧译文）"
+    )
+
+
 def stage_of(manifest: Mapping[str, object]) -> str:
     """`stage` 的派生口径（不变量）：`completed_stages[-1]`，缺键时退回 `stage`。
 
@@ -1253,6 +1319,9 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
             f"（{', '.join(sorted(extra_structural))}）"
             "—— 按「无玩家可见文本」处理，不抽字面量"
         )
+    # 本图声明的**独立**一份（不含配置追加）：manifest 要记的是「这张图的声明是哪一版」，
+    # 配置追加属于全局口径，改它由 scanner 签名 / 配置校验负责，不该混进这份账。
+    declared_structural = registry.load_map_structural(out_dir)
 
     try:
         detail = sources.detect_kind_detail(root)
@@ -1420,6 +1489,14 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
         # 按同一份名单跳过 —— 否则它们会以「原文是英文、条目又不该翻」的形态
         # 出现在残留审计的 D 桶里，把真缺陷埋掉。
         "scoreboard": scoreboard,
+        # `structural.tsv` 声明的**内容哈希 + 归一后词表**：声明只在建条目那一刻生效
+        # （`cmdkit` 对未登记族一个字面量都不抽），所以「扫描之后又加了声明」必须能被
+        # `check` / `translate` 认出来并让人重扫。比 mtime 可靠（读文件不改内容会被骗过），
+        # 比字节可靠（补一行注释不该触发重扫）。见 `scan.structural_error()`。
+        "structural": {
+            "hash": registry.declared_hash(declared_structural),
+            "declared": sorted(declared_structural),
+        },
     }
     # `stage` 不是常量，而是 `completed_stages[-1]` 的派生量 —— 唯一入口。
     record_stage(manifest, STAGE_SCANNED, produced=True)

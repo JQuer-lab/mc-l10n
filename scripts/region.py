@@ -29,9 +29,8 @@ import gzip
 import math
 import pathlib
 import zlib
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Tuple
 
-import nbt
 
 SECTOR_BYTES = 4096
 HEADER_BYTES = 8192

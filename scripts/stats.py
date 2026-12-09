@@ -17,9 +17,9 @@ from __future__ import annotations
 import datetime
 import json
 import pathlib
-from typing import Dict, List, Mapping
+from typing import Dict, Mapping
 
-import entries
+import sources
 
 #: 规定的计数口径键（顺序即输出顺序）。
 #:
@@ -386,7 +386,7 @@ def _materialize(
 ) -> None:
     """把 payload 物化成 `stats.json`（派生文件；写失败静默）。
 
-    走 `entries.atomic_write_text()`：这份文件被 `report` / `cli` 当输入读，写一半等于
+    走 `sources.atomic_write_text()`：这份文件被 `report` / `cli` 当输入读，写一半等于
     把「各阶段计数」换成假值。紧凑写（无缩进）—— 它也是机器读的中间产物。
     """
     path = pathlib.Path(out_dir) / STATS_FILE
@@ -397,6 +397,6 @@ def _materialize(
     )
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        entries.atomic_write_text(path, text + "\n")
+        sources.atomic_write_text(path, text + "\n")
     except OSError:
         pass

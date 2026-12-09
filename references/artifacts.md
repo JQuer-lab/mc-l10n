@@ -118,7 +118,7 @@
 | `lists/agent-dispatch/archive/<时间戳>/batch-<n>.md` | 已回填的旧指派文件（留底：可查「这批是哪个模板 / 术语快照派出去的」） | `translate` | 可清（清之前确认对应 `*.translated.jsonl` 仍在） |
 | `lists/agent-dispatch/.last_batch` | 批号水位（一行整数）。**别手改、别删**：删了批号会回退，与遗留的 `batch-<n>.translated.jsonl` 撞号 | `translate` | 派生的记账件，删了会撞号（见左） |
 | `lists/agent-ignored.tsv` | 回填里**没被采用**的行：`批` / `n` / 给出的 uid / 期望 uid / 原因（`n 与 uid 不属于同一条原文` / `缺 n` / `重复 uid` / `该 uid 不在本批派工单里`）。每轮重写，**无行即删** | `translate` | 诊断件，可删（但它在就是有行被丢，先看再重发） |
-| `lists/status.tsv` | **只读现状**：`uid` / `status` / `why` / 原文首 80 字，只列非终态（`todo` / `translate_failed` / `rejected` / `capacity_rejected` / `ref_mismatch` / `syntax_bad` / `unsupported` / `idle_pending`）与 `why=keep:candidate`；**不含 `source_file` / `field_path`、不含译文** —— 它回答「还剩什么没落定」，不回答「在哪」。**空槽（`todo` + `face:empty-slot`）不逐条列**（实测一张图 2913 条空槽、真待办 0 条，逐条列等于用噪声填满清单），条数在末尾一行 `# 另有 N 条空槽（D34 刻意清空，不待办）` 报出。`translate` / `validate` 各写一次，每轮整文件重写 | `translate` / `validate` | 派生，可删（**不能当条目表改**：改了下一轮就被覆盖） |
+| `lists/status.tsv` | **只读现状**：`uid` / `status` / `why` / 原文首 80 字，只列非终态（`todo` / `translate_failed` / `rejected` / `capacity_rejected` / `ref_mismatch` / `syntax_bad` / `unsupported` / `idle_pending`）与 `why=keep:candidate`；**不含 `source_file` / `field_path`、不含译文** —— 它回答「还剩什么没落定」，不回答「在哪」。**空槽（`todo` + `face:empty-slot`）不逐条列**（实测一张图 2913 条空槽、真待办 0 条，逐条列等于用噪声填满清单），条数在末尾一行 `# 另有 N 条空槽（四槽全空、本来就没字，不待办）` 报出。`translate` / `validate` 各写一次，每轮整文件重写 | `translate` / `validate` | 派生，可删（**不能当条目表改**：改了下一轮就被覆盖） |
 | `lists/agent-dispatch/batch-<n>.translated.jsonl` | 逐批回填口（仅 agent 后端），`uid` / `translation`，一个子代理只写自己那份 | **子代理写** | **不能删**（是输入） |
 | `cache.sqlite` | 按组缓存 + 「原文→译文」缓存（排查 / 复盘现场，**不无差别清空**）；`grp` 按提示词版本只留最近 2 代（当前 + 上一版，供对照），更早的才清；`orig` 键不含版本、写时覆盖，不清 | `translate` | 派生，可删（删了只是重翻） |
 | `fingerprint.json` | 存档指纹：读过的源文件各自的大小 / mtime | `scan` | 派生（见下） |
@@ -180,5 +180,8 @@
 
 ## `entries.json` 的可搬运性
 
-自包含：单独复制这一个文件即可完整重放定位、原文、译文与状态。
+**必须与 `containers.json` 一起搬**：定位、原文、译文、状态在 `entries.json`，而
+「组 → 命令整行」在 `containers.json`（同一 `group_id` 只存一份）。只复制前者，
+`load()` 会在 `container_count > 0` 时因缺件直接报错 —— 复制不出来才报错，比搬过去
+之后「运行时覆盖」判定静默失效要好。
 （这句讲的是产物可搬运性，**不是读取许可** —— Agent 取待翻内容一律走派工清单。）

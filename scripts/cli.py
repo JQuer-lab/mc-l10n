@@ -233,11 +233,13 @@ def _resolve_map_dir(work: str, explicit: str | None) -> pathlib.Path:
     if len(subs) > 1:
         names = " / ".join(item.name for item in subs)
         # 交接文案：列出候选之外再给一条**能直接粘**的命令 —— 只报名字等于让人
-        # 回去自己拼路径（多图目录名里还带 hash，手抄必错）。
+        # 回去自己拼路径（多图目录名里还带 hash，手抄必错）。图名是**位置参数**，
+        # 不是开关：曾经写成 `--map`，那是 0.5 版删掉的旧参数，照着粘只会再报一次
+        # 「unrecognized arguments」。
         raise CliError(
             f"存在多个图目录，请显式指定其一：{names}。下一步："
-            f'`mc-l10n {_current_command()} --work "{work}" --map "{subs[0].name}"`'
-            f"（把 --map 换成要处理的那一个）"
+            f'`mc-l10n {_current_command()} "{subs[0].name}" --work "{work}"`'
+            f"（把引号里的图名换成要处理的那一个）"
         )
     return subs[0]
 
@@ -311,6 +313,10 @@ def _run_write(args: argparse.Namespace) -> int:
     print(
         f"{prefix}write 完成：写入 {counts['written']} / ref_mismatch {counts['ref_mismatch']}"
         f" / capacity_rejected {counts['capacity_rejected']}"
+        # `syntax_bad` 必须印：它是「译文/原文结构过不了行级体检」的那一档，条数不出现
+        # 在这一行里，人只看到「写入 N / 其余 0」就以为全写回去了 —— 而它同时挡住
+        # `write` 的默认放行（非终态 ⇒ 退出码 2），提示与结论对不上。
+        f" / syntax_bad {counts['syntax_bad']}"
         f" / file_failed {counts['file_failed']} / 替换 {counts['files_replaced']} 个文件"
         f" → {result['out_dir']}"
     )
@@ -432,7 +438,7 @@ def _run_translate(args: argparse.Namespace) -> int:
         root, work = _stage_work(args)
         backend = getattr(args, "backend", "agent")
         if backend == "api":
-            # 预算前置（RC12）：api 是花钱 / 计量的路线，先让「这一轮体量多大、
+            # 预算前置：api 是花钱 / 计量的路线，先让「这一轮体量多大、
             # 值不值得联网」摆在眼前，再决定要不要跑。本轮只算不发请求。
             pre = translate_mod.preflight_plan(root, work)
             if pre["fresh"]:
@@ -503,7 +509,7 @@ def _run_translate(args: argparse.Namespace) -> int:
     if failed:
         # 失败条目的下一步只有一条：原地补发。**不提供「转 agent 派工」的建议** ——
         # 那条路要重新导出、重新排批，为几条失败不值当，也容易把「补发」误读成
-        # 「换路线重来」（R66：路线由体量决定，不由失败次数决定）。
+        # 「换路线重来」（路线由体量决定，不由失败次数决定）。
         print(
             f"下一步：`mc-l10n translate --work \"{work}\" --retry-failed` 补发这 {failed} 条"
             "（只重发失败条目，不动已翻的）；补不齐再把清单交主 Agent 手工补"

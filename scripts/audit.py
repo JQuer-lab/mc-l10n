@@ -5,7 +5,7 @@
 英文」，然后把结论拿回 `entries.json` 核对。这样才兜得住**整段没建条目**（那类
 漏扫）与**有条目但始终没写回**（漏写）：直接复用提取层，等于让漏扫点一起漏。
 
-四个桶（顺序即报告顺序）：
+五个桶（顺序即报告顺序，与 `BUCKETS` 同源）：
 
 * **A 漏扫** —— 源里有可见英文，`entries.json` 里根本没有对应条目（真缺陷）；
 * **B 漏写** —— 有译文（`accepted` / `translated`）但源里没写进去；
@@ -89,6 +89,15 @@ _NAME_HINTS = frozenset(
 
 #: 人工白名单文件名（`<source_file>|<field_path>|<原文>`，每行一条；`#` 开头为注释）。
 ALLOW_NAME = "audit_allow.txt"
+
+#: 桶名的**唯一清单**：计数初始化、报告桶表的行数都从它派生 —— 曾经模块头写
+#: 「四个桶」、实际五个，就是因为「有几个桶」在文档里另写了一份。加一个桶：改这里 +
+#: 报告那段的分桶说明，用例会核对两边条数。
+BUCKETS: Tuple[str, ...] = ("A", "B", "C", "D", "E")
+
+#: 报告里的**排列顺序**：C（人工白名单）垫底 —— 它只列不计，排在真缺陷中间会让人
+#: 以为「这些也要处理」。与 `BUCKETS` 分工：那边是「有哪些桶」，这边是「怎么排」。
+BUCKET_REPORT_ORDER: Tuple[str, ...] = ("A", "B", "D", "E", "C")
 
 #: A / B 两个桶计入 `audit_residual`；`decided` 是已裁决状态（不计入）。
 DECIDED_STATUSES = frozenset({"kept", "skipped", "version_exempt", "unsupported"})
@@ -759,6 +768,40 @@ def _allowed(allowed: set, hit: Mapping[str, object]) -> bool:
     return False
 
 
+def allow_candidate_lines(
+    rows: Sequence[Mapping[str, object]],
+) -> Tuple[List[str], int]:
+    """A 桶明细 → 可直接追加进 `lists/audit_allow.txt` 的行，返回 `(行, 跳过数)`。
+
+    **只出 A 桶**：B 是「有译文没写进去」，那是写回链的真缺陷，放行它等于把漏写盖章
+    成正常；D / E 本来就不计入残留。A 桶才是「这条文本其实不该翻 / 审计判据误报」
+    的那一类，也正是人现在一条条手抄 `source_file|field_path|原文` 的对象。
+
+    为什么值得导出：`lists/residual-audit.txt` 的行是给人**读**的
+    （`- [A] `文件` · 路径 · '原文'（载体）`），抄成白名单要剥前缀、反引号、引号
+    与尾注四处，抄错一处就静默不生效（`load_allow()` 精确比对三段）。
+
+    跳过含换行 / 回车的原文：`audit_allow.txt` 按行读，这类文本写进去会把一行撑成
+    两行、后半截变成没有 `|` 的废行。`skipped` 计数让调用方如实报出来，不静默丢。
+    """
+    lines: List[str] = []
+    skipped = 0
+    for row in rows:
+        if str(row.get("bucket") or "") != "A":
+            continue
+        text = str(row.get("text") or "")
+        if not text.strip() or "\n" in text or "\r" in text:
+            skipped += 1
+            continue
+        where_file = str(row.get("source_file") or "")
+        where_path = str(row.get("field_path") or "")
+        if not where_file or not where_path:
+            skipped += 1
+            continue
+        lines.append(f"{where_file}|{where_path}|{text}")
+    return lines, skipped
+
+
 # --------------------------------------------------------------------------
 # 语言文件键覆盖（只报键数，不逐条列）
 # --------------------------------------------------------------------------
@@ -832,7 +875,7 @@ def audit(
     allowed, allow_legacy = load_allow(out_dir)
     # 每次入口都重设，避免上一次审计的名单残留（`out_dir` 换了图也不会串）。
     set_unreferenced_displays(load_unreferenced(out_dir))
-    counts = {"A": 0, "B": 0, "C": 0, "D": 0, "E": 0}
+    counts = {name: 0 for name in BUCKETS}
     rows: List[dict] = []
     for hit in iter_hits(source_list, reader):
         reason = judge(str(hit["text"]), str(hit["field_path"]))
@@ -866,7 +909,13 @@ def audit(
                 "why": str((entry or {}).get("why") or ""),
             }
         )
-    rows.sort(key=lambda row: ("ABDEC".index(str(row["bucket"])), str(row["source_file"]), str(row["field_path"])))
+    rows.sort(
+        key=lambda row: (
+            BUCKET_REPORT_ORDER.index(str(row["bucket"])),
+            str(row["source_file"]),
+            str(row["field_path"]),
+        )
+    )
     counts["residual"] = counts["A"] + counts["B"]
     #: 「处」与「行」两个口径必须都给：`residual` 数的是**文本片段**，一条 tellraw 里
     #: 三个组件碎片算三处；外置清单却是按 `(文件, 行)` 列人看的。只报「处」会让人

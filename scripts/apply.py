@@ -277,7 +277,18 @@ def apply_one(entry: Mapping[str, object], current_value: str) -> str | None:
     translation = _translation_list(entry)
     if translation is None or len(translation) != 1:
         # `len(translation) == len(parts) == 1`；`null` 列表表示未翻译、无可写目标
-        raise ApplyError("translation 必须是长度 1 的数组（E2）")
+        #
+        # **文案必须带上状态**：`E2` 只描述「数组长度」，实测真因多半是「这条已不是
+        # 可写态」（`KEEP` / `SKIP` 清空译文），只有状态才定位得到。状态与 `why`
+        # 都不含译文内容——此串是「译文有没有引入新问题」的差分键，不得内嵌值
+        # （完整论证见 `cmdkit._component_json_issue()` 的 docstring）。
+        status = str(entry.get("status") or "") or "?"
+        why = str(entry.get("why") or "")
+        what = f"status={status}" + (f"，why={why}" if why else "")
+        raise ApplyError(
+            f"translation 必须是长度 1 的数组（E2）；本条 {what}"
+            "（kept / skipped 的 translation 已被人工决定清空；其余是译文数组长度不为 1）"
+        )
     target = translation[0]
     if target is None:
         if not entries.null_slot_allowed(entry):
@@ -959,15 +970,57 @@ def _rebuild_lines(
 
 
 class Reader:
-    """按需读源并按 `source_file` 缓存 region / NBT 树（写回与 verify 共用）。"""
-    def __init__(self, source_map: Mapping[str, sources.Source]) -> None:
+    """按需读源并按 `source_file` 缓存 region / NBT 树（写回与 verify 共用）。
+
+    缓存**有上限**（按源文件数）：`check` 的第 4 道与 `report` 的逐条读回都是一张图
+    从头读到尾，缓存的价值只在「同一文件的多个组连着跑」；不设上限时 500 个 region
+    的解析结果会全部钉在内存里（压缩 8 MB、解压后几十 MB 的那种），而这张图根本
+    不会再回头读第 1 个文件。淘汰只丢缓存、不丢正确性：重读会从源重新算，结果一致。
+    """
+
+    #: 同时缓存的源文件数。取 8 是因为一个文件的组在批处理里是连续的，
+    #: 留几个余量足够覆盖「同目录的兄弟文件（`en_us` / `zh_cn`）交替访问」。
+    MAX_CACHED_FILES = 8
+
+    def __init__(
+        self, source_map: Mapping[str, sources.Source], max_cached: int | None = None
+    ) -> None:
         self.source_map = dict(source_map)
+        self.max_cached = (
+            self.MAX_CACHED_FILES if max_cached is None else max(1, int(max_cached))
+        )
         self._planes: Dict[str, region.Region] = {}
         self._trees: Dict[str, nbt.Node] = {}
         self._chunk_nodes: Dict[Tuple[str, int], nbt.Node | None] = {}
         self._texts: Dict[str, str] = {}
         self._lines: Dict[str, List[str]] = {}
         self._docs: Dict[str, object] = {}
+        #: 最近访问的源文件（尾部最新）。淘汰按它从头开始。
+        self._recent: List[str] = []
+
+    def forget(self, rel: str) -> None:
+        """丢掉该源文件的全部解析结果；下次访问会重新从源读。
+
+        `rebuild` / `value_of` 只依赖「同一文件内一致」，跨文件不共享任何状态，
+        所以淘汰点放在文件边界上是安全的。
+        """
+        self._planes.pop(rel, None)
+        self._trees.pop(rel, None)
+        self._texts.pop(rel, None)
+        self._lines.pop(rel, None)
+        self._docs.pop(rel, None)
+        for key in [item for item in self._chunk_nodes if item[0] == rel]:
+            del self._chunk_nodes[key]
+        if rel in self._recent:
+            self._recent.remove(rel)
+
+    def _touch(self, rel: str) -> None:
+        """标记该文件刚被访问，并在超限时淘汰最久没碰的那个。"""
+        if rel in self._recent:
+            self._recent.remove(rel)
+        self._recent.append(rel)
+        while len(self._recent) > self.max_cached:
+            self.forget(self._recent[0])
 
     def value_of(self, entry: Mapping[str, object]) -> str:
         """该条在**当前源**里的实际值；定位不到抛 `ApplyError`。
@@ -1052,6 +1105,7 @@ class Reader:
 
     def _chunk_node(self, source: sources.Source, index: int) -> nbt.Node | None:
         key = (source.rel, index)
+        self._touch(source.rel)
         if key not in self._chunk_nodes:
             plane = self._plane(source)
             chunk = plane.chunks.get(index)
@@ -1062,11 +1116,13 @@ class Reader:
         return self._chunk_nodes[key]
 
     def _plane(self, source: sources.Source) -> region.Region:
+        self._touch(source.rel)
         if source.rel not in self._planes:
             self._planes[source.rel] = region.read(source.abs_path)
         return self._planes[source.rel]
 
     def _nbt_node(self, source: sources.Source) -> nbt.Node:
+        self._touch(source.rel)
         if source.rel not in self._trees:
             raw = source.read_bytes()
             data = gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
@@ -1099,18 +1155,21 @@ class Reader:
         **走 `source.read_bytes()` 而不是 `abs_path.read_text()`**：zip 内条目的
         `abs_path` 是整个归档，直接 `read_text` 会把压缩字节当文本。
         """
+        self._touch(source.rel)
         if source.rel not in self._texts:
             self._texts[source.rel] = decode_text(source.read_bytes())
         return self._texts[source.rel]
 
     def lines_of(self, source: sources.Source) -> List[str]:
         """文本载体的行数组（`splitlines()`，不含行尾换行符）。"""
+        self._touch(source.rel)
         if source.rel not in self._lines:
             self._lines[source.rel] = self.text_of(source).splitlines()
         return self._lines[source.rel]
 
     def json_of(self, source: sources.Source) -> object:
         """JSON 载体的解析结果（`.json` / `.lang`），按 `source_file` 缓存。"""
+        self._touch(source.rel)
         if source.rel not in self._docs:
             try:
                 self._docs[source.rel] = json.loads(self.text_of(source))
@@ -1267,8 +1326,9 @@ def plan_file(
 ) -> dict:
     """算出该文件的完整新字节与逐条去向（**不落盘**）。
 
-    `reader` 可选：传入时复用其 `region` / NBT / 文本缓存（`check` 的第 4 道闸门按组
-    反复调本函数，靠它避免把同一个 region 解析 N 遍）。
+    `reader` 可选：传入时复用其 `region` / NBT / 文本缓存（`check` 的第 4 道闸门
+    **按文件**批量调本函数 —— 同一文件的多组共享一次重建，只在该文件失败时才退回
+    逐组调用；`write` 侧同理按文件计划）。
 
     分派按**载体**而不是按扩展名：`.json` 既可能是语言文件也可能不是，`.lang`
     与 `.properties` 都映射到 `file_kind == "lang"`，只有 `loc.type == "lang_key"`

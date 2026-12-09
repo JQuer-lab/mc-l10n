@@ -10,7 +10,10 @@
 * 一致 ⇒ **静默**（没有消息就是好消息）；
 * 有差异 ⇒ `_fail` 一段竖排清单（最多 5 个文件，超出「另有 N 个」），**不列条目 uid**。
 
-八道闸门**全部跑完再汇总**（不第一道失败就 return），缺口清单一一次给全：
+八道闸门**全部跑完再汇总**（不第一道失败就 return），缺口清单一一次给全。
+下面这份编号清单必须与 `GATE_TITLES`（本模块唯一的闸门登记表）逐条对应，
+条数 = `GATE_COUNT - 1`（不含第 0 道）—— 用例 `case_gate_titles_match_module_header`
+按这条核对，加一道忘写文档会当场红：
 
 1. `unsupported` 清单为空；
 2. `census` 无表外前缀；
@@ -20,9 +23,11 @@
    临时副本，**每个源文件调用一次** `apply.plan_file()`（同一文件的多组共享一次
    文件级重建，见 `_gate_rebuild`），
    比对**载荷层**是否与源逐字节相同；`.mca` 只校验**本次有条目参与的 chunk**；
+   （`kept` / `skipped` 全员不写回的组不入本道，见 `_groups_of()`）
 5. `glossary.tsv` 存在且格式合法（允许显式空文件），写 `manifest.glossary_hash`；
 6. `overrides.tsv` 格式合法 + 能反查到 `uid` + `ref` 一致，写 `manifest.overrides_hash`；
-7. `manifest.scan_failures` 为空。
+7. `manifest.scan_failures` 为空；
+8. `lists/keep-candidates.tsv` 的保留项候选**已裁决且已生效**（`scan` 是唯一生效点）。
 
 **第 4 道的前提：源还没被改写。** 它靠 `ref` 与**当前源**比对来证明「定位 + 重建」忠实，
 所以必须在 `write` **之前**跑。`write` 之后源里已经是中文，`ref` 必然不符，本道会以
@@ -46,8 +51,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
-import os
 import pathlib
 import time
 from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
@@ -68,10 +71,17 @@ import scan
 import sources
 import stats as stats_mod
 
-#: `manifest.gate` 的两个取值。
+#: `manifest.gate` 的三个取值。
 GATE_UNSET = "unset"
 GATE_PASS = "pass"
 GATE_BLOCKED = "blocked"
+
+#: 单道闸门的第三种结论：**前提已变，本道不复检**（目前只有第 4 道用）。
+#:
+#: 它不是第三个 `gate` 值：整体结论仍是 `pass`，但报告必须写明「哪一道是沿用写回前
+#: 的结论、为什么」。写成 `gate=stale` 会把一道闸门的状态冒充整体结论，读者再也
+#: 分不出「八道全跑过」与「四道跑过、三道沿用」。
+GATE_STALE = "stale"
 
 #: `manifest.stage` 的闸门完成值。
 STAGE_CHECKED = "checked"
@@ -92,7 +102,47 @@ class CheckError(Exception):
 
 
 def _check(no: int, name: str, title: str) -> dict:
-    return {"no": no, "name": name, "title": title, "ok": True, "items": [], "notes": []}
+    return {
+        "no": no,
+        "name": name,
+        "title": title,
+        "ok": True,
+        "items": [],
+        "notes": [],
+        # 本道是否「前提已变、沿用旧结论」。只有 `ok=True` 且 `stale=True` 才允许
+        # 出现在 `gate()["stale"]` 里（`ok=False` 一律是真缺口）。
+        "stale": False,
+    }
+
+
+#: 闸门的**唯一登记表**：`(编号, 键名, 标题)`，编号 0 是存档指纹、1–8 是八道闸门。
+#:
+#: 为什么要一张表：模块头那句「八道闸门」曾经与下面的编号清单各写一份 —— 清单停在
+#: 1–7，第 8 道（保留项候选）实现并注册了却没人写进文档，读模块头的人按 1–7 排查，
+#: `manifest.gate_gaps` 里的 `no=8` 对不上号。这里是「几道」的唯一来源：`GATE_COUNT`
+#: 由它派生，`_gate(no)` 从它取标题，用例核对模块头编号清单与它的条数一致。
+GATE_TITLES: Tuple[Tuple[int, str, str], ...] = (
+    (0, "fingerprint", "存档在扫描后未被修改"),
+    (1, "unsupported", "unsupported 清单为空"),
+    (2, "census", "census 无表外前缀"),
+    (3, "registry", "registry.check_routes() 通过"),
+    (4, "rebuild", "按组重建器往返自检"),
+    (5, "glossary", "术语表已冻结且格式合法"),
+    (6, "overrides", "overrides.tsv 合法且能反查"),
+    (7, "scan_failures", "manifest.scan_failures 为空"),
+    (8, "keep_candidates", "保留项候选已裁决且已生效"),
+)
+
+#: 闸门总数**含第 0 道**（存档指纹）。模块头的编号清单只列 1–8，条数是 `GATE_COUNT - 1`。
+GATE_COUNT = len(GATE_TITLES)
+
+
+def _gate(no: int) -> dict:
+    """按编号建一个闸门桶，键名与标题一律取自 `GATE_TITLES`（不在这里另抄一份）。"""
+    for entry_no, entry_name, entry_title in GATE_TITLES:
+        if entry_no == no:
+            return _check(entry_no, entry_name, entry_title)
+    raise KeyError(f"未登记的闸门编号: {no}（合法值见 GATE_TITLES）")
 
 
 def _fail(bucket: dict, item: str) -> None:
@@ -150,14 +200,30 @@ def _family_hint(out_dir: pathlib.Path) -> str:
 # --------------------------------------------------------------------------
 
 
+#: 永不写回的状态：`apply.run()` 只挑 `accepted`，这两态一个字节都不会进源。
+#: 第 4 道（重建往返）验的是「写回会不会改坏」，它们**没有写回**，留在本道只会让
+#: 「源里已是旧译文 / 锚点残留 / translation 被清空」这类前提问题冒充重建缺陷
+#: （归档实测：4 个 `kept` 组报 `E2`，真因是残留锚点，不是重建器）。
+_NO_REBUILD_STATUSES = frozenset({"kept", "skipped"})
+
+
 def _groups_of(payload: Mapping[str, object]) -> Dict[str, List[dict]]:
-    """按 `group_id` 聚合**已认领**条目（`loc != null`）；`single` 组天然是单条。"""
+    """按 `group_id` 聚合**已认领**条目（`loc != null`）；`single` 组天然是单条。
+
+    **全员 `kept` / `skipped` 的组不入表**（见 `_NO_REBUILD_STATUSES`）：
+    这两种状态永不写回，本道对它们没有判据可言。注意是「全员」—— 组内只要有一条
+    待写（`todo` / `accepted` / `translated`），整组照常重建，一槽不落。
+    """
     groups: Dict[str, List[dict]] = {}
     for entry in payload["entries"]:  # type: ignore[index]
         if entry.get("loc") is None:
             continue
         groups.setdefault(str(entry.get("group_id")), []).append(entry)
-    return groups
+    return {
+        group_id: members
+        for group_id, members in groups.items()
+        if any(str(item.get("status") or "") not in _NO_REBUILD_STATUSES for item in members)
+    }
 
 
 def _gzip_payload(raw: bytes) -> bytes:
@@ -344,6 +410,44 @@ def _judge_rebuild_group(
     if not ok:
         _fail(bucket, f"{group_id}（{rel}）：{why}")
         recorder.append(group_id)
+
+
+def _rebuild_stale_reason(
+    manifest: Mapping[str, object], out_dir: pathlib.Path, save_clean: bool
+) -> str:
+    """第 4 道能否按「写回后不复检」处理；返回理由（空串 = 不能，照旧按缺口报）。
+
+    为什么需要这道：第 4 道的判据是「组内全槽取 `original` 重建 ⇒ 源逐字节不变」，
+    它成立的前提是**源仍是原文**。`write` 之后源已是译文，本道必然报 `ref 不符` ——
+    于是同一份产物「写回前 gate=pass、写回后 gate=blocked」，而报告正文还写着写回
+    与验收的实测值。归档实测：写回前 0 项，写回后 4 项。
+
+    沿用旧结论要**同时**满足三条，缺一条就照旧报缺口（宁可多报，不猜）：
+
+      1. 写回后源没再被动过（`save_clean`，即第 0 道 pass）—— 否则是「写回后又手改了源」，
+         那时第 4 道报的可能是真缺陷；
+      2. 指纹停在 `stage=written` —— 这是「当前源就是 `write` 写出的那一版」的**唯一**
+         硬证据；`scan` 会把它退回 `scanned`，所以重扫之后本道走的是正常路径；
+      3. `manifest.gate_stamp` 记着**写回前**那次 `check` 的 `pass`（schema 同代）——
+         没这条记录（旧产物 / 写回前闸门就没过）时不得沿用，本道照旧拦。
+    """
+    if not save_clean:
+        return ""
+    recorded = fingerprint.load(out_dir) or {}
+    if str(recorded.get("stage") or "") != fingerprint.STAGE_WRITTEN:
+        return ""
+    stamp = manifest.get("gate_stamp")
+    if not isinstance(stamp, Mapping):
+        return ""
+    if stamp.get("schema") != GATE_STAMP_SCHEMA:
+        return ""
+    if str(stamp.get("gate") or "") != GATE_PASS:
+        return ""
+    return (
+        "写回前那次 check 已通过（`manifest.gate_stamp` 记有 pass），"
+        "且 `write` 已把源改成译文并刷新指纹（`stage=written`）—— "
+        "本道的前提「源仍是原文」不再成立，沿用写回前结论、写回后不复检"
+    )
 
 
 def _gate_rebuild(
@@ -799,7 +903,7 @@ def _write_risky_overrides(out_dir: pathlib.Path, rows: Sequence[str]) -> pathli
 def _gate_fingerprint(root: str, out_dir: pathlib.Path) -> dict:
     """第 0 道：存档在 `scan` 之后有没有被改过。
 
-    **纯只读**：只 `os.stat` 登记过的那批源文件，不读内容、不碰 `entries.json`。
+    **纯只读**：只比对登记过的那批源文件的修改时刻，不读内容、不碰 `entries.json`。
     三态里只有 `drift` 会 `_fail`；`missing`（老产物）与 `ok` 都只留一条**信息项**，
     而信息项一律会由 `run()` 提升成 message、并写进 `report.md` 的「闸门提示」段 ——
     「这行提示被吞掉」就等于这道闸门静默失效（旧产物永远存在，所以这不是一次性问题）。
@@ -808,7 +912,7 @@ def _gate_fingerprint(root: str, out_dir: pathlib.Path) -> dict:
     上千条 `ref 不符` —— 那是**后果**。第 0 道报的是**根因**，且只有一行结论，用户不用
     自己去比 mtime。
     """
-    bucket = _check(0, "fingerprint", "存档在扫描后未被修改")
+    bucket = _gate(0)
     state = fingerprint.drift(root, out_dir)
     if state["status"] == fingerprint.STATUS_MISSING:
         _note(bucket, fingerprint.missing_note())
@@ -973,6 +1077,11 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     schema_problem = scan.schema_error(manifest)
     if schema_problem:
         raise CheckError(schema_problem)
+    #: `structural.tsv` 声明晚于 scan ⇒ 拒跑并提示重扫。声明的效果只在建条目那一刻
+    #: 存在，晚写的声明会让第 2 道按新 census 通过、而条目还是旧视图。
+    declaration_problem = scan.structural_error(manifest, out_dir)
+    if declaration_problem:
+        raise CheckError(declaration_problem)
     row_list = list(payload["entries"])  # type: ignore[index]
     todo = sum(1 for entry in row_list if entry.get("status") == "todo")
     # `todo` 混着「有原文」与「空槽」两类，口径与 `scan` 共用一份实现。
@@ -985,7 +1094,7 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     checks.append(_gate_fingerprint(root, out_dir))
 
     # 1. unsupported 清单为空
-    bucket = _check(1, "unsupported", "unsupported 清单为空")
+    bucket = _gate(1)
     for entry in row_list:
         if entry.get("status") == "unsupported":
             _fail(
@@ -1011,7 +1120,7 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     checks.append(bucket)
 
     # 2. census 无表外前缀
-    bucket = _check(2, "census", "census 无表外前缀")
+    bucket = _gate(2)
     known = known_prefixes()
     census = manifest.get("census") if isinstance(manifest.get("census"), Mapping) else {}
     for word, count in sorted(dict(census).items()):
@@ -1028,7 +1137,7 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     checks.append(bucket)
 
     # 3. registry 双向断言（用例已随测试搬出 skill，生产只跑这一条）
-    bucket = _check(3, "registry", "registry.check_routes() 通过")
+    bucket = _gate(3)
     try:
         registry.check_routes()
     except AssertionError as exc:
@@ -1036,9 +1145,19 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     checks.append(bucket)
 
     # 4. 按组重建器往返
-    bucket = _check(4, "rebuild", "按组重建器往返自检")
+    bucket = _gate(4)
     broken: List[str] = []
     _gate_rebuild(payload, source_map, bucket, broken)
+    # 写回之后本道的前提失效（源已是译文）：有写前通过记录时记 `stale`，**不阻断**，
+    # 但差异明细一条不删 —— 报告里要能看到「哪些组按写回后的源重建会不一致」。
+    stale_reason = (
+        _rebuild_stale_reason(manifest, out_dir, checks[0]["ok"]) if not bucket["ok"] else ""
+    )
+    if stale_reason:
+        bucket["stale"] = True
+        bucket["stale_reason"] = stale_reason
+        bucket["ok"] = True
+        _note(bucket, f"写回后不复检：{len(bucket['items'])} 项往返差异按「前提已变」处理")
     _note(
         bucket,
         f"往返自检 {bucket.get('groups', 0)} 组：按源文件批量重建"
@@ -1048,17 +1167,17 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     checks.append(bucket)
 
     # 5. 术语表
-    bucket = _check(5, "glossary", "术语表已冻结且格式合法")
+    bucket = _gate(5)
     glossary_hash = _gate_glossary(out_dir, bucket, empty_input)
     checks.append(bucket)
 
     # 6. overrides
-    bucket = _check(6, "overrides", "overrides.tsv 合法且能反查")
+    bucket = _gate(6)
     overrides_hash, _count = _gate_overrides(out_dir, payload, bucket)
     checks.append(bucket)
 
     # 7. scan_failures
-    bucket = _check(7, "scan_failures", "manifest.scan_failures 为空")
+    bucket = _gate(7)
     failures = manifest.get("scan_failures")
     if isinstance(failures, list):
         for item in failures:
@@ -1070,15 +1189,19 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     checks.append(bucket)
 
     # 8. 保留项候选表：裁决已填 + 已生效（排在术语表之后：两处都是「该不该翻」的人工入口）
-    bucket = _check(8, "keep_candidates", "保留项候选已裁决且已生效")
+    bucket = _gate(8)
     _gate_keep_candidates(out_dir, payload, bucket)
     checks.append(bucket)
 
     gaps = [bucket for bucket in checks if not bucket["ok"]]
+    #: 记 `stale` 的道（目前只有第 4 道）：整体 `gate` 仍是 pass，但报告要写明
+    #: 「哪几道是沿用旧结论、为什么」—— 否则「闸门通过」会被读成「八道全跑过」。
+    stale = [bucket for bucket in checks if bucket.get("stale")]
     return {
         "gate": GATE_BLOCKED if gaps else GATE_PASS,
         "checks": checks,
         "gaps": gaps,
+        "stale": stale,
         "empty_input": empty_input,
         "out_dir": str(out_dir),
         "counts": {
@@ -1279,6 +1402,16 @@ def _gap_body(result: Mapping[str, object], out_dir: pathlib.Path | None = None)
     body: List[str] = []
     if result["gate"] == GATE_PASS:
         body.append("闸门通过（`manifest.gate = pass`）。")
+        stale = list(result.get("stale") or [])
+        if stale:
+            nos = "、".join(f"第 {int(bucket['no'])} 道" for bucket in stale)  # type: ignore[index]
+            body.append("")
+            # 不加这句，「闸门通过」会被读成「八道闸门全部本轮跑过」；实际有若干道是
+            # 写回后不复检、沿用旧结论（见「闸门写回后不复检」段）。
+            body.append(
+                f"其中 {nos} 在写回后**未复检**（前提已变、结论沿旧），"
+                "明细见「闸门写回后不复检」段。"
+            )
         if result["empty_input"]:
             body.append("")
             body.append(
@@ -1295,6 +1428,42 @@ def _gap_body(result: Mapping[str, object], out_dir: pathlib.Path | None = None)
                 bucket["items"],
                 out_dir,
                 f"gate-{bucket['no']}",
+                render=_gap_line,
+            )
+        )
+    return body
+
+
+def _stale_body(result: Mapping[str, object], out_dir: pathlib.Path | None = None) -> List[str]:
+    """`report.md` 的「闸门写回后不复检」段正文。
+
+    与「闸门缺口清单」分开成段，因为两者的**语义不同**：缺口是「现在不通过」，本段是
+    「现在没法判、沿用写回前的通过结论」。混进缺口段会让 `grep 闸门通过` 读到矛盾的
+    两句话（归档实测正是这个问题：抬头 blocked、正文 1435 行「通过」）。
+
+    明细照旧外置（`lists/gate-<no>-post-write.txt`）：写回后的往返差异可能上千条，
+    读者要的是「几项、依据是什么、明细在哪」。
+    """
+    body: List[str] = [
+        "以下闸门在 `write` 之后**未复检**：沿用写回前那次 `check` 的结论。",
+        "它们不是「本轮通过」，是「前提已变、结论沿旧」—— 差异明细仍全部外置，可逐条查。",
+    ]
+    for bucket in result["stale"]:  # type: ignore[union-attr]
+        body.append("")
+        body.append(
+            f"**第 {bucket['no']} 道 · {bucket['title']}**"
+            f"（{len(bucket['items'])} 项差异，不阻断判定）"
+        )
+        body.append("")
+        reason = str(bucket.get("stale_reason") or "")
+        if reason:
+            body.append(f"- 依据：{reason}")
+            body.append("")
+        body.extend(
+            report._section_body(
+                bucket["items"],
+                out_dir,
+                f"gate-{bucket['no']}-post-write",
                 render=_gap_line,
             )
         )
@@ -1324,6 +1493,15 @@ def run(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     manifest["gate_gaps"] = [
         {"no": int(bucket["no"]), "title": str(bucket["title"]), "count": len(bucket["items"])}
         for bucket in result["gaps"]
+    ]
+    manifest["gate_stale"] = [
+        {
+            "no": int(bucket["no"]),
+            "title": str(bucket["title"]),
+            "count": len(bucket["items"]),
+            "reason": str(bucket.get("stale_reason") or ""),
+        }
+        for bucket in result["stale"]
     ]
     manifest["empty_input"] = bool(result["empty_input"])
     manifest["glossary_hash"] = result["hashes"]["glossary_hash"]
@@ -1361,6 +1539,10 @@ def run(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     if not report_path.is_file():
         report_path.write_text("# mc-l10n 验收报告\n", encoding="utf-8")
     report.merge_section(report_path, "闸门缺口清单", _gap_body(result, out_dir))
+    # 写回后不复检的那一道：单独成段。它**不阻断**，但与「八道全跑过」不是同一件事，
+    # 必须在报告里留下可 grep 的痕迹（`manifest.gate_stale` 是机器可读版本）。
+    if result["stale"]:
+        report.merge_section(report_path, "闸门写回后不复检", _stale_body(result, out_dir))
     # 信息项单独成段：缺口清单只说「哪几道不通过」，而「第 0 道跑了没有」属于另一类事实
     # —— 它必须在 gate=pass 时也留下痕迹（否则=静默失效）。
     report.merge_section(report_path, "闸门提示", _notes_body(result))
@@ -1370,6 +1552,11 @@ def run(root: str, work: str = scan.DEFAULT_WORK) -> dict:
         messages.append("无可译文本（空输入）：闸门照跑、产物照写")
     for bucket in result["gaps"]:
         messages.append(f"第 {bucket['no']} 道不通过：{bucket['title']}（{len(bucket['items'])} 项）")
+    for bucket in result["stale"]:
+        messages.append(
+            f"第 {bucket['no']} 道写回后不复检：沿用写回前通过结论"
+            f"（{len(bucket['items'])} 项差异按「前提已变」处理，明细见闸门写回后不复检段）"
+        )
     # 缺口在前、信息项在后：先给「必须处理的事」，再给「你应该知道的事」。
     messages.extend(_note_messages(result))
     # 报告体积预算**只告警**，不影响 `ok` / `gate`（明细早已外置到 lists）。

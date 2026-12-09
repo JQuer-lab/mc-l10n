@@ -32,19 +32,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import pathlib
 import re
+import uuid
 import warnings
 from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 
 import layout
 import sources
-
-#: 产物 JSON 的临时文件后缀 —— 复用 `sources.TMP_SUFFIX`，**不另立一套**。
-#: 同一个后缀还有个实际好处：`scan` 的残留清扫按 `*{TMP_SUFFIX}` 通配，
-#: 本模块写一半留下的临时文件也会被一并清掉。
-TEMP_SUFFIX = sources.TMP_SUFFIX
 
 #: 短哈希长度（三处均为 16 位十六进制）。
 HASH_LEN = 16
@@ -192,6 +187,18 @@ SCHEMA_VERSION = 3
 
 #: `containers.json` 的 schema 版本（与 `entries.json` 同版本号，成对存在）。
 CONTAINERS_FILE = "containers.json"
+
+#: `entries.json` 与 `containers.json` 的**成对凭据**（两文件各写同一 id）。
+#:
+#: 为什么需要：两者是两次独立原子写，中间被 kill / 磁盘满会留下「entries 新、
+#: containers 旧」。旧实现只查「containers 存在」与 `container_count > 0`，不校验
+#: 是否同一代，之后 `apply._lex_map()` 找不到整行命令就**静默**退回 slot 定位 ——
+#: 而 slot 在「纯空白余量被剔出已收列表」时会前移。一份混代产物
+#: 因此可以全程「状态正常、报告正常」，写回却错位。
+#:
+#: 旧产物没有这个键（两边都是 `None`）⇒ 视为同代、照常读：不因此拒跑，只在
+#: `save()` 之后的新产物上生效。
+PAIR_ID_KEY = "pair_id"
 
 #: 组类型判据（唯一依据）。
 _FACE_PATH = re.compile(r"(?:^|\.)(?:front_text|back_text)\.messages\[\d+\]$")
@@ -998,23 +1005,31 @@ def _check_entry(entry: Mapping[str, object], index: int) -> None:
             )
 
 
+def _require_current_schema(payload: object) -> None:
+    """顶层 `schema` 必须已经等于 `SCHEMA_VERSION`（`rule=SCHEMA`）。
+
+    单独抽出来是为了**在解包之前**也能判：`load()` 先调本函数再解包，`validate_schema()`
+    对内存形态再判一次。旧版 schema 的提示（「请重跑 scan」）必须可达 —— 解包先崩的话，
+    人看到的是一句「`entries[0].f` 不是合法的 files 下标」，看不出该做什么。
+    """
+    if not isinstance(payload, Mapping):
+        raise SchemaError("顶层必须是对象")
+    schema = payload.get("schema")
+    if schema == SCHEMA_VERSION:
+        return
+    if schema in (1, 2):
+        raise SchemaError(f"entries.json 是旧版 schema {schema}，请重跑 scan")
+    raise SchemaError(f"顶层 schema 必须为 {SCHEMA_VERSION}，实际 {schema!r}")
+
+
 def validate_schema(payload: object) -> None:
     """顶层结构 + 每条 `Entry` + 顶层 `stable_keys` 自检（`rule=SCHEMA`）。
 
      的两条 MUST：`stable_keys` 必须存在且为 `uid → 非空字符串`；
     其键集合必须与 `entries` 的 `uid` 集合**一一对应**（多一条 / 少一条均判错）。
     """
-    if not isinstance(payload, Mapping):
-        raise SchemaError("顶层必须是对象")
-    if payload.get("schema") != SCHEMA_VERSION:
-        if payload.get("schema") in (1, 2):
-            raise SchemaError(
-                f"entries.json 是旧版 schema {payload.get('schema')}，请重跑 scan"
-            )
-        raise SchemaError(
-            f"顶层 schema 必须为 {SCHEMA_VERSION}，实际 {payload.get('schema')!r}"
-        )
-    entries = payload.get("entries")
+    _require_current_schema(payload)
+    entries = payload.get("entries")  # type: ignore[union-attr]
     if not isinstance(entries, list):
         raise SchemaError("顶层 entries 必须是数组")
     stable_keys = payload.get("stable_keys")
@@ -1471,6 +1486,11 @@ def load(path: str | pathlib.Path) -> dict:
             raise EntriesError(
                 f"{CONTAINERS_FILE} 无法读取或解析: {containers_path.name}: {exc}"
             ) from exc
+    # 顶层 schema **必须在解包之前**判：旧结构（schema 2 的 `entries[0].f` 指向另一张
+    # `files` 表）会让 `_unpack_payload()` 先崩在「不是合法的 files 下标」，
+    # 那句「旧版 schema N，请重跑 scan」就永远走不到 —— 而重扫本来就不丢已翻内容
+    # （按 `source_file + stable_key` 搬运），提示比一堆下标越界有用。
+    _require_current_schema(entries_obj)
     payload = _unpack_payload(entries_obj, containers_obj)
     validate_schema(payload)
     # `container_count > 0` ⇒ 本该有 containers.json；缺件说明产物不完整 ——
@@ -1481,6 +1501,21 @@ def load(path: str | pathlib.Path) -> dict:
         raise EntriesError(
             f"缺少 {CONTAINERS_FILE}（应有 {expected} 条整行命令），产物不完整，请重跑 scan"
         )
+    # 成对凭据：两份必须是同一代（见 `PAIR_ID_KEY`）。旧产物两侧都缺 ⇒ 视为同代。
+    # 判序排在「缺件」之后：整份缺失的成因与文案已经由上面那条说清，这里只判「两份
+    # 都在、但不同代」—— 那才是本键要挡的窗口。containers 本就该不存在的产物
+    # （`expected == 0`）不参与判定。
+    if containers_obj is not None:
+        entries_pair = entries_obj.get(PAIR_ID_KEY)
+        containers_pair = containers_obj.get(PAIR_ID_KEY)
+        if entries_pair != containers_pair and (
+            entries_pair is not None or containers_pair is not None
+        ):
+            raise EntriesError(
+                f"产物代际不一致：{target.name} 的 {PAIR_ID_KEY}={entries_pair!r}，"
+                f"{CONTAINERS_FILE} 的是 {containers_pair!r}"
+                "（两次原子写之间有中断）。整行命令与条目已不是同一轮扫描，请重跑 scan"
+            )
     return payload
 
 
@@ -1490,14 +1525,21 @@ def save(path: str | pathlib.Path, payload: Mapping[str, object]) -> None:
     **两件必须同时写出**：`entries.json` 是主体，`containers.json` 存按 `group_id`
     去重的整行命令。写入口径紧凑（无缩进）—— 这两个文件是机器产物，`indent=2`
     实测让 74.8 MB 里多出 9.8 MB 纯空白，且无人逐行阅读。
+
+    两份各写同一个 `pair_id`（见 `PAIR_ID_KEY`）：两次原子写之间若被中断，下一轮
+    `load()` 立刻报「代际不一致」并给「重跑 scan」的出路 —— 以前那个窗口只能靠
+    `_lex_map()` 静默退回 slot 定位来「兜底」，而那条路会写错位置。
     """
     validate_schema(payload)
     entries_obj, containers_obj = _pack_payload(payload)
+    pair_id = uuid.uuid4().hex
+    entries_obj = dict(entries_obj, **{PAIR_ID_KEY: pair_id})
+    containers_obj = dict(containers_obj, **{PAIR_ID_KEY: pair_id})
     target = pathlib.Path(path)
-    atomic_write_text(
+    sources.atomic_write_text(
         target, json.dumps(entries_obj, ensure_ascii=False, separators=(",", ":")) + "\n"
     )
-    atomic_write_text(
+    sources.atomic_write_text(
         _containers_path(target),
         json.dumps(containers_obj, ensure_ascii=False, separators=(",", ":")) + "\n",
     )
@@ -1523,39 +1565,14 @@ def read_json_map(path: str | pathlib.Path) -> dict:
     return loaded if isinstance(loaded, dict) else {}
 
 
-def atomic_write_text(target: str | pathlib.Path, text: str) -> None:
-    r"""同目录临时文件 → `fsync` → `os.replace`（与 `apply` 的单文件事务同形态）。
-
-    为什么必须原子：`rejects.json` 是验收门 `rejects_now` 的唯一输入。裸
-    `write_text` 写到一半被中断（Ctrl-C / 断电 / 进程被杀）会留下**截断的坏 JSON**，
-    而 `load_rejects()` 对坏 JSON 返回空清单 ⇒ `rejects_now = 0` ⇒ 一张本来不达标
-    的图变成「达标」，且全程无提示。
-
-    临时文件与目标**同目录**：`os.replace` 只在同一分区内保证原子，跨分区会退化成
-    「复制 + 删除」，窗口期依旧存在。临时名固定（不加随机后缀）—— 同一份产物目录
-    不会被两个进程同时写，固定名反而让残留可被发现。
-    """
-    path = pathlib.Path(target)
-    tmp = path.with_name(path.name + TEMP_SUFFIX)
-    try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-
-
 def write_json(path: str | pathlib.Path, payload: object) -> None:
     """产物 JSON 落盘口径：UTF-8 无 BOM、`ensure_ascii=False`、缩进 2、末尾换行。
 
-    走 `atomic_write_text()`：这些文件都被别的阶段当**输入**读（`rejects.json` /
+    走 `sources.atomic_write_text()`：这些文件都被别的阶段当**输入**读（`rejects.json` /
     `smoke.json` / `verify.cache.json`），写一半就等于把下游判定换成假值。
     """
     text = json.dumps(payload, ensure_ascii=False, indent=2)
-    atomic_write_text(path, text + "\n")
+    sources.atomic_write_text(path, text + "\n")
 
 
 # --------------------------------------------------------------------------
@@ -1597,7 +1614,7 @@ LIST_SCOPES = {
     "status": "条目级 · 诊断（只列非终态 / 空转待裁决 / 人工裁决保留；不含定位字段）",
 }
 
-#: `lists/status.tsv` 收录的状态（只读诊断面，12-05 I-22 / R65）。
+#: `lists/status.tsv` 收录的状态（只读诊断面）。
 #:
 #: 为什么是**子集**：主 Agent 要回答「这一条现在什么状况」，以前只能开
 #: `entries.json`（实测 160 MB+）—— 而那是明令禁止的。全表导出等于换个地方违反禁令，
@@ -1622,14 +1639,14 @@ def write_status(out_dir: pathlib.Path, payload: Mapping[str, object]) -> int:
     """写 `lists/status.tsv`（只读诊断面），返回行数。
 
     一行一条：`uid` / `status` / `why` / 原文首 80 字。**不含 `source_file` /
-    `field_path`**（R65：子集清单不带定位字段）—— 这里回答的是「这条现在什么状况」，
+    `field_path`**（子集清单不带定位字段）—— 这里回答的是「这条现在什么状况」，
     不是「它在哪」。
 
     收录三类：① `STATUS_LIST_STATES` 里的非终态；② 一切「还要人动手」的裁决态
     （`idle_pending` 已在 ① 里）；③ 人工裁决保留（`why == keep:candidate`，它们的
     实际效果是「整串不译」，需要能被查到，否则看起来像漏翻）。
 
-    **空槽不逐条列**（`todo` + `why == face:empty-slot`）：D34 里那是「四槽全空的告示牌面，
+    **空槽不逐条列**（`todo` + `why == face:empty-slot`）：那是「四槽全空的告示牌面，
     本来就没字」，不是待办。实测一张图 8794 条里空槽 2913 条、真待办 0 条 —— 逐条列出来
     等于把 2913 行噪声摆在「还剩什么没落定」的位置上，读者只会以为欠着一大批。
     它们的条数改在末尾用一行 `#` 注释报出（`#` 行读取方本来就跳），数据不丢也不吵。
@@ -1660,7 +1677,7 @@ def write_status(out_dir: pathlib.Path, payload: Mapping[str, object]) -> int:
         "uid\tstatus\twhy\t原文首 80 字"
     ] + rows
     if empty_slots:
-        lines.append(f"# 另有 {empty_slots} 条空槽（D34 刻意清空，不待办）")
+        lines.append(f"# 另有 {empty_slots} 条空槽（四槽全空、本来就没字，不待办）")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return len(rows)
@@ -1743,6 +1760,12 @@ def load_rejects(path: str | pathlib.Path) -> List[dict]:
 #: 到底是修好了还是被覆盖掉了，事后无从回答。
 REJECTS_HISTORY = "lists/rejects-history.jsonl"
 
+#: 历史保留行数的上限。这份文件只增不减，而读它的人问的是「上一轮为什么少了 N 条」——
+#: 那只需要最近几轮，不是全史。不封顶时一张反复重跑的图能攒到几十万行，
+#: `load_rejects_history()` 每次都整份读进内存，报告侧还会再列一遍。
+#: 到 2 倍窗口才裁（裁到窗口），避免每轮追加都重写整份文件。
+REJECTS_HISTORY_MAX_ROWS = 2000
+
 
 def _append_rejects_history(
     path: pathlib.Path, stage: str, rows: Sequence[Mapping[str, object]], cleared: int
@@ -1772,6 +1795,27 @@ def _append_rejects_history(
                 handle.write(json.dumps(event, ensure_ascii=False) + "\n")
     except OSError:
         # 旁路文件：磁盘只读 / 路径被占都不该把一次已经写成功的阶段弄成异常。
+        return
+    _trim_rejects_history(history)
+
+
+def _trim_rejects_history(history: pathlib.Path) -> None:
+    """把历史裁到保留窗口：只丢最旧的行，最近几轮一条不动。
+
+    裁完仍是原子写（`sources.atomic_write_text`）：中断在半截会留下一个读到一半的
+    JSONL，而读侧对坏行只跳过 —— 于是「少了半份历史」看起来像「历史本来就这么长」。
+    """
+    try:
+        lines = history.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    if len(lines) <= REJECTS_HISTORY_MAX_ROWS * 2:
+        return
+    try:
+        sources.atomic_write_text(
+            history, "\n".join(lines[-REJECTS_HISTORY_MAX_ROWS:]) + "\n"
+        )
+    except OSError:
         return
 
 
@@ -1837,7 +1881,9 @@ def write_stage_rejects(
     clean = [
         {key: value for key, value in item.items() if key != "event"} for item in fresh
     ]
-    atomic_write_text(target, json.dumps(kept + clean, ensure_ascii=False, indent=2) + "\n")
+    sources.atomic_write_text(
+        target, json.dumps(kept + clean, ensure_ascii=False, indent=2) + "\n"
+    )
     # **另一条通道**留痕（追加，不是重写）。`rejects.json` 的「按阶段替换」语义
     # 一个字都没改（`rejects_now` 依赖它）；这里只负责回答「为什么少了」。
     _append_rejects_history(target, stage_name, fresh, len(existing) - len(kept))
@@ -1991,8 +2037,11 @@ def drop_rejects(path: str | pathlib.Path, uids: Iterable[str]) -> int:
             continue
         kept.append(row)
     if removed:
-        target.write_text(
-            json.dumps(kept, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        # 原子写：这份文件是验收门 `rejects_now` 的唯一输入，裸写被中断会留下截断的
+        # 坏 JSON，而 `load_rejects()` 对坏 JSON 返回空清单 ⇒ 本不达标变「达标」。
+        # 「只是删掉几行」也一样 —— 重写的仍是整份文件，窗口期同样存在。
+        sources.atomic_write_text(
+            target, json.dumps(kept, ensure_ascii=False, indent=2) + "\n"
         )
     return removed
 

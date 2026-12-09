@@ -30,7 +30,6 @@ import datetime
 import hashlib
 import http.client
 import json
-import math
 import pathlib
 import re
 import sqlite3
@@ -118,7 +117,7 @@ SAVE_INTERVAL = 60.0
 #:
 #: 风格类说明追加到规则末尾会让模型收缩输出，该教训与替代做法见 `_NOTE_CONTEXT` 上方。
 #: 这几条是「改一处连带改另一处」的耦合：升版前先读 `_NOTE_CONTEXT` 与 `build_body()`。
-PROMPT_VERSION = "v12"
+PROMPT_VERSION = "v13"
 
 SYSTEM_PROMPT = """你是 Minecraft 地图本地化译者。把输入的原文逐条译成简体中文，只输出一个 JSON 对象。原文可能是英文，也可能是其他语言（德语、匈牙利语等），一律按语义译成中文；语言本身不构成保留原文的理由。
 
@@ -1104,7 +1103,7 @@ AGENT_TRANSLATIONS_FILE = "lists/agent-translations.jsonl"
 
 #: 逐批「指派文件」目录：每批一份 `batch-<n>.md`（模板 + 本批条目，可整份交给子代理）
 #: 与一份 `batch-<n>.translated.jsonl`（子代理的回填口）。
-#: `.md` **不再整目录清空**（2026-12-05 I-14）：没有对应回填文件的批视为**在途**，
+#: `.md` **不再整目录清空**：没有对应回填文件的批视为**在途**，
 #: 既不删也不重写；有回填文件的批移入 `archive/<本轮时间戳>/`（保留可查）。
 #: 批号**单调分配**，从 `max(上次 last_batch, 目录里最大批号) + 1` 起编，永不复用于不同内容。
 #: `*.translated.jsonl` **不清**（那是输入）。
@@ -1123,7 +1122,7 @@ _BATCH_MD_RE = re.compile(r"^batch-(\d+)\.md$")
 _BATCH_JSONL_RE = re.compile(r"^batch-(\d+)\.translated\.jsonl$")
 
 #: 回填里「没有被消费」的行（抄错 uid / n 与 uid 不对应 / 缺 n / 重复行）。
-#: 每轮重写；没有这种行就删掉 —— 它在，就说明有人抄错了，先看它再重发（12-05 I-16）。
+#: 每轮重写；没有这种行就删掉 —— 它在，就说明有人抄错了，先看它再重发。
 AGENT_IGNORED_FILE = "lists/agent-ignored.tsv"
 
 #: 批号水位（一行整数）。**不能只靠 `agent-plan.json`**：无待译组时计划文件会被删掉，
@@ -2133,7 +2132,7 @@ def _write_agent_ignored(
     """写 `lists/agent-ignored.tsv`：回填里**没有被任何条目消费**的行。
 
     每行 `批 <TAB> n <TAB> 给出的 uid <TAB> 期望 uid <TAB> 原因`，第 1 行是表头。
-    这一列的用途很具体（12-05 I-16）：子代理按行抄写时错位或抄错 uid，工具按 uid 归位，
+    这一列的用途很具体：子代理按行抄写时错位或抄错 uid，工具按 uid 归位，
     于是 `in the Nether` 拿到了「做关卡」的译文。行被静默吞掉时，执行者看到「清单还在」
     会以为「补一行就能终结」，实际上一条也没落 —— 所以必须留证据。
 
@@ -2230,7 +2229,7 @@ def _dispatch_expectations(
 
     为什么能复原：`batch-<n>.md` 与本文件**同源同序**（同一份 `user["groups"]`，
     同一个批号），所以第 k 条在两边是同一条。子代理回填行带 `n` 时，就靠这份序列
-    校验「n 指的那条原文」与「它抄来的 uid」是不是同一条 —— 12-05 I-16 的错位
+    校验「n 指的那条原文」与「它抄来的 uid」是不是同一条 —— 那类错位
     （`in the Nether` 拿到了「做关卡」的译文）正是抄错了行还按 uid 归位。
 
     读不出（文件不在 / 行坏）⇒ 返回空表，调用方退化成「只按 uid、不校验 n」，
@@ -2280,7 +2279,7 @@ def load_agent_translations(
     * 多余 uid（清单里有、候选里没有）不算错，忽略 —— 那是上一轮补翻的残留；
     * 坏行**带文件名 + 行号报错**，不静默跳过：跳过等于假装已翻，`validate` 会把锅算到别处。
 
-    **`n` 校验（12-05 I-16）**：逐批派工文件里的行若带 `n`，按 `n` 定位该条，再核对
+    **`n` 校验**：逐批派工文件里的行若带 `n`，按 `n` 定位该条，再核对
     `uid` 是否与派工单第 `n` 条一致；不一致 / `n` 越界 / `n` 不是整数 ⇒ **不进任何槽**，
     记进第三个返回值（`批, n, 给出的 uid, 期望 uid, 原因`）。同一文件里只要有一行带
     `n`，整批按严格模式处理：缺 `n` 的行也记忽略（混用说明抄写口径已经乱了）。
@@ -2422,7 +2421,7 @@ def _clean_agent_artifacts(out_dir: pathlib.Path) -> None:
     反复派工；`agent-plan.json` / `batch-*.md` 同理。`lists/agent-translations.jsonl` 与
     `lists/agent-dispatch/*.translated.jsonl` **不动** —— 那是输入（译文），删了就真丢。
 
-    派工单走 `_dispatch_housekeeping()` 归档而不是删（2026-12-05 I-14 同一条规矩：
+    派工单走 `_dispatch_housekeeping()` 归档而不是删（同一条规矩：
     单子留底可查，且**在途的**一字节不动 —— api 路线跑起来时可能仍有成员在写自己那份）。
     """
     (out_dir / AGENT_BATCHES_FILE).unlink(missing_ok=True)
@@ -2478,7 +2477,7 @@ def _check_agent_snapshot(out_dir: pathlib.Path, current: str) -> Tuple[str, int
     而在 `translate` 里抛异常就把这条恢复路堵死了（重跑必然再抛，死循环）。所以这里只报
     事实，由调用方**不用旧回填**、按新术语表重新导出，并把两边的哈希写进摘要。
     按旧术语翻的译文混进来以后没有任何判据能挑出去（术语表是权威，工具不判断哪版对），
-    弃用旧回填的代价是多派一轮，换掉的是「同一个词两种译名却查不出来」（12-05 I-12）。
+    弃用旧回填的代价是多派一轮，换掉的是「同一个词两种译名却查不出来」。
     """
     dispatch_dir = out_dir / AGENT_DISPATCH_DIR
     stale = 0
@@ -2548,7 +2547,7 @@ def _dispatch_housekeeping(
     唯一判据是「同号回填文件在不在」：
 
     * 在 ⇒ 这一批已经回来了，派工单移进 `archive/<stamp>/`（保留可查，不删内容）；
-    * 不在 ⇒ 可能还有个子代理正按它工作（12-05 I-14）——**一个字节都不动**。
+    * 不在 ⇒ 可能还有个子代理正按它工作——**一个字节都不动**。
       重导时删掉或改写它，在途成员按旧指令去读，读到的是别的组，或者干脆读不到。
 
     返回 `(最大批号, 在途单列表)`；在途单进 `agent-plan.json` 的 `inflight[]`，
@@ -2621,6 +2620,12 @@ def _write_agent_plan(
             "caps": dict(plan.get("caps") or {}),
             "per_batch": list(plan.get("per_batch") or []),
             "est_translate": plan.get("est_translate"),
+            # 另两条估算必须一起落：`est_check`（闸门按组数估）与 `est_api`（联网翻的
+            # 分钟数）是 `agentplan.plan()` 已经算好的数，只把 `est_translate` /
+            # `est_total` 抄进计划文件，「要不要走 api」这条唯一有据的判断在产物里
+            # 就没了依据 —— 人只能拿总量倒推，或去翻 stdout。
+            "est_api": plan.get("est_api"),
+            "est_check": plan.get("est_check"),
             "est_total": plan.get("est_total"),
             "budget_min": plan.get("budget_min"),
             "hard_budget_min": plan.get("hard_budget_min"),
@@ -2826,9 +2831,22 @@ _DISPATCH_TEMPLATE = string.Template(
 
 ## 你的任务
 
-把「条目」一节里每一组的原文（可能是英文，也可能是其他语言）逐条译成简体中文，写成**一个文件**：
+把「条目」一节里每一组的原文（可能是英文，也可能是其他语言）译成简体中文，写成**一个文件**：
 
     $target
+
+**先整组读完，再动笔。** 一组是**版面单元**，不是 N 条互不相干的字符串 —— 同一组可能是同一块
+牌子的同一面（槽序就是牌面上的行序）、一本书的若干页、或一条命令的整串文本。必须按**整面语义**
+决定每一槽写什么：
+
+- 复合词 / 房间名 / 道具名跨槽时按整体拆，不要逐槽直译（`SHOOTING` + `RANGE(S)` ⇒「射击」「场」，
+  不是「射击」「范围」；`THE VAULT` + `OF ECHOES` ⇒「回声」「金库」）。
+- 长句**可以重新断行**：断点按各槽 `line_budget.limit_px` 挪到意思完整的地方，不要求与原文
+  逐槽对应。三条硬约束：① 占用的非空槽数等于原来非空槽数（uid 不互换、条数不增减）；
+  ② 从原文第一个有字的槽起**连续**填，不跳槽、不整体上移下移（原文为空的槽可以承接续行）；
+  ③ 每槽一行、每行不超过 `limit_px`（中文约 9 px 一字），放不下就把断点往后挪，挪空的原非空槽
+  必须写 `null`（写 `""` 会被拒收）。原文一个字都不能丢。
+- 一条即一组的（语言文件键、单条命令行、单个物品名）按**整句**理解，不要按词切碎。
 
 一行一条，格式固定：`{"n": <序号>, "uid": "<原样照抄>", "translation": "<译文>"}`
 
@@ -2844,8 +2862,10 @@ $alias_note
 
 每组一个**围栏标记为 json** 的代码块，形态是**组头一行 + 一条一行**：
 
-- 组头里有 `group_id` / `slots` / `face_text` / `line_budget` / `hints`，随后是 `"items":[`
-  与逐条记录，最后以 `]}` 收尾 —— 整块仍是合法 JSON，可整块解析，也可按行读。
+- **先读组头，再读条目**：组头里的 `face_text` 是这一面 / 这一页按槽序的完整原文（空槽为空串），
+  `line_budget` 是断行预算（`limit_px` 单行像素上限、`lines` 每槽可用行数，告示牌槽为 1），
+  `slots` 是这组占几个槽。这三项只用于**理解整面**，不是额外条目、也不要回填。
+- 组头随后是 `"items":[` 与逐条记录，最后以 `]}` 收尾 —— 整块仍是合法 JSON，可整块解析，也可按行读。
 - **组头的 `hints` 表示「本组每一条都用这一份」**（宽度类型、像素上限、行数预算都在里面）；
   条目里若自己带了 `hints`，以该条自己的为准。
 - 条目字段：`n` 是本批内的**连续序号**（1 起，跨组不停），`uid` 是要原样照抄的回填键，
@@ -2933,7 +2953,7 @@ def _dispatch_markdown(
         parts.append(f"\n## 本批附注\n\n{note}\n")
     parts.append(f"\n## 条目（本批 {len(groups)} 组 / {item_count} 条）\n")
     # 条目序号 `n` **跨组连续**（本批 1 起）：回填行带 n 时按它定位、再核 uid，
-    # 抄错一行不会挪到别的槽（12-05 I-16）。计数与 `_dispatch_expectations()` 同序。
+    # 抄错一行不会挪到别的槽。计数与 `_dispatch_expectations()` 同序。
     next_no = 1
     for no, group in enumerate(groups, 1):
         parts.append(f"\n### 第 {no} 组 · `{group['group_id']}`\n\n")
@@ -3014,7 +3034,7 @@ def export_agent_batches(
       不是每批。
     * 同时为每批写一份**可直接交给子代理**的指派文件 `lists/agent-dispatch/batch-<n>.md`
       （模板 + 本批条目，见 `_DISPATCH_TEMPLATE`），路径列进 meta 的 `dispatch_files`；
-      **批号单调分配、旧单不清空**（2026-12-05 I-14）：已有回填文件的旧批移入
+      **批号单调分配、旧单不清空**：已有回填文件的旧批移入
       `lists/agent-dispatch/archive/<时间戳>/`，没有回填文件的旧批视为**在途**、
       原样保留并记进 `agent-plan.json` 的 `inflight[]`；新批号从
       `max(水位, 目录里最大批号) + 1` 起编，`*.translated.jsonl` 不动。
@@ -3088,7 +3108,7 @@ def export_agent_batches(
     )
     snapshot = snapshot_hash[:12] or "未冻结"
     #: 批号**单调分配**：从`max(水位, 目录里最大批号) + 1` 起编。重导不会重排已有批号 ——
-    #: 在途成员手里那张单的批号若被新内容复用，它写回的就是别的组的译文（12-05 I-14）。
+    #: 在途成员手里那张单的批号若被新内容复用，它写回的就是别的组的译文。
     start = max(top, _read_last_batch(out_dir)) + 1
     #: `(批号, 轮内次序, 本批 groups, 本批条目数, 本批 note, 本批字符数, 本批估算分钟)` —— 写指派文件用。
     per_batch: List[Tuple[int, int, List[dict], int, str, int, float]] = []
@@ -4835,6 +4855,11 @@ def _stage_entries(
     schema_problem = scan.schema_error(manifest)
     if schema_problem:
         raise TranslateError(schema_problem)
+    #: `structural.tsv` 声明晚于 scan ⇒ 拒跑并提示重扫：晚写的声明对已有条目没有
+    #: 追溯力，照旧派工只会把「本来就该放行」的词当待译文本发出去。
+    declaration_problem = scan.structural_error(manifest, out_dir)
+    if declaration_problem:
+        raise TranslateError(declaration_problem)
     payload = scan.load_entries(out_dir, TranslateError)
 
     if retry_failed:
@@ -5107,7 +5132,7 @@ def _finalize(
             messages.append("派工清单未动（--only 收窄没命中，全图可能仍有待翻）")
 
     _write_stats(out_dir, counts, elapsed=time.monotonic() - started)
-    # 只读诊断面（RC10）：主 Agent 要查「某条现在什么状况 / 某条原文在不在」时用它，
+    # 只读诊断面：主 Agent 要查「某条现在什么状况 / 某条原文在不在」时用它，
     # 不必去开 160 MB 的 `entries.json`。只收非终态 + 空转 + 人工裁决保留。
     try:
         status_rows = entries.write_status(out_dir, payload)
@@ -5349,7 +5374,7 @@ def run(
     ignored_rows: List[Tuple[int, int, str, str, str]] = []
     if agent_mode:
         if stale_snapshot:
-            # 术语表在派工之后被改过：旧回填按旧术语翻的，一律不采用（12-05 I-12）。
+            # 术语表在派工之后被改过：旧回填按旧术语翻的，一律不采用。
             # 说清「为什么」与「接下来会怎样」，否则执行者会以为工具把活儿弄丢了。
             messages.append(
                 f"术语表在派工后改动过（派工快照 {stale_snapshot[:12]} ≠ 当前 {digest[:12]}）："
@@ -5447,7 +5472,7 @@ def run(
             )
             if exported and exported.get("inflight"):
                 # 在途批：上一轮派出去、回填文件还没出现。主 Agent 必须等它回来，
-                # 不能把同一批再派一次（12-05 I-14 / I-17）。
+                # 不能把同一批再派一次。
                 numbers = "、".join(str(no) for no in exported["inflight_batches"])
                 messages.append(
                     f"另有 {exported['inflight']} 批在途（第 {numbers} 批）：原派工单原地保留，"
@@ -5477,7 +5502,7 @@ def run(
         # 不重签的话下一轮会拿一个本就过期的 stat 去比对，白跑一次全量闸门。
         if manifest:
             manifest["gate_stamp"] = check.refresh_gate_stamp(out_dir, manifest)
-            # 后端选择落账（RC12）：后续阶段只读不改 —— 报告 / 复盘要能回答
+            # 后端选择落账：后续阶段只读不改 —— 报告 / 复盘要能回答
             # 「这张图当初为什么走 api」，而不是靠人回忆。
             manifest["backend"] = _backend_record(backend)
             scan.write_manifest(out_dir / "manifest.json", manifest)

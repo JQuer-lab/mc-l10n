@@ -98,7 +98,7 @@ FACE_SLOTS = 4
 #: `level.dat` 唯一放行的字段（`scope_exempt` 的 `allow`）。
 LEVEL_NAME = "LevelName"
 
-#: `level.dat` 里**第二个**放行字段：Boss 栏名称（玩家可见，R2① 明列必翻）。
+#: `level.dat` 里**第二个**放行字段：Boss 栏名称（玩家可见，属必翻字段）。
 #:
 #: 判据按**路径段**（`nbt.parse_path`）而不是正则：id 本身可能带点
 #: （`minecraft:ccf.project`），而含点的键名在 `field_path` 里是**带引号**的一段
@@ -1493,8 +1493,8 @@ class _Context:
         照样进 A 桶。所以这里只需管住「该翻的那一个字段」。
 
         **放行第二个字段：Boss 栏名称**（`Data.CustomBossEvents.<id>.Name`）。
-        R2① 明列「记分板 / Boss 栏 / 地图名」属必翻，R2③ 说的是「level.dat 只许改
-        世界名这类**玩家可见名称**」—— Boss 栏名正是玩家可见名称，不属于被保护的
+        「记分板 / Boss 栏 / 地图名」属必翻，而 `level.dat` 只许改「世界名这类
+        **玩家可见名称**」—— Boss 栏名正是玩家可见名称，不属于被保护的
         游戏语义。它和 26.x 的 `custom_boss_events.dat` 同语义，那条路径早已覆盖
         （`_aux_bossbar_key()`），`level.dat` 里这一份却从来没认过：本图 2 条
         `Path Name: ` / `Rendering frame: ` 因此从未建条目（审计 A 桶）。

@@ -417,9 +417,17 @@ def _install_extra(words: Iterable[str]) -> frozenset:
 def load_map_structural(out_dir: str | pathlib.Path | None = None) -> frozenset:
     """读本图专用命令族声明；文件不存在 ⇒ 空集（**不报错**）。
 
-    格式：一行一个命令首词，`#` 起头是注释行，空行忽略，重复去重。
+    格式：一行一个命令首词，`#` 起头是注释行，空行忽略，重复去重。返回**归一**后的
+    词集（小写、去重），`declared_hash()` 与它同一口径。
+
     非法行（带空白 / 词形不合法）⇒ `RegistryError` 并给出行号：这种文件是
     「人工声明放行」的凭据，写错了必须立刻知道，静默忽略等于让人以为声明生效了。
+
+    **命中已登记的 `pattern` / `component` 族同样报错**：`family_class()` 让登记表
+    优先于声明，所以这类行写下去**判定一点不变**（该族照样抽字面量 / 照样按参数
+    翻），却完全无声 —— 这是本函数最像成功的失败：文件在那儿、`check` 第 2 道也过。
+    已登记为 `structural` 的词不报错（声明与登记表同结论，效果等价，报错只会逼人
+    删掉一行写对了的东西）。
 
     为什么需要它：`metfunction` 这类**模组注入**的命令族不在原版命令表里，也没有
     玩家可见文本。按老路只能改 `registry.py` 或 `config.default.json` —— 前者是
@@ -448,8 +456,30 @@ def load_map_structural(out_dir: str | pathlib.Path | None = None) -> frozenset:
                 "（只允许小写字母 / 数字 / `_` / `-` / `.` / `:`，1–64 位；"
                 "一行一个首词，不要带空格或参数）"
             )
+        known = COMMAND_FAMILIES.get(word)
+        if known is not None and known != "structural":
+            raise RegistryError(
+                f"{MAP_STRUCTURAL_FILE} 第 {number} 行 {text!r} 已经登记在命令族表里"
+                f"（类别 {known}）：登记表优先于本文件，这一行**不会改变任何判定**"
+                "（该族照旧按 "
+                + ("`component` 抽字面量" if known == "component" else "`pattern` 抽引号串")
+                + "）。请删掉这一行 —— 真要改它的归类，改 `registry.py` 的登记表。"
+            )
         words.add(word)
     return frozenset(words)
+
+
+def declared_hash(words: Iterable[str]) -> str:
+    """一份命令族声明的**内容**哈希（16 位十六进制）。
+
+    取的是**语义**而不是文件字节：注释、行序、重复行都不改变判定，改一个字面词才变。
+    声明只在 `scan` 建条目那一刻生效，所以 `scan` 要把这个哈希记进 `manifest`，
+    `check` / `translate` 再拿它与盘上的声明比 —— 比字节会让「补了一行注释」也触发
+    重扫提示，比文件 mtime 则会被「读文件不改内容」骗过。
+    """
+    import hashlib
+
+    return hashlib.sha256("\n".join(sorted(set(words))).encode("utf-8")).hexdigest()[:16]
 
 
 def apply_config(
