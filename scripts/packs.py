@@ -13,6 +13,9 @@
 * **按扩展名分派编码**：`.json` = UTF-8（沿用原文件是否转义的风格）、
   `.lang` = **UTF-8 无 BOM 且直接写中文**、`.properties` = **ISO-8859-1 + `\\uXXXX`**。
   三者混成一条会把中文写成字面量 `\\u4F60\\u597D` 或产生乱码。
+  `.properties` 的转义是**可逆**的：反斜杠写成 `\\\\`、BMP 外字符写成高/低代理对，
+  读回（`_unescape_properties()`）按同一规范合并——只做 `\\uXXXX` 一步会读出一对
+  孤立代理，`verify_roundtrip()` 判「读回不一致」。
 
 `FORCED` 三键写死：`language.name` ⇒ `简体中文`、`language.region` ⇒ `中国`、
 `language.code` ⇒ `zh_cn`。从 `en_us` 抄会让中文语言菜单显示 `English`。
@@ -233,13 +236,20 @@ def _parse_key_value(text: str) -> "Dict[str, str]":
 
 
 def _escape_properties(text: str) -> str:
-    """`.properties` 的非 ASCII 必须写成 `\\uXXXX`（Java `Properties` 规范）。"""
+    """`.properties` 的非 ASCII 必须写成 `\\uXXXX`（Java `Properties` 规范）。
+
+    反斜杠先写成 `\\\\`：它是读回的转义引导符，不转义的话 `C:\\tmp` 里那个 `\\t`
+    会被读成制表符。BMP 之外写成代理对（`\\uD83D\\uDE00`），读回时按同一规范合并。
+    """
     out: List[str] = []
     for char in text:
-        if ord(char) < 128:
+        if char == "\\":
+            out.append("\\\\")
+            continue
+        code = ord(char)
+        if code < 128:
             out.append(char)
         else:
-            code = ord(char)
             if code > 0xFFFF:  # BMP 之外写成代理对
                 code -= 0x10000
                 high = 0xD800 + (code >> 10)
@@ -250,13 +260,44 @@ def _escape_properties(text: str) -> str:
     return "".join(out)
 
 
+def _hex4(text: str) -> bool:
+    """这 4 个字符是否全是十六进制（`\\u` 后面那一段）。"""
+    return len(text) == 4 and all(char in "0123456789abcdefABCDEF" for char in text)
+
+
 def _unescape_properties(text: str) -> str:
-    """读回时把 `\\uXXXX` 还原（自测与「读回 == 译文」判据都要它）。"""
+    """读回时走完 `_escape_properties()` 的逆过程（单趟左到右）。
 
-    def replace(match: "re.Match[str]") -> str:
-        return chr(int(match.group(1), 16))
-
-    return re.sub(r"\\u([0-9A-Fa-f]{4})", replace, text)
+    三个都必须做：`\\uXXXX` 换码点、**相邻代理对合并**成一个码点、`\\` + 其它字符
+    还原成该字符（含 `\\\\` ⇒ `\\`）。旧实现只有第一步，于是写得出、读不回：
+    `😀` 读回来是两个孤立代理，`verify_roundtrip` 判「读回不一致」。
+    """
+    out: List[str] = []
+    index = 0
+    size = len(text)
+    while index < size:
+        char = text[index]
+        if char != "\\" or index + 1 >= size:
+            out.append(char)
+            index += 1
+            continue
+        following = text[index + 1]
+        if following == "u" and index + 6 <= size and _hex4(text[index + 2 : index + 6]):
+            code = int(text[index + 2 : index + 6], 16)
+            index += 6
+            # 只有「高代理 + 紧随的低代理」才是合成的 BMP 外字符；落单的代理
+            # 原样留着（js 侧也这么处理），不猜它原本该是什么。
+            if 0xD800 <= code <= 0xDBFF and index + 6 <= size:
+                if text[index : index + 2] == "\\u" and _hex4(text[index + 2 : index + 6]):
+                    low = int(text[index + 2 : index + 6], 16)
+                    if 0xDC00 <= low <= 0xDFFF:
+                        code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                        index += 6
+            out.append(chr(code))
+            continue
+        out.append(following)
+        index += 2
+    return "".join(out)
 
 
 def read_back(name: str, raw: bytes) -> "Dict[str, str]":
@@ -356,11 +397,15 @@ def plan_lang(
     target_raw: Optional[bytes] = None,
     target_name: Optional[str] = None,
     omit_keys: Optional[Iterable[str]] = None,
+    extra: Optional[Mapping[str, str]] = None,
 ) -> dict:
     """算出 `zh_cn.*` 的完整新字节与逐键去向（**不落盘**）。
 
     `translations` 是 `key -> 中文`（来自 `entries.json` 的 `lang_key` 条目）。
     `omit_keys` 是**判为原版（`scope:vanilla`）**因此不该出现在中文文件里的键。
+    `extra` 是**模板源没有、同目录其它源语言文件有**的键（`en_us_legacy.*` 之类）：
+    只按模板源的键集算，那些键的译文永远写不出来 —— 两个源映射同一个 `zh_cn.*` 时
+    必须合并键集。`extra` 的键按字典序排在模板源之后（顺序只影响新建文件）。
     规则：
 
     * `FORCED` 三键**始终**写死，不看 `translations` 也不看源文件；
@@ -376,6 +421,8 @@ def plan_lang(
     resolved_target = target_name or target_name_of(source_name)
     omitted = frozenset(str(key) for key in (omit_keys or ()))
     source_map = parse(source_name, source_raw)
+    for key, value in sorted(dict(extra or {}).items()):
+        source_map.setdefault(key, value)
     existing_map: "Dict[str, str]" = {}
     template = ""
     if target_raw is not None:

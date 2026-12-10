@@ -27,7 +27,6 @@
 
 from __future__ import annotations
 
-import gzip
 import hashlib
 import json
 import pathlib
@@ -163,11 +162,54 @@ class ScanError(Exception):
 # --------------------------------------------------------------------------
 
 
+def _legacy_out_dir(work_dir: pathlib.Path, resolved: pathlib.Path) -> pathlib.Path | None:
+    """旧写法留下的产物目录：`manifest.root` 解析后与本次相同、且 `entries.json` 最新。
+
+    `manifest.root` 按需求原样保存入参，所以判「同一张图」只能靠解析后比较 ——
+    旧产物的 hash 取的是入参字符串，同一张图换个写法就是另一个目录。
+    """
+    try:
+        candidates = [item for item in work_dir.iterdir() if item.is_dir()]
+    except OSError:
+        return None
+    best: pathlib.Path | None = None
+    newest = -1.0
+    for candidate in candidates:
+        entries_path = candidate / "entries.json"
+        if not entries_path.is_file():
+            continue
+        try:
+            manifest = json.loads((candidate / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        recorded = manifest.get("root")
+        if not isinstance(recorded, str) or not recorded:
+            continue
+        try:
+            if pathlib.Path(recorded).resolve() != resolved:
+                continue
+            stamp = entries_path.stat().st_mtime
+        except OSError:
+            continue
+        if stamp > newest:
+            best, newest = candidate, stamp
+    return best
+
+
 def out_dir_for(root: str, work: str = DEFAULT_WORK) -> pathlib.Path:
-    """`<work>/<图名>_<hash8>`；`hash8` 用**传入的 root 串**（不用绝对路径）。"""
-    name = pathlib.Path(root).resolve().name or pathlib.Path(root).name or "map"
-    digest = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:8]
-    return pathlib.Path(work) / f"{name}_{digest}"
+    """`<work>/<图名>_<hash8>`；`hash8` 用**解析后路径**（`<path>` 与 `<path>/` 同键）。
+
+    目录身份是「这个路径」，不是「这串字符」。目标目录不存在时再回看同级目录：升级前
+    的产物按入参字符串取 hash，同一张图换个写法就会落进第二个目录，已翻译文跟着「消失」
+    —— 复用 `manifest.root` 解析后相同的那个（多个取 `entries.json` 最新的）。
+    """
+    resolved = pathlib.Path(root).resolve()
+    name = resolved.name or "map"
+    digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:8]
+    out_dir = pathlib.Path(work) / f"{name}_{digest}"
+    if out_dir.is_dir():
+        return out_dir
+    return _legacy_out_dir(pathlib.Path(work), resolved) or out_dir
 
 
 #: 六个阶段共用的前置：产物目录 → `entries.json` 存在 → 读回。
@@ -293,7 +335,7 @@ def _read_level_dat(source_list: Sequence[sources.Source]) -> nbt.Node | None:
             continue
         try:
             raw = source.read_bytes()
-            data = gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
+            data = sources.maybe_gunzip(raw)
             return nbt.parse(data)
         except (OSError, EOFError, sources.SourcesError, nbt.NbtError):
             return None
@@ -1081,8 +1123,8 @@ def schema_error(manifest: Mapping[str, object]) -> str | None:
         return (
             f"产物由旧版 scan 生成（manifest.schema={found}，当前需要 {MANIFEST_SCHEMA}）："
             "schema 2 把 `stage` 改成 `completed_stages[-1]` 的派生量，旧产物无从判定"
-            "「哪个阶段真的跑完了」。请重跑 scan（不会丢已翻内容：重扫按 stable_keys 搬运"
-            "旧译文）后继续"
+            "「哪个阶段真的跑完了」。请重跑 scan 后继续（重扫按 stable_keys 搬运旧译文、"
+            "不会丢已翻内容；旧条目表读不出则停下给丢弃命令，不静默清零）"
         )
     expected = scanner_signature()
     found_sig = str(manifest.get("scanner") or "")
@@ -1092,7 +1134,8 @@ def schema_error(manifest: Mapping[str, object]) -> str | None:
             f"{found_sig or '缺失'}，当前需要 {expected}）："
             "扫描器的载体键表或提取判据已变，沿用旧产物会在**旧覆盖面**上继续跑 ——"
             "本图实测旧产物 14234 条、当前代码 16763 条（差 2488 条对话）。"
-            "请重跑 scan（不会丢已翻内容：重扫按 source_file + stable_key 搬运旧译文）后继续"
+            "请重跑 scan 后继续（重扫按 source_file + stable_key 搬运旧译文、不会丢已翻内容；"
+            "旧表读不出则停下、不覆盖）"
         )
     return None
 
@@ -1159,7 +1202,7 @@ def structural_error(
         f"生效，对已有条目没有追溯力）：{'；'.join(detail)}。"
         "继续跑会在**旧视图**上出清单（该抽的字面量没抽、该放行的地方还在待办里）。"
         f"下一步：{config.self_command('scan', root, '--work', work)}"
-        "（重扫不会丢已翻内容：按 source_file + stable_key 搬运旧译文）"
+        "（重扫按 source_file + stable_key 搬运旧译文、不会丢已翻内容；旧表读不出则停下、不覆盖）"
     )
 
 
@@ -1230,7 +1273,7 @@ def write_manifest(path: str | pathlib.Path, manifest: Mapping[str, object]) -> 
     entries.write_json(pathlib.Path(path), dict(manifest))
 
 
-#: 重扫搬运的六个计数键 —— `_carry_previous()` 的三处返回（无旧产物 / 旧产物坏 /
+#: 重扫搬运的六个计数键 —— `_carry_previous()` 的各处返回（无旧产物 / 显式丢弃 /
 #: 正常搬运）必须同一形态，抽成常量免得三处抄错。
 _CARRIED_KEYS: Tuple[str, ...] = (
     "carried_translation",
@@ -1247,16 +1290,79 @@ def _empty_carried() -> Dict[str, int]:
     return {key: 0 for key in _CARRIED_KEYS}
 
 
-def _carry_previous(out_dir: pathlib.Path, payload: dict, messages: List[str]) -> dict:
+def _unreadable_error(
+    out_dir: pathlib.Path,
+    root: str,
+    work: str,
+    cause: Exception,
+    backup_exc: Exception | None = None,
+) -> ScanError:
+    """旧表读不出时的结论：说清原异常、盘上没动、以及唯一出路那条命令。"""
+    tail = f"，上一代也恢复不了（{backup_exc}）" if backup_exc is not None else ""
+    # 解析成绝对路径：提示说「直接粘贴」，相对路径换个目录就失效。
+    command = config.self_command(
+        "scan",
+        str(pathlib.Path(root).resolve()),
+        "--work",
+        str(pathlib.Path(work).resolve()),
+        "--discard-old",
+    )
+    return ScanError(
+        f"上一轮条目表读不出（{cause}）；{out_dir.name} 下的 entries.json / "
+        f"containers.json 一个字节都没动{tail}。\n"
+        "确认丢弃上一轮条目表（已翻的译文会一并丢失）后，直接粘贴下面这条：\n"
+        f"  {command}"
+    )
+
+
+def _restore_previous(
+    out_dir: pathlib.Path,
+    path: pathlib.Path,
+    messages: List[str],
+    root: str,
+    work: str,
+    cause: Exception,
+) -> dict:
+    """读写到一半的产物 ⇒ 先试上一代；上一代也没有才停下，一份都不覆盖。"""
+    try:
+        previous = entries.restore_backup(path)
+    except entries.EntriesError as backup_exc:
+        raise _unreadable_error(out_dir, root, work, cause, backup_exc) from cause
+    messages.append(
+        "上一代已恢复：上一次保存的两次写之间有中断，已用 "
+        f"entries.json{entries.BACKUP_SUFFIX} / containers.json{entries.BACKUP_SUFFIX} "
+        "覆盖那份半成品"
+    )
+    return previous
+
+
+def _carry_previous(
+    out_dir: pathlib.Path,
+    payload: dict,
+    messages: List[str],
+    root: str,
+    work: str,
+    discard_old: bool = False,
+) -> dict:
     """重扫搬运：旧 `entries.json` 存在则按 `stable_key` 搬运译文与人工决定。"""
     path = out_dir / "entries.json"
+    if discard_old:
+        entries.discard_old(path)
+        messages.append(
+            "已按 --discard-old 丢弃上一轮条目表：不再读入，正式名与备份都已删除"
+        )
+        return _empty_carried()
     if not path.is_file():
         return _empty_carried()
     try:
         previous = entries.load(path)
-    except (entries.EntriesError, entries.SchemaError) as exc:
-        messages.append(f"旧 entries.json 无法读取，本次不搬运（{exc}）")
-        return _empty_carried()
+    except entries.SchemaError as exc:
+        # 旧结构不是「写到一半」：它结构完整、读得懂，只是这一版不认。恢复上一代
+        # 会把比它更旧的条目表悄悄顶上来，故直接停。**必须排在 `EntriesError` 前**：
+        # `SchemaError` 是它的子类，顺序反了这条永远走不到。
+        raise _unreadable_error(out_dir, root, work, exc) from exc
+    except entries.EntriesError as exc:
+        previous = _restore_previous(out_dir, path, messages, root, work, exc)
     carried = entries.carry(previous, payload)
     if any(
         carried[key] for key in ("carried_translation", "carried_manual", "carried_auto")
@@ -1294,7 +1400,12 @@ def _write_fingerprint(
     return payload
 
 
-def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
+def run(
+    root: str,
+    work: str = DEFAULT_WORK,
+    mcver: str | None = None,
+    discard_old: bool = False,
+) -> dict:
     """执行 `scan`；返回 `{"ok", "out_dir", "counts", "messages"}`。"""
     # 阶段墙钟计时（写进 `stats.scan.elapsed`，诊断量、不进任何判定）。
     started = time.monotonic()
@@ -1379,7 +1490,9 @@ def run(root: str, work: str = DEFAULT_WORK, mcver: str | None = None) -> dict:
         [str(row["uid"]) for row in scoreboard["unreferenced_displays"]],
         keep_decisions,
     )
-    carried = _carry_previous(out_dir, payload, messages)
+    carried = _carry_previous(
+        out_dir, payload, messages, root=root, work=work, discard_old=discard_old
+    )
     collisions = _apply_group_collisions(payload, scan_failures)
 
     for name in _find_tmp_files(root):

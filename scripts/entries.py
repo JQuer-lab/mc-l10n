@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
 import re
 import uuid
@@ -199,6 +200,12 @@ CONTAINERS_FILE = "containers.json"
 #: 旧产物没有这个键（两边都是 `None`）⇒ 视为同代、照常读：不因此拒跑，只在
 #: `save()` 之后的新产物上生效。
 PAIR_ID_KEY = "pair_id"
+
+#: 上一代条目表的备份后缀（`entries.json.bak` / `containers.json.bak`，同目录）。
+#:
+#: 两次原子写之间的窗口里，盘上唯一的完整一代就是这两个文件。固定名而非带代号的
+#: 文件名：只需一代，且残留可以被一眼发现、被 `_backup_pair()` 自行修正。
+BACKUP_SUFFIX = ".bak"
 
 #: 组类型判据（唯一依据）。
 _FACE_PATH = re.compile(r"(?:^|\.)(?:front_text|back_text)\.messages\[\d+\]$")
@@ -613,12 +620,6 @@ def hints_of(entry: Mapping[str, object]) -> dict:
     return hints
 
 
-def _skip_default(entry: Mapping[str, object], name: str, default: object) -> bool:
-    """该字段是否等于「可以省略」的默认值（落盘时不写）。"""
-    value = entry.get(name, default)
-    return value is None or value == default
-
-
 def record(
     payload: dict,
     entry: Mapping[str, object],
@@ -1010,7 +1011,7 @@ def _require_current_schema(payload: object) -> None:
 
     单独抽出来是为了**在解包之前**也能判：`load()` 先调本函数再解包，`validate_schema()`
     对内存形态再判一次。旧版 schema 的提示（「请重跑 scan」）必须可达 —— 解包先崩的话，
-    人看到的是一句「`entries[0].f` 不是合法的 files 下标」，看不出该做什么。
+    人看到的是一句「条目缺 `f` 这类短键」，看不出该做什么。
     """
     if not isinstance(payload, Mapping):
         raise SchemaError("顶层必须是对象")
@@ -1486,10 +1487,10 @@ def load(path: str | pathlib.Path) -> dict:
             raise EntriesError(
                 f"{CONTAINERS_FILE} 无法读取或解析: {containers_path.name}: {exc}"
             ) from exc
-    # 顶层 schema **必须在解包之前**判：旧结构（schema 2 的 `entries[0].f` 指向另一张
-    # `files` 表）会让 `_unpack_payload()` 先崩在「不是合法的 files 下标」，
-    # 那句「旧版 schema N，请重跑 scan」就永远走不到 —— 而重扫本来就不丢已翻内容
-    # （按 `source_file + stable_key` 搬运），提示比一堆下标越界有用。
+    # 顶层 schema **必须在解包之前**判：schema 2 落盘的是长键条目、没有 `files` 表，
+    # `_unpack_payload()` 先崩在短键下标上，那句「旧版 schema N，请重跑 scan」就永远
+    # 走不到。提示比一堆下标越界有用；而「旧产物会不会被覆盖」由 `scan` 决定
+    # （读不出即停，不覆盖），不在本函数。
     _require_current_schema(entries_obj)
     payload = _unpack_payload(entries_obj, containers_obj)
     validate_schema(payload)
@@ -1527,8 +1528,8 @@ def save(path: str | pathlib.Path, payload: Mapping[str, object]) -> None:
     实测让 74.8 MB 里多出 9.8 MB 纯空白，且无人逐行阅读。
 
     两份各写同一个 `pair_id`（见 `PAIR_ID_KEY`）：两次原子写之间若被中断，下一轮
-    `load()` 立刻报「代际不一致」并给「重跑 scan」的出路 —— 以前那个窗口只能靠
-    `_lex_map()` 静默退回 slot 定位来「兜底」，而那条路会写错位置。
+    `load()` 报「代际不一致」，`scan` 据此从 `.bak` 恢复上一代（见 `restore_backup()`）。
+    写前先备份：窗口里唯一完整的一代是「上一代」，它必须留在盘上才有得退。
     """
     validate_schema(payload)
     entries_obj, containers_obj = _pack_payload(payload)
@@ -1536,6 +1537,7 @@ def save(path: str | pathlib.Path, payload: Mapping[str, object]) -> None:
     entries_obj = dict(entries_obj, **{PAIR_ID_KEY: pair_id})
     containers_obj = dict(containers_obj, **{PAIR_ID_KEY: pair_id})
     target = pathlib.Path(path)
+    _backup_pair(target)
     sources.atomic_write_text(
         target, json.dumps(entries_obj, ensure_ascii=False, separators=(",", ":")) + "\n"
     )
@@ -1543,6 +1545,74 @@ def save(path: str | pathlib.Path, payload: Mapping[str, object]) -> None:
         _containers_path(target),
         json.dumps(containers_obj, ensure_ascii=False, separators=(",", ":")) + "\n",
     )
+
+
+def _backup_path(path: pathlib.Path) -> pathlib.Path:
+    """某份产物对应的 `.bak`。"""
+    return path.with_name(path.name + BACKUP_SUFFIX)
+
+
+def _remove_quietly(path: pathlib.Path) -> None:
+    try:
+        os.unlink(sources.fs_path(path))
+    except FileNotFoundError:
+        pass
+
+
+def _backup_pair(target: pathlib.Path) -> None:
+    """把现存的条目表对复制成 `.bak`；原件不存在的连 `.bak` 一起清掉。
+
+    备份只在 `save()` 建新代之前跑，且两份都在任何写之前完成 —— 所以「正式名读不出」
+    必然发生在「两份 `.bak` 都已写好」之后。中途被打断（只备份了一份）不会留下跨代的
+    备份对：那时正式名还没动过，`load()` 照样能读。
+    """
+    for path in (target, _containers_path(target)):
+        if path.is_file():
+            sources.atomic_copy(path, _backup_path(path))
+        else:
+            _remove_quietly(_backup_path(path))
+
+
+def discard_old(path: str | pathlib.Path) -> None:
+    """丢弃整份条目表对（正式名 + `.bak`）；`scan --discard-old` 是唯一调用点。
+
+    `.bak` 一并删：留着它，下一次中断「恢复」回来的正是刚被丢弃的那一代。
+    """
+    target = pathlib.Path(path)
+    for item in (target, _containers_path(target)):
+        _remove_quietly(item)
+        _remove_quietly(_backup_path(item))
+
+
+def restore_backup(path: str | pathlib.Path) -> dict:
+    """用同目录 `.bak` 对恢复上一代并读回；不可用时抛 `EntriesError` 说明原因。
+
+    只在「正式名读不出」时有意义：调用方是重扫，它读到代际不一致 / 解析失败才会来。
+    两份 `.bak` 必须同代 —— 跨代的一对不可能出现在这个位置（见 `_backup_pair()`）。
+    """
+    target = pathlib.Path(path)
+    containers = _containers_path(target)
+    pairs = ((target, _backup_path(target)), (containers, _backup_path(containers)))
+    pair_ids: List[object] = []
+    for _real, backup in pairs:
+        if not backup.is_file():
+            raise EntriesError(f"没有上一代备份：{backup.name} 不存在")
+        try:
+            loaded = json.loads(backup.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise EntriesError(f"上一代备份 {backup.name} 读不出: {exc}") from exc
+        pair_ids.append(loaded.get(PAIR_ID_KEY) if isinstance(loaded, Mapping) else None)
+    if pair_ids[0] is None or pair_ids[0] != pair_ids[1]:
+        raise EntriesError(
+            f"上一代备份自身不同代（{pair_ids[0]!r} / {pair_ids[1]!r}）"
+            "：不是同一次保存写出的两份，不能用于恢复"
+        )
+    for real, backup in pairs:
+        sources.atomic_copy(backup, real)
+    try:
+        return load(target)
+    except SchemaError as exc:
+        raise EntriesError(f"上一代备份结构过旧或不全: {exc}") from exc
 
 
 def loc_type(entry: Mapping[str, object]) -> str:
@@ -1614,6 +1684,7 @@ LIST_SCOPES = {
     "keep-decided": "条目级 · 候选表裁决「保留」（整串不译）",
     "done-groups": "组级 · 每个已完成组一行",
     "status": "条目级 · 诊断（只列非终态 / 空转待裁决 / 人工裁决保留；不含定位字段）",
+    "digits-warn": "条目级 · 数字差异放行（warn 层，已写回，抽查用）",
 }
 
 #: `lists/status.tsv` 收录的状态（只读诊断面）。

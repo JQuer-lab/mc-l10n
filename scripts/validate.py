@@ -746,6 +746,127 @@ def _write_idle_pending_list(
     return path
 
 
+#: 数字差异 warn 层的持久账（`lists/digits-warn.tsv`）。
+#:
+#: 为什么必须是文件：`soft` 只活在**本轮内存**里，而报告段每轮被替换 —— 只重新判了
+#: 2 条的复验轮会把上一轮全量告警冲成「无」，读的人以为这些差异都修好了。
+DIGITS_WARN_FILE = "lists/digits-warn.tsv"
+
+#: 上一轮判定留下、本轮**不会重判**的状态。存在任何一个 ⇒ 本轮是子集轮：
+#: 这些条目的结论（含告警）要沿用，账只能按 `uid` 增删，不能整份重写。
+CARRIED_STATUSES: tuple = (
+    "accepted",
+    "rejected",
+    "capacity_rejected",
+    "syntax_bad",
+    "idle_pending",
+)
+
+
+def _digits_warn_row(item: Mapping[str, object]) -> dict:
+    """一条 warn 行 → 账本行（原文 / 译文压成单行并截到 80 字，够抽查不必全量）。"""
+    raw_kinds = item.get("kinds")
+    kinds = [str(kind) for kind in raw_kinds if kind] if isinstance(raw_kinds, list) else []
+    if not kinds and item.get("kind"):
+        kinds = [str(item["kind"])]
+    return {
+        "uid": str(item.get("uid") or ""),
+        "source_file": str(item.get("source_file") or ""),
+        "original": str(item.get("original") or "").replace("\n", " ").replace("\t", " ")[:80],
+        "translation": str(item.get("translation") or "")
+        .replace("\n", " ")
+        .replace("\t", " ")[:80],
+        "kinds": kinds,
+    }
+
+
+def _read_digits_warn(out_dir: pathlib.Path) -> List[dict]:
+    """读回账本（`#` 行与列数不足的行跳过 —— 它同时是给人看的清单）。"""
+    path = pathlib.Path(out_dir) / DIGITS_WARN_FILE
+    if not path.is_file():
+        return []
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    rows: List[dict] = []
+    for line in raw.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 5:
+            continue
+        rows.append(
+            {
+                "uid": parts[0],
+                "source_file": parts[1],
+                "original": parts[2],
+                "translation": parts[3],
+                "kinds": [kind for kind in parts[4].split(",") if kind],
+            }
+        )
+    return rows
+
+
+def _write_digits_warn(
+    out_dir: pathlib.Path,
+    fresh: Sequence[Mapping[str, object]],
+    alive: set,
+    judged: set,
+    full: bool,
+) -> int:
+    """把本轮 warn 结果并进账本，返回账本行数。
+
+    全量轮（没有任何条目拖着上一轮结论）整份重写；子集轮按 `uid` 增删 —— 这样
+    「只复验 2 条」既不会抹掉其余 93 条，也能让改对的那 2 条真的消失。`judged` 是
+    本轮真正判过的集合：它在、又不在 `fresh` 里 ⇒ 这条已经没差异，必须撤账。
+    条目表里已经没有的 `uid` 一律剔除（重扫换了 `uid`，留着就是查不到的幽灵行）。
+    """
+    fresh_rows: Dict[str, dict] = {}
+    for item in fresh:
+        row = _digits_warn_row(item)
+        if row["uid"]:
+            fresh_rows[row["uid"]] = row
+    by_uid: Dict[str, dict] = {}
+    if not full:
+        for row in _read_digits_warn(out_dir):
+            by_uid[row["uid"]] = row
+    for uid, row in fresh_rows.items():
+        by_uid[uid] = row
+    kept = {
+        uid: row
+        for uid, row in by_uid.items()
+        if (not alive or uid in alive) and not (uid in judged and uid not in fresh_rows)
+    }
+    lines = [
+        *entries.scope_header("digits-warn"),
+        "# uid\tsource_file\t原文首 80\t译文首 80\tkinds",
+        "# 这些条目已按 warn 层放行（会被写回），数字与原文不完全一致，抽查用",
+    ]
+    for uid in sorted(kept):
+        row = kept[uid]
+        lines.append(
+            "\t".join(
+                [
+                    uid,
+                    row["source_file"],
+                    row["original"],
+                    row["translation"],
+                    ",".join(row["kinds"]),
+                ]
+            )
+        )
+    path = pathlib.Path(out_dir) / DIGITS_WARN_FILE
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except OSError as exc:
+        raise ValidateError(
+            f"写数字告警账失败：{DIGITS_WARN_FILE}（{exc.__class__.__name__}）"
+        ) from exc
+    return len(kept)
+
+
 def _write_v5_keep_candidates(
     out_dir: pathlib.Path, rows: Sequence[Mapping[str, object]]
 ) -> Tuple[pathlib.Path, int]:
@@ -2113,6 +2234,12 @@ def run(
     rejudged_uids |= set(_apply_glossary_keep(payload, frozen, messages))
 
     candidates = [entry for entry in payload["entries"] if entry.get("status") == "translated"]
+    #: 有没有条目拖着上一轮结论（本轮不重判）。有 ⇒ 本轮是子集轮，数字告警账只能按
+    #: `uid` 增删；没有 ⇒ 全量轮，整份重写。**必须在判定之前取**：判完人人都是
+    #: `accepted` / `rejected`，那时再看就永远是「子集轮」。
+    carried = any(
+        entry.get("status") in CARRIED_STATUSES for entry in payload["entries"]
+    )
     # 打字机逐字帧对齐（第 3 层）：必须**先于** `_repair_echoes` 与 `check()` ——
     # 改写后的值要照常过 V1–V5；对不齐的帧留着让 V5 报出来，比写一条断档的动画好。
     aligned, align_details = _align_typewriter_frames(candidates, frozen)
@@ -2217,11 +2344,22 @@ def run(
     # 实测实证：写回完成后重跑一次 `validate`（0 条 translated）就把 281 条拒收洗掉了。
     if candidates:
         entries.write_stage_rejects(out_dir / "rejects.json", rejects, STAGE_NAME)
+        # 数字告警**同样落账**：它只活在 `soft` 里，而报告段每轮被替换 ⇒ 复验轮会把
+        # 全量告警冲成「无」（同 0 候选 ≠ 0 拒收）。
+        digits_warn_rows = _write_digits_warn(
+            out_dir,
+            [item for item in soft if item.get("severity") == "warn"],
+            {str(entry.get("uid")) for entry in payload["entries"]},
+            {str(entry.get("uid")) for entry in candidates},
+            full=not carried,
+        )
     else:
         messages.append(
             "本轮没有 `translated` 条目 ⇒ 不做重新判定，"
             "沿用上一轮的 `rejects.json` 与报告段（0 条候选 ≠ 0 条拒收）"
         )
+        # 0 候选轮不改账本，但报数要按账本算（不是按本轮空集）
+        digits_warn_rows = len(_read_digits_warn(out_dir))
 
     counter = stats_mod.Stats()
     counter.set("validate", "entries", len(candidates))
@@ -2230,14 +2368,14 @@ def run(
     # `idle_pending` 走 `stats` 的 `todo` 位不合适（它不是「没翻」而是「待裁决」），
     #  的计数键是封闭集合 ⇒ 只落 `rejects.json` 与本阶段 messages，不新增计数键。
     # `digits_warn` 同理：只进 `validate` 段的 `extra`，不进 `COUNT_KEYS`（给报告对账用）。
-    digits_warn = [item for item in soft if item.get("severity") == "warn"]
+    # 而且这个数**取账本行数**，不取本轮内存：复验轮只判 2 条，报 2 会让全量告警隐形。
     width_warn = [item for item in soft if item.get("severity") != "warn"]
     # 只替换 `validate` 段，其余段原样保留（`stats.merge()` 是唯一写入口）
     stats_payload = stats_mod.merge(
         out_dir,
         "validate",
         counter.to_dict()["validate"],
-        extra={"digits_warn": len(digits_warn)},
+        extra={"digits_warn": digits_warn_rows},
         elapsed=time.monotonic() - started,
     )
     # 阶段收尾追加一行快照（`stats.validate.jsonl`）
@@ -2245,7 +2383,8 @@ def run(
 
     # 同上：没判就不重写报告段（否则「拒收清单 / V3 宽度告警 / 数字差异」三块
     # 会被本轮的空结果覆盖成「无」）。改用 `rejects.json` 的当前内容重建那一段 ——
-    # 报告段的口径本来就是「当前有效拒收」，不是「本轮新拒收」。
+    # 报告段的口径本来就是「当前有效拒收」，不是「本轮新拒收」。数字差异段改从账本
+    # 重建（`_write_report_sections` 内部读文件），复验轮也能保住全量告警。
     if candidates:
         _write_report_sections(out_dir, rejects, soft, len(rejected))
     else:
@@ -2300,10 +2439,10 @@ def run(
         messages.append(finishing_hint)
     if width_warn:
         messages.append(f"V3 soft 告警 {len(width_warn)} 条（不改状态，见 report.md）")
-    if digits_warn:
+    if digits_warn_rows:
         messages.append(
-            f"数字差异放行 {len(digits_warn)} 条（warn 层，不改状态；"
-            "见 report.md「数字差异（未拒收）」）"
+            f"数字差异放行 {digits_warn_rows} 条（warn 层，不改状态；账在 "
+            f"`{DIGITS_WARN_FILE}`，见 report.md「数字差异（未拒收）」）"
         )
     if repaired:
         messages.append(
@@ -2333,7 +2472,7 @@ def run(
             "rejected": len(rejected),
             "idle_pending": len(idle_pending),
             "warnings": len(soft),
-            "digits_warn": len(digits_warn),
+            "digits_warn": digits_warn_rows,
             "normalized": normalized,
             "repaired": len(repaired),
             "typewriter_aligned": aligned,
@@ -2403,9 +2542,11 @@ def _write_report_sections(
 
     数字差异单独一段：它们 `status = accepted`、会被写回，只是译文里的数字
     与原文不完全一致 —— 混在「V3 宽度告警」里会让人以为都是排版问题。
+    这一段的正文取**账本**（`lists/digits-warn.tsv`）而不是本轮 `soft`：子集轮的
+    `soft` 只含刚判的那几条，拿它重建会把全量告警冲成「无」。
     """
     report_path = out_dir / "report.md"
-    digits_warn = [item for item in soft if item.get("severity") == "warn"]
+    digits_warn = _read_digits_warn(out_dir)
     width_warn = [item for item in soft if item.get("severity") != "warn"]
 
     body: List[str] = []

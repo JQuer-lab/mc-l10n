@@ -1085,20 +1085,10 @@ def digit_kind_label(kind: object) -> str:
     return _DIGIT_KIND_LABELS.get(key, key)
 
 
-#: block 层（维持拒收）：坐标 / 编号 / 口令 / 三位以上数字。
-_DIGIT_BLOCK_KINDS = frozenset(
-    {"digits_coord", "digits_numbered", "digits_secret", "digits_3plus"}
-)
-
 #: **永不降级**的硬判据：玩家照着做会出错的坐标、`#编号`、口令语境。
 #: 其余 block（`digits_3plus`）在「宽松等价」成立时降为 warn —— 那是误拒的主要来源
 #: （`100-meter sprint` → 「百米短跑」）。
 _DIGIT_HARD_KINDS = frozenset({"digits_coord", "digits_numbered", "digits_secret"})
-
-#: warn 层（放行并记报告）：短数字 / leet / 驼峰 / 乱码串 / 宽松等价降级。
-_DIGIT_WARN_KINDS = frozenset(
-    {"digits_short", "digits_leet", "digits_camel", "digits_garbage", "digits_loose"}
-)
 
 
 def _strip_format_codes(text: str) -> str:

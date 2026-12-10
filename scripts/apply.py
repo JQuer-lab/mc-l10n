@@ -716,6 +716,25 @@ def _lang_target_rel(source: sources.Source) -> str:
     return name
 
 
+def lang_target_fp(source: sources.Source) -> List[int] | None:
+    """目标语言文件的 `(size, mtime_ns)`；目标不存在 ⇒ `None`（该条不进缓存）。
+
+    `lang_key` 条目的值取自 `zh_cn.*` 而不是源 `en_us.*`：校验结论的输入里有目标文件，
+    缓存键只记源指纹就会漏掉「源没变、`write` 改过目标」这一整类失效。zip 成员取
+    **归档**的 stat —— 整包重打包必然改归档时间戳，保守但正确。
+    """
+    name = _lang_target_name(source)
+    if source.is_zip_member and source.container is not None:
+        path = source.container
+    else:
+        path = source.abs_path.with_name(name.rsplit("/", 1)[-1])
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return [int(stat.st_size), int(stat.st_mtime_ns)]
+
+
 def _lang_target_raw(source: sources.Source) -> bytes | None:
     """目标语言文件现有字节（目录兄弟文件 / zip 内同名条目）；不存在 ⇒ `None`。"""
     name = _lang_target_name(source)
@@ -1130,7 +1149,7 @@ class Reader:
         self._touch(source.rel)
         if source.rel not in self._trees:
             raw = source.read_bytes()
-            data = gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
+            data = sources.maybe_gunzip(raw)
             self._trees[source.rel] = nbt.parse(data)
         return self._trees[source.rel]
 
@@ -1395,10 +1414,15 @@ def plan_container(container: pathlib.Path, member_plans: Sequence[dict]) -> dic
         for rel, blob in plan.get("writes", []):
             name = str(rel).rsplit("::", 1)[-1]
             member_rels[name] = str(rel)
-            if name in existing:
-                changes[name] = blob
-            else:
-                creates[name] = blob
+            target = changes if name in existing else creates
+            if name in target:
+                # 同一归档条目被两个成员计划各写一次：合并生效后不该出现，出现即拒绝，
+                # 静默覆盖会让「哪一份生效」成了没人知道的随机结果。
+                raise FileFailure(
+                    f"归档内条目 {name} 被两个计划各写一次（成员计划未合并）",
+                    REASON_ZIP_CHECK,
+                )
+            target[name] = blob
 
     new_bytes = old_bytes
     if changes or creates:
@@ -1580,7 +1604,7 @@ def plan_nbt(
     base = (
         reader.nbt_of(source)
         if reader is not None
-        else nbt.parse(gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw)
+        else nbt.parse(sources.maybe_gunzip(raw))
     )
 
     verdicts = _verdicts_of(file_entries, lambda entry: _nbt_value_of(base, entry))
@@ -1963,32 +1987,59 @@ def plan_json(
     }
 
 
-def plan_lang_file(
-    source: sources.Source,
+def plan_lang_unit(
+    unit_sources: Sequence["sources.Source"],
     file_entries: List[dict],
     reader: "Reader | None" = None,
     vanilla_keys: Iterable[str] | None = None,
 ) -> dict:
-    """`lang_key`：算出目标 `zh_cn.*` 的完整新字节（**不写源文件**）。
+    """一组源语言文件合并成**同一个** `zh_cn.*` 的完整新字节（**不写源文件**）。
 
     `translations` 只取本次 `apply` 的键；合并规则全部交给 `packs.plan_lang`
     （只补缺失键 / 不覆盖已有 `zh_cn` / 不删现有键 / `FORCED` 三键）。目标文件原本
     不存在时，新文件经 `creates` 返回，由 `run` 落盘（zip 内条目由 `plan_container`
     作为新条目补写）。
+
+    为什么收「一组」而不是一个源：落盘单元的身份是**被写的那个文件**。`en_us.json` 与
+    `en_us_legacy.json` 在同一个 `lang/` 目录下映射同一个 `zh_cn.json`，按源各算一份完整
+    目标的话，后写的那份覆盖前一份、前一个源的译文整批消失。所以键集要合并：模板取文件名
+    序最小的源（键序与注释跟它走），其余源的键按字典序追加。
     """
-    target_name = _lang_target_name(source)
-    source_raw = source.read_bytes()
-    try:
-        current_map = packs.parse(_lang_source_name(source), source_raw)
-    except packs.LangError as exc:
-        raise ApplyError(f"{source.rel} 不是合法语言文件: {exc}") from exc
+    ordered = sorted(unit_sources, key=_lang_source_name)
+    primary = ordered[0]
+    primary_name = _lang_source_name(primary)
+    tables: Dict[str, Dict[str, str]] = {}
+    raws: Dict[str, bytes] = {}
+    for source in ordered:
+        raw = source.read_bytes()
+        try:
+            tables[source.rel] = packs.parse(_lang_source_name(source), raw)
+        except packs.LangError as exc:
+            raise ApplyError(f"{source.rel} 不是合法语言文件: {exc}") from exc
+        raws[source.rel] = raw
+
+    # 同键同值不算冲突（两个源写同一句英文很常见）；不同值按文件名序取先者，并留一行
+    # 说明 —— 静默挑一个会让人以为另一个源的译法生效了。
+    union: Dict[str, str] = {}
+    conflicts: List[str] = []
+    for source in ordered:
+        for key, value in tables[source.rel].items():
+            if key not in union:
+                union[key] = value
+            elif union[key] != value:
+                conflicts.append(f"{key}（{source.rel} 与更早的源不同，取更早的值）")
+    extra = {key: value for key, value in union.items() if key not in tables[primary.rel]}
 
     def value_of(entry: Mapping[str, object]) -> str:
         loc = entry.get("loc")
         key = str(loc.get("key")) if isinstance(loc, Mapping) else ""
-        if key not in current_map:
+        rel = str(entry.get("source_file") or "")
+        table = tables.get(rel)
+        if table is None:
+            raise ApplyError(f"条目的源文件不在本单元内：{rel}")
+        if key not in table:
             raise ApplyError(f"源语言文件里没有键 {key!r}")
-        return current_map[key]
+        return table[key]
 
     verdicts = _verdicts_of(file_entries, value_of)
     _drop_blocked_groups(verdicts)
@@ -2001,7 +2052,8 @@ def plan_lang_file(
         key = str(loc.get("key")) if isinstance(loc, Mapping) else ""
         translations[key] = str(item["target"])
 
-    target_raw = _lang_target_raw(source) if file_entries else None
+    target_name = _lang_target_name(primary)
+    target_raw = _lang_target_raw(primary) if file_entries else None
     # 判为原版的键（`scope:vanilla`）没有译文，**不得进新建的目标文件** ——
     # 以源文件为模板会把英文抄进 `zh_cn.*`，那比不写更差（交付目标）。
     # 这些条目是 `skipped`，不参与本次写回、因此不在 `file_entries` 里，
@@ -2014,12 +2066,13 @@ def plan_lang_file(
         and str(entry.get("why") or "") == "scope:vanilla"
     )
     plan = packs.plan_lang(
-        _lang_source_name(source),
-        source_raw,
+        primary_name,
+        raws[primary.rel],
         translations,
         target_raw=target_raw,
         target_name=target_name,
         omit_keys=omit,
+        extra=extra,
     )
 
     kept = set(plan["skipped_existing"])
@@ -2044,7 +2097,7 @@ def plan_lang_file(
         applied.append(item)
 
     changed = target_raw is None or plan["new_bytes"] != target_raw
-    target_rel = _lang_target_rel(source)
+    target_rel = _lang_target_rel(primary)
     # 写回前读回校验：`plan_lang()` 不落盘，`new_bytes` 是内存里的成品 ⇒ 这里判失败时
     # 磁盘上不存在半成品，也不需要新状态 / 新计数 —— `ApplyError` 走 `write` 现有出口。
     # 期望值只取**本次实际写入**的键（`applied`）加 `FORCED` 三键：`equal` /
@@ -2071,7 +2124,7 @@ def plan_lang_file(
     if plan["created"]:
         creates.append((target_name, plan["new_bytes"]))
     return {
-        "source_file": source.rel,
+        "source_file": primary.rel,
         "old_bytes": target_raw if target_raw is not None else b"",
         "new_bytes": plan["new_bytes"],
         "applied": applied,
@@ -2082,10 +2135,11 @@ def plan_lang_file(
         # 语言文件写的是**目标文件**：`writes` 用目标 `zh_cn.*` 的 rel，不是源文件
         "writes": [(target_rel, plan["new_bytes"])] if changed else [],
         "creates": creates,
+        "notes": conflicts,
         "langs": [
             {
                 "target_name": target_name,
-                "target_rel": _lang_target_rel(source),
+                "target_rel": target_rel,
                 "created": plan["created"],
                 "forced": list(plan["forced"]),
                 "skipped_existing": sorted(kept),
@@ -2095,15 +2149,40 @@ def plan_lang_file(
     }
 
 
+def plan_lang_file(
+    source: sources.Source,
+    file_entries: List[dict],
+    reader: "Reader | None" = None,
+    vanilla_keys: Iterable[str] | None = None,
+) -> dict:
+    """单个源语言文件的语言计划（多源合并同一目标见 `plan_lang_unit`）。"""
+    return plan_lang_unit([source], file_entries, reader, vanilla_keys)
+
+
 # --------------------------------------------------------------------------
 # 阶段入口
 # --------------------------------------------------------------------------
+
+
+def _locator_of(entry: Mapping[str, object], source_file: str = "") -> dict:
+    """拒收行的定位字段：`source_file` 恒有，`field_path` / `chunk` 有则带。
+
+    问题串（`reason`）是**差分键**，只写判据身份 —— 嵌源片段或下标会让「原文本来就坏」
+    的行在重建后被判成另一个问题。定位必须走独立字段，否则留痕无法复核。
+    """
+    found = {"source_file": str(entry.get("source_file") or source_file)}
+    for key in ("field_path", "chunk"):
+        value = entry.get(key)
+        if value:
+            found[key] = value
+    return found
 
 
 def _reject_row(entry: Mapping[str, object], rule: str, reason: str) -> dict:
     return {
         "uid": [str(entry.get("uid"))],
         "group_id": str(entry.get("group_id")),
+        **_locator_of(entry),
         "original": entry.get("original"),
         "translation": entry.get("translation"),
         "rule": rule,
@@ -2113,11 +2192,19 @@ def _reject_row(entry: Mapping[str, object], rule: str, reason: str) -> dict:
     }
 
 
-def _chunk_reject_row(summary: Mapping[str, object]) -> dict:
+def _chunk_reject_row(summary: Mapping[str, object], source_file: str = "") -> dict:
     victims = list(summary["entries"])
+    locator = (
+        _locator_of(victims[0], source_file)
+        if victims
+        else {"source_file": source_file}
+    )
+    # 组级行不带 `field_path` 时，`chunk` 号是唯一能定位到 `.mca` 哪一段的线索
+    locator["chunk"] = summary["chunk"]
     return {
         "uid": [str(item.get("uid")) for item in victims],
         "group_id": str(summary["group_id"]),
+        **locator,
         "original": victims[0].get("original") if victims else "",
         "translation": victims[0].get("translation") if victims else None,
         "rule": RULE_CHUNK_SECTORS,
@@ -2130,7 +2217,7 @@ def _chunk_reject_row(summary: Mapping[str, object]) -> dict:
     }
 
 
-def _line_reject_row(summary: Mapping[str, object]) -> dict:
+def _line_reject_row(summary: Mapping[str, object], source_file: str = "") -> dict:
     """行级体检：按**组**写一条 `rule = H1_LINE`（`uid` 为 `list[str]`）。
 
     `why` 区分行级体检的三档（`apply._rebuild_lines` 的原行基线差分）：
@@ -2156,6 +2243,11 @@ def _line_reject_row(summary: Mapping[str, object]) -> dict:
     row = {
         "uid": [str(item.get("uid")) for item in victims],
         "group_id": str(summary["group_id"]),
+        **(
+            _locator_of(victims[0], source_file)
+            if victims
+            else {"source_file": source_file}
+        ),
         "original": victims[0].get("original") if victims else "",
         "translation": victims[0].get("translation") if victims else None,
         "rule": RULE_H1_LINE,
@@ -2228,24 +2320,73 @@ def _plan_digest(plan: Mapping[str, object]) -> Dict[str, object]:
     }
 
 
+def _lang_rels(items: Sequence[dict]) -> set:
+    """这些条目涉及的源文件里，哪些是语言文件（**任一** `lang_key` 即算）。"""
+    return {
+        str(item["source_file"])
+        for item in items
+        if entries.loc_type(item) == "lang_key"
+    }
+
+
 def _plan_unit(
     first: sources.Source,
     items: List[dict],
     source_map: Mapping[str, sources.Source],
     vanilla_by_rel: Mapping[str, set],
 ) -> dict:
-    """一个落盘单元的计划：zip 成员先各自计划、再整包重打包；其它文件单计划。"""
+    """一个落盘单元的计划：语言文件先按**目标**合并，zip 成员再整包重打包。
+
+    zip 容器是一个单元，里面还要按**目标成员名**再分一次：两个源成员映射同一目标成员
+    （`en_us.json` + `en_us_legacy.json` ⇒ `zh_cn.json`）时必须合成一份，否则
+    `plan_container` 的 `creates` 会拿到同名两遍、后一份覆盖前一份。
+    """
     if not first.is_zip_member:
+        rels = sorted({str(item["source_file"]) for item in items})
+        if len(rels) > 1:
+            return plan_lang_unit(
+                [source_map[rel] for rel in rels],
+                items,
+                vanilla_keys=_vanilla_of(rels, vanilla_by_rel),
+            )
         return plan_file(first, items, vanilla_keys=vanilla_by_rel.get(first.rel, set()))
-    member_plans = [
-        plan_file(
-            source_map[rel],
-            [i for i in items if i["source_file"] == rel],
-            vanilla_keys=vanilla_by_rel.get(rel, set()),
+
+    lang_rels = _lang_rels(items)
+    groups: Dict[str, List[dict]] = {}
+    for item in items:
+        source = source_map[str(item["source_file"])]
+        key = _lang_target_rel(source) if str(item["source_file"]) in lang_rels else source.rel
+        groups.setdefault(key, []).append(item)
+
+    member_plans: List[dict] = []
+    for key in sorted(groups):
+        group = groups[key]
+        rels = sorted({str(item["source_file"]) for item in group})
+        if len(rels) > 1:
+            member_plans.append(
+                plan_lang_unit(
+                    [source_map[rel] for rel in rels],
+                    group,
+                    vanilla_keys=_vanilla_of(rels, vanilla_by_rel),
+                )
+            )
+            continue
+        member_plans.append(
+            plan_file(
+                source_map[rels[0]],
+                group,
+                vanilla_keys=vanilla_by_rel.get(rels[0], set()),
+            )
         )
-        for rel in sorted({str(i["source_file"]) for i in items})
-    ]
     return plan_container(first.container, member_plans)
+
+
+def _vanilla_of(rels: Sequence[str], vanilla_by_rel: Mapping[str, set]) -> set:
+    """合并多个源的原版键集（判为原版的键都不进新建的 `zh_cn.*`）。"""
+    merged: set = set()
+    for rel in rels:
+        merged |= set(vanilla_by_rel.get(rel, set()))
+    return merged
 
 
 #: 未到终态的状态（`write` 默认据此拒绝，见 `run()` 的 docstring）。
@@ -2509,11 +2650,20 @@ def _write_targets(
     if missing:
         raise ApplyError(f"entries.json 引用的源文件不在输入中: {missing[:3]}")
 
-    # 按**落盘单元**分组：zip 内条目共用一个归档（整包重打包），其它文件各自一组
+    # 按**落盘单元**分组：zip 内条目共用一个归档（整包重打包）；语言文件按**目标**
+    # 路径分组（同一目标的多个源必须一起算，见 `plan_lang_unit`）；其余文件各自一组。
+    # 判「是不是语言文件」看**文件**而不是单条：`plan_file()` 是按文件分派的
+    # （任一 `lang_key` ⇒ 整文件走语言路径），按条分组会让同一文件被计划两次。
+    lang_rels = _lang_rels(candidates)
     by_unit: Dict[str, List[dict]] = {}
     for item in candidates:
         source = source_map[str(item["source_file"])]
-        unit = str(source.container) if source.is_zip_member else source.rel
+        if source.is_zip_member:
+            unit = str(source.container)
+        elif str(item["source_file"]) in lang_rels:
+            unit = _lang_target_rel(source)
+        else:
+            unit = source.rel
         by_unit.setdefault(unit, []).append(item)
 
     # `scope:vanilla` 的键没有译文、也不该进新建的 `zh_cn.*`（见 plan_lang_file）
@@ -2533,6 +2683,7 @@ def _validate_units(
     by_unit: Mapping[str, List[dict]],
     source_map: Mapping[str, sources.Source],
     vanilla_by_rel: Mapping[str, set],
+    messages: List[str],
 ) -> List[dict]:
     """第一段：逐单元完整校验，只留摘要 —— 新字节在这里就死掉。
 
@@ -2554,6 +2705,10 @@ def _validate_units(
         except (region.RegionError, nbt.NbtError, sources.SourcesError, OSError,
                 packs.LangError) as exc:
             raise ApplyError(f"{first.rel} 无法重建: {exc}") from exc
+        # 多个源映射同一目标时的取值分歧：只影响「模板取哪句英文」，不影响译文，
+        # 但必须让人看见，否则会以为另一个源的写法生效了
+        for note in plan.get("notes", []):
+            messages.append(f"语言文件同名键取值不同：{note}")
         # 只留摘要与逐条去向：`applied` / `equal` 里是条目引用和小串，不含文件字节
         metas.append(
             {
@@ -2573,58 +2728,27 @@ def _validate_units(
     return metas
 
 
-def _collect_outcomes(metas: List[dict], messages: List[str]) -> Dict[str, object]:
-    """把各单元的去向摊平成报告侧的分类清单。
+def _collect_rejects(metas: List[dict]) -> List[dict]:
+    """把各单元的拒收行摊平 —— `rejects.json` 的正文。
 
-    `rejects` 是 `rejects.json` 的行；`applied` / `equal` / `syntax_bad` 是条目引用，
-    后面 `_settle_entries()` 就地改它们的状态 —— 这里不做任何副本。
+    **全量口径**（不按 `reached` 过滤）：失败文件里的拒收也必须留痕，否则人看到的
+    「为什么没写回」会缺一半。计数走 `_summarize()` 的 `live` 口径，两者分工不同。
     """
     rejects: List[dict] = []
-    applied: List[dict] = []
-    equal: List[dict] = []
-    mismatched: List[dict] = []
-    syntax_bad: List[dict] = []
-    #: 体检器误判（原行本来就有同样问题）⇒ 已放行写回，只进 `rejects.json` 留痕。
-    #: **不计入** `syntax_bad`、不改 `status`、不进五类失败态。
-    line_warnings: List[dict] = []
-    lang_summaries: List[dict] = []
     for plan in metas:
-        applied.extend(plan["applied"])
-        equal.extend(plan["equal"])
-        lang_summaries.extend(plan.get("langs", []))
+        meta_source = str(plan.get("source_file") or "")
         for item in plan["verdicts"]:
-            if item["kind"] == "mismatch":
-                mismatched.append(item)
-            elif item["kind"] == "toolong":
+            if item["kind"] == "toolong":
                 rejects.append(_reject_row(item["entry"], RULE_NBT_LEN, item["detail"]))
         for summary in plan["chunk_rejects"]:
-            rejects.append(_chunk_reject_row(summary))
+            rejects.append(_chunk_reject_row(summary, meta_source))
         #: 行级体检不过 ⇒ 真凶槽 / 整行 `syntax_bad`（`why` 见行级体检三档）
         for summary in plan.get("syntax_bad", []):
-            rejects.append(_line_reject_row(summary))
-            syntax_bad.extend(summary["entries"])
+            rejects.append(_line_reject_row(summary, meta_source))
         # 原行本来就有同样的结构问题 ⇒ 已放行写回，只留痕（不进五类失败态）
         for summary in plan.get("warnings", []):
-            line_warnings.append(summary)
-            rejects.append(_line_reject_row(summary))
-
-    kept_existing = sum(len(summary["skipped_existing"]) for summary in lang_summaries)
-    created_files = sum(1 for summary in lang_summaries if summary["created"])
-    if lang_summaries:
-        messages.append(
-            f"语言文件 {len(lang_summaries)} 个：新建 {created_files} 个 `zh_cn.*`，"
-            f"已有非空译文不覆盖 {kept_existing} 键"
-        )
-    return {
-        "rejects": rejects,
-        "applied": applied,
-        "equal": equal,
-        "mismatched": mismatched,
-        "syntax_bad": syntax_bad,
-        "line_warnings": line_warnings,
-        "kept_existing": kept_existing,
-        "created_files": created_files,
-    }
+            rejects.append(_line_reject_row(summary, meta_source))
+    return rejects
 
 
 def _commit_units(
@@ -2780,7 +2904,7 @@ def _settle_entries(metas: List[dict], reached: set, dry_run: bool) -> None:
 
 def _summarize(
     metas: List[dict],
-    outcomes: Mapping[str, object],
+    reached: set,
     protected: List[dict],
     mixed_groups: int,
     file_failed: int,
@@ -2789,14 +2913,25 @@ def _summarize(
 ) -> dict:
     """结算：行级放行与清空槽位的提示 + `run()` 的 `counts`。
 
-    计数口径全部来自本轮的分类清单，不重算计划 —— `written` 与 `accepted_noop`
-    必须分开（见 `_settle_entries()` 的说明），否则覆盖率轴会虚高。
+    每个数字都只看 `live`（`reached` 里的单元）—— 与 `_settle_entries()` 同一口径。
+    各按各算时，一次 `file_failed` 就足以让终端与 `stats.write` 比 `entries.json`
+    多算那些**状态根本没动**的条目。`written` 与 `accepted_noop` 仍必须分开，
+    否则覆盖率轴会虚高。
     """
-    applied: List[dict] = outcomes["applied"]  # type: ignore[assignment]
-    equal: List[dict] = outcomes["equal"]  # type: ignore[assignment]
-    mismatched: List[dict] = outcomes["mismatched"]  # type: ignore[assignment]
-    syntax_bad: List[dict] = outcomes["syntax_bad"]  # type: ignore[assignment]
-    line_warnings: List[dict] = outcomes["line_warnings"]  # type: ignore[assignment]
+    live = [meta for meta in metas if meta["source_file"] in reached]
+    applied = [item for meta in live for item in meta["applied"]]
+    equal = [item for meta in live for item in meta["equal"]]
+    mismatched = [
+        item for meta in live for item in meta["verdicts"] if item["kind"] == "mismatch"
+    ]
+    syntax_bad = [
+        entry
+        for meta in live
+        for summary in meta.get("syntax_bad", [])
+        for entry in summary["entries"]
+    ]
+    line_warnings = [summary for meta in live for summary in meta.get("warnings", [])]
+    langs = [summary for meta in live for summary in meta.get("langs", [])]
 
     if line_warnings:
         messages.append(
@@ -2804,9 +2939,17 @@ def _summarize(
             "不退回英文，明细见 rejects.json"
         )
 
+    created_files = sum(1 for summary in langs if summary["created"])
+    kept_existing = sum(len(summary["skipped_existing"]) for summary in langs)
+    if langs:
+        messages.append(
+            f"语言文件 {len(langs)} 个：新建 {created_files} 个 `zh_cn.*`，"
+            f"已有非空译文不覆盖 {kept_existing} 键"
+        )
+
     cleared = [
         item["entry"]
-        for meta in metas
+        for meta in live
         for item in meta["applied"]
         if entries.null_slot_allowed(item["entry"]) and item["target"] == ""
     ]
@@ -2821,16 +2964,16 @@ def _summarize(
         "ref_mismatch": len(mismatched),
         "syntax_bad": len(syntax_bad),
         "capacity_rejected": sum(
-            1 for meta in metas for item in meta["verdicts"] if item["kind"] == "toolong"
+            1 for meta in live for item in meta["verdicts"] if item["kind"] == "toolong"
         )
-        + sum(len(summary["entries"]) for meta in metas for summary in meta["chunk_rejects"]),
+        + sum(len(summary["entries"]) for meta in live for summary in meta["chunk_rejects"]),
         "protected_skipped": len(protected),
         "file_failed": file_failed,
         "files_replaced": files_replaced,
         "cleared_slots": len(cleared),
         # 语言文件的两个口径：新建了几个 `zh_cn.*`、有多少键因已有译文而不覆盖
-        "lang_created": outcomes["created_files"],
-        "lang_kept_existing": outcomes["kept_existing"],
+        "lang_created": created_files,
+        "lang_kept_existing": kept_existing,
         # 组内混排的组数（有 rejected 也有写回的组）
         "mixed_groups": mixed_groups,
     }
@@ -2994,10 +3137,9 @@ def run(
         payload, source_map, messages
     )
     # **第一段：逐单元完整校验，字节当场丢弃。**
-    metas = _validate_units(by_unit, source_map, vanilla_by_rel)
+    metas = _validate_units(by_unit, source_map, vanilla_by_rel, messages)
 
-    outcomes = _collect_outcomes(metas, messages)
-    rejects: List[dict] = outcomes["rejects"]  # type: ignore[assignment]
+    rejects: List[dict] = _collect_rejects(metas)
 
     committed = _commit_units(
         metas, by_unit, source_map, vanilla_by_rel, root, dry_run, messages
@@ -3017,7 +3159,7 @@ def run(
 
     counts = _summarize(
         metas,
-        outcomes,
+        reached,
         protected,
         mixed_groups,
         file_failed,

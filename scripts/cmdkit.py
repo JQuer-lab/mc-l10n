@@ -1646,7 +1646,7 @@ def _unit_view(
 
     视图下标**不与原文对齐**（差值是前面被压缩掉的字符数），因此这里不返回下标映射：
     问题串一律不带位置（见 `_component_json_issue()`），定位靠 `rejects.json` 的
-    `source_file` / 行号 / 原文与 `check_line()` 的逐槽体检。
+    `source_file` / `field_path` / 原文与 `check_line()` 的逐槽体检。
     """
     units: List[Tuple[int, int, str]] = [
         (start, end, _MASK_VALUE) for start, end in value_spans
@@ -2145,7 +2145,7 @@ def _component_json_issue(
     字符串就是差分键。一旦把源片段或字符下标嵌进去，同一处缺陷在原文与重建行里
     必然是两串（片段跟着译文变、下标跟着长度变）⇒ 原文本来就坏的行（如作者写了
     尾逗号的 `tellraw`）每一版译文都被算成「新引入」，永远翻不了。
-    要定位哪一处，用 `rejects.json` 的 `source_file` / 行号 / 原文，或走
+    要定位哪一处，用 `rejects.json` 的 `source_file` / `field_path` / `original`，或走
     `check_line()` 的逐槽体检。
     """
     for start, end in _top_level_spans(text, spans):

@@ -2567,9 +2567,7 @@ def _page_texts(tag: nbt.Tag) -> List[str]:
 
 def _maybe_gunzip(raw: bytes) -> bytes:
     """`.dat` / `level.dat` / `.nbt` 可能是 gzip；不是就按裸 NBT 处理。"""
-    if raw[:2] == b"\x1f\x8b":
-        return gzip.decompress(raw)
-    return raw
+    return sources.maybe_gunzip(raw)
 
 
 def _scan_mca(src: sources.Source, ctx: _Context) -> None:

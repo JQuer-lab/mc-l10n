@@ -39,7 +39,6 @@
 
 from __future__ import annotations
 
-import gzip
 import json
 import pathlib
 import re
@@ -403,7 +402,7 @@ def _append_text(out: List[str], content: str) -> None:
 
 def _gunzip_if_needed(raw: bytes) -> bytes:
     """`.dat` / `level.dat` / `.nbt` 可能是 gzip（只认魔数，不猜）。"""
-    return gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
+    return sources.maybe_gunzip(raw)
 
 
 def _rows_of_string(path: str, value: str) -> Iterator[Tuple[str, str]]:

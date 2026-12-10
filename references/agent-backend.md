@@ -21,6 +21,7 @@
     "tuning": {"target_chars": 8000, "max_batches": 4, "max_batches_cap": 6}
   },
   "plan_epoch": "2026-12-05 11:20:31",
+  "produced_by": "agent-export",
   "last_batch": 6,
   "inflight": [{"batch": 4, "md": "E:/…/lists/agent-dispatch/batch-4.md",
                 "target": "E:/…/lists/agent-dispatch/batch-4.translated.jsonl"}],
@@ -36,6 +37,9 @@
   同号永不用于不同内容（重导重排批号会让在途成员写错槽）。
   水位另有 `lists/agent-dispatch/.last_batch` 兜底 —— 无待译组时计划文件会删，
   水位不能跟着丢。
+- `produced_by` 记这份计划是谁写的：`agent-export`（`translate` 导出派工单）或
+  `api-preflight`（`translate --backend api` 的预算前置）。`--backend api` 首跑只认后者 ——
+  导出过派工单不等于「人已经看过这一轮的成本」，拿它放行等于跳过预算前置。
 
 - `batches` 是**实际装箱**结果（可能大于 `planned_batches`：贪心装箱且同一 `group_id`
   的两片不能同批）；`over_cap` 在 `batches > max_batches_cap` 时为真。

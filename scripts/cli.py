@@ -116,9 +116,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     scan = subparsers.add_parser("scan", parents=[common], help=_STAGE_HELP["scan"])
     scan.add_argument("path", help="待扫描路径（world / datapack / resourcepack / shaderpack）")
+    scan.add_argument(
+        "--discard-old",
+        action="store_true",
+        help="丢弃上一轮条目表（读不出、或明确不要旧译文时用，旧译文一并删除）",
+    )
 
     run = subparsers.add_parser("run", parents=[common], help=_STAGE_HELP["run"])
     run.add_argument("path", help="待处理路径")
+    run.add_argument(
+        "--discard-old",
+        action="store_true",
+        help="丢弃上一轮条目表（同 scan；旧译文一并删除）",
+    )
     run.add_argument(
         "--only",
         action="append",
@@ -323,7 +333,9 @@ def _run_scan(args: argparse.Namespace) -> int:
         if _is_map_dir(base) or (base / "manifest.json").is_file():
             work = str(base.parent if str(base.parent) else ".")
             notes.append(f"`--work` 指向单图目录，产物根按上跳一级取父目录：{work}")
-        result = scan.run(args.path, work=work, mcver=args.mcver)
+        result = scan.run(
+            args.path, work=work, mcver=args.mcver, discard_old=bool(args.discard_old)
+        )
     except scan.ScanError as exc:
         print(f"scan 失败: {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -653,8 +665,10 @@ def _replay_gate(root: str, work: str) -> dict:
     return {"gate": "pass", "hashes": current, "empty_input": bool(manifest.get("empty_input"))}
 
 
-def _stage_scan(root: str, work: str, mcver: str | None) -> dict:
-    result = scan.run(root, work=work, mcver=mcver)
+def _stage_scan(
+    root: str, work: str, mcver: str | None, discard_old: bool = False
+) -> dict:
+    result = scan.run(root, work=work, mcver=mcver, discard_old=discard_old)
     _say(
         f"scan 完成：条目 {result['counts']['entries']} / {_todo_summary(result['counts'])}"
         f" / unsupported {result['counts']['unsupported']}"
@@ -770,6 +784,27 @@ def _say(text: str) -> None:
     print(text, flush=True)
 
 
+def _require_api_for_run(root: str, work: str) -> int:
+    """`run` 的两个分支（全量 / `--only` 重放）都只走 api，缺密钥必然断在 translate。
+
+    在 `scan` 之前判：既省掉一次全量盘点，也避免重放分支先把条目表改写一遍再报错。
+    分步路线不联网，所以这里报错要把人引到它的第一条命令上。返回退出码（0 = 继续）。
+    """
+    try:
+        config_mod.load(require_key=True)
+    except config_mod.ConfigError as exc:
+        _err(
+            f"run 失败：{exc}\n"
+            "本次要跑的是联网入口：`run` 六阶段都走 api，没有 api_key 跑不下去。\n"
+            "改走分步路线（不联网、不要密钥），第一条：\n"
+            f"  {config_mod.self_command('scan', root, '--work', work)}\n"
+            "之后依次：check → translate（默认 --backend agent，只导出派工单）→ "
+            "validate → write → verify"
+        )
+        return EXIT_USAGE
+    return 0
+
+
 def _precheck_before_check(root: str, work: str) -> int:
     """`run` 的前置自检：只跑第 5 / 8 道，不过就停在 `check` 之前。返回退出码（0 = 继续）。
 
@@ -811,6 +846,9 @@ def _run_pipeline(args: argparse.Namespace) -> int:
 
     replay: dict | None = None
     _say(f"run 开始：{root}（产物根 {work}）")
+    code = _require_api_for_run(root, work)
+    if code:
+        return code
 
     if only:
         #  重放：跳过 scan、check 只复验、按起始阶段截取流水线后缀。
@@ -822,6 +860,14 @@ def _run_pipeline(args: argparse.Namespace) -> int:
                 f"；请先跑 scan 与 check",
             )
             return EXIT_USAGE
+        # 先复验、后改写：`_replay_gate` 只读 manifest 与三个哈希，判不过就停。放在
+        # `prepare_replay` 之前，才不会「已把条目退回 todo、才发现术语表被改过」。
+        try:
+            _replay_gate(root, work)
+        except _Stop as stop:
+            _err(f"run 在 {stop.stage} 停止：{stop.detail}")
+            return stop.exit_code
+        _say("check 复验：gate=pass，三哈希未变（不重跑闸门、不重新冻结术语表）")
         try:
             payload = entries_mod.load(entries_path)
             replay = entries_mod.prepare_replay(payload, only)
@@ -835,12 +881,6 @@ def _run_pipeline(args: argparse.Namespace) -> int:
             f" / 组 {replay['groups']} 个 / 起始阶段 {replay['start']}"
             + (f" / 移除 rejects 旧记录 {dropped} 行" if dropped else "")
         )
-        try:
-            _replay_gate(root, work)
-        except _Stop as stop:
-            _err(f"run 在 {stop.stage} 停止：{stop.detail}")
-            return stop.exit_code
-        _say("check 复验：gate=pass，三哈希未变（不重跑闸门、不重新冻结术语表）")
         stages = (
             ("translate", "validate", "write", "verify")
             if replay["start"] == "translate"
@@ -851,7 +891,7 @@ def _run_pipeline(args: argparse.Namespace) -> int:
     else:
         stages = STAGES
         try:
-            _stage_scan(root, work, args.mcver)
+            _stage_scan(root, work, args.mcver, discard_old=bool(args.discard_old))
         except (scan.ScanError, config_mod.ConfigError) as exc:
             _err(f"run 在 scan 停止：{exc}")
             return EXIT_USAGE

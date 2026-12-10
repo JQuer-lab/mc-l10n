@@ -2,7 +2,7 @@
 
 * `LIMITS` 逐档落地宽度预算表，**数值一个不改**。
 * `width()` 默认可见 ASCII 6 px，`_NARROW` 例外表逐项照，全角字符
-  （汉字 / 全角标点 / 假名）9 px。
+  （汉字 / 全角标点 / 假名）9 px；`§` 与其后的格式码是**一个零宽序列**，整段记 0。
 * `check()` 只做单串判定，宽度必须在**占位符还原后**的字符串上计算；
   本函数只接收最终字符串，不做还原（口径）。
 * `fit()` **仅**供 `face` 组整面排版调用：把整面译文按 `limit`
@@ -96,10 +96,21 @@ def _char_width(ch: str) -> int:
 
 
 def width(text: str) -> int:
-    """字符串的渲染像素宽度（`§` 记 0，全角记 9，其余按 6）。"""
+    """字符串的渲染像素宽度（`§` 与其后的格式码都记 0，全角记 9，其余按 6）。
+
+    `§` 是**两字符**的零宽序列（`§a` / `§x§R§R…`），不是「一个零宽字符」—— 逐字符
+    累加会把格式码按 6 px 算进去（`§a` + 14 个 `a` 实测 90 px，比真实宽多 6）。
+    逐对跳过还能自然覆盖 `§x` 后面那 6 个 `§r§r…` 写法。
+    """
     total = 0
-    for ch in text:
-        total += _char_width(ch)
+    index = 0
+    size = len(text)
+    while index < size:
+        if text[index] == "\u00a7" and index + 1 < size:
+            index += 2
+            continue
+        total += _char_width(text[index])
+        index += 1
     return total
 
 
@@ -174,7 +185,9 @@ def _count_wrapped_segment(segment: str, limit: int) -> int:
 
     与 26.3 `StringSplitter$LineBreakFinder.accept` 同口径：贪心累加宽度，超宽时
     **优先断在空格**（更靠前 ⇒ 行数更多，不能省）；行内无空格才按字符硬断。
-    逐字符宽度复用 `_char_width()`（`§` 仍 0 px）。空段落按 1 行计（客户端空行也占位）。
+    逐字符宽度复用 `_char_width()`（`§` 仍 0 px）。**格式码的字母按 6 px 计**是有意的：
+    折行只用于「会不会排不下」，多算宽度只会更早换行（保守），不会让实际溢出；
+    像素判据在 `width()`，那里必须按 `§` 序列跳过。空段落按 1 行计（客户端空行也占位）。
     """
     if segment == "":
         return 1

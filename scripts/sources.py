@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import gzip
 import os
 import pathlib
 import zipfile
@@ -101,6 +102,40 @@ def atomic_write_text(target: "str | pathlib.Path", text: str) -> None:
         except FileNotFoundError:
             pass
         raise
+
+
+def atomic_copy(source: "str | pathlib.Path", target: "str | pathlib.Path") -> None:
+    """字节级复制，事务与 `atomic_write_text()` 同一套：同目录临时文件 → `fsync` → 替换。
+
+    备份要求**逐字节等同**原件：走文本编解码会多出一道「解码再编码」的改写机会，
+    而 74 MB 的条目表解一次也只是白花内存。半份的 `.bak` 比没有备份更糟 ——
+    读侧会把它当成「上一代」恢复。
+    """
+    src_fs = fs_path(source)
+    dst = pathlib.Path(target)
+    tmp_fs = fs_path(dst.with_name(dst.name + TMP_SUFFIX))
+    try:
+        with open(src_fs, "rb") as reader, open(tmp_fs, "wb") as writer:
+            for block in iter(lambda: reader.read(1 << 20), b""):
+                writer.write(block)
+            writer.flush()
+            os.fsync(writer.fileno())
+        os.replace(tmp_fs, fs_path(dst))
+    except BaseException:
+        try:
+            os.unlink(tmp_fs)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def maybe_gunzip(raw: bytes) -> bytes:
+    """gzip 魔数就解压，否则原样返回 —— 「NBT / `.dat` 可能是 gzip」的唯一判断点。
+
+    只认魔数不猜：`\\x1f\\x8b` 是 gzip 的固定头两字节，而裸 NBT 的首字节是 tag 类型，
+    两者不相交。解压失败照旧抛给调用方 —— 各处的外层 `except` 与文案不变，这里不吞。
+    """
+    return gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
 
 
 _EXT_KINDS = {

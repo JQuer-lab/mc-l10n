@@ -5,6 +5,10 @@
 
 ## 目录树（`--work` 根下，每个输入路径一个 `<图名>_<hash>` 子目录）
 
+`<hash>` 取**解析后路径**的 sha256 前 8 位，所以 `<path>` 与 `<path>/` 是同一个目录。
+目录不存在时会回看同级目录的 `manifest.json`：`root` 解析后相同的那个直接复用 ——
+升级前按入参字符串取 hash 的老目录，因此不会被当成另一张图、另起一个目录。
+
 代码目录与产物目录严格分开，产物目录里不会出现工具代码。
 
 ```
@@ -21,7 +25,7 @@
   lists/v5-keep-candidates.txt  V5 疑似署名 / 代号：数据行可直接贴进 glossary.tsv
   lists/alias-unlanded.txt  同键别名本轮没抄到译文的槽（保持 todo，非失败）
   lists/agent-batches.jsonl 派工清单（仅 agent 后端）
-  lists/agent-plan.json    派工计划（仅 agent 后端）：dispatch[] 本轮新批 / inflight[] 在途批 / last_batch 批号水位
+  lists/agent-plan.json    派工 / 预算计划：dispatch[] 本轮新批 / inflight[] 在途批 / last_batch 批号水位 / produced_by 谁写的
   lists/agent-waiting.tsv  待译组（仅 agent 后端）：group_id / 缺失 uid / 原文首 40 字
   lists/agent-system.txt    派工用系统提示（仅 agent 后端）
   lists/agent-translations.jsonl  译文修正层（仅 agent 后端，追加写；同 uid 优先于派工文件）
@@ -34,10 +38,14 @@
   lists/status.tsv          只读现状（每轮重写）：uid / status / why / 原文首 80 字，
                             只列非终态与待裁决，**不含定位字段**（别拿它当条目表改）；
                             空槽不逐条列，条数在末尾一行 `#` 注释里
+  lists/digits-warn.tsv     数字差异 warn 账（uid / source_file / 原文 / 译文 / kinds），
+                            报告「数字差异（未拒收）」段从它重建，复验轮不会冲成 0
   rejects.json              拒收记录（`uid` 恒为数组，`scope` 区分 entry / group）
   replay.txt                未完成组：一行一个 uid
   entries.json              条目表（schema 3，紧凑 JSON；定位/原文/译文/状态的唯一真相源）
   containers.json           组→命令整行的对照表（`entries.json` 的配对件，缺一不可）
+  entries.json.bak          上一代条目表的备份（`save()` 在建新代之前逐字节复制，
+  containers.json.bak       停顿见下节；不进清单、不进指纹，别当输入读）
   其余派生（不要手改）：manifest.json / stats.json /
     stats.<阶段>.jsonl / fingerprint.json / cache.sqlite / report.md
 ```
@@ -85,6 +93,15 @@
 `original_component` 全空，运行时覆盖判定随之失效）。反过来 `containers.json` 单独
 存在时说明它是别的目录的残渣，删掉即可。
 
+**读不出就停下，不覆盖**：`scan` 读到两份不是同一代（两次原子写之间被打断）、或读到
+上一版结构时，先试同目录的 `.bak` 对；备份可用就自动恢复上一代并在 `messages` 里说一句，
+备份也不可用则**整轮中止**（退出码 2），`entries.json` / `containers.json` 一个字节都不动，
+提示里带一条可直接粘贴的 `scan … --discard-old`。丢弃必须是显式动作：加上该开关才删掉
+旧表与它的 `.bak`（不加就永远不删），删完这一轮从零重建。
+
+`.bak` 是工具自己的落盘中间态：不进 `lists/`、不进存档指纹、不进交付清单，也别手改 ——
+它只在「上一次保存写到一半」时被读一次。
+
 下面按文件逐一说明语义与写入方。
 ## 逐文件语义
 
@@ -99,7 +116,7 @@
 | `glossary.tsv` | 术语表，人工定稿后由 `check` 冻结、之后只读 | 人写 | **不能删** |
 | `overrides.tsv` | 人工「不翻」决定（三列），工具永不改写 | 人写 | **不能删** |
 | `structural.tsv` | 本图专用命令族声明（一行一个首词，`#` 注释）；`scan` / `check` / `write` / `translate` 四个入口都读它，把该首词按「无玩家可见文本」处理。**首次 `scan` 之前建好才生效** | 人写 | **不能删**（删了闸门 1 / 2 立刻回到「表外前缀」） |
-| `rejects.json` | 条目级与组级拒收记录（`uid` 恒为数组，`scope` 区分 entry / group） | `validate` | 派生，可删 |
+| `rejects.json` | 条目级与组级拒收记录（`uid` 恒为数组，`scope` 区分 entry / group）：`source_file` / `field_path` / `chunk` 定位到源文件与槽位，`rule` + `reason` 只写判据身份（`reason` 是差分键，不含片段与下标） | `validate` | 派生，可删 |
 | `report.md` | 面向人工阅读的验收报告与各类清单 | `verify` | 派生，可删 |
 | `replay.txt` | 未完成组清单：一行一个 uid（可直接抄进 `run --only`） | `validate` / `verify` | 派生，可删 |
 | `lists/keep-candidates.tsv` | **保留项裁决表**：`原文` / `次数` / `原因` / `示例` / `裁决` 五列（`#` 注释行照计行号）。`裁决` 只认空 / `保留` / `照翻`；`原因` 五种：`署名语境` / `罗马数字` / `格式串` / `命令` / `候选表剔出`。`scan` 只追加新原文、已有行与裁决逐字保留（人工结论不被重扫抹掉）；`保留` 在**下一次 `scan`** 生效为 `kept / keep:candidate`（与 `overrides.tsv` 同机） | `scan` 建、人填 | **不能删**（人工裁决） |
@@ -112,7 +129,7 @@
 | `lists/audit_allow.txt` | 残留审计白名单（每行 `source_file\|field_path\|原文`），唯一降噪口 | 人写 | **不能删** |
 | `lists/rejects-<rule>.txt` | 某条规则拒收超过 200 条时的外置明细（如 `rejects-v4.txt`），与报告内联行逐字节相同 | `validate` | 派生，可删 |
 | `lists/agent-batches.jsonl` | 派工清单（仅 agent 后端） | `translate` | 派生（每次整文件重写；api 路线启动时也清） |
-| `lists/agent-plan.json` | 派工计划（仅 agent 后端）：`dispatch[]` 本轮新批（含绝对回填路径）/ `inflight[]` 在途批（上一轮派出、回填未出现）/ `last_batch` 批号水位 / `plan_epoch` / 批数 / 每批体量 / 耗时估算 / 建议后端 | `translate` | 派生（每次重写，无待译组即删；**`last_batch` 另有 `.last_batch` 小文件兜底**） |
+| `lists/agent-plan.json` | 派工 / 预算计划：`dispatch[]` 本轮新批（含绝对回填路径）/ `inflight[]` 在途批（上一轮派出、回填未出现）/ `last_batch` 批号水位 / `plan_epoch` / `produced_by`（`agent-export` 导出派工单，`api-preflight` 预算前置）/ 批数 / 每批体量 / 耗时估算 / 建议后端 | `translate` | 派生（每次重写，无待译组即删；**`last_batch` 另有 `.last_batch` 小文件兜底**；`produced_by` 决定 api 首跑是否放行） |
 | `lists/agent-waiting.tsv` | 待译组（仅 agent 后端）：`group_id` / 缺失 uid（逗号分隔）/ 原文首 40 字；「缺失」与 `_agent_ready()` 同源，每轮整文件重写（无待译组时只留表头） | `translate` | 派生，可删 |
 | `lists/agent-system.txt` | 派工用系统提示（仅 agent 后端），原样 `system`、不转义 | `translate` | 派生（同上） |
 | `lists/agent-translations.jsonl` | 译文修正层（仅 agent 后端），`uid` / `translation`，追加写；同一 uid 优先于派工文件 | **人 / 主 Agent 写**（子代理写自己那批） | **不能删**（是输入不是产出） |
@@ -120,6 +137,7 @@
 | `lists/agent-dispatch/archive/<时间戳>/batch-<n>.md` | 已回填的旧指派文件（留底：可查「这批是哪个模板 / 术语快照派出去的」） | `translate` | 可清（清之前确认对应 `*.translated.jsonl` 仍在） |
 | `lists/agent-dispatch/.last_batch` | 批号水位（一行整数）。**别手改、别删**：删了批号会回退，与遗留的 `batch-<n>.translated.jsonl` 撞号 | `translate` | 派生的记账件，删了会撞号（见左） |
 | `lists/agent-ignored.tsv` | 回填里**没被采用**的行：`批` / `n` / 给出的 uid / 期望 uid / 原因（`n 与 uid 不属于同一条原文` / `缺 n` / `重复 uid` / `该 uid 不在本批派工单里`）。每轮重写，**无行即删** | `translate` | 诊断件，可删（但它在就是有行被丢，先看再重发） |
+| `lists/digits-warn.tsv` | **数字差异 warn 账**：`uid` / `source_file` / 原文首 80 / 译文首 80 / kinds。这些条目已按 warn 层放行、会被写回，数字与原文不完全一致 —— 只供抽查。全量轮整份重写，子集轮（本轮没有重判全部条目）按 `uid` 增删；报告「数字差异（未拒收）」段从它重建，所以复验轮不会把全量告警冲成 0 | `validate` | 派生，可删（删了下一轮重新算，只丢「没重判的那批」的告警） |
 | `lists/status.tsv` | **只读现状**：`uid` / `status` / `why` / 原文首 80 字，只列非终态（`todo` / `translate_failed` / `rejected` / `capacity_rejected` / `ref_mismatch` / `syntax_bad` / `unsupported` / `idle_pending`）与 `why=keep:candidate`；**不含 `source_file` / `field_path`、不含译文** —— 它回答「还剩什么没落定」，不回答「在哪」。**空槽（`todo` + `face:empty-slot`）不逐条列**（实测一张图 2913 条空槽、真待办 0 条，逐条列等于用噪声填满清单），条数在末尾一行 `# 另有 N 条空槽（四槽全空、本来就没字，不待办）` 报出。`translate` / `validate` 各写一次，每轮整文件重写 | `translate` / `validate` | 派生，可删（**不能当条目表改**：改了下一轮就被覆盖） |
 | `lists/agent-dispatch/batch-<n>.translated.jsonl` | 逐批回填口（仅 agent 后端），`uid` / `translation`，一个子代理只写自己那份 | **子代理写** | **不能删**（是输入） |
 | `cache.sqlite` | 按组缓存 + 「原文→译文」缓存（排查 / 复盘现场，**不无差别清空**）；`grp` 按提示词版本只留最近 2 代（当前 + 上一版，供对照），更早的才清；`orig` 键不含版本、写时覆盖，不清 | `translate` | 派生，可删（删了只是重翻） |
@@ -131,7 +149,7 @@
 | `lists/overrides-risky.txt` | `overrides.tsv` 里「看起来该翻却被 KEEP」的风险行（`check` 落盘，只报不改） | `check` | 派生，可删 |
 | `lists/rejects-faces.txt` | `face` 组拒收的逐槽明细（人工兜底时看它，不用再从 `block_pos` 反推是哪一槽） | `validate` | 派生，可删 |
 | `smoke.json` | **冒烟凭据**：记录已通过冒烟的那一组（`SMOKE_SCHEMA` 号 + 组快照），用来跳过重复冒烟；schema 号不符即整体失效 | `translate` | 派生，可删（删了下次重跑一次冒烟） |
-| `verify.cache.json` | 验收缓存：按「文件指纹 + 条目种子」双侧失效；只复用结论，不改任何统计范围 | `verify` | 派生，可删（删了只是下次全量重算） |
+| `verify.cache.json` | 验收缓存：按「源文件指纹 + 目标语言文件指纹 + 条目种子」失效；只复用结论，不改任何统计范围 | `verify` | 派生，可删（删了只是下次全量重算） |
 | `lists/rejects-history.jsonl` | **拒收留痕**（追加，不重写）：每条被写下的拒收 + 每次「本阶段清掉 N 条旧行」。回答「上一轮 9 条这轮 0 条是修好了还是被覆盖了」 | `validate` / `write` | 派生，可删（删了只丢历史，不影响任何判定） |
 | `lists/net.jsonl` | 观测日志，一请求一行（追加）。字段集固定且只收标量与计数 —— **不含路径、堆栈、请求体** | `translate` | 派生，可删 |
 | `unsupported.tsv` | `verify --export-unsupported` 导出的补表输入（清单 + 建议），默认不生成 | `verify`（仅带该开关时） | 派生，可删 |
@@ -200,4 +218,6 @@
 「组 → 命令整行」在 `containers.json`（同一 `group_id` 只存一份）。只复制前者，
 `load()` 会在 `container_count > 0` 时因缺件直接报错 —— 复制不出来才报错，比搬过去
 之后「运行时覆盖」判定静默失效要好。
+`.bak` 两份**不必搬**：它们只是「上一次保存写到一半」时的退路，搬过去反而会让一份旧代
+在新目录里被当成待恢复的备份（新目录首轮 `save` 会自己清掉没有正式名对应的 `.bak`）。
 （这句讲的是产物可搬运性，**不是读取许可** —— Agent 取待翻内容一律走派工清单。）

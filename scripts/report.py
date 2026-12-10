@@ -29,6 +29,7 @@ import audit
 import book
 import classify
 import cmdkit
+import config
 import detect
 import entries
 import glossary
@@ -355,11 +356,13 @@ def _residual_text(entry: Mapping[str, object]) -> str | None:
 #:
 #: 缓存的是「每个源文件下、每条条目的比对结论」，失效条件是**双侧**的：
 #: * 源文件 `(size, mtime_ns)` 变了（用户改了存档 / 上一轮 write 改过它）；
+#: * 语言文件条目的**目标** `zh_cn.*` 变了（译文写在它里面，源侧一个字节不动）；
 #: * 条目的「期望值 / 状态 / `lang_kept`」变了（重翻、重写、人工改）。
-#: 两侧都没变时，比对结论必然相同 —— 这是把结论复用，不是把判据放宽：
+#: 都未变时，比对结论必然相同 —— 这是把结论复用，不是把判据放宽：
 #: 统计范围仍是**全量** `entries.json`，缓存只省掉「把文件读回来」这一步。
 VERIFY_CACHE = "verify.cache.json"
-VERIFY_CACHE_SCHEMA = 1
+#: 2 = 指纹除源文件外还含目标语言文件；1 的桶缺这一侧，一律整体作废。
+VERIFY_CACHE_SCHEMA = 2
 
 #: 派工自检的产物（`translate` 写、`report` 读）：请求投影里一个字母都没有的条目。
 PROJECTION_DEFECT_FILE = "projection-defect.tsv"
@@ -380,6 +383,19 @@ def _source_fp(source: sources.Source) -> Optional[List[int]]:
     except OSError:
         return None
     return [int(stat.st_size), int(stat.st_mtime_ns)]
+
+
+def _target_fp(
+    entry: Mapping[str, object], source: sources.Source
+) -> Optional[List[int]]:
+    """缓存键里的「目标侧」指纹：只有 `lang_key` 的结论来自另一个文件。
+
+    其余条目记 `[]` —— 结论完全取自源文件，源指纹已经覆盖；`None` 表示目标读不到，
+    该条一律不缓存（照常真读）。
+    """
+    if entries.loc_type(entry) != "lang_key":
+        return []
+    return apply.lang_target_fp(source)
 
 
 def _verdict_key(entry: Mapping[str, object]) -> str:
@@ -430,6 +446,8 @@ class _VerifyCache:
             return None
         if bucket.get("fp") != _source_fp(source):
             return None  # 源文件变了 ⇒ 该文件下的结论整体作废
+        if bucket.get("tfp") != _target_fp(entry, source):
+            return None  # 目标语言文件变了（或旧桶没有这一侧）⇒ 同样整体作废
         verdicts = bucket.get("verdicts")
         if not isinstance(verdicts, dict):
             return None
@@ -450,9 +468,16 @@ class _VerifyCache:
         fp = _source_fp(source)
         if fp is None:
             return  # stat 都读不到，不写缓存
+        tfp = _target_fp(entry, source)
+        if tfp is None:
+            return  # 目标语言文件不在盘上，这一条的结论下一轮无法复核
         bucket = self.files.get(rel)
-        if not isinstance(bucket, dict) or bucket.get("fp") != fp:
-            bucket = {"fp": fp, "verdicts": {}}
+        if (
+            not isinstance(bucket, dict)
+            or bucket.get("fp") != fp
+            or bucket.get("tfp") != tfp
+        ):
+            bucket = {"fp": fp, "tfp": tfp, "verdicts": {}}
             self.files[rel] = bucket
         bucket["verdicts"][str(entry.get("uid"))] = {
             "key": _verdict_key(entry),
@@ -1296,6 +1321,31 @@ def _mixed_rows(payload: Mapping[str, object]) -> List[dict]:
         if re.search(r"[\u4e00-\u9fff]", text) and re.search(r"[A-Za-z]{2,}", text):
             picked.append(entry)
     return picked
+
+
+def _mixed_section_body(ctx: Mapping[str, object]) -> List[str]:
+    """④「中英混排」段正文：明细 + 一条可直接粘贴的改译命令。
+
+    每行本来就带 `uid`（`_entry_line` 的固定形态）；段末再把前 5 个 uid 拼进
+    `run --only`，读的人不必翻别处抄 uid。改译档支持 `written` 条目重放，
+    不必先退回 `todo`。
+    """
+    rows = list(ctx.get("mixed") or [])  # type: ignore[arg-type]
+    body = _section_body(rows, ctx.get("out_dir"), "mixed")  # type: ignore[arg-type]
+    if not rows:
+        return body
+    uids = [str(item.get("uid")) for item in rows[:5] if isinstance(item, Mapping) and item.get("uid")]
+    if not uids:
+        return body
+    base = config.self_command(
+        "run", ctx.get("root"), "--work", ctx.get("work"), "--only", *uids
+    )
+    body += [
+        "",
+        f"想直接重翻这几条（只给前 5 个 uid）：`{base}`",
+        "改译档支持 `written` 条目重放，不必先退回 `todo`。",
+    ]
+    return body
 
 
 def _file_failed_rows(
@@ -3203,7 +3253,7 @@ def _sections_diagnostic(ctx: Mapping[str, object]) -> None:
     merge_section(
         ctx["report_path"],
         "中英混排",
-        _section_body(ctx["mixed"], ctx["out_dir"], "mixed"),
+        _mixed_section_body(ctx),
         heading=f"## 中英混排（{len(ctx["mixed"])}）",
     )
     # ⑦ 代号判据收紧后的 KEEP 候选。只计数 + 指路径，明细在 lists/ 下。
@@ -3222,7 +3272,9 @@ def _sections_diagnostic(ctx: Mapping[str, object]) -> None:
         ctx["report_path"],
         "中英混排待裁决",
         _mixed_residue_body(ctx["out_dir"]),
-        heading=f"## 中英混排待裁决（{mixed_residue_count}，不阻断交付）",
+        heading=(
+            f"## 中英混排待裁决（{mixed_residue_count}，源里本来就有中文的条目；不阻断交付）"
+        ),
     )
     merge_section(
         ctx["report_path"],
@@ -4009,6 +4061,7 @@ def run(
         "still_english": still_english,
         "table": table,
         "unverified": unverified,
+        "work": work,
     })
     _publish_report(out_dir, sections_ctx)
     if export_unsupported:

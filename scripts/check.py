@@ -224,9 +224,7 @@ def _groups_of(payload: Mapping[str, object]) -> Dict[str, List[dict]]:
 
 def _gzip_payload(raw: bytes) -> bytes:
     """`.dat` / `level.dat` / `.nbt` 的 NBT 载荷（透明处理 gzip）。"""
-    import gzip  # noqa: PLC0415 - 只有本条判据需要
-
-    return gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
+    return sources.maybe_gunzip(raw)
 
 
 def _payload_identity(

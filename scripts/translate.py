@@ -2659,15 +2659,20 @@ def _write_agent_plan(
     stamp: str = "",
     last_batch: int = 0,
     glossary_hash: str = "",
+    produced_by: str = "agent-export",
 ) -> None:
     """落 `lists/agent-plan.json`（派生件，整文件重写）。
 
-    结构固定为 `{pending, plan, dispatch, plan_epoch, last_batch, inflight}`：
+    结构固定为
+    `{pending, plan, dispatch, plan_epoch, produced_by, last_batch, inflight}`：
 
     * `pending` —— 待译体量（组 / 条 / 字符 / 单条最长）；
     * `plan` —— 批数、每批体量、翻译与全流程耗时估算、`recommend` 与 `reason`、`api_ready`；
     * `dispatch` —— **本轮新分配**的批：指派文件、**绝对**回填路径与体量（主 Agent 直接照抄，不再拼路径）；
     * `plan_epoch` —— 本轮导出时间（只供人工比对「这份计划是哪一轮的」）；
+    * `produced_by` —— 谁写的这份计划：`agent-export`（`translate` 导出派工单）
+      或 `api-preflight`（`--backend api` 的预算前置）。闸门靠它区分「人已经看过数字」
+      与「刚导出过派工单」，单看文件新旧分不出来；
     * `glossary_hash` —— 本轮导出时的术语快照；回填时与 `manifest.glossary_hash` 比对，
       不一致即拒收（术语表在派工后被改过，按旧术语翻的译文不许混进来）；
     * `last_batch` —— 已用到的最大批号（下一轮从这里 +1，见 `_read_last_batch()`）；
@@ -2702,6 +2707,7 @@ def _write_agent_plan(
             "tuning": dict(plan.get("tuning") or {}),
         },
         "plan_epoch": stamp,
+        "produced_by": produced_by,
         "last_batch": int(last_batch),
         "first_batch": int(dispatch[0]["batch"]) if dispatch else 0,
         "glossary_hash": glossary_hash,
@@ -2734,15 +2740,34 @@ def _backend_record(backend: str) -> dict:
     }
 
 
-def _plan_is_current(out_dir: pathlib.Path) -> bool:
-    """盘上的 `lists/agent-plan.json` 是不是**这一轮**的（比 `entries.json` / 术语表都新）。
+def _backend_landed(counts: Mapping[str, object]) -> bool:
+    """这一轮是否真的发生了「翻」：发过请求，或译出过条目。
 
-    「本轮」只能靠时间戳判：计划是派生件、`plan_epoch` 只到秒，用它跟 `entries.json`
-    的写入时刻比不出先后。比 mtime 够用 —— 真跑过 `translate` 必改 `entries.json`，
-    改过就是新的一轮，旧估算自然失效（体量变了，估算必然不准）。
+    空转轮（agent 首跑只导出派工单、或一条都没被采用）什么都没产生，把 `chosen`
+    改写成本轮后端，会让「这张图的译文是哪来的」变成上一轮行为的假象。
+    """
+    return bool(counts.get("requests") or counts.get("translated"))
+
+
+def _plan_is_current(out_dir: pathlib.Path) -> bool:
+    """盘上的计划是不是「这一轮已经让人看过数字」的那一份。
+
+    两个条件缺一不可：`produced_by == "api-preflight"`（预算前置写的），且比
+    `entries.json` / 术语表都新（体量没变过，估算就还是这一轮的数）。
+
+    只看新旧是不够的：`translate` 导出派工单同样会写这份文件，而导出的输出是给主 Agent
+    派工用的，从没进入人的视野 —— 拿它当「已看过成本」会让 api 首跑直接开火。
     """
     plan_path = out_dir / AGENT_PLAN_FILE
     if not plan_path.is_file():
+        return False
+    try:
+        loaded = json.loads(plan_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(loaded, Mapping):
+        return False
+    if loaded.get("produced_by") != "api-preflight":
         return False
     sources = [out_dir / "entries.json", out_dir / "glossary.tsv"]
     try:
@@ -2762,7 +2787,7 @@ def preflight_plan(root: str, work: str) -> dict:
 
     * `fresh=True` —— 这份估算是**刚算出来的**，调用方应打印两个数 + 两条命令后返回，
       让用户先选路线；本轮**一个请求都不发**。
-    * `fresh=False` —— 盘上已有本轮计划（或本轮无事可做），可以按所选路线直接跑。
+    * `fresh=False` —— 盘上已有**本入口产出**的本轮计划（或本轮无事可做），可以按所选路线直接跑。
 
     为什么值得拦一下：`api` 是**花钱 / 计量**的选项，而它以前可以直接跑 —— 没有任何
     一步逼着人先看「这个体量值不值」。估算本来由 agent 路线导出，这里把**同一份计算**
@@ -2829,6 +2854,7 @@ def preflight_plan(root: str, work: str) -> dict:
         time.strftime("%Y-%m-%dT%H:%M:%S"),
         last_batch,
         digest,
+        produced_by="api-preflight",
     )
     pending = dict(plan_obj.get("pending") or {})
     return {
@@ -5232,7 +5258,9 @@ def _finalize(
         scan.record_stage(
             manifest, STAGE_TRANSLATED, produced=counts["translated"] > 0
         )
-        manifest["backend"] = _backend_record(backend)
+        # 与阶段链同一条口径：没真翻过就不算这一轮的账（见 `_backend_landed`）。
+        if _backend_landed(counts):
+            manifest["backend"] = _backend_record(backend)
         scan.write_manifest(out_dir / "manifest.json", manifest)
 
     #: 同键别名里「本轮没抄到译文」的槽必须可见。每轮重写（含空表），
@@ -6555,9 +6583,10 @@ def run(
         # 不重签的话下一轮会拿一个本就过期的 stat 去比对，白跑一次全量闸门。
         if manifest:
             manifest["gate_stamp"] = check.refresh_gate_stamp(out_dir, manifest)
-            # 后端选择落账：后续阶段只读不改 —— 报告 / 复盘要能回答
-            # 「这张图当初为什么走 api」，而不是靠人回忆。
-            manifest["backend"] = _backend_record(backend)
+            # 后端选择落账：只记**真正翻过**的轮次（见 `_backend_landed`）——
+            # 空转轮把 `chosen` 改写掉，等于给上一轮的行为贴新标签。
+            if _backend_landed(counts):
+                manifest["backend"] = _backend_record(backend)
             scan.write_manifest(out_dir / "manifest.json", manifest)
         connection.close()  # 连接开得比原来早了，早退路径必须关（Windows 删目录会失败）
         # 空转轮次也要留一行 `round`（`requests=0`）：没有它，事后无法区分
