@@ -1677,12 +1677,8 @@ LIST_SCOPES = {
     "stalled": "条目级 · 停派工（同一原因连续失败到上限，重发零收益）",
     "v5-keep-candidates": "条目级 · 疑似署名（按原文分组，可贴进 glossary.tsv）",
     "keep-candidates": "条目级 · 裁决（署名 / 品牌 / 罗马数字 / 纯格式串：整串要不要译）",
-    "done": "条目级 · 译文与源内现值逐条相等",
-    "by-design": "条目级 · 保留英文是正确结果（kept / skipped）",
     "inferred-invisible": "条目级 · 推断不可见（未核实，仅 `scoreboard:unreferenced`）",
-    "override-keep": "条目级 · 人工 KEEP",
-    "keep-decided": "条目级 · 候选表裁决「保留」（整串不译）",
-    "done-groups": "组级 · 每个已完成组一行",
+    "ledger": "条目级 · 已完成与按设计保留的台账（`kind` 列区分来源：done / done-group / by-design / override-keep / keep-decided）",
     "status": "条目级 · 诊断（只列非终态 / 空转待裁决 / 人工裁决保留；不含定位字段）",
     "digits-warn": "条目级 · 数字差异放行（warn 层，已写回，抽查用）",
 }

@@ -159,28 +159,29 @@ def known_prefixes() -> frozenset:
     """`census` 的合法桶键：`registry.COMMAND_FAMILIES` 的全部命令首词。
 
     本函数与 `cmdkit._detect()`（第 1 道 `unsupported` 的识别口径）**共用同一份
-    登记表** `registry.COMMAND_FAMILIES` —— 表里 `"pattern"` 八族即 `cmdkit` 的七条正则 +
-    三条自有前缀的族名，另两类是实测登记的 `component` / `structural` 族。
-    不在表中即**表外前缀**。首词归一化走 `registry.command_word()`，
+    登记表** `registry.COMMAND_FAMILIES` —— 表里 `"pattern"` 族即 `cmdkit` 的七条正则 +
+    `message` / `give` / `setblock` 自有前缀，另两类是实测登记的 `component` /
+    `structural` 族。不在表中即**表外前缀**。首词归一化走 `registry.command_word()`，
     与 `detect.count_command()` 同源，不做正则反解。
 
     `registry.MACRO_FAMILY`（`.mcfunction` 宏行 `$…`）也是合法桶键 —— 它不在
     `COMMAND_FAMILIES` 里（没有「首词 + 参数」形态），但 census 会把宏行统一记成这一个桶。
 
-    再并上配置 `extra_structural_commands` 追加的词（`registry.extra_structural()`）
-    —— 否则「第 1 道认出、第 2 道仍判表外」会把闸门卡在同一个地方，人工放行口等于没开。
+    再并上本图 `structural.tsv` 声明的词（`registry.declared_structural()`）——
+    否则「第 1 道认出、第 2 道仍判表外」会把闸门卡在同一个地方，声明等于没写。
     """
     return (
         frozenset(registry.COMMAND_FAMILIES)
         | {registry.MACRO_FAMILY}
-        | registry.extra_structural()
+        | registry.declared_structural()
     )
 
 
 def _family_hint(out_dir: pathlib.Path) -> str:
     """第 1 / 2 道的**唯一指路文案**（两处必须一模一样，否则人会以为说法不同）。
 
-    三种去向，按「影响面从小到大」排：本图声明 → 全局配置 → 登记表源码。
+    两种去向，按「影响面从小到大」排：本图声明 → 登记表源码（后者是全局口径，
+    改它要改 `registry.py`，不为一张图动）。
     """
 
     return (
@@ -1064,9 +1065,7 @@ def precheck(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     out_dir = scan.out_dir_for(root, work)
     scan.require_entries(out_dir, CheckError)
     try:
-        registry.apply_config(config.load(require_key=False), out_dir)
-    except config.ConfigError as exc:
-        raise CheckError(f"默认配置不可用: {exc}") from exc
+        registry.apply_config(out_dir)
     except registry.RegistryError as exc:
         raise CheckError(str(exc)) from exc
     payload = scan.load_entries(out_dir, CheckError)
@@ -1102,12 +1101,10 @@ def gate(root: str, work: str = scan.DEFAULT_WORK) -> dict:
     """
     out_dir = scan.out_dir_for(root, work)
     scan.require_entries(out_dir, CheckError)
-    # check 是独立进程入口，配置追加与本图声明的 structural 命令必须在本进程同样生效
-    # —— 否则 `scan` 认得出、`check` 第 2 道却判「表外前缀」，人工放行口形同虚设。
+    # check 是独立进程入口，本图声明的 structural 命令必须在本进程同样生效 ——
+    # 否则 `scan` 认得出、`check` 第 2 道却判「表外前缀」，声明形同虚设。
     try:
-        registry.apply_config(config.load(require_key=False), out_dir)
-    except config.ConfigError as exc:
-        raise CheckError(f"默认配置不可用: {exc}") from exc
+        registry.apply_config(out_dir)
     except registry.RegistryError as exc:
         raise CheckError(str(exc)) from exc
     payload = scan.load_entries(out_dir, CheckError)
@@ -1483,6 +1480,11 @@ def gate_stamp_reusable(
     ]
     if drifted:
         return False, f"四哈希已变（{', '.join(sorted(drifted))}）"
+    # 内容类作废条件由产出那两行计数的一方判（`report` 落盘 `book_gaps` / `written`）：
+    # 判据与产出分开写，迟早出现「报告说还能用、闸门说不能用」。
+    blocker = report.stamp_blocker(out_dir)
+    if blocker:
+        return False, f"{blocker}{report.STAMP_REMEDY}"
     return True, "闸门结论可复用（entries.json / 存档指纹 / 四哈希均未变）"
 
 

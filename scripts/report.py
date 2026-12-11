@@ -114,7 +114,53 @@ def _gate_gap_note(manifest: Mapping[str, object]) -> str:
     return "、".join(parts)
 
 
-def _verdict_note(manifest: Mapping[str, object], verdict: str) -> str:
+#: 凭据作废后的固定补救命令。**只此一处字面量**：`check.gate_stamp_reusable()` 的
+#: 拒绝原因与报告抬头引的都是它 —— 两处各写一份，改流程时必然只改到一半。
+STAMP_REMEDY = "；请重跑 scan 后再 check，写回前的闸门结论不得沿用"
+
+
+def stamp_blocker(out_dir: pathlib.Path) -> str | None:
+    """凭据作废的**内容类**条件：上一轮写回已经自证有问题；返回原因或 `None`。
+
+    两条都摆在 `stats.json` 里，不需要重跑任何闸门就能读到：
+
+    * `verify.book_gaps > 0` —— 拆页写回后逐本拼回对不上（丢了字）；
+    * `verify.written < write.written` —— 写回阶段说「这一轮改了 N 条」，验收阶段数出
+      「累计只有 M 条已写」。两个数**方向只有一个能成立**：`verify.written` 是累计、
+      `write.written` 是末次增量，所以 `verify ≥ write` 是常态（上一轮写过的还在），
+      反过来则说明 `entries.json` 丢了写回结果，凭据依据的那份产物已被误读。
+
+    `stats.json` 不是可信输入（可以手改），但它也只是**让工具多跑一遍闸门**，
+    不会放过任何漏翻 —— 风险方向是安全的。
+
+    放在 `report` 而不是 `check` 的原因：两个数都由本模块落盘（`_write_stats`），
+    判据必须和它的产出在同一处；`check` 已经 `import report`，反过来会成环。
+    """
+    try:
+        groups = stats.read_payload(out_dir)
+    except (OSError, ValueError):
+        return None  # 读不到就没有内容类证据，照常按 stat / 哈希判
+    verify = groups.get("verify") or {}
+    write = groups.get("write") or {}
+    gaps = int(verify.get("book_gaps") or 0)
+    if gaps > 0:
+        return f"上一轮验收报书本缺口（book_gaps = {gaps}）"
+    if "written" in write and "written" in verify:
+        written_write = int(write.get("written") or 0)
+        written_verify = int(verify.get("written") or 0)
+        if written_write > written_verify:
+            return (
+                f"验收数出的已写条数少于写回阶段的增量"
+                f"（write {written_write} > verify {written_verify}）"
+            )
+    return None
+
+
+def _verdict_note(
+    manifest: Mapping[str, object],
+    verdict: str,
+    blocker: str | None = None,
+) -> str:
     """判定后面那句依据（**不含 `verified` 字样**：抬头里这个单词只属于阶段名）。"""
     gate = str(manifest.get("gate") or "unset")
     stage = header_stage(manifest)
@@ -129,6 +175,12 @@ def _verdict_note(manifest: Mapping[str, object], verdict: str) -> str:
             "不得据此判达标（缺口明细见「闸门缺口」段）"
         )
     if verdict == VERDICT_PASS:
+        if blocker:
+            # 抬头说「写回前通过」的前提是那份凭据还立得住。上一轮验收自己报了书缺口 /
+            # 计数不符时凭据已作废，继续印「通过」等于拿失效结论背书 —— 改成固定命令。
+            return (
+                f"闸门凭据已作废（{blocker}{STAMP_REMEDY}）+ 阶段链已到 `{stage}`"
+            )
         stale = manifest.get("gate_stale")
         if isinstance(stale, list) and stale:
             # 「闸门 pass」在写回后有两种含义，抬头必须分开说：八道全跑过 vs 有若干道
@@ -632,16 +684,33 @@ def _book_audit(
     悬停提示（`carrier == "book_hover"`）**不计入本段**：它是页内一个 `hover_event`
     叶子，不拆页、不插页，写回与普通 `nbt_path` 同一条通道，页数口径与它无关
     （条数在总表里按载体统计）。这里的 `pages` / `done` / `overflow` 只算 `text` 页。
+
+    交互页（逐槽写回，`book.is_book_slot_entry()`）单列一行：它们**不走拆页**，
+    所以既不在 `pages` 里、也不会产生溢出页；超一页的只能整页拒收（`capacity_rejected`）
+    等人工裁剪 —— 条数必须显式写出来，不能因为「不是 text 页」就从账上消失。
     """
     pages = sum(int(row["pages"]) for row in rows)
     done = sum(int(row["done"]) for row in rows)
     overflow = sum(int(row["overflow"]) for row in rows)
+    slot_pages: Dict[tuple, bool] = {}
+    for entry in payload["entries"]:  # type: ignore[index]
+        if not book.is_book_slot_entry(entry):
+            continue
+        page_path = book.page_of_slot(str(entry.get("field_path") or ""))
+        if page_path is None:
+            continue
+        key = (str(entry.get("source_file") or ""), page_path)
+        full = str(entry.get("status") or "") == "capacity_rejected"
+        slot_pages[key] = slot_pages.get(key, False) or full
+    full_pages = sum(1 for full in slot_pages.values() if full)
     titles = [
         entry
         for entry in payload["entries"]  # type: ignore[index]
         if isinstance(entry.get("loc"), Mapping)
         and entry["loc"].get("carrier") == "book"
-        and not book.is_book_page_entry(entry)
+        # 书名是「不在 pages 里的 book 条目」；交互页的页内槽同样是 `carrier=book`，
+        # 但它不是书名，别把槽也算进这个数（那会让「书名 12 条」凭空变大）。
+        and not book.is_book_text_entry(entry)
     ]
     authors = [
         entry
@@ -656,10 +725,13 @@ def _book_audit(
     lines: List[str] = [
         "判据：`text` 页按「整本重建 `pages` 列表」写回 —— 超一页的译文拆成"
         "「原页(前 14 行) + 紧接其后的溢出页」，只加页、不删页、不重排；"
+        "含交互槽的页改成「逐槽写回」（`set_str`，不动兄弟字段、不拆页）；"
         "`translate` 页**一个字节都不改**，中文只写进资源包 `zh_cn.*` 的同名键。",
         "",
         f"- `text` 页条目 {pages} 条，涉及 {len(rows)} 本书，已翻 {done} 页",
         f"- 拆出的溢出页 {overflow} 页（全部落在存档里，不丢字）",
+        f"- 交互页 {len(slot_pages)} 页、超页拒收 {full_pages} 页"
+        "（逐槽写回，不拆页；超页的需人工裁剪）",
         f"- 书名条目 {len(titles)} 条、作者条目 {len(authors)} 条",
         "",
         "### translate 页（书页不改，中文在语言文件）",
@@ -1011,9 +1083,7 @@ def _audit_body(
             if allow_legacy
             else []
         ),
-        "已知边界：`.mcfunction` 只扫**引号串**（组件 JSON 取内层 `text`）。裸位置参数"
-        "（`say Hello` / `title @p title Victory`）不在本审计范围内，那类漏扫由 `entries` "
-        "侧的提取路径负责（见「四族引号位置参数」那条已知缺陷）。",
+        audit.coverage_line(),
         "",
         "解码口径：引号串的转义解码与提取/重建层**同一份**（`cmdkit.unescape()`），"
         "未知转义（`\\uE063`）原样保留 —— 两边各写一份会让同一条串在这里是 `uE063`、"
@@ -1606,6 +1676,9 @@ def _write_verify_stats(
     # 拒收两轴：`rejects_now` 是验收门（非 0 即不达标），`stale_rejects` 是诊断值。
     counter.set("verify", "rejects_now", int(counts.get("rejects_now", 0)))
     counter.set("verify", "stale_rejects", int(counts.get("stale_rejects", 0)))
+    # 逐本完整性缺口：`check` 的闸门凭据读它（> 0 ⇒ 上一轮写回有问题，凭据作废），
+    # 所以它必须落在 `stats.json` 里，不能只活在报告正文。
+    counter.set("verify", "book_gaps", int(counts.get("book_gaps", 0)))
     # 只替换 `verify` 段，其余段原样保留（`stats.merge()` 是唯一写入口）
     payload_stats = stats.merge(
         out_dir, "verify", counter.to_dict()["verify"], elapsed=elapsed
@@ -2268,6 +2341,99 @@ def _list_line(entry: Mapping[str, object]) -> str:
     return f"{uid}\t{status}\t{original}→{expected}\t{where}"
 
 
+#: 台账的 `kind` 取值与分区顺序（顺序 = 报告里那几段的先后）。
+#:
+#: 五段明细以前各写一份 `.txt`（`done` / `done-groups` / `by-design` /
+#: `override-keep` / `keep-decided`），一份 `lists/` 里躺着五个「都是结论、都要复核」的
+#: 文件，读者得先读五份 scope 头才知道谁是谁。并成一份后按 `kind` 分区，一份文件、
+#: 一列来源，`awk -F'\t' '$1=="by-design"'` 就能取原来那一份。
+LEDGER_KINDS: tuple = ("done", "done-group", "by-design", "override-keep", "keep-decided")
+
+#: 台账的文件名（落 `lists/ledger.tsv`）。
+LEDGER_SLUG = "ledger"
+
+#: 台账的列说明（首部注释，与 `entries.LIST_SCOPES` 的 scope 头并列）。
+LEDGER_COLUMNS = (
+    "# 列：kind\tuid\tstatus\twhy\t摘要"
+    "（条目级 = 原文首 200 字；组级 kind=done-group 时写组内条目数）"
+)
+
+
+def _ledger_line(kind: str, row: object) -> str:
+    """台账一行：`kind<TAB>uid<TAB>status<TAB>why<TAB>摘要`。
+
+    两种输入：
+      * **条目**（映射）：`uid` / `status` / `why` / `original` 各取一列；
+      * **组级行**（`translate` 交上来的 `<group_id>\t<条目数>` 字符串）：
+        `uid` 列放 `group_id`，摘要列写「N 条」。
+
+    转义与 `_list_line()` 同规则（`classify.escape_override()`）—— 一条含换行的原文
+    会把一行记录撑成多行，这个坑在旧 `done.txt` 上已经踩过一次。
+    """
+    if isinstance(row, str):
+        group_id, _, count = row.partition("\t")
+        cells = [group_id, "done", "", f"{count} 条" if count else ""]
+    else:
+        item = row if isinstance(row, Mapping) else {}
+        cells = [
+            str(item.get("uid") or ""),
+            str(item.get("status") or ""),
+            str(item.get("why") or ""),
+            str(item.get("original") or ""),
+        ]
+    return "\t".join([kind, *(classify.escape_override(_clip(cell)) for cell in cells)])
+
+
+def publish_ledger(
+    out_dir: pathlib.Path, groups: Mapping[str, Sequence[object]]
+) -> pathlib.Path:
+    """把若干 `kind` 的全部行写进 `lists/ledger.tsv`，返回该路径。
+
+    同一份文件由**两个阶段**写：`translate` 落组级进度（`kind=done-group`，整份
+    重算），`verify` 落四条条目级台账。因此写入口按 kind **整区替换**：
+
+      * 本次给了的 kind ⇒ 整区换成新行（给空列表即清空该区 —— 上一轮的陈旧行
+        留着就会跟报告段头的数字打架）；
+      * 本次没给的 kind ⇒ 原样保留（别的阶段那一区不动）。
+
+    **原子写**走 `sources.atomic_write_text()`：`entries.json` / 指纹早就在用同一份
+    实现，台账没道理另开一条「半成品可见」的路径。
+    """
+    base = pathlib.Path(out_dir) / "lists"
+    base.mkdir(parents=True, exist_ok=True)
+    path = base / f"{LEDGER_SLUG}.tsv"
+    order = {kind: index for index, kind in enumerate(LEDGER_KINDS)}
+    kept: List[str] = []
+    if path.is_file():
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            if not raw or raw.startswith("#"):
+                continue
+            if raw.split("\t", 1)[0] in groups:
+                continue
+            kept.append(raw)
+    fresh = [
+        _ledger_line(kind, row)
+        for kind in LEDGER_KINDS
+        if kind in groups
+        for row in groups[kind]
+    ]
+    if not kept and not fresh:
+        # 一条都没有 ⇒ 上一轮那份整份都是陈旧件（段头会写「无」）。不清掉的话，
+        # 「报告说没有」与「lists/ 里躺着几千行」会同时成立。
+        path.unlink(missing_ok=True)
+        return path
+    # 稳定排序：同 kind 内保持调用方给的顺序（那是报告里的呈现顺序）。
+    lines = sorted(kept + fresh, key=lambda line: order.get(line.split("\t", 1)[0], 99))
+    header = [
+        *entries.scope_header(LEDGER_SLUG),
+        LEDGER_COLUMNS,
+        "# 转义：各列里的 \\n \\r \\t \\\\ 写成两字符（与 overrides.tsv 同规则）",
+        f"# kind 取值：{' / '.join(LEDGER_KINDS)}",
+    ]
+    sources.atomic_write_text(path, "\n".join([*header, *lines]) + "\n")
+    return path
+
+
 def _write_list(
     out_dir: pathlib.Path,
     slug: str,
@@ -2279,10 +2445,12 @@ def _write_list(
     `render`：与内联侧**同一份**渲染函数 —— 外置文件里的每一行与它本来会内联
     的那一行逐字节相同（口径统一，不另生一套格式）。
 
-    首行作用域注释由 `entries.scope_header()` 统一给（`done` / `by-design` /
-    `override-keep` 这类文件名看不出「条目级还是组级、判决还是待办」）。
+    首行作用域注释由 `entries.scope_header()` 统一给（`residual-audit` /
+    `mixed` 这类文件名看不出「条目级还是组级、判决还是待办」）。
     它只是 `#` 注释：`_list_row_count()` 与任何读清单的人都会跳过，
     数据行仍与内联行逐字节相同。
+
+    已完成 / 保留这几段**不走这里**：它们并进 `lists/ledger.tsv`，见 `publish_ledger()`。
     """
     base = pathlib.Path(out_dir) / "lists"
     base.mkdir(parents=True, exist_ok=True)
@@ -2307,6 +2475,7 @@ def _section_body(
     out_dir: pathlib.Path | None = None,
     slug: str = "",
     render: Optional[Callable[[object], str]] = None,
+    ledger: str = "",
 ) -> List[str]:
     """某一段的正文（无行时写「无」）。
 
@@ -2321,12 +2490,18 @@ def _section_body(
     的失败态明细）复用同一条外置通路。以前它们各自循环 `for item in items: body.append(...)`
     —— 一份 5,000 条的缺口段就这样把报告撑爆，而库里已经有一个现成的「内联 + 外置」
     实现（口径只该有一份）。
+
+    `ledger` 非空时本段**只读不写**：整份明细已经由 `publish_ledger()` 落进
+    `lists/ledger.tsv`（按 `kind` 分区），这里不再各段各写一份 `.txt`，段尾也改成
+    指向台账里对应的 `kind`。这样「报告里有几条」与「台账里有几行」永远同源。
     """
     if not rows:
         # 本段本轮**一条都没有** ⇒ 上一轮的同名外置文件是陈旧件。不清掉的话，
         # 「报告说这一段是空的」与「lists/ 里躺着几千行」会同时成立，
         # 读的人无法判断哪份才是当前。
-        if out_dir is not None and slug:
+        # 台账段没有自己的 `.txt`（旧的那几份由 `_drop_stale_lists()` 按 slug 表清），
+        # 该区的行已由 `publish_ledger()` 整区替换过。
+        if out_dir is not None and slug and not ledger:
             _list_path(pathlib.Path(out_dir), slug).unlink(missing_ok=True)
         return ["无"]
     line_of: Callable[[object], str] = render if render is not None else _entry_line
@@ -2337,10 +2512,16 @@ def _section_body(
         # 只在这一处删是不够的（`_write_list` 根本不会被调用），而 `rows` 全空时
         # 走的是更上面的 `return ["无"]` —— 两处都要清，否则「这段现在没有明细」
         # 这件事永远传不到磁盘上。
-        if out_dir is not None and slug:
+        if ledger:
+            body.append(f"- 全部 {len(rows)} 条见 lists/{LEDGER_SLUG}.tsv（kind={ledger}）")
+        elif out_dir is not None and slug:
             _list_path(pathlib.Path(out_dir), slug).unlink(missing_ok=True)
         return body
-    if out_dir is not None and slug:
+    if ledger:
+        body.append(
+            f"- …（其余 {len(rest)} 条见 lists/{LEDGER_SLUG}.tsv（kind={ledger}））"
+        )
+    elif out_dir is not None and slug:
         # 条目段的外置文件仍是 TSV（`_list_line`：uid/status/原文→译文/路径，可直接
         # 用 Excel 打开）；给了 `render` 的其它段（缺口 / 失败态）沿用同一渲染，
         # 保证「外置的那一行」与「本来会内联的那一行」逐字节相同。
@@ -2397,19 +2578,16 @@ _POINTER_PREFIX = "- …（其余"
 #:
 #: **为什么还要并入 `entries.LIST_SCOPES`**：清理的另一条判据是「首行以 `# scope:` 开头」，
 #: 而 scope 头正是 `entries.scope_header()` 按 `LIST_SCOPES` 给的。曾经只列 `_section_body`
-#: 的 slug，于是 `validate` / `translate` 写的那 7 份同样带 scope 头的清单
-#: （`idle-pending` / `inferred-invisible` / `keep-decided` / `codename-keep-candidates` /
-#: `mixed-residue` / `v5-keep-candidates` / `done-groups`）被判成陈旧件删掉 ——
+#: 的 slug，于是 `validate` / `translate` 写的那几份同样带 scope 头的清单
+#: （`idle-pending` / `inferred-invisible` / `codename-keep-candidates` /
+#: `mixed-residue` / `v5-keep-candidates`）被判成陈旧件删掉 ——
 #: 一次 `verify` 就把 `validate` 刚写出的结论清单抹了，报告正文还指着它们说「见 …」。
 #: `LIST_SCOPES` 的键是「本版仍会产出」的单一来源，并进来才不会两处各列一份而漂移。
 CURRENT_LIST_SLUGS: frozenset = frozenset(
     {
-        "done",
         "missing",
         "still-english",
         "failed",
-        "by-design",
-        "override-keep",
         "coupled",
         "fixed",
         "mixed",
@@ -3063,14 +3241,15 @@ def _sections_summary(ctx: Mapping[str, object]) -> None:
     timing = _timing_body(ctx["out_dir"])
     if timing:
         merge_section(ctx["report_path"], "阶段耗时", timing, heading="## 阶段耗时")
-    for title, rows, slug in (
-        ("已翻", ctx["done"], "done"),
+    for title, rows, slug, ledger_kind in (
+        # `已翻` 的明细并进台账（`kind=done`），其余三段各写各的 `.txt`。
+        ("已翻", ctx["done"], "", "done"),
         # `missing` 与验收门（`should_translate`）**不是同一个集合**：
         # 前者是「有译文、但与源里现值不符」的明细（翻过却没落到源里），后者是
         # 「该翻未翻」的验收门。同名会让人以为是同一个数（CLI 一度打 23、报告门是 12）。
-        ("已识别未翻（明细）", ctx["missing"], "missing"),
-        ("仍英文", ctx["still_english"], "still-english"),
-        ("失败态", ctx["failed"], "failed"),
+        ("已识别未翻（明细）", ctx["missing"], "missing", ""),
+        ("仍英文", ctx["still_english"], "still-english", ""),
+        ("失败态", ctx["failed"], "failed", ""),
     ):
         # D：`已翻` 的段头**必须点明它是什么**。以前就是一个孤立的「已翻（20,561）」，
         # 读者会当成「翻了多少条」；它其实是「译文在**当前源文件**里逐条比对通过」的条数
@@ -3084,7 +3263,7 @@ def _sections_summary(ctx: Mapping[str, object]) -> None:
         merge_section(
             ctx["report_path"],
             title,
-            _section_body(rows, ctx["out_dir"], slug),
+            _section_body(rows, ctx["out_dir"], slug, ledger=ledger_kind),
             heading=heading,
         )
 
@@ -3127,7 +3306,7 @@ def _sections_residual(ctx: Mapping[str, object]) -> None:
         "**也不阻断写回**（无字节可写；仍作为同一面的续行槽位保留，不改判 `kept`）。",
         "",
     ]
-    still_body.extend(_section_body(ctx["by_design"], ctx["out_dir"], "by-design"))
+    still_body.extend(_section_body(ctx["by_design"], ctx["out_dir"], ledger="by-design"))
     # 「推断不可见」必须**紧跟**在「本来不该翻」之后：两段读起来是「确定的」与
     # 「推断的」对照，中间插别的段会让读者以为它们同属一类结论。
     if ctx["inferred_invisible"]:
@@ -3176,7 +3355,7 @@ def _sections_residual(ctx: Mapping[str, object]) -> None:
              "人工判了「保持英文」：`overrides.tsv` 显式行，或术语表里 `Term⇥Term` 的 identity 行。"
              "这是**人工决定**，下面列出以便复核（改判就改对应输入文件后重跑 validate）：", ""]
         )
-        still_body.extend(_section_body(ctx["keep_override"], ctx["out_dir"], "override-keep"))
+        still_body.extend(_section_body(ctx["keep_override"], ctx["out_dir"], ledger="override-keep"))
     if ctx["keep_decided"]:
         still_body.extend(
             [
@@ -3191,7 +3370,7 @@ def _sections_residual(ctx: Mapping[str, object]) -> None:
                 "",
             ]
         )
-        still_body.extend(_section_body(ctx["keep_decided"], ctx["out_dir"], "keep-decided"))
+        still_body.extend(_section_body(ctx["keep_decided"], ctx["out_dir"], ledger="keep-decided"))
     if ctx["coupled_rows"]:
         still_body.extend(
             ["", f"### 选择器耦合 coupled（{len(ctx["coupled_rows"])}）", "",
@@ -3816,6 +3995,9 @@ def _header_lines(
     # 抬头两行都从 `manifest` 派生（阶段名 + 互斥 verdict），不再写死 `verified`。
     head_stage = header_stage(manifest)
     head_verdict = header_verdict(manifest)
+    # 作废原因与 `check` 复用凭据时读到的是同一个函数：两处各判一次，
+    # 迟早出现「报告说还能用、闸门说不能用」。
+    head_blocker = stamp_blocker(out_dir)
     lines: List[str] = [
         "# mc-l10n 验收报告",
         "",
@@ -3828,7 +4010,7 @@ def _header_lines(
         f"- 扫描器签名：{manifest.get('scanner') or '缺失'}"
         f"（revision {scan.SCANNER_REVISION}）",
         f"- 阶段：{head_stage}",
-        f"- 判定：{head_verdict}（{_verdict_note(manifest, head_verdict)}）",
+        f"- 判定：{head_verdict}（{_verdict_note(manifest, head_verdict, head_blocker)}）",
         _counts_provenance(out_dir),
     ]
     if chain_gap_note:
@@ -3881,6 +4063,18 @@ def _publish_report(out_dir: pathlib.Path, ctx: Dict[str, object]) -> None:
             f"准备报告临时文件失败：{report_path.name}（{exc.__class__.__name__}）"
         ) from exc
     ctx["report_path"] = report_path
+    # 台账先落盘、段正文再渲染：这四段的明细来源就是这份文件（`translate` 落的那区
+    # `done-group` 由 `publish_ledger()` 原样保留）。放在这里而不是各段里，是因为
+    # 「整区替换」必须一次写全 —— 分段各写一次会让未给的那区被别人读成空白。
+    publish_ledger(
+        out_dir,
+        {
+            "done": ctx["done"],
+            "by-design": ctx["by_design"],
+            "override-keep": ctx["keep_override"],
+            "keep-decided": ctx["keep_decided"],
+        },
+    )
     _sections(ctx)
     # 段序与空段折叠在**全部段合并之后**做：段是各阶段各自 merge 进来的，只有到这里
     # 才知道这一轮究竟有哪几段、各自几行。

@@ -44,9 +44,9 @@
 
 ## `agent_plan`：派工批次与预算（默认 agent 路线）
 
-agent 路线把待译体量折成批次，参数都在这个对象里（`config.default.json` 出厂值）：
+agent 路线把待译体量折成批次，参数都在这个对象里。下表的值来自 `config.default.json`，只有最后一行两项是**代码内置兜底**（默认文件里没有，要改就写进 `config.local.json`）：
 
-| 子键 | 出厂值 | 含义 |
+| 子键 | 默认值 | 含义 |
 | --- | --- | --- |
 | `target_chars` / `target_items` / `target_groups` | 8000 / 220 / 96 | 每批**目标**：达到就切下一批 |
 | `hard_chars` / `hard_items` / `hard_groups` | 12000 / 300 / 120 | 每批**硬上限**：只在批数到顶、摊不动时才顶到 |

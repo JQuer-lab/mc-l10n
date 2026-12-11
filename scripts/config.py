@@ -114,14 +114,6 @@ def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _check_backend(value: object) -> str | None:
-    if not isinstance(value, str) or not value.strip():
-        return "必须是字符串"
-    if value != "openai-compatible":
-        return "只支持 openai-compatible（不预留其它后端）"
-    return None
-
-
 def _check_model(value: object) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return "必须是非空字符串"
@@ -213,33 +205,8 @@ def _check_response_format(value: object) -> str | None:
     return None
 
 
-#: `extra_structural_commands` 的单词形态（与 `registry._EXTRA_COMMAND_WORD` 同口径）。
-_COMMAND_WORD = re.compile(r"^[a-z0-9_-]{1,32}$")
-
-
-def _check_command_list(value: object) -> str | None:
-    """`extra_structural_commands`：命令字字符串列表（表外命令的人工放行口）。
-
-    只收小写命令字：大写会被 `registry.command_word()` 归一成小写，写进来反而让人
-    误以为「按原样匹配」；带空格 / 斜杠的一律报错，避免把整条命令塞进来当白名单。
-    重复项不算错（`set_extra_structural()` 会去重），但会在 `load()` 后按集合生效。
-    """
-    if not isinstance(value, (list, tuple)):
-        return "必须是命令字字符串列表（例如 [\"setworldspawn\"]）"
-    for item in value:
-        if not isinstance(item, str):
-            return f"列表元素必须是字符串，实际 {type(item).__name__}"
-        if not _COMMAND_WORD.match(item):
-            return (
-                f"{item!r} 不是合法命令字（只允许小写字母 / 数字 / `_` / `-`，1–32 位；"
-                "不要带 `/`、空格或参数）"
-            )
-    return None
-
-
 #: 必填键 → 类型校验函数（返回 None 表示通过，否则返回原因）。
 SCHEMA: Dict[str, object] = {
-    "backend": _check_backend,
     "model": _check_model,
     "enable_thinking": _check_bool,
     "temperature": _check_number,
@@ -256,8 +223,6 @@ SCHEMA: Dict[str, object] = {
     "prompt_version": _check_model,
     # agent 派工计划（批数 / 每批体量 / 吞吐 / 预算）；可缺省，缺省即 `agentplan.DEFAULTS`。
     AGENT_PLAN_FIELD: _check_agent_plan,
-    # 表外命令的人工放行口（只追加 structural；可缺省，老配置不会因此启动失败）
-    "extra_structural_commands": _check_command_list,
 }
 
 #: 并发度缺省值 / 下限（`<= 0` 一律按 1 处理；缺省与 `config.default.json` 同为 12）。
@@ -282,8 +247,6 @@ OPTIONAL_KEYS: Dict[str, object] = {
     # 缺省即 `agentplan.DEFAULTS`（批数首选 4 / 上限 6）。**深拷贝**：字典值若共用同一份，
     # 谁改了 `merged["agent_plan"]` 就改掉了模块级缺省，后续所有轮次跟着漂。
     AGENT_PLAN_FIELD: dict(agentplan.DEFAULTS),
-    # 缺省即「不追加任何表外命令」，行为与不设这个键时完全一致（老部署零改动可跑）。
-    "extra_structural_commands": [],
 }
 
 REQUIRED_KEYS: Tuple[str, ...] = tuple(key for key in SCHEMA if key not in OPTIONAL_KEYS)

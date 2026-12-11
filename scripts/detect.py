@@ -476,12 +476,16 @@ def _aux_id_status(
 def _json_component_text(raw: str) -> str:
     """pre-1.21.5 的 `messages` 元素可能是 JSON 文本组件，取其中的 `text`。
 
-    TODO(spec-gap)：1.21.5 前后的写法差异（JSON 字符串 ↔ 裸 SNBT 文本组件）由
-    `mc_band` 分档处理（注），但未给出**逐档精确变换**；此处只做「能解析
-    出 `{"text": …}` 就取该 `text`，否则原样」的最小实现，不猜其它键。
+    **边界**：只认裸的 `{"text": …}`，`fallback` / `raw` 一概不取 —— 解析器分不清
+    哪个键才是玩家看到的，取错键会把不该翻的文本翻出来；不取时元素按原文放行，
+    「漏检」与「误翻」之间取前者。两档写法的逐档精确变换没有权威依据，所以这里不做
+    分档猜测，只按能解析出 `text` 就取、否则原样。
 
-    **不要与另外三处「组件文本」实现合并**：本处是「旧档只认裸 `{"text":…}`」的最小
-    实现（不认 `fallback` / `raw`），合并会改变旧档的检测召回；另三处口径见各自 docstring。
+    **触发**：拿到 1.21.5 前后、且 `fallback` / `raw` 承载可见英文的夹具时，先补用例
+    钉住两档差异，再扩这里的取键逻辑（边界同样记在 `references/limits.md`）。
+
+    **不要与另外三处「组件文本」实现合并**：本处是旧档的最小实现（不认 `fallback` /
+    `raw`），合并会改变旧档的检测召回；另三处口径见各自 docstring。
     """
     stripped = (raw or "").strip()
     if not stripped.startswith("{"):
@@ -1429,7 +1433,15 @@ class _Context:
                 # 简体中文仍是英文。`book_translate` 就是给 `manifest` / 报告对账用的。
                 self._collect_book_translate(path, child)
                 self._emit_book(
-                    _page_texts(child), path, chunk, block_pos, single=False, fingerprint=fingerprint
+                    _page_texts(child),
+                    path,
+                    chunk,
+                    block_pos,
+                    single=False,
+                    fingerprint=fingerprint,
+                    # 交互页要逐槽建条目：判定（页里有没有事件、槽拆不拆得开）在
+                    # `book` 侧，这里只把页 Tag 递进去。
+                    pages=child.value.items,  # type: ignore[union-attr]
                 )
                 self._emit_book_hovers(child, path, chunk, block_pos)
                 return
@@ -1635,6 +1647,7 @@ class _Context:
         single: bool,
         fingerprint: str | None = None,
         width: str = "book",
+        pages: Sequence[nbt.Tag] | None = None,
     ) -> None:
         """`book` 载体（`raw` / `pages`）：整本同组、`group_id` 不含 slot。
 
@@ -1649,6 +1662,17 @@ class _Context:
         书名有自己的 32 字符上限与 `title` 宽度档，将来要单独给它判宽度时不必再
         复制一份本函数。**当前一律传默认 `"book"`**：改 `hints.width` 会改
         `stable_key` ⇒ 既有书名条目全部换 `uid`、译文缓存全落空，不值得。
+
+        `pages`：页 Tag 列表（与 `texts` 下标对齐）。**只有**「`extra` 里某一槽既带字、
+        又挂点击 / 悬停」的页才用它（判据是 `book.page_needs_per_slot()`）—— 那类页
+        整页压平会把按钮的字清空、按钮变隐形，所以改成「一槽一条」
+        （`field_path = <页路径>.<槽标签>`，`loc.page_ref` 记页级可见文本供事后定位）。
+        其余页仍是一条，`pages` 可以不传。
+
+        `slot` 在整本书里**连续编号**（按实际发出的条目顺序），不是「页号」也不是
+        「页内槽号」：`entries.check_group_collision()` 要求组内 `slot` 唯一，用页内
+        槽号会让不同页的 0 号撞车、整组被判 `unsupported`。没有交互页的书，编号与
+        原先的 `enumerate(kept)` 完全一致（uid 不漂）。
         """
         if single:
             if not texts or not texts[0]:
@@ -1670,17 +1694,39 @@ class _Context:
             )
             return
 
-        kept = [(index, text) for index, text in enumerate(texts) if text]
-        if not kept:
+        #: `(field_path, 原文, 页级可见文本 or None)`；页级条目第三项为 `None`。
+        planned: List[Tuple[str, str, str | None]] = []
+        for index, text in enumerate(texts):
+            if not text:
+                continue
+            page = pages[index] if pages is not None and index < len(pages) else None
+            slots: List[Tuple[str, str]] = []
+            if page is not None and book.page_needs_per_slot(page):
+                slots = book.slot_texts(page)
+            if not slots or len(slots) < 2:
+                # 拆不开（裸字符串页 / 含空键）或本来只有一槽 ⇒ 仍走整页：
+                # 压平只清「首槽之后的槽」，单槽页没有可清的东西，而整页路径还带着
+                # 「超长译文拆溢出页」这项能力。
+                planned.append((f"{path}[{index}]", text, None))
+                continue
+            for label, slot_text in slots:
+                if not slot_text:
+                    continue
+                planned.append((f"{path}[{index}].{label}", slot_text, text))
+
+        if not planned:
             return
         group_kwargs = self._book_group_kwargs(path, block_pos, chunk)
         group_id = entries.make_group_id("book", source_file=self.source_file, **group_kwargs)
-        for slot, (index, text) in enumerate(kept):
+        for slot, (field_path, text, page_ref) in enumerate(planned):
+            loc: dict = {"type": "nbt_path", "carrier": "book"}
+            if page_ref is not None:
+                loc["page_ref"] = page_ref
             self.emit(
                 original=text,
-                loc={"type": "nbt_path", "carrier": "book"},
+                loc=loc,
                 width=width,
-                field_path=f"{path}[{index}]",
+                field_path=field_path,
                 slot=slot,
                 chunk=chunk,
                 block_pos=block_pos,
@@ -2252,8 +2298,10 @@ def _append_context(entry: dict, note: str) -> None:
 def _same_block(item: Mapping[str, object], face: Mapping[str, object]) -> bool:
     """同一块方块的另一面不算「隔壁」（「旁边写了什么」的最小解释）。
 
-    TODO(spec-gap)：未显式排除同 `block_pos` 的对面，但不排除会产出
-    `↳邻「」`（同一块牌背面全空）这种退化语境，故按「邻 = 另一块方块」处置。
+    **边界**：判据只比 `block_pos` 三元组，块内没有面朝向概念 —— 一块告示牌的正面 /
+    背面 / 四侧同坐标，一律按「同一块」处置，同排接续与一般邻域都不把它算作邻。少了这条
+    会产出 `↳邻「」`（同一块牌背面全空）这种退化语境。
+    触发：报告里出现 `↳邻「」` 时按这条补用例复现，再动本函数（见 `references/limits.md`）。
     """
     if item["block_pos"] is None or face["block_pos"] is None:
         return item is face
@@ -2553,9 +2601,12 @@ def _page_texts(tag: nbt.Tag) -> List[str]:
       实测 5/8 的 `text` 页带 `extra`（新闻书第 0 页：标题在页首、整段英文在
       `extra[0].text`），只抽页首的话那段英文永远抽不到、翻不了。
 
-    一页仍然只是「一条 entry 或空」，`extra[]` 里的小字**不**拆成独立条目：它和页首
-    文本在同一个渲染块里，拆开会各翻一半、拼回去还重复。写回侧由
-    `book.rewrite_page()` 把页首写成译文、其余槽清空，所以不会重复渲染。
+    粒度分两种：**没有点击 / 悬停事件的页**仍然「一条 entry 或空」；`extra[]` 里的小字
+    不拆成独立条目 —— 它和页首文本在同一个渲染块里，拆开会各翻一半、拼回去还重复，
+    写回侧由 `book.rewrite_page()` 把页首写成译文、其余槽清空，所以不会重复渲染。
+    **带事件的页**由 `_emit_book()` 逐槽建条目（一页 N 条）：整页压平会把挂在被清空槽
+    上的按钮与提示一起抹掉，而条目仍记成「已写回」—— 那是最坏的一类假记录。
+    本函数只负责「这一页当一页算的可见文本是什么」，粒度选择在 `_emit_book()`。
     """
     if tag is None or tag.type_id != nbt.TAG_LIST:
         return []

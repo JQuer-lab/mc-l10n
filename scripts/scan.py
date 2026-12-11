@@ -1415,24 +1415,21 @@ def run(
         cfg = config.load(require_key=False)
     except config.ConfigError as exc:
         raise ScanError(f"默认配置不可用: {exc}") from exc
-    # 把 `extra_structural_commands` 与本图 `structural.tsv` 灌进登记表视图（本进程内
-    # `cmdkit._detect` 立刻按 structural 认这些词、0 字面量）。census / coverage 都基于
-    # 同一份视图。产物目录必须在**这里**算出来（纯路径计算、无副作用）：
-    # 声明文件就住在里面，算晚了这一轮就读不到，`check` 第 2 道照样报表外前缀。
+    # 把本图 `structural.tsv` 的声明灌进识别视图（本进程内 `cmdkit._detect` 立刻按
+    # structural 认这些词、0 字面量），census / coverage 都基于同一份视图。
+    # 产物目录必须在**这里**算出来（纯路径计算、无副作用）：声明文件就住在里面，
+    # 算晚了这一轮就读不到，`check` 第 2 道照样报表外前缀。
     out_dir = out_dir_for(root, work)
     try:
-        extra_structural = registry.apply_config(cfg, out_dir)
+        declared_structural = registry.apply_config(out_dir)
     except registry.RegistryError as exc:
         raise ScanError(str(exc)) from exc
-    if extra_structural:
+    if declared_structural:
         messages.append(
-            f"配置追加 structural：{len(extra_structural)} 族"
-            f"（{', '.join(sorted(extra_structural))}）"
+            f"本图声明 structural：{len(declared_structural)} 族"
+            f"（{', '.join(sorted(declared_structural))}）"
             "—— 按「无玩家可见文本」处理，不抽字面量"
         )
-    # 本图声明的**独立**一份（不含配置追加）：manifest 要记的是「这张图的声明是哪一版」，
-    # 配置追加属于全局口径，改它由 scanner 签名 / 配置校验负责，不该混进这份账。
-    declared_structural = registry.load_map_structural(out_dir)
 
     try:
         detail = sources.detect_kind_detail(root)

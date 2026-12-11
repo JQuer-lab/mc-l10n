@@ -50,7 +50,6 @@ from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 import book
 import classify
 import cmdkit
-import config
 import detect
 import entries
 import fingerprint
@@ -70,6 +69,9 @@ REJECT_STAGE = "write"
 #: 本阶段会用到的两个 `rejects.json` 规则码。
 RULE_NBT_LEN = "NBT_LEN"
 RULE_CHUNK_SECTORS = "CHUNK_SECTORS"
+#: 逐槽写回的书页「一页装不下」—— 与 `NBT_LEN`（单个字符串超字节上限）不是一回事：
+#: 这里每一条都合法，是**一页的总容量**不够，且这类页不拆页（拆了按钮会错位）。
+RULE_BOOK_PAGE_FULL = "BOOK_PAGE_FULL"
 #: 行级体检不过时的规则码（`rejects.json` 的 `rule`；`why` 见下面三档）。
 RULE_H1_LINE = "H1_LINE"
 #: 行级体检的三档归因码，与 `classify.WHY_CODES` 同名同义（各档释义见该枚举处）。
@@ -1342,6 +1344,40 @@ def _drop_blocked_groups(verdicts: List[dict]) -> set:
     return blocked
 
 
+def _mark_full_slot_pages(verdicts: List[dict]) -> None:
+    """逐槽写回的书页在**写回前**再核一次页容量：合计超一页 ⇒ 该页各条判 `toolong`。
+
+    为什么写回还要算一遍：`validate` 与 `write` 之间隔着 `translate --retry-failed`
+    与手工改 `entries.json`，而判据只看译文本身，重算一次几乎不花时间，却能挡住
+    「validate 之后又被改长」的那一类。判据是 `book.page_capacity()`，与 `validate`
+    同一个函数 —— 这是信任边界的复核，不是第二套判据。
+
+    只碰 `kind == "apply"` 的条目，且**不**把整组（整本书）翻成 `group_blocked`：
+    超页的只是这一页，同书其它页照常写。
+    """
+    groups: Dict[tuple, List[dict]] = {}
+    for item in verdicts:
+        if item["kind"] != "apply":
+            continue
+        entry = item["entry"]
+        if not book.is_book_slot_entry(entry):
+            continue
+        page = book.page_of_slot(str(entry.get("field_path") or ""))
+        if page is None:
+            continue
+        groups.setdefault((str(entry.get("source_file") or ""), page), []).append(item)
+    for items in groups.values():
+        ordered = sorted(items, key=lambda item: int(item["entry"].get("slot") or 0))
+        need, limit = book.page_capacity([str(item["target"]) for item in ordered])
+        if need <= limit:
+            continue
+        detail = f"页内交互槽合计折行 {need} 行 > 一页 {limit} 行（不拆页，需人工裁剪）"
+        for item in items:
+            item["kind"] = "toolong"
+            item["detail"] = detail
+            item["why"] = RULE_BOOK_PAGE_FULL
+
+
 def plan_file(
     source: sources.Source,
     file_entries: List[dict],
@@ -1486,6 +1522,7 @@ def plan_mca(
         return _string_at(node, str(entry.get("field_path") or ""))
 
     _drop_blocked_groups(verdicts)
+    _mark_full_slot_pages(verdicts)
     rebuilt_lines, syntax_bad, line_warnings = _rebuild_lines(verdicts, raw_line_of)
 
     chunk_of = {id(item): _chunk_index(item["entry"].get("chunk")) for item in verdicts}
@@ -1614,6 +1651,7 @@ def plan_nbt(
         return _string_at(base, str(entry.get("field_path") or ""))
 
     _drop_blocked_groups(verdicts)
+    _mark_full_slot_pages(verdicts)
     rebuilt_lines, syntax_bad, line_warnings = _rebuild_lines(verdicts, raw_line_of)
 
     applies = [item for item in verdicts if item["kind"] == "apply"]
@@ -2739,7 +2777,11 @@ def _collect_rejects(metas: List[dict]) -> List[dict]:
         meta_source = str(plan.get("source_file") or "")
         for item in plan["verdicts"]:
             if item["kind"] == "toolong":
-                rejects.append(_reject_row(item["entry"], RULE_NBT_LEN, item["detail"]))
+                rejects.append(
+                    _reject_row(
+                        item["entry"], str(item.get("why") or RULE_NBT_LEN), item["detail"]
+                    )
+                )
         for summary in plan["chunk_rejects"]:
             rejects.append(_chunk_reject_row(summary, meta_source))
         #: 行级体检不过 ⇒ 真凶槽 / 整行 `syntax_bad`（`why` 见行级体检三档）
@@ -2882,7 +2924,9 @@ def _settle_entries(metas: List[dict], reached: set, dry_run: bool) -> None:
                 item["entry"]["why"] = "ref:changed"
             elif item["kind"] == "toolong":
                 item["entry"]["status"] = "capacity_rejected"
-                item["entry"]["why"] = RULE_NBT_LEN
+                # `toolong` 有两个来源：单个字符串超字节上限（`NBT_LEN`）与逐槽书页
+                # 一页装不下（`BOOK_PAGE_FULL`，由 `_mark_full_slot_pages()` 标在条目上）。
+                item["entry"]["why"] = str(item.get("why") or RULE_NBT_LEN)
             elif item["kind"] == "skipped_existing":
                 # 目标语言文件里该键已有非空译文（不覆盖）⇒ 这条**已经
                 # 处理完了**，但一个字节都没改。以前它停在 `accepted`，于是「accepted 却
@@ -3064,11 +3108,9 @@ def run(
     messages: List[str] = []
     out_dir = scan.out_dir_for(root, work)
     try:
-        # `write` 也要认配置追加与本图声明的 structural 词 —— 整行重建时 `_detect` 与本轮
+        # `write` 也要认本图声明的 structural 词 —— 整行重建时 `_detect` 与本轮
         # `scan` 必须同口径，否则同一行会算出不同的字面量集合（体检会整行退回英文）。
-        registry.apply_config(config.load(require_key=False), out_dir)
-    except config.ConfigError as exc:
-        raise ApplyError(f"默认配置不可用: {exc}") from exc
+        registry.apply_config(out_dir)
     except registry.RegistryError as exc:
         raise ApplyError(str(exc)) from exc
 

@@ -1,8 +1,9 @@
 """结构化计数。
 
-* 计数口径键为固定 22 项，含 `scan` 拆出的两个待翻子口径（`todo_with_text` /
-  `todo_empty`）与验收段的三个恒写观测值（`audit_residual` / `rejects_now` /
-  `stale_rejects`）；详见 `COUNT_KEYS` 的注释。键白名单外的 key 直接报错（防拼写错误）。
+* 计数口径键为固定 23 项，含 `scan` 拆出的两个待翻子口径（`todo_with_text` /
+  `todo_empty`）、验收段的三个恒写观测值（`audit_residual` / `rejects_now` /
+  `stale_rejects`）与逐本完整性缺口（`book_gaps`）；详见 `COUNT_KEYS` 的注释。
+  键白名单外的 key 直接报错（防拼写错误）。
 * `to_dict()` 按阶段名分组，结构稳定：六个阶段恒定存在，键按白名单顺序输出，
   只列非零项；同一状态连续调用两次结果完全相同。
 * `--only` 重放只记本次增量、不重复累加全量：`bump()` 同时累加总量与
@@ -61,6 +62,9 @@ COUNT_KEYS = (
     "rejects_now",
     # 已过期（条目已改判 / 已落盘）的拒收行数 —— 只作诊断，不参与判定。
     "stale_rejects",
+    # 拆页写回后逐本拼回的缺口数（「绝不丢字」的直接判据，`verify` 的只读观测值）。
+    # `check` 的闸门凭据要读它：缺口 > 0 说明上一轮写回有问题，凭据必须作废。
+    "book_gaps",
 )
 
 #: 六阶段名（实现状态一律登记为阶段名）。
@@ -82,7 +86,7 @@ COUNT_PRODUCERS: Dict[str, tuple] = {
     "translate_failed": ("translate", "verify"),
     "ref_mismatch": ("write", "verify"),
     "syntax_bad": ("write", "verify"),
-    "capacity_rejected": ("write", "verify"),
+    "capacity_rejected": ("write", "verify", "validate"),
     # 组内混排只有 `write` 一个产出方（汇总口径，`verify` 不重算）
     "mixed_groups": ("write",),
     "version_exempt": ("scan", "verify"),
@@ -97,6 +101,8 @@ COUNT_PRODUCERS: Dict[str, tuple] = {
     # 两条拒收轴同样只在验收段观测：`rejects_now` 是门，`stale_rejects` 是诊断
     "rejects_now": ("verify",),
     "stale_rejects": ("verify",),
+    # 逐本完整性缺口同样只在验收段观测（报告的书本段）。
+    "book_gaps": ("verify",),
 }
 
 #: `stats.json` 里**恒写**的键（0 也是有意义的结论，不能因为「没值」就整键消失）：

@@ -4336,7 +4336,7 @@ REPORT_INCOMPLETE_STATUSES: Tuple[str, ...] = (STATUS_TODO, STATUS_FAILED)
 #: 把 1,000 行糊在 `report.md` 里既打不开也用不上。其余进 `replay.txt`（一行一个 uid，
 #: 可直接 `cut`/抄给 `--only`）。
 INLINE_FAILED_GROUPS = 20
-#: `report.md` 里「已完成组」最多内联多少行（其余进 `lists/done-groups.txt`）。
+#: `report.md` 里「已完成组」最多内联多少行（其余进 `lists/ledger.tsv` 的 `kind=done-group` 区）。
 INLINE_DONE_GROUPS = 20
 
 #: 外置清单元数据文件名（都落在产物目录里，属旁路文件，删掉不影响重放）。
@@ -4366,7 +4366,8 @@ def _report_sections(
 
       * `replay.txt` —— 一行一个未完成 uid（`uid<TAB>group_id<TAB>原因`），可直接抄
         给 `--only`；
-      * `lists/done-groups.txt` —— 一行一个已完成组（`group_id<TAB>条目数`）。
+      * `lists/ledger.tsv` 的 `kind=done-group` 区 —— 一行一个已完成组
+        （`group_id<TAB>条目数`，摘要列写「N 条」）。
 
     返回值仍是**全量**行（段头的计数与「其余 N 组」都按全量算），截断只发生在
     `_write_report()` 的渲染侧。
@@ -4412,7 +4413,7 @@ def _report_sections(
 def _write_aux_lists(
     out_dir: pathlib.Path, replay_lines: Sequence[str], done_lines: Sequence[str]
 ) -> None:
-    """落 `replay.txt` 与 `lists/done-groups.txt`（纯派生文件，写失败不影响主流程）。
+    """落 `replay.txt` 与台账的组级区（纯派生文件，写失败不影响主流程）。
 
     这两份是**旁路文件**：删掉不影响任何重放（`entries.json` 才是事实源），
     所以写失败只跳过 —— 报告瘦身不该把一个已经跑完的 translate 弄成异常退出。
@@ -4427,16 +4428,10 @@ def _write_aux_lists(
     try:
         (out_dir / REPLAY_FILE).write_text((body + "\n") if replay_lines else "\n".join(header) + "\n",
                                           encoding="utf-8")
-        lists_dir = out_dir / "lists"
-        lists_dir.mkdir(parents=True, exist_ok=True)
-        done_body = "\n".join(
-            [
-                *entries.scope_header("done-groups"),
-                "# 已完成组（重发可跳过）：列 = group_id<TAB>条目数",
-            ]
-            + list(done_lines)
-        )
-        (lists_dir / "done-groups.txt").write_text(done_body + "\n", encoding="utf-8")
+        # 组级进度并进台账（`kind=done-group`）：五份结论清单以前各占一个文件，
+        # 现在一份 `lists/ledger.tsv` 按 `kind` 分区 —— 写入口只有 `report` 一处，
+        # 免得两处各写一套列格式。
+        report.publish_ledger(out_dir, {"done-group": list(done_lines)})
     except OSError:  # pragma: no cover - 磁盘只读等环境问题，不该打断已完成的 translate
         return
 
@@ -4455,7 +4450,7 @@ def _write_report(
     只有终端看得到，报告文件里也必须留结构化落点。
 
     两段正文只留前 `INLINE_DONE_GROUPS` / `INLINE_FAILED_GROUPS` 行，
-    其余指向外置清单（`lists/done-groups.txt` / `replay.txt`）。**段头的数字与
+    其余指向外置清单（`lists/ledger.tsv` 的 `kind=done-group` 区 / `replay.txt`）。**段头的数字与
     「其余 N 组」都按全量算** —— 报告首先要回答「还剩多少」，明细只是佐证。
     """
     report_path = out_dir / "report.md"
@@ -4466,7 +4461,9 @@ def _write_report(
     done_body = list(done_rows[:INLINE_DONE_GROUPS]) or ["（无）"]
     rest_done = len(done_rows) - INLINE_DONE_GROUPS
     if rest_done > 0:
-        done_body.append(f"- 其余 {rest_done} 组见 lists/done-groups.txt")
+        done_body.append(
+            f"- 其余 {rest_done} 组见 lists/{report.LEDGER_SLUG}.tsv（kind=done-group）"
+        )
 
     failed_body = list(failed_rows[:INLINE_FAILED_GROUPS]) or ["（无）"]
     rest_failed = len(failed_rows) - INLINE_FAILED_GROUPS
@@ -5061,9 +5058,9 @@ def _stage_environment(
 
     # ---- 4. 配置（缺密钥由 config 自己抛，不包装、不回显、不回退其它后端）
     cfg = config.load(require_key=not agent_mode)
-    # 写回译文时同样要认配置追加与本图声明的 structural 词，与 `scan` 保持同一份识别口径。
+    # 写回译文时同样要认本图声明的 structural 词，与 `scan` 保持同一份识别口径。
     try:
-        registry.apply_config(cfg, out_dir)
+        registry.apply_config(out_dir)
     except registry.RegistryError as exc:
         raise TranslateError(str(exc)) from exc
     return digest, glossary_path, stale_snapshot, stale_files, cfg

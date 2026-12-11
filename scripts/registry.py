@@ -224,7 +224,8 @@ COMMAND_PATTERNS: Sequence[tuple] = (
 #: （unsupported 第 1 道）的**唯一来源**，两道闸门不得各维护一份清单。
 #: 键 = 命令首词（小写、去前导 '/'），值 = 该族的处理类别：
 #:
-#: * ``"pattern"`` —— 七条位置型正则 + 三条自有前缀（8 族）。已有专门的
+#: * ``"pattern"`` —— 七条位置型正则 + `message` / `give` / `setblock` 自有前缀。
+#: 已有专门的
 #: 字面量提取与 `cmdkit.rebuild_line()` 整行重建；上述前缀未命中的合法子命令形态
 #: （`scoreboard players reset …`、`bossbar set … value 7` 等）由 `_detect` 兜底为
 #: 「已认出、无字面量」，不掉回 `other`、不产生 `unsupported`。
@@ -242,14 +243,38 @@ COMMAND_PATTERNS: Sequence[tuple] = (
 #: 一并登记以保持表内前缀与 `EXTRA_PATTERNS` 同源。
 COMMAND_FAMILY_CLASSES: tuple = ("pattern", "component", "structural")
 
+#: message 族的命令词 —— **唯一清单**：`cmdkit.EXTRA_PATTERNS` 的前缀、登记表、
+#: 审计复算都从这里取。少登记一个词等于那条命令的正文静默不翻（且第 1 道闸门卡死）。
+#: 两组按「正文前面有没有目标参数」分（依据 Minecraft Wiki `Commands` 的语法，
+#: 六个词都是 greedy phrase，正文吃掉行尾整段）：
+#:   * 无目标：`say <message>`、`me <action>`、`teammsg <message>`（`tm` 是它的别名）；
+#:   * 带目标：`tell` / `msg` / `w <targets> <message>`（三者互为别名，共一套语法）。
+MESSAGE_WORDS_NO_TARGET: tuple = ("say", "me", "teammsg", "tm")
+MESSAGE_WORDS_WITH_TARGET: tuple = ("tell", "msg", "w")
+
+#: 两组之和（取用只看它，不要再手抄一份清单）。
+MESSAGE_WORDS: frozenset = frozenset(MESSAGE_WORDS_NO_TARGET) | frozenset(
+    MESSAGE_WORDS_WITH_TARGET
+)
+
 COMMAND_FAMILIES: Dict[str, str] = {
-    # -- 七条正则 + 三条自有前缀（8 族） ------------------------------
+    # -- 七条正则 + `message` / `give` / `setblock` 自有前缀 -----------------
     "tellraw": "pattern",
     "title": "pattern",
     "scoreboard": "pattern",
     "bossbar": "pattern",
     "team": "pattern",
     "say": "pattern",
+    # message 族：正文是玩家可见聊天文本，且是**纯文本位置参数**（不是组件 JSON），
+    # 抽取与写回走 `cmdkit` 的同一棵裸文本分支。词表在 `MESSAGE_WORDS_*` ——
+    # 本表必须与它逐词对齐（`cases_registry` 有双向断言）。
+    # 按 structural 登记会把「表外卡死」换成「已认领但静默不翻」，更糟。
+    "tell": "pattern",
+    "msg": "pattern",
+    "w": "pattern",
+    "me": "pattern",
+    "teammsg": "pattern",
+    "tm": "pattern",
     "give": "pattern",
     "setblock": "pattern",
     # -- 实测可携带文本组件（5 族） ---------------------------------------
@@ -282,18 +307,14 @@ COMMAND_FAMILIES: Dict[str, str] = {
     #      `warden_spawn_tracker` / `debugconfig` / `debugmobspawning` / `debugpath`）。
     #
     # 归类口径（只按「这条命令自己带不带玩家可见文本」判，不按印象）：
-    #   * `pattern` 8 族：显示名/正文是**位置参数**（七条正则 + `say` 自有前缀）；
+    #   * `pattern` 族：显示名/正文是**位置参数**（七条正则 + `message` / `give` /
+    #     `setblock` 自有前缀）；
     #   * `component` 5 族：参数里嵌**文本组件 JSON / SNBT**（`execute` / `data` /
     #     `summon` / `item`，见上方 `item` 注释；`clear` 同）；
     #   * `structural` 84 族：纯 ID / 坐标 / 数值 / 枚举，无自由文本。
     #     `return run <子命令>` 的已知限制照旧（`return` 归 structural 即 0 字面量）。
     #
-    # **故意不入表**：`msg` / `w` / `me` / `tm` / `teammsg` —— 它们的正文是玩家可见聊天
-    # 文本，但形态是「纯文本参数」而非组件 JSON，按 structural 入表等于把「表外卡死」
-    # 换成「已认领但静默不翻」，更糟。它们要等一个 `message` 类才能正确抽取/写回，
-    # 属单独立项；`tell` 是同一笔历史欠账，暂时仍按 structural 登记。
-    # 另：`setworldspawn` 这类**将来**才用到的命令，可先用配置
-    # `extra_structural_commands` 放行（`family_class()`），不必改源码。
+    # message 族的七个词全在表内，词表以 `MESSAGE_WORDS_*` 为唯一来源（本表逐词对齐）。
     "advancement": "structural",   "attribute": "structural",
     "ban": "structural",           "ban-ip": "structural",
     "banlist": "structural",       "chase": "structural",   "clone": "structural",
@@ -328,7 +349,7 @@ COMMAND_FAMILIES: Dict[str, str] = {
     "stop": "structural",          "stopsound": "structural",
     "stopwatch": "structural",     "swing": "structural",
     "tag": "structural",           "teleport": "structural",
-    "tell": "structural",          "test": "structural",
+    "test": "structural",
     "tick": "structural",          "time": "structural",
     "tp": "structural",            "transfer": "structural",
     "trigger": "structural",       "unpublish": "structural",
@@ -347,47 +368,40 @@ COMMAND_FAMILIES: Dict[str, str] = {
     "metfunction": "structural",
 }
 
-#: 追加命令的词形（与 `config._check_command_list()` 同一口径；小写、无空格）。
-_EXTRA_COMMAND_WORD = re.compile(r"^[a-z0-9_-]{1,32}$")
-
-#: 配置追加的 `structural` 命令（表外命令的人工放行口）。
+#: 进程级的「本图声明」视图（`structural.tsv` 在**识别层**的影子）。
 #:
-#: **只允许追加成 structural**：开「配置能让工具翻任意命令」的口子会把漏翻洗成正常。
-#: 进程级注入（`set_extra_structural()`），由 `apply_config()` 从
-#: `cfg["extra_structural_commands"]` 灌入；跑用例前用空集复位。
-#: 已登记在 `COMMAND_FAMILIES` 里的词以登记表为准（追加不会改类别）。
-_EXTRA_STRUCTURAL: frozenset = frozenset()
+#: 登记表是全局口径（改源码），这份是逐图口径（人写 `structural.tsv`）：
+#: `apply_config()` 每次调用**整体重建**（不是累加），所以同一进程连着跑两张图，
+#: 前一张的声明不会漏到后一张。判据仍是「只当 structural」—— 声明不可能把某个词
+#: 变成可翻族，开口子会把漏翻洗成正常。
+_DECLARED_STRUCTURAL: frozenset = frozenset()
 
 
-def set_extra_structural(words: Sequence[str] | None = None) -> frozenset:
-    """设置进程级追加的 `structural` 命令；传 `None` / 空即清空。
-
-    词形由 `config._check_command_list()` 把关；这里再兜一次（同进程内直接调用时
-    可能绕过配置校验），非法词**静默丢弃**而不是抛错 —— 它是「放行口」，不是数据源。
-    """
-    cleaned = set()
-    for word in words or ():
-        text = str(word).strip().lower()
-        if _EXTRA_COMMAND_WORD.match(text):
-            cleaned.add(text)
-    return _install_extra(sorted(cleaned))
+def _install_declared(words: Iterable[str]) -> frozenset:
+    """装进进程视图（调用方保证已归一、已校验词形）。"""
+    global _DECLARED_STRUCTURAL
+    _DECLARED_STRUCTURAL = frozenset(
+        str(word).strip().lower() for word in words if str(word).strip()
+    )
+    return _DECLARED_STRUCTURAL
 
 
-def extra_structural() -> frozenset:
-    """当前进程追加的 `structural` 命令集（`check.known_prefixes()` 要取并集）。"""
-    return _EXTRA_STRUCTURAL
+def declared_structural() -> frozenset:
+    """当前进程生效的本图声明（`check.known_prefixes()` 取并集，见 `family_class()`）。"""
+    return _DECLARED_STRUCTURAL
 
 
 def family_class(word: str) -> str | None:
     """命令首词 → 类别（`pattern` / `component` / `structural`），未知返回 `None`。
 
     `cmdkit._detect()` / `_collect()` / `check.known_prefixes()` 都走这一份，
-    不许各自维护「登记表 + 配置」两套清单。登记表优先于配置追加。
+    不许各自维护第二张清单。**先看登记表，再看本图声明**：登记表优先，所以声明一个
+    已登记为 `pattern` 的词不会改变它的判定（`load_map_structural()` 对那种行直接报错）。
     """
     known = COMMAND_FAMILIES.get(word)
     if known is not None:
         return known
-    return "structural" if word in _EXTRA_STRUCTURAL else None
+    return "structural" if word in _DECLARED_STRUCTURAL else None
 
 
 # --------------------------------------------------------------------------
@@ -402,16 +416,9 @@ class RegistryError(ValueError):
 #: 声明文件的名字（产物目录下，人写）。首次 `scan` **之前**建好才生效。
 MAP_STRUCTURAL_FILE = "structural.tsv"
 
-#: 声明允许的词形：比配置那条（`_EXTRA_COMMAND_WORD`）略宽 —— 模组命令常带命名空间
-#: （`animated_java:metfunction` 这类），把 `:` 与 `.` 放进来才收得住。
+#: 声明允许的词形：模组命令常带命名空间（`animated_java:metfunction` 这类），
+#: 把 `:` 与 `.` 放进来才收得住。
 _MAP_COMMAND_WORD = re.compile(r"^[a-z0-9_.:-]{1,64}$")
-
-
-def _install_extra(words: Iterable[str]) -> frozenset:
-    """装进进程级集合（调用方保证已归一）。"""
-    global _EXTRA_STRUCTURAL
-    _EXTRA_STRUCTURAL = frozenset(str(word) for word in words)
-    return _EXTRA_STRUCTURAL
 
 
 def load_map_structural(out_dir: str | pathlib.Path | None = None) -> frozenset:
@@ -482,26 +489,22 @@ def declared_hash(words: Iterable[str]) -> str:
     return hashlib.sha256("\n".join(sorted(set(words))).encode("utf-8")).hexdigest()[:16]
 
 
-def apply_config(
-    cfg: Mapping[str, object] | None, out_dir: str | pathlib.Path | None = None
-) -> frozenset:
-    """把配置里的 `extra_structural_commands` 与本图声明灌进本进程。
+def apply_config(out_dir: str | pathlib.Path | None = None) -> frozenset:
+    """把本图 `structural.tsv` 装进进程视图并返回它（纯本图口径，无全局配置）。
 
-    不读文件（除 `structural.tsv` 外）、不校验配置（那是 `config.py` 的事）——
-    `scan` / `check` / `apply` / `translate` 在各自的 `config.load()` 之后调用一行即可。
+    从前这里还并一份「配置里的表外命令白名单」，那个放行口已删除：表外命令族
+    只有两条路 —— 登记进 `COMMAND_FAMILIES`（全局，改源码），或在该图写
+    `structural.tsv`（逐图，人写）。第三条「配置里偷偷放行」的路会让人以为某族已处理，
+    实际它只是不再报 unsupported，条目却一条都没建。
 
-    `out_dir` 非空时叠加该图的 `structural.tsv`；**每次调用都整体重建**进程级集合
-    （不是累加），所以同一进程里连着跑两张图不会把前一张的声明带过去。
+    `out_dir` 为空 ⇒ 清空视图（不累加上一次的）。声明文件不合法时抛 `RegistryError`。
     """
-    value = (cfg or {}).get("extra_structural_commands")
-    declared = set_extra_structural(value if isinstance(value, (list, tuple)) else None)
-    if out_dir is None:
-        return declared
-    merged = declared | load_map_structural(out_dir)
-    return _install_extra(sorted(merged))
+    declared = load_map_structural(out_dir) if out_dir is not None else frozenset()
+    return _install_declared(sorted(declared))
 
-#: 从登记表派生的只读集合（**只含表内族**；判定一律走 `family_class()`，它会并上
-#: 配置追加的 `structural` 词。直接拿这两个集合做 `in` 判断会漏掉追加项）。
+
+#: 从登记表派生的只读集合（**只含表内族**；判定一律走 `family_class()`）。
+#: 直接拿这两个集合做 `in` 判断读起来更快，但它们的口径与 `family_class()` 相同。
 COMPONENT_FAMILIES: frozenset = frozenset(
     name for name, cls in COMMAND_FAMILIES.items() if cls == "component"
 )

@@ -26,11 +26,17 @@
     looks_text → auto_skip → keep_shape → protect → is_decoration → is_fixed_slot
     → classify.visible_english（≥1 个 ASCII 单词且不含 CJK）
 
-文本抽取这一层同理：`command_texts()` 是 `cmdkit.scan_line()` 的薄封装 —— **不许**
-在此模块内另写第二套命令字面量抽取逻辑。要改「收哪些」，改 `registry` 的键表
+文本抽取这一层：`command_texts()` 是 `cmdkit.scan_line()` 的薄封装 —— **不许**
+在此模块内另写一套「哪些键的值算文本」的实现。要改「收哪些」，改 `registry` 的键表
 （那是唯一权威）。2026-12-02 之前本模块自己写了一套括号栈扫描器，与提取侧各判一套，
 实测同一行 `summon minecraft:block_display …`：提取侧一个都不收、审计侧报 80+ 个
 （`fixed` / `textures` / base64 值）。两份实现必然分叉，已删。
+
+但「完全共用一份实现」的代价是：提取链整段漏扫时，审计跟着一起看不见 —— 交叉验证
+就只剩一句口号。所以另有一条**范围刻意很窄**的独立复算 `_bare_positional()`：它自带
+一张前缀表（不从 `registry` 取），只认「命令正文是行尾整段裸文本」这一类，命中就报。
+两条路径的产出行按 `(field_path, 文本)` 合并去重（`_command_file_rows()`），谁也没
+多报、谁漏了另一个补上；覆盖面由 `audit()` 返回的 `coverage` 字段如实标出。
 
 `visible_english` 的档位是 1（不是 2）：不得因「≥N 个 ASCII 单词」把两词 /
 单词 UI 文案漏出清单。原先的 2 让单单词一律 `skip:one-word`，而 `dispatchable()`
@@ -374,6 +380,99 @@ def command_texts(line: str, _depth: int = 0) -> List[str]:
     return out
 
 
+#: 独立复算的前缀表 —— **刻意与 `registry.COMMAND_PATTERNS` / `cmdkit.EXTRA_PATTERNS`
+#: 各写一份**：这条路径存在的意义就是「不经过提取链也看得见正文」，共用同一张表等于
+#: 同源，漏扫时两边一起漏，交叉验证只剩口号。语法照 Minecraft Wiki `Commands` 独立写，
+#: 每条前缀都必须把参数吃到正文之前（正文是行尾 greedy 整段）。
+#:
+#: 防误报的唯一防线是「子命令与参数个数写进前缀」：`team add red`（无显示名）、
+#: `team modify red color blue`（`blue` 是颜色值）、`scoreboard objectives add x dummy`
+#: （无显示名）三条都不命中 ⇒ 0 条候选。
+_BARE_PREFIXES: Tuple["re.Pattern", ...] = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"^say\s+",
+        r"^me\s+",
+        r"^teammsg\s+",
+        r"^tm\s+",
+        r"^tell\s+\S+\s+",
+        r"^msg\s+\S+\s+",
+        r"^w\s+\S+\s+",
+        r"^title\s+\S+\s+(?:title|subtitle|actionbar)\s+",
+        r"^team\s+add\s+\S+\s+",
+        r"^team\s+modify\s+\S+\s+(?:prefix|suffix|displayname)\s+",
+        r"^bossbar\s+add\s+\S+\s+",
+        r"^bossbar\s+set\s+\S+\s+name\s+",
+        r"^scoreboard\s+objectives\s+add\s+\S+\s+\S+\s+",
+        r"^scoreboard\s+objectives\s+modify\s+\S+\s+displayname\s+",
+    )
+)
+
+#: 正文以这些字符开头 ⇒ 是组件本体或引号写法，归提取侧按键名收内层，这条路径不重复报。
+_BODY_NOT_BARE = '{["\''
+
+#: 独立复算覆盖的命令词（与 `_BARE_PREFIXES` 同源：每个词至少有一条前缀）。
+#: 报告逐字印这一串；用例逐词验「代表行确实报得出」，两边不会静默分叉。
+_BARE_FAMILY_LABELS: tuple = (
+    "say", "me", "teammsg", "tm", "tell", "msg", "w",
+    "title", "team", "bossbar", "scoreboard",
+)
+
+
+def coverage() -> Dict[str, List[str]]:
+    """独立复算覆盖了哪些命令族、其余哪些只与提取侧共用一份实现（如实上报，不吹）。
+
+    `independent` 是「`.mcfunction` 的行尾裸正文自己能看见」的族；`shared_only` 是
+    其余已登记族 —— 它们仍然被审计，但走的是提取侧同一份实现，提取链整段漏扫时
+    审计也看不见。报告必须把这条差别写出来，否则「独立第二读法」会被读成全量独立。
+    """
+    independent = list(_BARE_FAMILY_LABELS)
+    return {
+        "independent": independent,
+        "shared_only": sorted(set(registry.COMMAND_FAMILIES) - set(independent)),
+    }
+
+
+def coverage_line() -> str:
+    """报告用的覆盖说明（一句话）：谁独立复算、谁只共用实现，各自意味着什么。"""
+    cov = coverage()
+    return (
+        "覆盖面：`.mcfunction` 的行尾裸正文另有一条**独立复算**（自带前缀表、不经过"
+        f"提取链）：{' / '.join(cov['independent'])}；其余 {len(cov['shared_only'])} 个"
+        "已登记命令族与提取侧共用同一份实现 —— 共用意味着提取链整段漏扫时本段也看不见。"
+    )
+
+
+def _bare_positional(line: str) -> str | None:
+    """独立复算一条命令的**行尾裸文本**：命中返回正文，否则 `None`（纯函数）。
+
+    与 `command_texts()` 的关系是「交叉验证」而不是「同一份实现」：
+
+    * `command_texts()` 走提取链（`cmdkit.scan_line()`），覆盖组件键、引号、嵌套命令；
+    * 本函数只看「命令正文是行尾整段裸文本」这一类（`say` / `tell` / `title` /
+      `team add` 的显示名 …），前缀表自带、不看登记表 —— 提取链整段漏扫时它仍报。
+
+    边界：`#` 整行注释与空行跳过；`$` 宏行剥一层 `$` 看内层（与提取侧的宏边界同线）；
+    正文为空、或以 `{` / `[` / 引号开头 ⇒ 不报（组件本体与引号写法由提取侧负责）。
+    """
+    text = (line or "").strip()
+    if text.startswith("/"):
+        text = text[1:].lstrip()
+    if not text or text.startswith("#"):
+        return None
+    if text.startswith("$"):
+        text = text[1:].lstrip()
+    for pattern in _BARE_PREFIXES:
+        match = pattern.match(text)
+        if match is None:
+            continue
+        body = text[match.end() :].strip()
+        if not body or body[0] in _BODY_NOT_BARE:
+            return None
+        return body
+    return None
+
+
 def _append_text(out: List[str], content: str) -> None:
     """一个引号串的去向：组件（JSON）取内层文本，其余整串当候选。"""
     s = str(content or "").strip()
@@ -476,7 +575,12 @@ def _nbt_file_rows(
 
 
 def _command_file_rows(source: sources.Source) -> Iterator[Tuple[str, str]]:
-    """`.mcfunction`：逐行取引号串，`field_path` 是 `line[n]`（与 `detect` 同口径，1 起）。"""
+    """`.mcfunction`：逐行取候选文本，`field_path` 是 `line[n]`（与 `detect` 同口径，1 起）。
+
+    一行里两个来源合并：提取链（`command_texts()`）与独立复算（`_bare_positional()`），
+    按文本去重 —— 两者重合是常态，重合的只报一次；只被其中一个看见的照报，这正是
+    「整段漏扫」与「复算缺口」都跑不掉的原因。
+    """
     try:
         text = source.read_bytes().decode("utf-8", "replace")
     except (OSError, sources.SourcesError):
@@ -485,7 +589,15 @@ def _command_file_rows(source: sources.Source) -> Iterator[Tuple[str, str]]:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        for value in command_texts(line):
+        values = command_texts(line)
+        bare = _bare_positional(line)
+        if bare is not None and bare not in values:
+            values.append(bare)
+        seen: set = set()
+        for value in values:
+            if value in seen:
+                continue
+            seen.add(value)
             yield f"line[{lineno}]", value
 
 
@@ -933,6 +1045,8 @@ def audit(
         # 旧两段格式的白名单行数：**不进 `counts`**（那里的键集合被用例与报告钉住），
         # 单列一个字段让报告能说「这 N 行不生效」。静默失效是最坏结果。
         "allow_legacy": allow_legacy,
+        # 独立复算的覆盖范围：报告照此印一行，别让「第二条读法」被读成全量独立。
+        "coverage": coverage(),
     }
 
 

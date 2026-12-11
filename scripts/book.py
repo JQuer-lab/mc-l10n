@@ -19,6 +19,10 @@
   （`page_kind() == "translate"` / `translate_keys()`）。注意「有没有键」优先于
   「有没有可见字面」—— 实测规则书的分隔页是「一段 `---` + `extra` 里的键」，
   先判可见文本会把它误判成 `text` 页并写书页（见 `page_kind()`）。
+* **带字的交互槽不许压平**：`rewrite_page()` 只清「首槽之后的槽」，清掉的是字、
+  事件兄弟字段还在 —— 于是按钮成了看不见也点不到的空气。这类页由
+  `page_needs_per_slot()` 判出来、在 `detect` 侧**逐槽建条目**，写回走普通
+  `nbt.set_str`（不进整本重建）。
 
 ## 依赖方向
 
@@ -28,7 +32,7 @@
 from __future__ import annotations
 
 import re
-from typing import Dict, Iterator, List, Mapping, Tuple
+from typing import Dict, Iterator, List, Mapping, Sequence, Tuple
 
 import layout
 import nbt
@@ -102,12 +106,47 @@ def is_book_page_entry(entry: Mapping[str, object]) -> bool:
       走 `nbt.set_str` 就够，绝不能进整本重建（它不在 `pages` 列表里）；
     * 只认 `pages[N]` —— 同一本书的 `generation` / `resolved` 之类根本不建条目。
 
+    **页内槽**（`pages[N].raw.extra[0].text`）不在本判据里：那不是「一页」，不进整本
+    重建，走普通 `nbt.set_str`。判「是不是书里的一段字」用 `is_book_text_entry()`。
+
     `apply`（要不要整本重建）与 `report`（对账该拿首块还是整段比）都用它，只此一份。
     """
     loc = entry.get("loc")
     if not isinstance(loc, Mapping) or loc.get("carrier") != "book":
         return False
     return is_page_path(str(entry.get("field_path") or ""))
+
+
+def slot_page_index(path: str | None) -> int | None:
+    """`…pages[3].raw.text` ⇒ `3`；不是页内槽路径返回 `None`。"""
+    match = _PAGE_SLOT.search(str(path or ""))
+    return int(match.group(1)) if match else None
+
+
+def is_book_slot_entry(entry: Mapping[str, object]) -> bool:
+    """条目 → 是否「带交互的书页里的一段」（`carrier == "book"` 且路径是页内槽）。"""
+    loc = entry.get("loc")
+    if not isinstance(loc, Mapping) or loc.get("carrier") != "book":
+        return False
+    return slot_page_index(str(entry.get("field_path") or "")) is not None
+
+
+def is_book_text_entry(entry: Mapping[str, object]) -> bool:
+    """条目 → 书里的一段**正文**（整页 or 页内槽）。
+
+    `validate` 的两条「书里不做文本守恒」判据（不并前槽、换行不守恒）都要覆盖两种
+    粒度 —— 页内槽的换行同样是排版，不是分段。
+    """
+    return is_book_page_entry(entry) or is_book_slot_entry(entry)
+
+
+def page_of_slot(path: str | None) -> str | None:
+    """页内槽路径 ⇒ 它所在的**页**路径（`…pages[3].raw.text` ⇒ `…pages[3]`）。"""
+    text = str(path or "")
+    match = _PAGE_SLOT.search(text)
+    if match is None:
+        return None
+    return text[: match.start(2) - 1]
 
 
 def container_of(path: str | None) -> str | None:
@@ -249,6 +288,99 @@ def text_slots(tag: nbt.Tag) -> List[Tuple[str, nbt.Tag]]:
     return out
 
 
+def _has_event_keys(tag: nbt.Tag) -> bool:
+    """该组件自身挂着点击 / 悬停事件（不看后代）。"""
+    if tag is None or tag.type_id != nbt.TAG_COMPOUND:
+        return False
+    for name in _CLICK_KEYS + _HOVER_KEYS:
+        event = nbt.compound_get(tag, name)
+        if event is not None and event.type_id == nbt.TAG_COMPOUND:
+            return True
+    return False
+
+
+def page_needs_per_slot(page: nbt.Tag) -> bool:
+    """这页**必须逐槽写**吗？判据是「压平会真的删掉带字的交互点」。
+
+    为什么不是「页里有事件就拆」：`rewrite_page()` 只改 `TAG_String` 的 `value`，
+    `click_event` / `hover_event` 这些兄弟字段原样保留。真正被破坏的只有一种情形 ——
+    **译入的不是首槽**：那一槽的字被清空，挂在它（或它祖先）上的按钮就成了「看不见
+    也点不到的空气」，玩家看到的是按钮消失了，而条目仍记成「已写回」。
+
+    所以只有「`extra` 里某一槽既带字、又（自身或祖先）带事件」才拆。反过来：
+
+    * 事件挂在**页首**（`{text:"…", click_event:{…}}`）⇒ 首槽就是写入位，译文仍可点，
+      不拆 —— 而且保住「超长译文拆溢出页」这条能力；
+    * `extra` 里那一槽本来就**没有字**（只有 `hover_event` 提示）⇒ 压平只清一个空串，
+      提示照旧，不拆。
+
+    拆了就是 `slot_texts()` 的粒度：一槽一条、各走 `nbt.set_str`，兄弟字段一个不动。
+    """
+    flags: List[Tuple[str, str, bool]] = []
+    _slot_flags(page, "", False, flags, root=True)
+    for index, (_label_text, text, under_event) in enumerate(flags):
+        if index >= 1 and under_event and text:
+            return True
+    return False
+
+
+def _slot_flags(
+    tag: nbt.Tag,
+    prefix: str,
+    under_event: bool,
+    out: List[Tuple[str, str, bool]],
+    root: bool = False,
+) -> None:
+    """按渲染顺序收集 `(标签, 文本, 祖先是否带事件)`，与 `text_slots()` 同序。
+
+    `root=True` 只用于页根：页根自己的事件**不下传** —— 它的字写在首槽，压平后仍在。
+    """
+    if tag is None:
+        return
+    if tag.type_id == nbt.TAG_STRING:
+        out.append((prefix, str(tag.value), under_event))
+        return
+    if tag.type_id != nbt.TAG_COMPOUND:
+        return
+    unwrapped = _unwrap_filterable(tag)
+    if unwrapped is not None:
+        _slot_flags(unwrapped[1], _join(prefix, unwrapped[0]), under_event, out)
+        return
+    here = under_event or (not root and _has_event_keys(tag))
+    for name in nbt.COMPONENT_TEXT_KEYS:
+        child = nbt.compound_get(tag, name)
+        if child is not None and child.type_id == nbt.TAG_STRING:
+            out.append((_label(prefix, name), str(child.value), here))
+            break
+    extra = nbt.compound_get(tag, _EXTRA)
+    if extra is not None and extra.type_id == nbt.TAG_LIST:
+        for index, item in enumerate(extra.value.items):  # type: ignore[union-attr]
+            _slot_flags(item, _join(prefix, f"extra[{index}]"), here, out)
+
+
+def slot_texts(page: nbt.Tag) -> List[Tuple[str, str]]:
+    """该页**逐槽**的 `(标签, 文本)`；拆不开的页返回空表。
+
+    `detect` 拿它给「必须逐槽写」的页（`page_needs_per_slot()`）建条目：标签直接拼在
+    页路径后面当 `field_path`（`…pages[3].raw.extra[0].text`），所以**标签必须是可导航
+    的路径**。
+
+    两种页拆不开，返回空表（调用方退回「一页一条」）：
+
+    * 裸 `TAG_String` 页 —— 槽没有标签，路径无处可拼；
+    * 任一槽的标签含空键（`raw.""`）—— 路径表达式表达不了空段（`parse_path` 会把它
+      切成两个 token），拼出来写不回去。
+
+    空文本的槽照样占一个位置（`slot` 序号不随空槽塌缩），过滤由调用方做。
+    """
+    out: List[Tuple[str, str]] = []
+    for label, slot in text_slots(page):
+        if not label or '.""' in label:
+            return []
+        out.append((label, str(slot.value)))
+    return out
+
+
 def _collect_slots(tag: nbt.Tag, prefix: str, out: List[Tuple[str, nbt.Tag]]) -> None:
     if tag is None:
         return
@@ -274,6 +406,12 @@ def _collect_slots(tag: nbt.Tag, prefix: str, out: List[Tuple[str, nbt.Tag]]) ->
 
 #: 悬停事件的键名（26.3 是 `hover_event`，1.20.x 及更早是驼峰 `hoverEvent`）。
 _HOVER_KEYS: Tuple[str, ...] = ("hover_event", "hoverEvent")
+#: 点击事件的键名（同上，两种写法）。
+_CLICK_KEYS: Tuple[str, ...] = ("click_event", "clickEvent")
+
+#: 页内**槽路径**：`…pages[3].raw.extra[0].text`。与 `_PAGE_INDEX`（整页）互斥：
+#: 前者要求 `pages[N]` 后面还有内容，后者要求 `pages[N]` 就在行尾。
+_PAGE_SLOT = re.compile(r"(?:^|\.)pages\[(\d+)\]\.(.+)$")
 
 #: 悬停事件里承载文本的键（新版 `value`，老版 `contents`）。
 _HOVER_VALUE_KEYS: Tuple[str, ...] = ("value", "contents")
@@ -436,6 +574,28 @@ def pages_needed(text: str, lines: int | None = None) -> int:
 def exceeds_capacity(text: str, lines: int | None = None) -> bool:
     """这段译文拆页后是否超过 `MAX_PAGES`（唯一拒收条件，`validate` / `translate` 共用）。"""
     return pages_needed(text, lines) > MAX_PAGES
+
+
+def page_capacity(texts: Sequence[str], lines: int | None = None) -> Tuple[int, int]:
+    """一页各槽译文**合计**折行几行 / 一页最多几行：`(需要, 上限)`。
+
+    只对「逐槽写回」的页有意义：那类页不拆页（拆页会把 `click_event` 与溢出页错位，
+    玩家点了按钮跳到别人的页上），所以「一页放不下」只能整页拒收。
+
+    合计口径与渲染同源 —— 槽按顺序拼接后再折行（`layout.wrap_lines()`，`\n` 硬断、
+    逐段按 `book` 档的 112px 折行），与 `visible_text()` 的拼接顺序一致。**不另判
+    单行像素**：`wrap_lines()` 已经把超宽的词按字符硬断（与客户端 `LineBreakFinder`
+    同口径），再叠一道像素判据只会拒掉实际上排得下的页。
+    """
+    limit = int(lines) if lines is not None else int(layout.LIMITS["book"][1])
+    joined = "".join(str(text) for text in texts)
+    return layout.wrap_lines(joined, "book"), limit
+
+
+def exceeds_page(texts: Sequence[str], lines: int | None = None) -> bool:
+    """这些槽的译文合计是否超过一页（`page_capacity()` 的布尔形态）。"""
+    need, limit = page_capacity(texts, lines)
+    return need > limit
 
 
 def stored_value(text: str, lines: int | None = None) -> str:

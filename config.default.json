@@ -1,5 +1,4 @@
 {
-  "backend": "openai-compatible",
   "model": "qwen3.8-flash",
   "enable_thinking": false,
   "temperature": 0.2,
@@ -14,7 +13,6 @@
   "retries": 2,
   "response_format": {"type": "json_object"},
   "prompt_version": "v14",
-  "extra_structural_commands": [],
   "agent_plan": {
     "target_chars": 8000,
     "target_items": 220,

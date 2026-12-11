@@ -250,6 +250,9 @@ WHY_CODES: frozenset = frozenset(
         "SCHEMA",
         "NBT_LEN",
         "CHUNK_SECTORS",
+        # 逐槽写回的书页「一页装不下」：每条译文都合法，是一页的总容量不够，
+        # 且这类页不拆页（拆了按钮会错位到别的页）⇒ 只能整页拒收等人工裁剪。
+        "BOOK_PAGE_FULL",
         "translate:api",
         "translate:circuit",
         "translate:placeholder",

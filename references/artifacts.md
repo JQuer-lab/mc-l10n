@@ -61,23 +61,28 @@
 报告的外置通路**按需**生成清单，所以文件名不是一张固定名单，而是
 **报告里那一段的英文名**：
 
-- **`report` 的明细段**：`done` / `missing` / `still-english` / `failed` /
-  `failed-<状态>` / `by-design` / `inferred-invisible` / `override-keep` /
-  `keep-decided` / `coupled` / `fixed` / `mixed` / `residual-manual` /
-  `residual-others` / `residual-audit` / `syntax-bad-<规则>` / `low-conf` /
-  `idle-pending`。名字就是 `_section_body(..., slug)` 的那个 slug。
+- **`report` 的明细段**：`missing` / `still-english` / `failed` /
+  `failed-<状态>` / `inferred-invisible` / `coupled` / `fixed` / `mixed` /
+  `residual-manual` / `residual-others` / `residual-audit` /
+  `syntax-bad-<规则>` / `low-conf` / `idle-pending`。名字就是
+  `_section_body(..., slug)` 的那个 slug。
+- **并进台账的五段**：`已翻` / `已完成组` / `本来不该翻` / `人工保留` /
+  `人工裁决保留` 的明细**不各占一个文件**，全部落在 `lists/ledger.tsv`，
+  由 `kind` 列区分（`done` / `done-group` / `by-design` / `override-keep` /
+  `keep-decided`）。报告段尾指向的是那份台账与对应的 `kind`。
 - **`validate` / `translate` 的独立清单**：`decisions.tsv`、`override-candidates.tsv`、
   `idle-pending.tsv`、`v5-keep-candidates.txt`、`codename-keep-candidates.txt`、
   `mixed-residue.txt`、`rejects-faces.txt`、`alias-unlanded.txt`、
-  `rejects-<规则>.txt`、`done-groups.txt`、`status.tsv`。
+  `rejects-<规则>.txt`、`status.tsv`。
 - 首行 `# scope:` 的文案由 `entries.LIST_SCOPES` 一处定义；**有 scope 的 `.txt`
   就是「本版仍会产出」的**，`report` 清理陈旧件时按它 + `report.CURRENT_LIST_SLUGS`
   双重判断，不会误删。
 
 清单的落盘时机决定了「文件在不在」：**本轮该段没有超出内联上限时文件不存在**
-（不是空文件）；全内联 / 整段为空时，上一轮的同名文件会被删掉。所有清单都可在下次
-跑到相应阶段时重建，**都能删**。原文与译文里的 `\n` `\r` `\t` `\\` 写成两字符，
-一行一条（与 `overrides.tsv` / `decisions.tsv` 同规则）。
+（不是空文件）；全内联 / 整段为空时，上一轮的同名文件会被删掉。台账例外 ——
+它一份文件收五个区的全量行，某一区为空只是该区没有行（整份都空才删文件）。
+所有清单都可在下次跑到相应阶段时重建，**都能删**。原文与译文里的 `\n` `\r` `\t` `\\`
+写成两字符，一行一条（与 `overrides.tsv` / `decisions.tsv` 同规则）。
 
 **真正不能删的只有六件**：`glossary.tsv`、`overrides.tsv`、`structural.tsv`、
 `lists/keep-candidates.tsv`（人工填的`裁决`）、`lists/audit_allow.txt`、
@@ -145,7 +150,7 @@
 | `stats.<阶段>.jsonl` | 六个阶段快照：每跑完一次该阶段追加一行（时间戳 + 全量计数） | 各阶段 | 派生，可删 |
 | `lists/mixed-residue.txt` | 组内混排（同组既有拒收又有写回）的逐条明细，报告「组内混排」段的数据源；报告不重算，只读它 | `validate` | 派生，可删 |
 | `lists/codename-keep-candidates.txt` | 疑似打码串候选，每行是可直接贴进 `overrides.tsv` 的 `text:` KEEP 行；报告「疑似打码串」段的数据源 | `validate` | 派生，可删 |
-| `lists/done-groups.txt` | **已完成组**清单（`group_id` + 条目数），供重发时跳过；报告只内联前 20 行 | `translate` | 派生，可删 |
+| `lists/ledger.tsv` | **结论台账**：五段明细（已翻 / 已完成组 / 本来不该翻 / 人工保留 / 人工裁决保留）合一份，列 `kind` / `uid` / `status` / `why` / 摘要；`kind` ∈ `done` / `done-group` / `by-design` / `override-keep` / `keep-decided`。段头数字与某个 `kind` 的行数必须相等；取原来某一份就 `awk -F'\t' '$1=="by-design"'` | `translate`（`kind=done-group`）/ `verify`（其余四区） | 派生，可删 |
 | `lists/overrides-risky.txt` | `overrides.tsv` 里「看起来该翻却被 KEEP」的风险行（`check` 落盘，只报不改） | `check` | 派生，可删 |
 | `lists/rejects-faces.txt` | `face` 组拒收的逐槽明细（人工兜底时看它，不用再从 `block_pos` 反推是哪一槽） | `validate` | 派生，可删 |
 | `smoke.json` | **冒烟凭据**：记录已通过冒烟的那一组（`SMOKE_SCHEMA` 号 + 组快照），用来跳过重复冒烟；schema 号不符即整体失效 | `translate` | 派生，可删（删了下次重跑一次冒烟） |
@@ -153,6 +158,15 @@
 | `lists/rejects-history.jsonl` | **拒收留痕**（追加，不重写）：每条被写下的拒收 + 每次「本阶段清掉 N 条旧行」。回答「上一轮 9 条这轮 0 条是修好了还是被覆盖了」 | `validate` / `write` | 派生，可删（删了只丢历史，不影响任何判定） |
 | `lists/net.jsonl` | 观测日志，一请求一行（追加）。字段集固定且只收标量与计数 —— **不含路径、堆栈、请求体** | `translate` | 派生，可删 |
 | `unsupported.tsv` | `verify --export-unsupported` 导出的补表输入（清单 + 建议），默认不生成 | `verify`（仅带该开关时） | 派生，可删 |
+
+`entries.json` 里 `slot` 的含义随载体变，判读时别一律当「第几个槽」：
+
+* 告示牌面（`face` 组）：该面的第几槽（0–3），空槽也建条目；
+* 成书页（`carrier=book`，路径以 `pages[N]` 结尾）：**整本书里**第几个发出的条目
+  （不是页号、也不是页内槽号）—— 组内必须唯一，撞车会被判 `unsupported`；
+* 成书交互页的页内槽（`carrier=book`，路径形如 `pages[N].raw.extra[0].text`）：同上的
+  整本书内序号，一槽一条；
+* 其它载体：同一组内的成员序号，用于稳定键分档。
 
 ## `report.md` 的截断规则
 

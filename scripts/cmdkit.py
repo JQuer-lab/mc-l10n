@@ -15,7 +15,8 @@
 解析口径（写死在本模块，不得另立一套）：
 
 1. `family` 由 `registry.COMMAND_PATTERNS`（七条，原样对照）**前缀**匹配，另加
-   `say` / `give` / `setblock` 三条自有前缀；前导 `/` 与空白只影响前缀判定、不改行内
+   `message`（`say` / `tell` / `msg` / `w` 等纯文本族）/ `give` / `setblock` 自有前缀；
+   前导 `/` 与空白只影响前缀判定、不改行内
    偏移。前缀未命中时查 `registry.COMMAND_FAMILIES`（与 `check` 第 2 道
    census 同源）：已登记的族一律「已认出」，`structural` 族 0 字面量、
    `component` 族走通用扫描器；**完全未登记**才 ⇒ `family="other"`、
@@ -28,7 +29,8 @@
    四族的显示名是**没有键名**的位置参数，须按命令族前缀切出的 `rest` 单独收：
    `rest` 为空 ⇒ 0 条（`team add red` 不带显示名是合法写法）；`rest` 以 `{` / `[` /
    `"` / `'` 开头 ⇒ 走组件键名路径；否则整段裸文本作为一个字面量收（`quote=None`）。
-4. `say` 之后整段为一个裸字面量（不解析引号、不收选择器）。
+4. `message` 族（`say` / `me` / `teammsg` / `tm` 直接、`tell` / `msg` / `w` 跳过目标）
+   之后整段为一个裸字面量（不解析引号、不收选择器）。
 5. `hoverEvent` / `hover_event` 的 `value` 与主 `text` 同收。
 6. `setblock … messages:[…]`、`title … subtitle …` 等的宽度按字面量所在键归键。
 7. 深度优先、按源码出现顺序编号 `slot`；同一字面量只收一次。
@@ -48,11 +50,19 @@ import registry
 #: 骨架哨兵：字面量内容一律替换成它（`\x00` 不会出现在合法命令文本里）。
 SENTINEL = "\x00"
 
-#: 之外的三条自有前缀（`say` 纯文本、`give` / `setblock` 的组件/SNBT 参数）。
+#: 之外的自有前缀（`message` 族纯文本、`give` / `setblock` 的组件/SNBT 参数）。
+#: message 族的命令词表在 `registry.MESSAGE_WORDS_*`（与登记表同源，不在这里另抄一份），
+#: 族内共用一条处理链：正文整段是裸字面量（`quote=None`，宽度档 `none`）。
+#: 带目标组的前缀必须吃掉目标，否则 `@a` 会被当成正文；`\s+\S+\s+` 要求目标两侧都
+#: 有空白，`tell @a`（无正文）仍命中、正文为空 ⇒ 0 条而不是判成未识别。
+#: 编译后的形态：`\bsay\s+`、`\btell\s+\S+\s+`、`\bmsg\s+\S+\s+`、`\bw\s+\S+\s+`。
 EXTRA_PATTERNS: Sequence[tuple] = (
-    (r"\bsay\s+", "say"),
-    (r"\bgive\s+", "give"),
-    (r"\bsetblock\s+", "setblock"),
+    tuple((rf"\b{word}\s+", "message") for word in registry.MESSAGE_WORDS_NO_TARGET)
+    + tuple((rf"\b{word}\s+\S+\s+", "message") for word in registry.MESSAGE_WORDS_WITH_TARGET)
+    + (
+        (r"\bgive\s+", "give"),
+        (r"\bsetblock\s+", "setblock"),
+    )
 )
 
 #: `title` 族的模式参数（决定默认宽度档）。
@@ -243,7 +253,7 @@ def escape_text(text: str, quote: str | None) -> str:
     """按引号风格转义（**只输出内容，不加引号**）。
 
     * `quote` 为 `"` / `'`：`\\` → `\\\\`、引号本身 → `\\<quote>`、换行 → `\\n`、制表 → `\\t`；
-    * `quote is None`（`say` 裸文本）：只处理换行，不加引号、不转义反斜杠。
+    * `quote is None`（`message` 族裸文本）：只处理换行，不加引号、不转义反斜杠。
 
     与 `_unescape()` 对已知识别的转义互为逆运算；未知转义（如 `\\u00e9`）由
     `rebuild_line()` 的原样回写路径保真（见 `rebuild_line` 的文档）。
@@ -715,9 +725,6 @@ _COMPILED_PATTERNS = tuple(
     (re.compile(pattern, re.IGNORECASE), family) for pattern, family, _note in registry.COMMAND_PATTERNS
 ) + tuple((re.compile(pattern, re.IGNORECASE), family) for pattern, family in EXTRA_PATTERNS)
 
-#: `say` 的行首前缀（前缀之外的整段都是可见文本）。
-_SAY_PATTERN = re.compile(r"^\s*say\s+", re.IGNORECASE)
-
 #: 宏变量 `$(name)`。名字只由 `[A-Za-z0-9_]` 组成（官方宏语法），不会嵌套括号。
 _MACRO_REF = re.compile(r"\$\([^()]*\)")
 
@@ -796,10 +803,6 @@ def _detect(line: str, _allow_macro: bool = True) -> tuple:
             title_match = _TITLE_MODE.match(probe)
             mode = title_match.group(1).lower() if title_match else None
         return family, mode, min(lead + slash + match.end(), len(text))
-
-    say_match = _SAY_PATTERN.match(probe)
-    if say_match is not None:
-        return "say", None, min(lead + slash + say_match.end(), len(text))
 
     first = registry.command_word(probe)
     # `family_class()` = 登记表 + 配置追加的 structural 词（不许另抄一张清单）
@@ -951,10 +954,9 @@ def _expand_nested(text: str, outer: Sequence[Literal]) -> List[Literal]:
         if not inner.strip() or not _looks_like_command(inner):
             continue
         family, mode, region = _detect(inner)
-        if family in ("other", "say") or family == registry.MACRO_FAMILY:
-            # 认不出族 ⇒ 内层没有可信的字面量边界。`say` 同理：它是位置参数，
-            # 由内层的 `_positional_span` 处理，但内层注定要交给 `scan_line()` 自己跑，
-            # 这里只做「一层」的展开。
+        if family in ("other", "message") or family == registry.MACRO_FAMILY:
+            # 认不出族 ⇒ 内层没有可信的字面量边界。`message` 同理：整段正文由
+            # `scan_line()` 自己的裸文本分支处理，这里只做「一层」的展开。
             continue
         if registry.family_class(family) == "structural" and family not in SNBT_ARG_FAMILIES:
             continue
@@ -1017,7 +1019,7 @@ def _collect_raw(
     给每个 token 打上 `lex`。这是写回侧的定位轴：内容变了只要引号单元数不变，`lex`
     就不变（`slot` 是已收列表下标，纯空白余量会被剔掉而整体前移）。
     """
-    if family in ("other", "say") or family == registry.MACRO_FAMILY:
+    if family in ("other", "message") or family == registry.MACRO_FAMILY:
         return []
     if registry.family_class(family) == "structural" and family not in SNBT_ARG_FAMILIES:
         return []
@@ -1272,13 +1274,13 @@ def selector_coupled_names(line: str) -> List[str]:
 def skeleton(line: str) -> str:
     """行骨架：每个字符串字面量的**内容**换成 `\\x00`，引号字符保留。
 
-    `say` 之后整段裸文本整段换成哨兵（无引号）；已含哨兵的串再次调用结果不变
-    （幂等）。骨架只由结构决定，与字面量取值无关（性质 1）。
+    `message` 族（`say` / `tell` / `msg` / `w` …）的正文整段换成哨兵（无引号）；
+    已含哨兵的串再次调用结果不变（幂等）。骨架只由结构决定，与字面量取值无关（性质 1）。
     """
     text = line or ""
     family, mode, region = _detect(text)
-    if family == "say":
-        # `say` 之后整段是一个裸字面量，整段换成哨兵
+    if family == "message":
+        # 命令词与目标参数之后整段是一个裸字面量，整段换成哨兵
         return text[:region] + SENTINEL
     # 其余族（含未识别的 other）都按结构替换字符串值，键名保持原样
     spans = [
@@ -1388,16 +1390,16 @@ def scan_line(line: str, keep_all: bool = False) -> dict:
         }
 
     tokens: List[dict] = []
-    if family == "say":
+    if family == "message":
         body = text[region:]
-        # 宏行的 `say` 体里若含 `$(…)`，整段不收（与 `_collect()` 同一护栏：
+        # 宏行的正文里若含 `$(…)`，整段不收（与 `_collect()` 同一护栏：
         # 变量名进了译文就等于翻掉了运行期内容）。
         held = is_macro_line(text) and has_macro_ref(body)
         literals = (
             [
                 {
                     "slot": 0,
-                    "key": "say",
+                    "key": "message",
                     "text": body.strip(),
                     "quote": None,
                     "width": "none",
@@ -1409,7 +1411,7 @@ def scan_line(line: str, keep_all: bool = False) -> dict:
             else []
         )
         if keep_all and body.strip():
-            # 物理序号 0 恒在（`say` 的整段就是一个字面量单元），被护栏挡住时只置
+            # 物理序号 0 恒在（`message` 的整段就是一个字面量单元），被护栏挡住时只置
             # `collected=False` —— 与 `_collect()` 的 keep_all 一侧同一条规矩。
             tokens = [{"lex": 0, "text": body.strip(), "collected": not held}]
     else:
@@ -1475,7 +1477,7 @@ def rebuild_line_tokens(line: str, new_by_lex: Mapping[int, str]) -> str:
     if family == "other":
         # 未登记族没有可信的字面量序列：不重建（恒等），交给闸门 1/2 去报。
         return text
-    if family == "say":
+    if family == "message":
         raw = text[region:]
         body = raw.strip()
         if 0 not in new_by_lex or not body:
@@ -1575,7 +1577,7 @@ def rebuild_line(line: str, new_texts: Sequence[str]) -> str:
         )
 
     family, _mode, region = _detect(text)
-    if family == "say":
+    if family == "message":
         if expected != 1:
             return text
         raw = text[region:]
@@ -2184,7 +2186,7 @@ def cmd_issue(line: str) -> List[str]:
        `cmd_issue()` 的判据是「结构上**必然执行不了**才报」：`{text:'…'}`、`{text:"hi"}`
       这类裸键 / 单引号是游戏里跑得通的 SNBT，报它就是误报。
       `give` / `setblock` 的位置参数根本不在判定范围内（它们本身就是 SNBT），
-      `say` 是裸文本、未识别族无从判断，一律**不判**。
+      `message` 族是裸文本、未识别族无从判断，一律**不判**。
     """
     text = line or ""
     issues: List[str] = []
@@ -2203,10 +2205,10 @@ def cmd_issue(line: str) -> List[str]:
     spans = sorted(value_spans + normalized_keys)
     view = _unit_view(text, value_spans, normalized_keys)
 
-    # C 的「引号内」还要算上两类**不带引号**的正文位：`say` 之后的整段裸文本、
+    # C 的「引号内」还要算上两类**不带引号**的正文位：`message` 族前缀之后的整段裸文本、
     # 四族的位置参数（`team add red 红队`）。它们的中文是译文本身，不是语法错误。
     c_spans: List[tuple] = list(spans)
-    if family == "say":
+    if family == "message":
         c_spans.append((region, len(text)))
     bare = _positional_span(text, family, mode, region)
     if bare is not None and bare[2] is None:

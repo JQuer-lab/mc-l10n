@@ -146,12 +146,13 @@ def _null_slot_covered(
       标点开头。对应「上一轮已并入、源里只剩英文尾词」（实测那两条走这条）。
 
     成书页一律不放行：页边界是硬换行，把一页并进前一页等于丢一整页（`book` 不自动
-    拆页、也不合并页）。
+    拆页、也不合并页）。页内槽同理 —— 交互页现在一槽一条，槽之间是并列的渲染单元，
+    把后一槽当「上一句的尾巴」清空，等于把那一段字从页面上删掉。
     """
     original = str(entry.get("original") or "")
     if not original.strip():
         return False
-    if book.is_book_page_entry(entry):
+    if book.is_book_text_entry(entry):
         return False
     if not _is_short_tail(original):
         return False
@@ -258,7 +259,7 @@ def _v1(entry: Mapping[str, object], face: bool, covered: bool = False) -> List[
     # 撑破页数（实测规则书首页 20 行本就是源页自己折出来的）。守恒判据对书页纯误拒。
     if (
         head is not None
-        and not book.is_book_page_entry(entry)
+        and not book.is_book_text_entry(entry)
         and head.count("\n") != original.count("\n")
     ):
         problems.append(
@@ -1134,6 +1135,8 @@ def _write_codename_candidates(
         "# 若确认某条**作者有意打码、该保留英文**，把那行整行追加进 overrides.tsv 再重跑",
         "# validate（`cat lists/codename-keep-candidates.txt >> overrides.tsv` 会连注释",
         "# 一起带上 —— 注释行合法，`load_overrides()` 会跳过）。",
+        "# 反向同理：全大写且不含元音的词（`NYC`、`DVR PMC`）会被判代号、整串保留英文；",
+        "# 若它们其实是作者起的标题，也照上面的格式改判（判据刻意不认这类，边界见 references/limits.md）。",
         "# 数据行是 `text:<转义原文><TAB>KEEP<TAB><转义原文>`；\\n \\r \\t \\\\ 按两字符写。",
         "# 合法取值只有 `KEEP`（整条不译）与 `SKIP`（这条不译、译文清空）；别写「保留」这类中文。",
         f"# 翻回 {len(flipped)} 条 · 其中 ≤3 token 的 {len(counts)} 种原文进候选"
@@ -2123,7 +2126,43 @@ def _judge(
         for entry in members:
             entry_rules.setdefault(str(entry.get("uid")), []).append({"rule": "V4", "reason": reason})
 
+    # 步骤 7：逐槽写回的页**不拆页**，所以「一页装不下」只能整页拒收。
+    # 判据与 `apply` 写回前的复核是同一个函数（`book.page_capacity()`），不另写一套。
+    for members in _book_slot_page_groups(candidates).values():
+        ordered = sorted(members, key=_slot_of)
+        need, limit = book.page_capacity([_head(entry) or "" for entry in ordered])
+        if need <= limit:
+            continue
+        reason = (
+            f"页内交互槽合计折行 {need} 行，超过成书一页 {limit} 行"
+            f"（{len(ordered)} 槽；含交互的页不拆页，整页拒收）"
+        )
+        for entry in members:
+            entry_rules.setdefault(str(entry.get("uid")), []).append(
+                {"rule": "V3", "reason": reason, "capacity": True}
+            )
+
     return entry_rules, soft, by_group, group_failures
+
+
+def _book_slot_page_groups(
+    candidates: Sequence[Mapping[str, object]],
+) -> Dict[tuple, List[dict]]:
+    """按「同一本书的同一页」聚合逐槽条目：键是 `(source_file, 页路径)`。
+
+    页路径由 `book.page_of_slot()` 从槽路径截出来（单一实现）；页级条目不算进来 ——
+    它们走拆页路径，容量判据完全不同。
+    """
+    groups: Dict[tuple, List[dict]] = {}
+    for entry in candidates:
+        if not book.is_book_slot_entry(entry):
+            continue
+        page_path = book.page_of_slot(str(entry.get("field_path") or ""))
+        if page_path is None:
+            continue
+        key = (str(entry.get("source_file") or ""), page_path)
+        groups.setdefault(key, []).append(dict(entry))  # type: ignore[arg-type]
+    return groups
 
 
 def _classify(
@@ -2131,16 +2170,20 @@ def _classify(
     entry_rules: Mapping[str, List[dict]],
     covered_slots: set,
 ) -> tuple:
-    """把每条候选落成 `accepted` / `rejected` / `idle_pending`，并产 `rejects.json` 行。
+    """把每条候选落成 `accepted` / `rejected` / `idle_pending` / `capacity_rejected`，
+    并产 `rejects.json` 行。
 
-    返回 `(accepted, rejected, idle_pending, rejects)`；`idle_pending` 是 V5 的 (c) 档
-    「待人工裁决」，不是失败态，所以不与 `rejected` 合并。
+    返回 `(accepted, rejected, idle_pending, capacity, rejects)`；`idle_pending` 是 V5 的
+    (c) 档「待人工裁决」、`capacity` 是结构上装不下的容量类拒收 —— 两者都**不是**
+    真失败态（不进 `GATING_FAILURES`），所以都不并入 `rejected`。
     """
     accepted: List[dict] = []
     rejected: List[dict] = []
     #: V5 的 (c) 档「待人工裁决」。**不是失败态**（不进 `FIVE_FAILURES`），
     #: 所以不并入 `rejected`、不影响本阶段 `ok`；但照常进 `rejects.json` 留料给人看。
     idle_pending: List[dict] = []
+    #: 容量类拒收（`capacity_rejected`）：页内交互槽合计超一页。结构性无解，单列。
+    capacity: List[dict] = []
     rejects: List[dict] = []
     for entry in candidates:
         uid = str(entry.get("uid"))
@@ -2162,10 +2205,19 @@ def _classify(
             (item.get("tier") for item in problems if item["rule"] == rule), None
         )
         status = "idle_pending" if tier == classify.IDLE_PENDING else "rejected"
+        if any(item.get("capacity") for item in problems):
+            # 容量类拒收：结构上无解（页内交互槽装不下一页、书页不拆），
+            # 所以单列终态 `capacity_rejected`，不计入达标判定。
+            status = "capacity_rejected"
         if isinstance(entry, dict):
             entry["status"] = status
             entry["why"] = rule
-        (idle_pending if status == "idle_pending" else rejected).append(entry)
+        if status == "capacity_rejected":
+            capacity.append(entry)
+        elif status == "idle_pending":
+            idle_pending.append(entry)
+        else:
+            rejected.append(entry)
         rejects.append(
             {
                 "uid": [uid],
@@ -2183,7 +2235,7 @@ def _classify(
             }
         )
 
-    return accepted, rejected, idle_pending, rejects
+    return accepted, rejected, idle_pending, capacity, rejects
 
 
 def run(
@@ -2251,7 +2303,7 @@ def run(
     # 透传进去。桶建在全量条目上，理由见 `_covered_null_slots()` 文档串。
     covered_slots = _covered_null_slots(candidates, payload["entries"])
     entry_rules, soft, by_group, group_failures = _judge(candidates, frozen, covered_slots)
-    accepted, rejected, idle_pending, rejects = _classify(
+    accepted, rejected, idle_pending, capacity, rejects = _classify(
         candidates, entry_rules, covered_slots
     )
     # face 组的拒收按组聚合成一条，附同面各槽原文与译文（`uid` 为 list[str]，
@@ -2365,6 +2417,10 @@ def run(
     counter.set("validate", "entries", len(candidates))
     counter.set("validate", "accepted", len(accepted))
     counter.set("validate", "rejected", len(rejected))
+    # 容量类拒收单独记：`write` 段也写同一个键（那边是「字符串装不下」），
+    # 两段互不覆盖 —— 各自的阶段分组里都是「本阶段拒了多少条」。
+    if capacity:
+        counter.set("validate", "capacity_rejected", len(capacity))
     # `idle_pending` 走 `stats` 的 `todo` 位不合适（它不是「没翻」而是「待裁决」），
     #  的计数键是封闭集合 ⇒ 只落 `rejects.json` 与本阶段 messages，不新增计数键。
     # `digits_warn` 同理：只进 `validate` 段的 `extra`，不进 `COUNT_KEYS`（给报告对账用）。
@@ -2459,9 +2515,16 @@ def run(
             f"归一化重写 {normalized} 条：同一原文的多种译法已统一到 uid 最小的那条"
             f"（`why = consistency:normalized`，不拒收）；例：{normalize_details[0]}"
         )
+    if capacity:
+        messages.append(
+            f"容量拒收 {len(capacity)} 条：页内交互槽合计装不下一页，"
+            "该页不拆页 ⇒ 需人工裁剪（`capacity_rejected`，不计入达标判定，"
+            "明细见 report.md 书本段）"
+        )
     messages.append(
         f"validate：{len(candidates)} 条 → accepted {len(accepted)} / rejected {len(rejected)}"
         + (f" / idle_pending {len(idle_pending)}" if idle_pending else "")
+        + (f" / capacity_rejected {len(capacity)}" if capacity else "")
     )
     return {
         "ok": not rejected,
@@ -2471,6 +2534,7 @@ def run(
             "accepted": len(accepted),
             "rejected": len(rejected),
             "idle_pending": len(idle_pending),
+            "capacity_rejected": len(capacity),
             "warnings": len(soft),
             "digits_warn": digits_warn_rows,
             "normalized": normalized,
